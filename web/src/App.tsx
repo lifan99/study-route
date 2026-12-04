@@ -1,0 +1,228 @@
+import { useCallback, useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
+import { message, post, request } from './api/client';
+import type { ModelStatus, Project } from './api/client';
+import { Overview } from './learning/Overview';
+import { useLearningRoute, projectLink } from './learning/navigation';
+import { Workspace } from './study/Workspace';
+import { Icon } from './ui/Icon';
+
+function NewProject({
+  onCreate,
+  onCancel,
+}: {
+  onCreate: (p: Project) => void;
+  onCancel?: () => void;
+}) {
+  const [title, setTitle] = useState('');
+  const [goal, setGoal] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function create(event: FormEvent) {
+    event.preventDefault();
+    if (busy || !title.trim() || !goal.trim()) return;
+    setBusy(true);
+    setError('');
+    try {
+      onCreate(await post<Project>('/api/projects', { title: title.trim(), goal: goal.trim() }));
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="new-project">
+      <span className="section-icon">
+        <Icon name="folder" size={24} />
+      </span>
+      <h1>新建学习项目</h1>
+      <p>围绕一个想弄懂的问题，把教材、自己的解释和助教反馈放在一起。</p>
+      <form onSubmit={create}>
+        <label htmlFor="title">项目名称</label>
+        <input
+          id="title"
+          required
+          maxLength={120}
+          placeholder="例如：运动与速度"
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+        />
+        <label htmlFor="goal">学习目标</label>
+        <textarea
+          id="goal"
+          rows={3}
+          required
+          maxLength={1500}
+          placeholder="这一章学完，你想能自己解释什么？"
+          value={goal}
+          onChange={(e) => setGoal(e.target.value)}
+        />
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="actions">
+          <button className="primary" disabled={busy}>
+            {busy ? '创建中…' : '创建项目'}
+            <Icon name="arrow" />
+          </button>
+          {onCancel && (
+            <button type="button" className="quiet" onClick={onCancel}>
+              返回全部学习
+            </button>
+          )}
+        </div>
+      </form>
+    </section>
+  );
+}
+
+export function App() {
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [ready, setReady] = useState(false);
+  const [error, setError] = useState('');
+  const [status, setStatus] = useState<ModelStatus | null>(null);
+  const [menu, setMenu] = useState(false);
+  const route = useLearningRoute();
+  const project = projects.find((p) => p.id === route.id);
+  const load = useCallback(async () => {
+    setError('');
+    try {
+      const [list, config] = await Promise.all([
+        request<Project[]>('/api/projects'),
+        request<ModelStatus>('/api/status'),
+      ]);
+      setProjects(list);
+      setStatus(config);
+      setReady(true);
+    } catch (e) {
+      setError(message(e));
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  const pageName = {
+    home: '全部学习',
+    new: '新建学习活动',
+    path: '掌握路径',
+    study: '学习对话',
+    records: '学习记录',
+    practice: '练习',
+    library:'阅读与笔记',activities:'学习活动',organizer:'学习组织',
+    missing: '页面未找到',
+  }[route.view];
+  const create = route.view === 'new';
+  return (
+    <div className="app-shell">
+      <aside className={'rail' + (menu ? ' expanded' : '')}>
+        <header className="brand">
+          <a href="#/" onClick={() => setMenu(false)}>
+            <Icon name="book" size={21} />
+            <strong>知步工作区</strong>
+          </a>
+          <button
+            className="menu-toggle"
+            aria-label="项目菜单"
+            aria-expanded={menu}
+            onClick={() => setMenu(!menu)}
+          >
+            <Icon name="stack" />
+          </button>
+        </header>
+        <div
+          className="rail-content"
+          onClick={(event) => {
+            if ((event.target as Element).closest('a')) setMenu(false);
+          }}
+        >
+          <div className="rail-mode">
+            <Icon name="book" size={16} /> 学习
+          </div>
+          <nav aria-label="学习导航">
+            <a href="#/new" className={'project-link' + (route.view === 'new' ? ' selected' : '')}>
+              <Icon name="plus" />
+              新建学习活动
+            </a>
+            <a href="#/" className={'project-link' + (route.view === 'home' ? ' selected' : '')}>
+              <Icon name="grid" />
+              全部学习
+            </a>
+          </nav>
+          <div className="rail-label">
+            我的学习 <span>{projects.length}</span>
+          </div>
+          <nav aria-label="我的项目">
+            {projects.map((p) => (
+              <a
+                key={p.id}
+                className={'project-link' + (p.id === project?.id ? ' selected' : '')}
+                href={projectLink(p.id)}
+              >
+                <Icon name="target" size={16} />
+                <span>{p.title}</span>
+              </a>
+            ))}
+          </nav>
+          <div className="rail-footer">
+            <span className={'status-dot ' + (status?.model_configured ? 'connected' : '')}></span>
+            {status ? (status.model_configured ? '模型已配置' : '模型待配置') : '连接服务中'}
+          </div>
+        </div>
+      </aside>
+      <main className="main">
+        <nav className="path" aria-label="当前位置">
+          <a href="#/">
+            <Icon name="grid" size={15} /> 全部学习
+          </a>
+          {route.view !== 'home' && (
+            <>
+              <Icon name="right" size={13} />
+              {project && <a href={projectLink(project.id)}>{project.title}</a>}
+              <span>{pageName}</span>
+            </>
+          )}
+          {route.view === 'home' && (
+            <a className="new-activity" href="#/new">
+              <Icon name="plus" size={15} /> 新建学习活动
+            </a>
+          )}
+        </nav>
+        {error && (
+          <div className="error" role="alert">
+            {error} <button onClick={load}>重新连接</button>
+          </div>
+        )}
+        {!ready && !error && <p role="status">正在打开工作台…</p>}
+        {ready &&
+          (create ? (
+            <NewProject
+              onCreate={(p) => {
+                setProjects((list) => [...list, p]);
+                window.location.hash = projectLink(p.id);
+              }}
+              onCancel={() => {
+                window.location.hash = '/';
+              }}
+            />
+          ) : route.view === 'home' ? (
+            <Overview projects={projects} />
+          ) : route.view !== 'missing' && project && status ? (
+            <Workspace
+              key={project.id + '/' + route.view}
+              project={project}
+              modelStatus={status}
+              view={route.view}
+            />
+          ) : (
+            <section className="empty">
+              <h1>找不到这个学习活动</h1>
+              <a href="#/">返回全部学习</a>
+            </section>
+          ))}
+      </main>
+    </div>
+  );
+}

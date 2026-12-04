@@ -1,0 +1,332 @@
+"""Local activity commands and ordered event recovery."""
+
+import json
+from contextlib import closing
+from threading import Thread
+from typing import Annotated, Literal
+from uuid import NAMESPACE_URL, uuid5
+
+from fastapi import APIRouter, File, Query, Request, Response, UploadFile
+from pydantic import BaseModel, Field
+
+from zhibu.activities import editions, jobs, lessons, progress
+from zhibu.turns import questions, store
+from zhibu.workflows import RunPage
+
+
+class Display(BaseModel):
+    open_id: str | None = Field(default=None, min_length=1, max_length=128)
+    revision: int | None = Field(None, ge=1)
+    index: int = Field(default=0, ge=0)
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    delivery: Literal["uncertain", "delivered"]
+
+
+def activity_routes(open_db, tutor, enabled, providers, renderer) -> APIRouter:
+    r = APIRouter(prefix="/api/projects/{project_id}")
+
+    @r.get("/capabilities")
+    def capabilities(project_id: str):
+        with closing(open_db()) as db:
+            store.get_project(db, project_id)
+        return [
+            {
+                "name": name,
+                "enabled": name in enabled,
+                "tools": sorted(tools & {"materials", *providers}),
+            }
+            for name, tools in jobs.TOOLS.items()
+        ]
+
+    @r.post("/attachments", status_code=201)
+    async def attachment(
+        project_id: str, file: Annotated[UploadFile, File()], session_id: str | None = None
+    ):
+        raw = await file.read(24 * 1024 * 1024 + 1)
+        if len(raw) > 24 * 1024 * 1024:
+            raise ValueError("附件过大")
+        with closing(open_db()) as db, db:
+            return jobs.attach(db, project_id, session_id, file.filename or "", raw)
+
+    @r.post("/activities", status_code=201)
+    def start(project_id: str, body: jobs.Request):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return jobs.start(db, project_id, body, enabled, providers)
+
+    def dispatch(project_id: str, page: RunPage) -> None:
+        Thread(
+            target=jobs.drive,
+            args=(
+                open_db,
+                tutor,
+                enabled,
+                project_id,
+                page.run_id,
+                page.last_seq,
+                providers,
+                renderer,
+            ),
+            daemon=True,
+        ).start()
+
+    @r.post("/runs/activity", status_code=202)
+    def submit_run(project_id: str, body: jobs.Request) -> RunPage:
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT 1 FROM activity_runs WHERE project_id=? AND request_id=?",
+                (project_id, body.request_id),
+            ).fetchone()
+            job = jobs.start(db, project_id, body, enabled, providers)
+            if existing is None:
+                jobs.enroll(db, job["id"])
+            page = progress.page(db, jobs.load(db, project_id, job["id"]), 0)
+        if existing is None:
+            dispatch(project_id, page)
+        return page
+
+    @r.get("/runs/activity/{run_id}")
+    def read_run(project_id: str, run_id: str, after: int = Query(0, ge=0)) -> RunPage:
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            return progress.page(db, jobs.load(db, project_id, run_id), after)
+
+    @r.post("/runs/activity/{run_id}/cancel")
+    def cancel_run(project_id: str, run_id: str) -> RunPage:
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = jobs.load(db, project_id, run_id)
+            if row["state"] not in {"completed", "failed", "canceled"}:
+                jobs.transition(db, project_id, run_id, "cancel")
+            return progress.page(db, jobs.load(db, project_id, run_id), 0)
+
+    @r.post("/runs/activity/{run_id}/answer")
+    def answer_run(project_id: str, run_id: str, body: jobs.ClarificationAnswer) -> RunPage:
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = jobs.load(db, project_id, run_id)
+            jobs.authorize(jobs.Request.model_validate_json(row["spec"]), enabled, providers)
+            accepted = jobs.accept_answer(db, project_id, run_id, body)
+            page = progress.page(db, jobs.load(db, project_id, run_id), body.after)
+        if accepted:
+            dispatch(project_id, page)
+        return page
+
+    @r.post("/runs/activity/{run_id}/{action}")
+    def resume_run(
+        project_id: str,
+        run_id: str,
+        action: Literal["retry", "confirm-proposal", "confirm"],
+        after: int = Query(..., ge=0),
+    ) -> RunPage:
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = jobs.load(db, project_id, run_id)
+            jobs.authorize(jobs.Request.model_validate_json(row["spec"]), enabled, providers)
+            jobs.transition(db, project_id, run_id, action, expected=after)
+            jobs.enroll(db, run_id)
+            page = progress.page(db, jobs.load(db, project_id, run_id), after)
+        dispatch(project_id, page)
+        return page
+
+    @r.get("/activities")
+    def activities(project_id: str):
+        with closing(open_db()) as db:
+            store.get_project(db, project_id)
+            return [
+                jobs.view(row)
+                for row in db.execute(
+                    "SELECT * FROM activity_runs WHERE project_id=? ORDER BY rowid DESC",
+                    (project_id,),
+                )
+            ]
+
+    @r.get("/activities/{run_id}")
+    def read(project_id: str, run_id: str, revision: int | None = None):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            return editions.read(db, project_id, run_id, revision)
+
+    @r.get("/activities/{run_id}/download")
+    def download(project_id: str, run_id: str, request: Request, revision: int | None = None):
+        from html import escape
+        from urllib.parse import quote
+
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            job = editions.read(db, project_id, run_id, revision)
+            if (
+                job["state"] != "completed"
+                or job["workflow_state"] not in {"completed", "partial"}
+                or job["activity"] not in {"book", "research"}
+                or (job["activity"] == "book" and job["workflow_state"] != "completed")
+            ):
+                raise ValueError("教材或报告尚未成稿")
+            out = job["output"]
+            title = escape(out.get("outline", {}).get("title") or out.get("task") or job["prompt"])
+            sections = []
+            for part in out.get("chapters", out.get("sections", [])):
+                citations = []
+                for ref in part["sources"]:
+                    url = f"{str(request.base_url).rstrip('/')}/api/projects/{quote(project_id, safe='')}/materials/{ref['material_id']}/versions/{ref['version']}/units/{ref['page']}/view?passage_id={ref['passage_id']}#p-{ref['passage_id']}"
+                    citations.append(
+                        f'<li><a href="{escape(url)}">{escape(ref["name"])} · {ref["page"]}</a> {escape(ref["quote"])} · {escape(ref["version"])}</li>'
+                    )
+                for ref in part.get("external_sources", []):
+                    citations.append(
+                        f'<li><a href="{escape(ref["url"])}">{escape(ref["title"])}</a> {escape(ref["quote"])}</li>'
+                    )
+                conflict = (
+                    f"<p>来源冲突：{escape(part['conflict'])}</p>" if part.get("conflict") else ""
+                )
+                sections.append(
+                    f"<section><h2>{escape(part['title'])}</h2><p>{escape(part['text'])}</p><p>{escape(part.get('gap', ''))}</p>{conflict}<ul>{''.join(citations)}</ul></section>"
+                )
+            page = f'<!doctype html><html lang="zh"><meta charset="utf-8"><title>{title}</title><style>body{{max-width:46em;margin:3em auto;font:1.1em/1.65 serif}}p{{white-space:pre-wrap}}li{{overflow-wrap:anywhere}}@media print{{section{{break-before:page}}}}</style><h1>{title}</h1>{"".join(sections)}</html>'
+            return Response(
+                page,
+                media_type="text/html",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{job["activity"]}-v{job["revision"]}.html"'
+                },
+            )
+
+    @r.post("/activities/{run_id}/edits/preview")
+    def preview(project_id: str, run_id: str, body: editions.Edit, revision: int | None = None):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            return editions.preview(db, project_id, run_id, body, revision)
+
+    @r.post("/activities/{run_id}/edits/apply")
+    def apply(project_id: str, run_id: str, body: editions.Proposal):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return editions.apply(db, project_id, run_id, proposal=body)
+
+    @r.post("/activities/{run_id}/edits/undo")
+    def undo(project_id: str, run_id: str, revision: int):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return editions.apply(db, project_id, run_id, undo_revision=revision)
+
+    @r.get("/activities/{run_id}/events")
+    def events(project_id: str, run_id: str, after: int = Query(0, ge=0)):
+        with closing(open_db()) as db:
+            jobs.load(db, project_id, run_id)
+            return [
+                dict(row)
+                for row in db.execute(
+                    "SELECT seq,state,occurred_at FROM activity_events WHERE run_id=? AND seq>? ORDER BY seq LIMIT 100",
+                    (run_id, after),
+                )
+            ]
+
+    @r.post("/activities/{run_id}/advance")
+    def advance(project_id: str, run_id: str, after: int | None = Query(None, ge=0)):
+        return jobs.advance(open_db, tutor, enabled, project_id, run_id, after, providers, renderer)
+
+    @r.post("/activities/{run_id}/display")
+    def display(project_id: str, run_id: str, body: Display):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = jobs.load(db, project_id, run_id)
+            spec = json.loads(row["spec"])
+            viewed = editions.read(db, project_id, run_id, body.revision)
+            output = viewed["output"]
+            parts = output.get(
+                "steps", output.get("nodes", output.get("lines", output.get("chapters", [])))
+            )
+            if row["activity"] == "chat" and output.get("kind") == "answer":
+                parts = [output]
+            if not spec.get("objective_id") or body.index >= len(parts):
+                raise ValueError("活动没有关联这道题的可展示步骤")
+            part = parts[body.index]
+            if row["activity"] == "book" and part.get("gap"):
+                raise ValueError("本章尚未生成可展示的内容")
+            session = spec.get("session_id") or project_id
+            if (
+                body.open_id
+                or row["activity"] == "chat"
+                or (row["activity"] == "book" and not spec.get("question_id"))
+            ):
+                session = body.session_id or session
+            question_id = spec.get("question_id")
+            if body.open_id:
+                identity = store.encode(
+                    ["open", run_id, body.index, viewed["revision"], session, body.open_id]
+                )
+                if question_id and not questions.practice_card(
+                    db, spec["objective_id"], question_id
+                ):
+                    current = questions.active_study_card(
+                        db, store.get_project(db, project_id), spec["objective_id"]
+                    )
+                    if not current or current["question_id"] != question_id:
+                        # The original question is over. Attribute this opening by its sources.
+                        question_id = None
+            else:
+                # Old clients replay the stable first-opening receipt for this edition.
+                identity = run_id + "." + str(body.index)
+                if session != (spec.get("session_id") or project_id):
+                    identity = store.encode([run_id, body.index, session])
+                if viewed["revision"] > 1:
+                    identity = store.encode([identity, "revision", viewed["revision"]])
+            lid = uuid5(NAMESPACE_URL, identity).hex
+            db.execute(
+                """INSERT INTO learning_lessons(id,project_id,objective_id,session_id,question_id,body)
+                        VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+                (
+                    lid,
+                    project_id,
+                    spec["objective_id"],
+                    session,
+                    question_id,
+                    store.encode(part | {"explicit_hint": bool(question_id)}),
+                ),
+            )
+            lessons.display(db, project_id, lid, body.delivery)
+            return {"id": lid, "delivery": body.delivery}
+
+    @r.get("/activities/{run_id}/file")
+    def artifact(project_id: str, run_id: str, revision: int | None = None):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            jobs.load(db, project_id, run_id)
+            item = db.execute(
+                "SELECT mime,content FROM activity_files WHERE run_id=?", (run_id,)
+            ).fetchone()
+            if revision is not None and revision != editions.latest(db, run_id):
+                item = db.execute(
+                    "SELECT f.mime,e.content FROM artifact_editions e JOIN activity_files f ON f.run_id=e.run_id WHERE e.run_id=? AND e.revision=?",
+                    (run_id, revision),
+                ).fetchone()
+            if item is None:
+                raise KeyError("活动文件尚未生成")
+            return Response(content=item["content"], media_type=item["mime"])
+
+    @r.post("/activities/{run_id}/cancel")
+    def cancel(project_id: str, run_id: str):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return jobs.transition(db, project_id, run_id, "cancel")
+
+    def confirm_book(project_id: str, run_id: str, action: str, after: int | None) -> dict:
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            result = jobs.transition(db, project_id, run_id, action, expected=after)
+            row = jobs.load(db, project_id, run_id)
+            page = progress.page(db, row, 0) if row["automatic"] else None
+        if page:
+            dispatch(project_id, page)
+        return result
+
+    @r.post("/activities/{run_id}/confirm-proposal")
+    def confirm_proposal(project_id: str, run_id: str, after: int | None = Query(None, ge=0)):
+        return confirm_book(project_id, run_id, "confirm-proposal", after)
+
+    @r.post("/activities/{run_id}/confirm")
+    def confirm(project_id: str, run_id: str, after: int | None = Query(None, ge=0)):
+        return confirm_book(project_id, run_id, "confirm", after)
+
+    return r

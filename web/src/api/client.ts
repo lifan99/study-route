@@ -1,0 +1,74 @@
+import type { components } from './generated';
+
+type Schemas = components['schemas'];
+export type Project = Schemas['Project'];
+export type MaterialFormats = Schemas['MaterialFormats'];
+export type MaterialPreview = MaterialFormats['previews'][string];
+export type Material = Schemas['Material'];
+export type Citation = Schemas['Citation'];
+export type PageIssue = Schemas['PageIssue'];
+export type QualityReport = Schemas['QualityReport'];
+export type OcrPreview = Schemas['OcrPreview'];
+export type Turn = Schemas['Turn'];
+export type Snapshot = Schemas['Snapshot'];
+export type ModelStatus = Schemas['ModelStatus'];
+
+export const projectUrl = (id: string) => '/api/projects/' + encodeURIComponent(id);
+type Edition = Pick<Citation, 'material_id' | 'version'>;
+export function editionUrl(projectId: string, material: Edition) {
+  return projectUrl(projectId) + '/materials/' + encodeURIComponent(material.material_id)
+    + '/versions/' + encodeURIComponent(material.version);
+}
+export const pdfUrl = (projectId: string, material: Edition, page: number) =>
+  editionUrl(projectId, material) + '/pdf#page=' + page;
+
+export function pageToolUrl(edition: string, page: number, tool: 'region' | 'ocr', box?: Citation['box']) {
+  const path = edition + '/pages/' + page + '/' + tool;
+  if (!box) return path;
+  const [left, top, right, bottom] = box;
+  return path + '?' + new URLSearchParams({
+    left: String(left), top: String(top), right: String(right), bottom: String(bottom),
+  });
+}
+
+export function unitViewUrl(edition: string, unit: number, parser?: string | null,
+                            passageId?: string, issue?: string | null) {
+  const params = new URLSearchParams();
+  if (parser) params.set('parser', parser);
+  if (passageId) params.set('passage_id', passageId);
+  if (issue) params.set('issue', issue);
+  const anchor = passageId ? '#p-' + encodeURIComponent(passageId) : issue ? '#i-' + encodeURIComponent(issue) : '';
+  return edition + '/units/' + unit + '/view' + (params.size ? '?' + params : '') + anchor;
+}
+
+export function imageToolUrl(edition: string, tool: 'view' | 'ocr', box?: Citation['box']) {
+  const path = edition + (tool === 'ocr' ? '/image/ocr' : '/image');
+  if (!box) return path;
+  const [left, top, right, bottom] = box;
+  return path + '?' + new URLSearchParams({
+    left: String(left), top: String(top), right: String(right), bottom: String(bottom),
+  });
+}
+
+export class ApiError extends Error {
+  constructor(public status: number, detail: string) { super(detail); }
+}
+
+export async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  let response: Response;
+  try { response = await fetch(url, options); }
+  catch { throw new Error('连接中断。请确认知步正在运行后重试。'); }
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    const detail = typeof body.detail === 'string' ? body.detail : '请求未完成，请重试。';
+    throw new ApiError(response.status, detail);
+  }
+  return response.status === 204 ? undefined as T : await response.json() as T;
+}
+
+export function post<T>(url: string, body: unknown): Promise<T> {
+  return request<T>(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+export function message(error: unknown): string {
+  return error instanceof Error ? error.message : '操作未完成，请重试。';
+}

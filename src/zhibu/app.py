@@ -1,0 +1,607 @@
+"""Local study workbench: HTTP transport, project scope and application composition."""
+
+import json
+import os
+import time
+from contextlib import closing
+from functools import partial
+from pathlib import Path
+from threading import Thread
+from typing import Annotated, Literal
+
+from fastapi import (
+    FastAPI,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
+from fastapi import Path as PathParam
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pypdf import PdfReader
+
+from zhibu.activities import (
+    jobs,
+    lessons,
+    margins,
+    media,
+    organizer,
+    paths,
+    quiz,
+    reading,
+    research,
+)
+from zhibu.agent.runtime import ModelUnavailable, TutorModel, configured_model
+from zhibu.api import schemas
+from zhibu.api.activity_views import activity_routes
+from zhibu.api.material_views import link_issue, material_routes
+from zhibu.api.organizer_views import organizer_routes
+from zhibu.api.path_views import learning_routes
+from zhibu.api.pdf_preview import read_page, region_pdf
+from zhibu.api.quiz_views import quiz_routes
+from zhibu.api.reading_views import reading_routes
+from zhibu.db import connect, default_data_dir
+from zhibu.materials import library, ocr
+from zhibu.turns import questions, runs, service
+from zhibu.workflows import RunPage
+
+MAX_MATERIAL_BYTES = 24 * 1024 * 1024
+
+
+class ProjectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    title: str = Field(min_length=1, max_length=160)
+    goal: str = Field(min_length=1, max_length=1500)
+
+
+class ObjectiveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    goal: str = Field(min_length=1, max_length=1500)
+
+
+class ReviewDisclosure(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_turn_id: str = Field(min_length=1, max_length=128)
+    in_reply_to: str | None = Field(max_length=128)
+    delivery: Literal["uncertain", "delivered"]
+
+
+class QuestionRequest(BaseModel):
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    path_id: str | None = Field(default=None, min_length=1, max_length=128)
+    question_id: str | None = Field(default=None, min_length=1, max_length=128)
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(min_length=1, max_length=128, pattern=r"\S")
+    objective_id: str = Field(min_length=1, max_length=128)
+    in_reply_to: str | None = Field(max_length=128)
+
+
+def public_turn(turn: dict) -> dict:
+    if turn["question_id"] and turn["next_action"] == "complete_goal":
+        return turn
+    # A failed initial read retains its original diagnostic locators. A transfer
+    # would reveal its private pinned passages through those same locators.
+    if turn["stage"] == "initial" and turn["state"] == "failed":
+        return turn | {"support": []}
+    return turn | {"support": [], "retrieved": []}
+
+
+class Submission(BaseModel):
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    path_id: str | None = Field(default=None, min_length=1, max_length=128)
+    question_id: str | None = Field(default=None, min_length=1, max_length=128)
+    objective_id: str | None = Field(default=None, min_length=1, max_length=128)
+    model_config = ConfigDict(extra="forbid")
+    in_reply_to: str | None = Field(default=None, max_length=128)
+    submission_id: str = Field(min_length=1, max_length=128)
+    answer: str = Field(min_length=1, max_length=4096, pattern=r"\S")
+    material_ids: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(max_length=32)
+
+
+def create_app(
+    data_dir: Path | None = None,
+    model: TutorModel | None = None,
+    *,
+    enabled_activities: set[str] | None = None,
+    research_sources: dict[str, research.Provider] | None = None,
+    voice_renderer=media.synthesize,
+) -> FastAPI:
+    root = (data_dir or default_data_dir()).resolve()
+    root.mkdir(exist_ok=True, parents=True)
+    open_db = partial(connect, root)
+    with closing(open_db()) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("BEGIN IMMEDIATE")
+        library.init_db(db)
+        service.init_db(db)
+        quiz.init_db(db)
+        jobs.init_db(db)
+        reading.init_db(db)
+        organizer.init_db(db)
+    tutor = model if model is not None else configured_model()
+    app = FastAPI(
+        title="知步",
+        docs_url=None,
+        redoc_url=None,
+        responses={status: {"model": schemas.ApiError} for status in (403, 422)},
+    )
+
+    app.include_router(material_routes(open_db, root))
+    app.include_router(quiz_routes(open_db, tutor))
+    configured = os.environ.get("ZHIBU_ACTIVITIES")
+    enabled = enabled_activities
+    if enabled is None:
+        enabled = (
+            set(jobs.TOOLS)
+            if configured is None
+            else {name.strip() for name in configured.split(",") if name.strip()}
+        )
+    if enabled - jobs.TOOLS.keys():
+        raise ValueError("工作区配置了未知的活动名称")
+    app.include_router(
+        activity_routes(
+            open_db,
+            tutor,
+            enabled,
+            research.configured_sources() if research_sources is None else research_sources,
+            voice_renderer,
+        )
+    )
+    app.include_router(organizer_routes(open_db))
+    app.include_router(reading_routes(open_db, tutor, enabled, root))
+    app.include_router(learning_routes(open_db, tutor))
+
+    @app.middleware("http")
+    async def local_workspace(request: Request, call_next):
+        # Browsers can target loopback from other sites. Only our own page may change it.
+        if request.url.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            return JSONResponse({"detail": "请从本机地址打开知步"}, status_code=403)
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            origin = request.headers.get("origin")
+            same_origin = f"{request.url.scheme}://{request.url.netloc}"
+            if request.headers.get("sec-fetch-site") == "cross-site" or (
+                origin is not None and origin != same_origin
+            ):
+                return JSONResponse({"detail": "此请求来自其他网页"}, status_code=403)
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Frame-Options"] = "SAMEORIGIN"
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request, exc):
+        return JSONResponse({"detail": "请检查提交内容的字段、长度与格式"}, status_code=422)
+
+    @app.exception_handler(library.SourceChanged)
+    async def stale_source(request: Request, exc: library.SourceChanged):
+        if "text/html" in request.headers.get("accept", ""):
+            return HTMLResponse(
+                '<!doctype html><meta charset="utf-8"><title>来源已更新</title>'
+                "<h1>来源已更新</h1><p>请在资料库打开当前文件，或用当前资料重新提问。</p>",
+                status_code=409,
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(KeyError)
+    @app.exception_handler(FileNotFoundError)
+    async def not_found(request, exc):
+        return JSONResponse({"detail": "当前项目中找不到这份记录或材料"}, status_code=404)
+
+    @app.exception_handler(service.SubmissionConflict)
+    @app.exception_handler(service.TurnBusy)
+    async def conflict(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(ModelUnavailable)
+    async def unavailable(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=503)
+
+    @app.exception_handler(jobs.Denied)
+    async def disabled_activity(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=403)
+
+    @app.exception_handler(ValidationError)
+    async def invalid_model_fields(request, exc):
+        return JSONResponse({"detail": "生成内容的字段未通过核对，可重试。"}, status_code=422)
+
+    @app.exception_handler(ValueError)
+    async def invalid_input(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+
+    @app.get("/api/status", response_model=schemas.ModelStatus)
+    def status():
+        return {
+            "model_configured": getattr(tutor, "configured", True),
+            "model": os.environ.get("ZHIBU_MODEL", ""),
+            "message": getattr(tutor, "status", ""),
+        }
+
+    @app.get("/api/projects/{project_id}/operations")
+    def operations(project_id: str):
+        from zhibu.agent.routing import RoutedModel
+        from zhibu.version import audit
+
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            service.get_project(db, project_id)
+            totals = {}
+            states = dict(
+                db.execute(
+                    "SELECT state,count(*) FROM study_turns WHERE project_id=? GROUP BY state",
+                    (project_id,),
+                )
+            )
+            receipts = db.execute(
+                """SELECT u.counts FROM study_run_usage u JOIN study_turns t ON t.id=u.turn_id
+                   WHERE t.project_id=?
+                   UNION ALL
+                   SELECT json_extract(t.result,'$.usage') FROM study_turns t
+                   WHERE t.project_id=? AND NOT EXISTS
+                     (SELECT 1 FROM study_run_usage u WHERE u.turn_id=t.id)""",
+                (project_id, project_id),
+            )
+            for (counts,) in receipts:
+                for key, n in json.loads(counts or "{}").items():
+                    if (
+                        key in {"prompt_tokens", "completion_tokens", "total_tokens"}
+                        and type(n) is int
+                        and n >= 0
+                    ):
+                        totals[key] = totals.get(key, 0) + n
+            modules = sorted(enabled)
+            routes = tutor.config.tasks if isinstance(tutor, RoutedModel) else {}
+            return {
+                "usage": totals,
+                "scope": "study_turns",
+                "turns": states,
+                "modules": modules,
+                "routes": routes,
+                "configured": getattr(tutor, "configured", True),
+                "version": audit(
+                    Path(__file__).parent,
+                    Path(
+                        os.environ.get(
+                            "ZHIBU_WEB_DIR", Path(__file__).resolve().parents[2] / "web/dist"
+                        )
+                    ),
+                ),
+            }
+
+    @app.get("/api/projects", response_model=list[schemas.Project])
+    def projects():
+        with closing(open_db()) as db:
+            return service.list_projects(db)
+
+    @app.post("/api/projects", status_code=201, response_model=schemas.Project)
+    def create_project(body: ProjectRequest):
+        with closing(open_db()) as db, db:
+            return service.create_project(db, body.title, body.goal)
+
+    @app.get(
+        "/api/projects/{project_id}",
+        response_model=schemas.Snapshot,
+        responses={404: {"model": schemas.ApiError}},
+    )
+    def snapshot(project_id: str, objective_id: str | None = None):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            state = service.snapshot(db, project_id, objective_id)
+        state["turns"] = [public_turn(t) for t in state["turns"]]
+        return state
+
+    @app.get("/api/projects/{project_id}/objectives", response_model=list[schemas.Objective])
+    def objectives(project_id: str):
+        with closing(open_db()) as db:
+            service.get_project(db, project_id)
+            return questions.list_objectives(db, project_id)
+
+    @app.post(
+        "/api/projects/{project_id}/objectives", status_code=201, response_model=schemas.Objective
+    )
+    def create_objective(project_id: str, body: ObjectiveRequest):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return questions.add_objective(db, service.get_project(db, project_id), body.goal)
+
+    @app.post(
+        "/api/projects/{project_id}/questions",
+        response_model=schemas.QuestionCard,
+        responses={404: {"model": schemas.ApiError}, 409: {"model": schemas.ApiError}},
+    )
+    def issue_question(project_id: str, body: QuestionRequest):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute(
+                "SELECT * FROM study_issue_requests WHERE project_id=? AND request_id=?",
+                (project_id, body.request_id),
+            ).fetchone()
+            card = questions.issue(
+                db,
+                service.get_project(db, project_id),
+                body.request_id,
+                body.objective_id,
+                body.in_reply_to,
+                body.question_id,
+            )
+            if prior:
+                saved = db.execute(
+                    "SELECT session_id,path_id FROM issue_context WHERE project_id=? AND request_id=?",
+                    (project_id, body.request_id),
+                ).fetchone()
+                if (tuple(saved) if saved else (None, None)) != (body.session_id, body.path_id):
+                    raise questions.SubmissionConflict("同一发题编号的会话或路径已改变")
+            else:
+                if body.path_id:
+                    paths.require_goal(db, project_id, body.path_id, body.objective_id)
+                if body.session_id or body.path_id:
+                    db.execute(
+                        "INSERT INTO issue_context VALUES(?,?,?,?,?,(SELECT coalesce(max(seq),0) FROM study_turns))",
+                        (project_id, body.request_id, body.session_id, body.path_id, time.time()),
+                    )
+                lessons.bind_display(
+                    db, project_id, body.objective_id, body.session_id, card["question_id"]
+                )
+            return card
+
+    @app.get(
+        "/api/projects/{project_id}/materials",
+        response_model=list[schemas.Material],
+        responses={404: {"model": schemas.ApiError}},
+    )
+    def materials(project_id: str):
+        with closing(open_db()) as db:
+            service.get_project(db, project_id)
+            return library.list_materials(db, project_id)
+
+    @app.post(
+        "/api/projects/{project_id}/materials",
+        status_code=201,
+        response_model=schemas.Material,
+        responses={404: {"model": schemas.ApiError}, 413: {"model": schemas.ApiError}},
+    )
+    def upload(project_id: str, file: Annotated[UploadFile, File()]):
+        raw = file.file.read(MAX_MATERIAL_BYTES + 1)
+        if len(raw) > MAX_MATERIAL_BYTES:
+            raise HTTPException(413, "每份材料最大为 24 MiB")
+        with closing(open_db()) as db, db:
+            service.get_project(db, project_id)
+            return library.ingest(
+                db, root, project_id, file.filename or "", raw, after_publish=margins.update_edition
+            )
+
+    edition = "/api/projects/{project_id}/materials/{material_id}/versions/{version}"
+
+    @app.get(
+        edition + "/pdf",
+        response_class=FileResponse,
+        responses={
+            200: {
+                "content": {"application/pdf": {"schema": {"type": "string", "format": "binary"}}}
+            },
+            404: {"model": schemas.ApiError},
+        },
+    )
+    def preview(project_id: str, material_id: str, version: str):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            library.require_current(db, project_id, material_id, version)
+            path = library.resolve_pdf(db, root, project_id, material_id, version)
+        return FileResponse(path, media_type="application/pdf", content_disposition_type="inline")
+
+    @app.get(
+        edition + "/quality",
+        response_model=schemas.QualityReport,
+        responses={404: {"model": schemas.ApiError}},
+    )
+    def quality(
+        project_id: str,
+        material_id: str,
+        version: str,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    ):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            library.require_current(db, project_id, material_id, version)
+            issues = library.page_issues(db, project_id, material_id, version)
+        return {
+            "issues": [link_issue(i) for i in issues[offset : offset + limit]],
+            "total": len(issues),
+        }
+
+    @app.get(
+        edition + "/pages/{page}/region",
+        response_class=Response,
+        responses={
+            200: {
+                "content": {"application/pdf": {"schema": {"type": "string", "format": "binary"}}}
+            },
+            404: {"model": schemas.ApiError},
+        },
+    )
+    def region(
+        project_id: str,
+        material_id: str,
+        version: str,
+        page: Annotated[int, PathParam(ge=1)],
+        left: schemas.Unit,
+        top: schemas.Unit,
+        right: schemas.Unit,
+        bottom: schemas.Unit,
+    ):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            library.require_current(db, project_id, material_id, version)
+            path = library.resolve_pdf(db, root, project_id, material_id, version)
+        box = schemas.ordered_box((left, top, right, bottom))
+        return Response(
+            region_pdf(path, page, box),
+            media_type="application/pdf",
+            headers={"Content-Disposition": "inline"},
+        )
+
+    @app.post(
+        edition + "/pages/{page}/ocr",
+        response_model=schemas.OcrPreview,
+        responses={
+            404: {"model": schemas.ApiError},
+            503: {"model": schemas.ApiError},
+        },
+    )
+    def ocr_preview(
+        project_id: str,
+        material_id: str,
+        version: str,
+        page: Annotated[int, PathParam(ge=1)],
+        left: schemas.Unit | None = None,
+        top: schemas.Unit | None = None,
+        right: schemas.Unit | None = None,
+        bottom: schemas.Unit | None = None,
+    ):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            library.require_current(db, project_id, material_id, version)
+            path = library.resolve_pdf(db, root, project_id, material_id, version)
+        if left is None and top is None and right is None and bottom is None:
+            box = None
+        elif left is not None and top is not None and right is not None and bottom is not None:
+            box = schemas.ordered_box((left, top, right, bottom))
+        else:
+            raise ValueError("请指定完整的识别区域，或选择整页。")
+        with path.open("rb") as original:
+            read_page(PdfReader(original), page)
+        try:
+            return {"text": ocr.recognize_region(path, page, box)}
+        except ocr.OcrUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
+
+    def dispatch_study(project_id: str, run_id: str, owner: str) -> None:
+        Thread(
+            target=service.execute_background,
+            args=(open_db, tutor, project_id, run_id, owner),
+            daemon=True,
+        ).start()
+
+    @app.post("/api/projects/{project_id}/runs/study", status_code=202, response_model=RunPage)
+    def start_study(project_id: str, body: Submission):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            run_id, owner = service.reserve(
+                db, project_id, **body.model_dump(exclude_unset=True), replay=True
+            )
+            page = runs.page(db, project_id, run_id)
+        if owner is not None:
+            dispatch_study(project_id, run_id, owner)
+        return page
+
+    @app.get("/api/projects/{project_id}/runs/study/{run_id}", response_model=RunPage)
+    def study_run(project_id: str, run_id: str, after: int = Query(0, ge=0)):
+        with closing(open_db()) as db:
+            db.execute("BEGIN")
+            return runs.page(db, project_id, run_id, after)
+
+    @app.post("/api/projects/{project_id}/runs/study/{run_id}/cancel", response_model=RunPage)
+    def cancel_study(project_id: str, run_id: str):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return runs.cancel(db, project_id, run_id)
+
+    @app.post(
+        "/api/projects/{project_id}/runs/study/{run_id}/retry",
+        status_code=202,
+        response_model=RunPage,
+    )
+    def retry_study(project_id: str, run_id: str, after: int = Query(ge=0)):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            owner = service.retry(db, project_id, run_id, after)
+            page = runs.page(db, project_id, run_id, after)
+        if owner is not None:
+            dispatch_study(project_id, run_id, owner)
+        return page
+
+    @app.post(
+        "/api/projects/{project_id}/turns",
+        response_model=schemas.Turn,
+        responses={
+            404: {"model": schemas.ApiError},
+            409: {"model": schemas.ApiError},
+            503: {"model": schemas.ApiError},
+        },
+    )
+    def submit(project_id: str, body: Submission):
+        # Older API clients omit the question reference. A browser explicitly
+        # sending null is answering the first question visible in that tab.
+        reference = (
+            {"in_reply_to": body.in_reply_to} if "in_reply_to" in body.model_fields_set else {}
+        )
+        turn = service.submit(
+            open_db,
+            tutor,
+            project_id,
+            body.submission_id,
+            body.answer,
+            body.material_ids,
+            question_id=body.question_id,
+            objective_id=body.objective_id,
+            session_id=body.session_id,
+            path_id=body.path_id,
+            **reference,
+        )
+
+        return public_turn(turn)
+
+    @app.post(
+        "/api/projects/{project_id}/turns/{turn_id}/receipt",
+        status_code=204,
+        response_class=Response,
+        responses={404: {"model": schemas.ApiError}},
+    )
+    def acknowledge(project_id: str, turn_id: str):
+        with closing(open_db()) as db, db:
+            service.acknowledge(db, project_id, turn_id)
+        return Response(status_code=204)
+
+    @app.post("/api/projects/{project_id}/reviews", status_code=204, response_class=Response)
+    def review_hint(project_id: str, body: ReviewDisclosure):
+        with closing(open_db()) as db, db:
+            service.record_review(
+                db, project_id, body.source_turn_id, body.in_reply_to, body.delivery
+            )
+        return Response(status_code=204)
+
+    web_dir = Path(
+        os.environ.get("ZHIBU_WEB_DIR", Path(__file__).resolve().parents[2] / "web/dist")
+    )
+    if (web_dir / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=web_dir, html=True), name="workbench")
+    else:
+
+        @app.get("/", include_in_schema=False)
+        def frontend_pending():
+            return JSONResponse(
+                {"detail": "先在 web 目录运行 npm ci 和 npm run build，再重启知步。"},
+                status_code=503,
+            )
+
+    return app
+
+
+def main() -> None:
+    import argparse
+
+    import uvicorn
+
+    parser = argparse.ArgumentParser(description="启动知步本机学习工作台")
+    parser.add_argument("--port", type=int, default=8787)
+    args = parser.parse_args()
+    uvicorn.run(create_app(), host="127.0.0.1", port=args.port, access_log=False)

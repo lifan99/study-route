@@ -1,0 +1,97 @@
+"""Shared public progress projection. Domain services own state and commit events."""
+
+from collections.abc import Iterable, Mapping
+from typing import Literal
+
+from pydantic import BaseModel
+
+from zhibu.turns.questions import SubmissionConflict
+
+RunKind = Literal["study", "activity"]
+RunState = Literal[
+    "queued", "running", "waiting", "completed", "partial", "failed", "canceled", "interrupted"
+]
+PUBLIC_REASONS = {
+    "awaiting_confirmation",
+    "confirm_proposal",
+    "confirm_outline",
+    "clarification_required",
+    "interrupted",
+    "worker_lost",
+    "model_unavailable",
+    "invalid_output",
+    "budget_exhausted",
+    "conditions_unresolved",
+    "source_gap",
+    "chapter_gap",
+    "canceled",
+    "material_changed",
+    "scope_changed",
+    "missing_evidence",
+    "execution_failed",
+    "invalid_model_reply",
+    "processing_failed",
+    "failed",
+}
+
+
+class RunEvent(BaseModel):
+    seq: int
+    state: RunState
+
+
+class RunPage(BaseModel):
+    kind: RunKind
+    run_id: str
+    state: RunState
+    reason: str | None
+    has_checkpoint: bool
+    usage: dict[str, int]
+    events: list[RunEvent]
+    cursor: int
+    last_seq: int
+    has_more: bool
+
+
+def make_page(
+    *,
+    kind: RunKind,
+    run_id: str,
+    state: RunState,
+    reason: str | None,
+    has_checkpoint: bool,
+    usage: Mapping[str, object],
+    after: int,
+    last_seq: int,
+    events: Iterable[tuple[int, RunState]],
+) -> RunPage:
+    if after < 0 or after > last_seq:
+        raise SubmissionConflict("事件位置超出本次运行，请重新载入")
+    records = []
+    cursor = after
+    for seq, event_state in events:
+        if seq != cursor + 1 or seq > last_seq or len(records) >= 100:
+            raise ValueError("运行事件序号不连续")
+        records.append(RunEvent(seq=seq, state=event_state))
+        cursor = seq
+    if cursor < last_seq and len(records) != 100:
+        raise ValueError("运行事件页不完整")
+    counts = {
+        key: n
+        for key, n in usage.items()
+        if key in ("prompt_tokens", "completion_tokens", "total_tokens")
+        and type(n) is int
+        and n >= 0
+    }
+    return RunPage(
+        kind=kind,
+        run_id=run_id,
+        state=state,
+        reason=reason if reason in PUBLIC_REASONS else None,
+        has_checkpoint=has_checkpoint,
+        usage=counts,
+        events=records,
+        cursor=cursor,
+        last_seq=last_seq,
+        has_more=cursor < last_seq,
+    )

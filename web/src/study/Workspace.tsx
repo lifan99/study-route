@@ -1,0 +1,499 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
+import { ApiError, message, post, projectUrl, request } from '../api/client';
+import type { Material, ModelStatus, Project, Snapshot } from '../api/client';
+import { EvidencePane } from '../evidence/EvidencePane';
+import { MaterialPane } from '../materials/MaterialPane';
+import { Icon } from '../ui/Icon';
+import { LearningPath } from '../learning/LearningPath';
+import { Practice } from '../learning/Practice';
+import { projectLink, type ProjectView } from '../learning/navigation';
+import { sessionFor, rememberSelection } from './activitySession';
+import { Organizer } from './Organizer';
+import { ReadingDesk } from './ReadingDesk';
+import { useRunProgress } from './useRunProgress';
+import { runUrl, type RunPage } from './runProgress';
+import { RunStatus } from './RunStatus';
+import { ActivityDesk } from './ActivityDesk';
+import type { StudySelection } from './LearningPaths';
+
+import { ArchivedDrafts } from './ArchivedDrafts';
+import { loadDraft, prepareSubmission, reconcileDraft, saveDraft } from './draft';
+import type { Draft } from './draft';
+import { DeliveryMark, Feedback } from './Feedback';
+
+type WorkspaceProps = { project: Project; modelStatus: ModelStatus; view: ProjectView };
+
+export function Workspace(props: WorkspaceProps) {
+  const key = 'zhibu.selection.' + props.project.id;
+  const [selection, setSelection] = useState<StudySelection | null>(() => {
+    try {
+      return JSON.parse(sessionStorage.getItem(key) || 'null');
+    } catch {
+      return null;
+    }
+  });
+  function choose(value: StudySelection) {
+    rememberSelection(props.project.id, value);
+    setSelection(value);
+  }
+  return (
+    <SelectedWorkspace
+      key={[props.project.id, selection?.pathId, selection?.objectiveId, selection?.sessionId].join(
+        '.',
+      )}
+      {...props}
+      selection={selection}
+      onStudy={choose}
+    />
+  );
+}
+
+function SelectedWorkspace({
+  project,
+  modelStatus,
+  view,
+  selection,
+  onStudy,
+}: WorkspaceProps & { selection: StudySelection | null; onStudy: (s: StudySelection) => void }) {
+  const draftKey = selection
+    ? [project.id, selection.pathId, selection.objectiveId].join('.')
+    : project.id;
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [materials, setMaterials] = useState<Material[]>([]);
+  const [draft, setDraft] = useState(() => loadDraft(draftKey));
+
+  const [error, setError] = useState('');
+  const [working, setWorking] = useState(false);
+  const alive = useRef(true);
+  const requestNumber = useRef(0);
+  const content = useRef<HTMLElement>(null);
+  const onDelivered = useCallback(
+    (id: string) =>
+      setSnapshot(
+        (previous) =>
+          previous && {
+            ...previous,
+            turns: previous.turns.map((t) => (t.id === id ? { ...t, delivery: 'delivered' } : t)),
+          },
+      ),
+    [],
+  );
+  const endpoint = projectUrl(project.id);
+  const runKey = 'zhibu.study.run.' + draftKey;
+  const [chosenRun, setChosenRun] = useState<string | null>(() => sessionStorage.getItem(runKey));
+  const pendingTurn = snapshot?.turns.find(t => t.submission_id === draft.pending?.submission_id);
+  const runId = pendingTurn?.id ?? chosenRun;
+  const {page: runPage, events, error: progressError, reconnect} =
+    useRunProgress(endpoint, 'study', view === 'study' ? runId : null);
+  const busyRun = runPage?.state === 'running' || runPage?.state === 'queued';
+  const locked = working || busyRun;
+  const needsNewRun = runPage?.state === 'canceled' || runPage?.reason === 'budget_exhausted' || runPage?.reason === 'material_changed';
+  const updateDraft = useCallback(
+    (change: (old: Draft) => Draft) => {
+      setDraft((old) => {
+        const next = change(old);
+        saveDraft(draftKey, next);
+        return next;
+      });
+    },
+    [draftKey],
+  );
+  const refresh = useCallback(async () => {
+    const number = ++requestNumber.current;
+    const [data, docs] = await Promise.all([
+      request<Snapshot>(
+        endpoint + (selection ? '?objective_id=' + encodeURIComponent(selection.objectiveId) : ''),
+      ),
+      request<Material[]>(endpoint + '/materials'),
+    ]);
+    if (!alive.current || number !== requestNumber.current) return;
+    setSnapshot(data);
+    setMaterials(docs);
+    updateDraft((d) => reconcileDraft(d, data));
+  }, [endpoint, updateDraft, selection]);
+  useEffect(() => {
+    alive.current = true;
+    refresh().catch((e) => {
+      if (alive.current) setError(message(e));
+    });
+    return () => {
+      alive.current = false;
+    };
+  }, [refresh, view]);
+  const showFresh = useCallback(
+    (nextView: ProjectView) => {
+      if (view !== nextView) {
+        window.location.hash = projectLink(project.id, nextView);
+        return;
+      }
+      setSnapshot(null);
+      setError('');
+      refresh().catch((e) => {
+        if (alive.current) setError(message(e));
+      });
+    },
+    [refresh, view, project.id],
+  );
+  useEffect(() => {
+    function updated(event: StorageEvent) {
+      if (event.key === 'zhibu.revision.' + project.id) showFresh(view);
+    }
+    function visible() {
+      if (document.visibilityState === 'visible') { showFresh(view); reconnect(); }
+    }
+    window.addEventListener('storage', updated);
+    document.addEventListener('visibilitychange', visible);
+    return () => {
+      window.removeEventListener('storage', updated);
+      document.removeEventListener('visibilitychange', visible);
+    };
+  }, [project.id, showFresh, view, reconnect]);
+  const selected =
+    draft.selected === null
+      ? materials.map((m) => m.id)
+      : draft.selected.filter((id) => materials.some((m) => m.id === id));
+  const observedRevision = runPage && !runPage.has_more
+    ? [runPage.run_id, runPage.last_seq, runPage.state].join('.')
+    : '';
+  useEffect(() => {
+    if (observedRevision && view === 'study') {
+      void refresh().catch(e => { if (alive.current) setError(message(e)); });
+    }
+  }, [observedRevision, refresh, view]);
+  const completedRevision = runPage?.state === 'completed' ? observedRevision : '';
+  useEffect(() => {
+    if (completedRevision) localStorage.setItem('zhibu.revision.' + project.id, completedRevision);
+  }, [completedRevision, project.id]);
+
+  async function commandRun(action: 'cancel' | 'retry') {
+    if (!runPage || working || runPage.has_more) return;
+    setWorking(true);
+    setError('');
+    const base = runUrl(endpoint, 'study', runPage.run_id);
+    const query = action === 'retry' ? '?after=' + runPage.last_seq : '';
+    try {
+      await post(base + '/' + action + query, {});
+    } catch (e) {
+      if (alive.current) setError(message(e));
+    } finally {
+      if (alive.current) {
+        setWorking(false);
+        reconnect();
+      }
+    }
+  }
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (locked || !draft.answer.trim()) return;
+    const prepared = prepareSubmission(
+      draft.answer,
+      selected,
+      pendingTurn?.id === runPage?.run_id && needsNewRun ? null : draft.pending,
+      snapshot?.in_reply_to ?? null,
+    );
+    if (prepared === draft.pending && pendingTurn?.id === runPage?.run_id &&
+        (runPage?.state === 'failed' || runPage?.state === 'interrupted')) {
+      await commandRun('retry');
+      return;
+    }
+    const pending =
+      prepared === draft.pending
+        ? prepared
+        : {
+            ...prepared,
+            session_id: sessionFor(project.id, selection),
+            ...(selection
+              ? { path_id: selection.pathId, objective_id: selection.objectiveId }
+              : {}),
+            ...(snapshot?.question ? { question_id: snapshot.question.question_id } : {}),
+          };
+    const saved = { ...draft, pending, selected };
+    saveDraft(draftKey, saved);
+    setDraft(saved);
+    setWorking(true);
+    setError('');
+    try {
+      const page = await post<RunPage>(endpoint + '/runs/study', pending);
+      if (!alive.current) return;
+      sessionStorage.setItem(runKey, page.run_id);
+      localStorage.setItem('zhibu.revision.' + project.id, page.run_id);
+      setChosenRun(page.run_id);
+      reconnect();
+      await refresh();
+    } catch (e) {
+      if (alive.current) setError(message(e));
+      if (e instanceof ApiError && e.status === 409) await refresh().catch(() => {});
+    } finally {
+      if (alive.current) setWorking(false);
+    }
+  }
+  const studySession = sessionFor(project.id, selection);
+  const card = snapshot?.question,
+    parent = snapshot?.in_reply_to;
+  useEffect(() => {
+    if (!selection || !card || view !== 'study') return;
+    const key = [
+      'zhibu.study.issue',
+      selection.pathId,
+      studySession,
+      card.question_id,
+      parent || '',
+    ].join('.');
+    const id = sessionStorage.getItem(key) || crypto.randomUUID();
+    sessionStorage.setItem(key, id);
+    let live = true;
+    post(endpoint + '/questions', {
+      path_id: selection.pathId,
+      session_id: studySession,
+      objective_id: card.objective_id,
+      question_id: card.question_id,
+      request_id: id,
+      in_reply_to: parent ?? null,
+    }).catch((e) => {
+      if (live) setError(message(e));
+    });
+    return () => {
+      live = false;
+    };
+  }, [view, selection, card, parent, endpoint, studySession]);
+  const latest = snapshot?.turns.find((t) => t.id === snapshot.in_reply_to);
+  const completed = snapshot?.study_state === 'completed';
+  const waitingReceipt =
+    snapshot?.stage === 'transfer' && latest && latest.delivery !== 'delivered';
+  const stale =
+    draft.pending && (draft.pending.in_reply_to ?? null) !== (snapshot?.in_reply_to ?? null);
+  return (
+    <>
+      <header className="project-heading">
+        <h1>{project.title}</h1>
+        <div className="goal">
+          <Icon name="target" />
+          <p>
+            <b>学习目标</b>
+            {selection?.goal || project.goal}
+          </p>
+        </div>
+      </header>
+      <nav className="tabs" aria-label="项目视图">
+        <button
+          className={view === 'study' ? 'active' : ''}
+          aria-pressed={view === 'study'}
+          onClick={() => showFresh('study')}
+        >
+          <Icon name="chat" />
+          学习对话
+        </button>
+        <button
+          className={view === 'records' ? 'active' : ''}
+          aria-pressed={view === 'records'}
+          onClick={() => showFresh('records')}
+        >
+          <Icon name="notes" />
+          学习记录
+        </button>
+        <button aria-pressed={view === 'path'} onClick={() => showFresh('path')}>
+          学习路径与复习
+        </button>
+        <button aria-pressed={view === 'practice'} onClick={() => showFresh('practice')}>
+          练习题库
+        </button>
+        <button aria-pressed={view === 'library'} onClick={() => showFresh('library')}>
+          阅读与笔记
+        </button>
+        <button aria-pressed={view === 'organizer'} onClick={() => showFresh('organizer')}>学习组织</button>
+        <button aria-pressed={view === 'activities'} onClick={() => showFresh('activities')}>
+          学习活动与作品
+        </button>
+      </nav>
+      {error && (
+        <div className="error" role="alert">
+          {error}{' '}
+          {!snapshot && (
+            <button
+              onClick={() => {
+                setError('');
+                refresh().catch((e) => setError(message(e)));
+              }}
+            >
+              重新加载
+            </button>
+          )}
+        </div>
+      )}
+      {!snapshot ? (
+        !error && <p role="status">正在读取项目…</p>
+      ) : (
+        <>
+          {view === 'path' ? (
+            <LearningPath
+              snapshot={snapshot}
+              materials={materials}
+              selected={selected}
+              onStudy={(s, v) => {
+                onStudy(s);
+                window.location.hash = projectLink(project.id, v || 'study');
+              }}
+            />
+          ) : view === 'practice' ? (
+            <Practice
+              projectId={project.id}
+              onStudy={onStudy}
+              endpoint={endpoint}
+              materials={materials}
+              selection={selection}
+            />
+          ) : view === 'library' ? (
+            <ReadingDesk
+              projectId={project.id}
+              materials={materials}
+              snapshot={snapshot}
+              selection={selection}
+            />
+          ) : view === 'organizer' ? (
+            <Organizer key={project.id} projectId={project.id}/>
+          ) : view === 'activities' ? (
+            <ActivityDesk
+              projectId={project.id}
+              snapshot={snapshot}
+              materials={materials}
+              selected={selected}
+              selection={selection}
+            />
+          ) : view === 'records' ? (
+            <EvidencePane snapshot={snapshot} />
+          ) : (
+            <div className="study-layout">
+              <section ref={content} className="card conversation">
+                <ArchivedDrafts
+                  items={draft.archived}
+                  protectedAttempt={snapshot.stage === 'transfer' && !completed}
+                />
+                {latest && (
+                  <Feedback
+                    key={latest.id}
+                    projectId={project.id}
+                    turn={latest}
+                    container={content}
+                    onDelivered={onDelivered}
+                  />
+                )}
+                <div className="question">
+                  <span className="section-label">
+                    {snapshot.stage === 'transfer' ? '新情境' : '当前问题'}
+                  </span>
+                  <h2>
+                    {snapshot.stage === 'transfer' && <DeliveryMark />}
+                    {completed ? '已完成本次学习目标' : snapshot.prompt || project.goal}
+                    {snapshot.stage === 'transfer' && <DeliveryMark />}
+                  </h2>
+                </div>
+                <RunStatus page={runPage} events={events} error={progressError}/>
+                {runPage && !busyRun && <button type="button" onClick={reconnect}>刷新运行记录</button>}
+                {busyRun && <button type="button" disabled={working} onClick={()=>void commandRun('cancel')}>停止本轮</button>}
+                {(runPage?.state==='failed'||runPage?.state==='interrupted') && !needsNewRun &&
+                  <button type="button" disabled={working} onClick={()=>void commandRun('retry')}>恢复原回合</button>}
+                {completed ? (
+                  <button className="quiet" onClick={() => showFresh('records')}>
+                    回看学习记录
+                    <Icon name="arrow" size={15} />
+                  </button>
+                ) : (
+                  <form onSubmit={submit}>
+                    <label htmlFor="explanation">我的解释</label>
+                    <textarea
+                      id="explanation"
+                      rows={5}
+                      maxLength={4096}
+                      disabled={locked}
+                      value={draft.answer}
+                      placeholder="用自己的话写一写，你是怎样想的？"
+                      onChange={(e) => {
+                        const answer = e.target.value;
+                        updateDraft((d) => ({
+                          ...d,
+                          answer,
+                          question: answer
+                            ? (d.question ?? {
+                                id: snapshot.in_reply_to ?? null,
+                                prompt: snapshot.prompt,
+                              })
+                            : null,
+                        }));
+                      }}
+                    />
+                    {stale && (
+                      <p className="model-note">
+                        问题已经更新。请核对上方提问，再决定是否沿用草稿。
+                        <button
+                          type="button"
+                          className="inline-button"
+                          onClick={() => {
+                            updateDraft((d) => ({ ...d, pending: null }));
+                            setError('');
+                          }}
+                        >
+                          已核对当前问题
+                        </button>
+                      </p>
+                    )}
+                    {waitingReceipt && (
+                      <p className="muted small">
+                        请先查看完整回复、所引原文和新情境要求，再提交解释。
+                      </p>
+                    )}
+                    <div className="submit-row">
+                      <small>
+                        {working
+                          ? '助教正在读取本轮材料…'
+                          : draft.answer
+                            ? '草稿保存在此浏览器'
+                            : '可先写下还不确定的部分。'}
+                      </small>
+                      <button
+                        className="primary"
+                        disabled={
+                          locked || !draft.answer.trim() || Boolean(waitingReceipt || stale)
+                        }
+                      >
+                        <Icon name="send" size={16} />
+                        {working
+                          ? '等待回复…'
+                          : needsNewRun
+                            ? '作为新回合提交'
+                            : draft.pending?.answer === draft.answer
+                            ? (pendingTurn?.id === runPage?.run_id && (runPage?.state === 'failed' || runPage?.state === 'interrupted') ? '恢复原回合提交' : '重试提交')
+                            : '提交解释'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+                {!modelStatus.model_configured && (
+                  <p className="model-note">
+                    模型尚未配置。可以先导入材料、保存草稿；启用辅导请按 README 设置模型连接。
+                  </p>
+                )}
+              </section>
+              <MaterialPane
+                projectId={project.id}
+                materials={materials}
+                selected={selected}
+                locked={locked}
+                change={(ids) => updateDraft((d) => ({ ...d, selected: ids }))}
+                uploaded={async (m) => {
+                  const docs = await request<Material[]>(endpoint + '/materials');
+                  if (!alive.current) return;
+                  setMaterials(docs);
+                  updateDraft((d) => ({
+                    ...d,
+                    selected: d.selected === null ? null : [...new Set([...d.selected, m.id])],
+                  }));
+                }}
+              />
+            </div>
+          )}
+        </>
+      )}
+    </>
+  );
+}

@@ -1,0 +1,699 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { message, post, projectUrl, request } from '../api/client';
+import type { components } from '../api/generated';
+import type { Citation, Material, Snapshot } from '../api/client';
+import { DeliveryMark, Sources } from './Feedback';
+import { ChatWebSources, type ChatWebSource } from './ChatWebSources';
+import { useVisibleReceipt } from './useVisibleReceipt';
+import { chapterQuiz, repeatablePost, sessionFor, useActivityView } from './activitySession';
+import { rememberActivity, selectedActivity, type ActivityLocation } from './activitySelection';
+import type { StudySelection } from './LearningPaths';
+
+import {useRunProgress} from './useRunProgress';
+import {RunStatus} from './RunStatus';
+import {runStates,runUrl,type RunPage} from './runProgress';
+
+const names: Record<string, string> = {
+  chat: '资料问答',
+  solve: '分步解题',
+  book: '制作教材',
+  research: '研究报告',
+  diagram: '教学图示',
+  audio: '双人音频',
+};
+const emptyParts: Part[] = [];
+const states: Record<string, string> = {
+  queued: '待继续',
+  running: '执行中',
+  interrupted: '已中断，可继续',
+  awaiting_confirmation: '等待确认',
+  awaiting_answer: '等待补充说明',
+  completed: '已完成',
+  failed: '失败，可重试',
+  canceled: '已取消',
+};
+type Capability = { name: string; enabled: boolean; tools: string[] };
+type Part = {
+  title?: string;
+  text: string;
+  sources: Citation[];
+  speaker?: string;
+  gap?: string;
+  conflict?: string;
+  unavailable?: string[];
+  external_sources?: { url: string; title: string; quote: string; version: string }[];
+};
+type Output = {
+  title?: string;
+  text?: string;
+  sources?: Citation[];
+  external_sources?: ChatWebSource[];
+  web_notice?: string;
+  plan?: string[];
+  unresolved?: string;
+  topics?: string[];
+  proposal?: {goal:string; materials:{material_id:string;version:string}[]};
+  outline?: { title: string; chapters: string[] };
+  exploration?: {sources: Citation[]}[];
+  steps?: Part[];
+  lines?: Part[];
+  nodes?: Part[];
+  sections?: Part[];
+  chapters?: Part[];
+  file_type?: string;
+  kind?: 'answer' | 'clarification' | 'insufficient_evidence';
+};
+type Job = {
+  revision?: number;
+  id: string;
+  prompt: string;
+  activity: string;
+  state: string;
+  workflow_state?: RunPage['state'];
+  output: Output;
+  material_ids: string[];
+  editions: Record<string, string>;
+  parent_run_id: string | null;
+  import_id?: string | null;
+  source: components['schemas']['Pointer'] | null;
+  error?: string;
+  question_id: string | null;
+  objective_id: string | null;
+  session_id: string | null;
+  attachment_ids: string[];
+  tools: string[];
+};
+
+function ChatWebChoice({ label, checked, onChange }: {
+  label: string; checked: boolean; onChange: (selected: boolean) => void;
+}) {
+  return <label><input type="checkbox" checked={checked} onChange={e => onChange(e.target.checked)} />{label}</label>;
+}
+
+function ClarificationInput({onAnswer}: {onAnswer: (answer: string) => void}) {
+  const [answer, setAnswer] = useState('');
+  return (
+    <>
+      <label>
+        补充说明
+        <input value={answer} onChange={e => setAnswer(e.target.value)} maxLength={2000} />
+      </label>
+      <button disabled={!answer.trim()} onClick={() => onAnswer(answer.trim())}>
+        继续本次问答
+      </button>
+    </>
+  );
+}
+
+function EditArtifact({job,base,update,run,chapter}:{job:Job;base:string;chapter:number;update:()=>Promise<void>;run:(action:()=>Promise<void>)=>Promise<void>}) {
+  const parts=job.output.chapters || job.output.nodes || [];
+  const [index,setIndex]=useState(chapter);
+  const [text,setText]=useState(parts[chapter]?.text || '');
+  const [preview,setPreview]=useState<{revision:number;token:string;edit:{text:string}}|null>(null);
+  return <fieldset><legend>编辑第 {job.revision || 1} 版</legend>
+    {!job.output.chapters && <select aria-label="修改位置" value={index} onChange={e=>{const i=Number(e.target.value);setIndex(i);setText(parts[i].text);setPreview(null);}}>
+      {parts.map((p,i)=><option key={i} value={i}>{p.title || p.text.slice(0,48)}</option>)}
+    </select>}
+    <textarea aria-label="修改正文" value={text} onChange={e=>{setText(e.target.value);setPreview(null);}}/>
+    <button disabled={!text.trim()} onClick={()=>void run(async()=>{
+      setPreview(await post(base+'/edits/preview?revision='+(job.revision||1),{[job.activity==='book'?'chapter':'node']:index,text}));
+    })}>预览修改</button>
+    {preview && <><p>预览 · {preview.edit.text}</p><button onClick={()=>void run(async()=>{
+      await post(base+'/edits/apply',preview); await update();
+    })}>应用此预览</button></>}
+    {(job.revision || 1)>1 && <button onClick={()=>void run(async()=>{
+      await post(base+'/edits/undo?revision='+job.revision,{}); await update();
+    })}>撤销上次修改</button>}
+  </fieldset>;
+}
+
+function JobOutput({
+  job,
+  projectId,
+  objective,
+  session,
+  run,
+  update,
+}: {
+  job: Job;
+  projectId: string;
+  objective: string;
+  session: string;
+  update:()=>Promise<void>;
+  run: (f: () => Promise<void>) => Promise<void>;
+}) {
+  const endpoint = projectUrl(projectId) + '/activities/' + job.id,
+    o = job.output;
+  const parts = o.steps || o.lines || o.nodes || o.chapters || o.sections || emptyParts;
+  const chatHelp = job.activity === 'chat' && o.kind === 'answer' && !!job.objective_id;
+  const track = chatHelp || (!!job.objective_id && ['solve', 'audio', 'diagram', 'book'].includes(job.activity));
+  const [opened, setOpened] = useState(false);
+  const [openId, setOpenId] = useState(() => crypto.randomUUID());
+  const visible = !track || opened;
+  const [chapter, setChapter] = useState(0),
+    [placeReady, setPlaceReady] = useState(!o.chapters),
+    [placeError, setPlaceError] = useState('');
+  useEffect(() => {
+    let live = true;
+    if (o.chapters) {
+      request<{ chapter: number }>(endpoint + '/place')
+        .then((p) => {
+          if (live) {
+            setChapter(p.chapter);
+            setPlaceReady(true);
+          }
+        })
+        .catch((e) => {
+          if (live) setPlaceError(message(e));
+        });
+    }
+    return () => {
+      live = false;
+    };
+  }, [endpoint, o.chapters]);
+  async function turnPage(index: number) {
+    await request(endpoint + '/place', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chapter: index }),
+    });
+    setOpened(false);
+    setOpenId(crypto.randomUUID());
+    setChapter(index);
+  }
+  const chapterGap = o.chapters?.[chapter]?.gap;
+  const ref = useRef<HTMLElement>(null);
+  const display = useCallback(
+    async (delivery: string) => {
+      if (track)
+        await Promise.all(
+          (chatHelp ? [o] : parts).flatMap((_, index) =>
+            !o.chapters || index === chapter
+              ? [post(endpoint + '/display', { index, delivery, session_id: session,revision:job.revision,open_id:openId })]
+              : [],
+          ),
+        );
+    },
+    [endpoint, parts, track, o, chatHelp, chapter, session,job.revision,openId],
+  );
+  const delivered = useCallback(() => display('delivered'), [display]);
+  const receipt = useVisibleReceipt(ref, track && visible && !chapterGap, delivered);
+  const plan = o.plan || o.topics || o.outline?.chapters;
+  return (
+    <>
+      <h3>{o.title || o.outline?.title || job.prompt}</h3>
+      {plan && (
+        <ol>
+          {plan.map((t, i) => (
+            <li key={i}>{t}</li>
+          ))}
+        </ol>
+      )}
+      {!!o.exploration?.length && (
+        <details>
+          <summary>选材探索与原文样本</summary>
+          {o.exploration.map(({sources}, i) => <Sources key={i} projectId={projectId} sources={sources} />)}
+        </details>
+      )}
+      {job.activity === 'solve' && o.unresolved && <p>未解决的条件：{o.unresolved}</p>}
+      {o.text && !chatHelp && (
+        <>
+          <p>{o.text}</p>
+          <Sources projectId={projectId} sources={o.sources || []} />
+        </>
+      )}
+      {placeError && <p role="alert">{placeError}</p>}
+      {o.chapters && o.chapters.length > 0 && placeReady && (
+        <label>
+          当前教材章节
+          <select
+            value={chapter}
+            onChange={(e) => {
+              const index = Number(e.target.value);
+              void run(() => turnPage(index));
+            }}
+          >
+            {o.chapters.map((p, i) => (
+              <option key={i} value={i}>
+                第 {i + 1} 章 · {p.title}{p.gap ? '（未完成）' : ''}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {chapterGap && <p role="alert">{chapterGap}</p>}
+      {(parts.length > 0 || chatHelp) && placeReady && !chapterGap && !visible && (
+        <button
+          onClick={() =>
+            void run(async () => {
+              await display('uncertain');
+              setOpened(true);
+            })
+          }
+        >
+          打开{names[job.activity]}内容
+        </button>
+      )}
+      {visible && placeReady && !chapterGap && (
+        <article ref={ref}>
+          {job.state==='completed' && (job.workflow_state==='completed' || (job.activity==='research' && job.workflow_state==='partial')) &&
+            ['book','research'].includes(job.activity) &&
+            <button onClick={()=>void run(async()=>{
+              const downloadId = crypto.randomUUID();
+              if(track && o.chapters) for(const index of o.chapters.keys()){
+                await post(endpoint+'/display',{index,revision:job.revision,delivery:'uncertain',session_id:session,open_id:downloadId});
+              }
+              const link=document.createElement('a');
+              link.href=endpoint+'/download?revision='+(job.revision||1);
+              link.download='';link.click();
+            })}>下载此版成稿</button>}
+          {job.state==='completed' && job.workflow_state==='completed' && ['book','diagram'].includes(job.activity) &&
+            <EditArtifact key={chapter+'.'+job.revision} job={job} base={endpoint} chapter={chapter} update={update} run={run}/>}
+
+          {chatHelp && (
+            <>
+              <p><DeliveryMark />{o.text}<DeliveryMark /></p>
+              <Sources projectId={projectId} sources={o.sources || []} />
+            </>
+          )}
+          {job.activity === 'chat' && o.web_notice && <p>{o.web_notice}</p>}
+          {job.activity === 'chat' && <ChatWebSources sources={o.external_sources} />}
+          {o.file_type === 'image/png' && (
+            <>
+              <DeliveryMark />
+              <img
+                className="teaching-diagram"
+                src={endpoint + '/file?revision=' + (job.revision || 1)}
+                alt={o.title || '教学图示'}
+              />
+              <DeliveryMark />
+            </>
+          )}
+          {o.file_type === 'audio/wav' && (
+            <audio
+              controls
+              src={endpoint + '/file'}
+              onEnded={() => {
+                if (track) void run(delivered);
+              }}
+            />
+          )}
+          {parts.map(
+            (p, i) =>
+              (!o.chapters || chapter === i) && (
+                <section key={i}>
+                  <DeliveryMark />
+                  {p.title && <h4>{p.title}</h4>}
+                  {p.speaker && <b>{p.speaker === 'host' ? '主持人' : '讲解者'}</b>}
+                  <p className="verbatim">{p.text}</p>
+                  {p.gap && <p>资料缺口 {p.gap}</p>}
+                  {p.conflict && <p>来源冲突：{p.conflict}</p>}
+                  <Sources projectId={projectId} sources={p.sources || []} />
+                  {p.external_sources?.map((s, k) => (
+                    <blockquote key={k}>
+                      <a href={s.url} target="_blank" rel="noreferrer">
+                        {s.title}
+                      </a>{' '}
+                      {s.quote}
+                    </blockquote>
+                  ))}
+                  <DeliveryMark />
+                  {o.chapters && (
+                    <button
+                      onClick={() =>
+                        void run(() =>
+                          chapterQuiz(
+                            projectId,
+                            endpoint + '/chapters/' + i + '/quizzes',
+                            job.objective_id || objective,
+                            job.material_ids,
+                          ),
+                        )
+                      }
+                    >
+                      本章检查题
+                    </button>
+                  )}
+                </section>
+              ),
+          )}
+          {receipt.error && <button onClick={receipt.retry}>重试展示回执</button>}
+        </article>
+      )}
+    </>
+  );
+}
+export function ActivityDesk({
+  projectId,
+  materials,
+  selected,
+  snapshot,
+  selection,
+}: {
+  projectId: string;
+  materials: Material[];
+  selected: string[];
+  snapshot: Snapshot;
+  selection: StudySelection | null;
+}) {
+  const endpoint = projectUrl(projectId),
+    session = sessionFor(projectId, selection);
+  const [caps, setCaps] = useState<Capability[]>([]),
+    [jobs, setJobs] = useState<Job[]>([]),
+    [job, setJob] = useState<Job | null>(null);
+  const [followup, setFollowup] = useState('');
+  const [followupWeb, setFollowupWeb] = useState(false);
+  const [regenerateWeb, setRegenerateWeb] = useState(false);
+  const chat = caps.find(c => c.name === 'chat');
+  const chatWebAvailable = !!chat?.enabled && chat.tools.includes('web');
+  const [kind, setKind] = useState('chat'),
+    [prompt, setPrompt] = useState(''),
+    [ids, setIds] = useState(selected),
+    [extra, setExtra] = useState<string[]>([]);
+  const [attachments, setAttachments] = useState<{ id: string; name: string }[]>([]),
+    [linked, setLinked] = useState(false);
+  const [busy, setBusy] = useState(false),
+    [error, setError] = useState('');
+  const view = useActivityView();
+  const selectionRef=useRef<ActivityLocation|null>(null);
+  const openGeneration=useRef(0);
+  const {page:progress,events,error:progressError,reconnect}=useRunProgress(endpoint,'activity',job?.id??null);
+  const reload = useCallback(async () => {
+    const signal = view.current;
+    const [c, j] = await Promise.all([
+      request<Capability[]>(endpoint + '/capabilities', { signal }),
+      request<Job[]>(endpoint + '/activities', { signal }),
+    ]);
+    if (!signal.aborted) { setCaps(c); setJobs(j); }
+    return j;
+  }, [endpoint, view]);
+  const open = useCallback(
+    async (id: string, revision?:number) => {
+      const signal = view.current;
+      if (signal.aborted) return;
+      const ticket=++openGeneration.current;
+      if (selectionRef.current?.id !== id) {
+        setJob(null);
+        setFollowup('');
+        setFollowupWeb(false);
+        setRegenerateWeb(false);
+      }
+      selectionRef.current={id,revision};
+      const base = endpoint + '/activities/' + id;
+      const found = await request<Job>(revision ? base+'?revision='+revision : base, { signal });
+      if(ticket!==openGeneration.current)return;
+      if (!rememberActivity(projectId, {id, revision}, signal)) return;
+      setJob(found);
+    },
+    [endpoint, projectId, view],
+  );
+  useEffect(() => {
+    const restored = selectedActivity(projectId);
+    const signal = view.current;
+    void reload()
+      .then((list) => {
+        if (!signal.aborted && !selectionRef.current && restored && list.some(j => j.id === restored.id))
+          return open(restored.id, restored.revision);
+      })
+      .catch(e => { if (!signal.aborted) setError(message(e)); });
+  }, [reload, open, projectId, view]);
+  const observedRevision=progress && !progress.has_more ? progress.run_id+'.'+progress.last_seq+'.'+progress.state : '';
+  useEffect(()=>{
+    const selected=selectionRef.current;
+    if(!observedRevision || !selected || selected.id!==job?.id)return;
+    void open(selected.id,selected.revision).catch(e=>setError(message(e)));
+  },[observedRevision,job?.id,open]);
+  async function run(f: () => Promise<void>) {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await f();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function start(original?: Job, nextPrompt?: string) {
+    const signal = view.current;
+    const localTools = original ? original.tools.filter(tool => tool !== 'web') : ['materials'];
+    const chatTools = (web: boolean) => web && chatWebAvailable ? [...localTools, 'web'] : localTools;
+    const spec = original
+      ? {
+          activity: original.activity,
+          prompt: nextPrompt ?? original.prompt,
+          parent_run_id: nextPrompt ? original.id : original.parent_run_id,
+          source: original.source,
+          editions: original.editions,
+          material_ids: original.material_ids,
+          tools: original.activity === 'chat'
+            ? chatTools(!original.source && (nextPrompt ? followupWeb : regenerateWeb))
+            : original.tools,
+          attachment_ids: original.attachment_ids,
+          objective_id: original.objective_id,
+          question_id: original.question_id,
+          session_id: original.session_id,
+          import_id: original.import_id,
+        }
+      : {
+          activity: kind,
+          prompt,
+          material_ids: ids,
+          editions: Object.fromEntries(materials.filter(m => ids.includes(m.id)).map(m => [m.id, m.version])),
+          attachment_ids: attachments.map((a) => a.id),
+          tools: kind === 'chat' ? chatTools(extra.includes('web')) : ['materials', ...extra],
+          session_id: session,
+          objective_id: snapshot.objective.id,
+          question_id:
+            linked && ['chat', 'solve', 'audio', 'diagram', 'book'].includes(kind)
+              ? snapshot.question?.question_id
+              : null,
+        };
+    const created = await repeatablePost<RunPage>(endpoint + '/runs/activity', spec);
+    if (signal.aborted) return;
+    if (spec.activity === 'chat') {
+      if (!original) setExtra([]);
+      else if (nextPrompt) setFollowupWeb(false);
+      else setRegenerateWeb(false);
+    }
+    await reload();
+    if (signal.aborted) return;
+    await open(created.run_id);
+    setFollowup('');
+  }
+  const [canceling, setCanceling] = useState(false);
+  async function cancel() {
+    if (!job || canceling) return;
+    setCanceling(true);
+    try {
+      await command('cancel');
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setCanceling(false);
+    }
+  }
+  async function command(action: string) {
+    if (!job || !progress || progress.has_more) return;
+    const base=runUrl(endpoint,'activity',job.id);
+    try{
+      await post(base+'/'+action+(action==='cancel'?'':'?after='+progress.last_seq),{});
+      await reload();
+      if(selectionRef.current?.id===job.id) await open(job.id,selectionRef.current.revision);
+    }finally{reconnect();}
+  }
+  async function answerClarification(answer: string) {
+    if (!job || !progress || progress.has_more || progress.reason !== 'clarification_required') return;
+    const body: components['schemas']['ClarificationAnswer'] = {answer, after: progress.last_seq};
+    try {
+      await post(runUrl(endpoint, 'activity', job.id) + '/answer', body);
+      await reload();
+      if (selectionRef.current?.id === job.id) await open(job.id);
+    } finally {
+      reconnect();
+    }
+  }
+  const allowed = caps.find((c) => c.name === kind);
+  return (
+    <section>
+      <h2>学习活动与作品</h2>
+      {error && <p role="alert">{error}</p>}
+      <fieldset disabled={busy}>
+        <legend>创建活动</legend>
+        <label>
+          活动
+          <select
+            value={kind}
+            onChange={(e) => {
+              setKind(e.target.value);
+              setExtra([]);
+            }}
+          >
+            {caps.map((c) => (
+              <option key={c.name} value={c.name} disabled={!c.enabled}>
+                {names[c.name]}
+                {c.enabled ? '' : '（未启用）'}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          学习任务
+          <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+        </label>
+        <fieldset>
+          <legend>本次选材</legend>
+          {materials.map((m) => (
+            <label key={m.id}>
+              <input
+                type="checkbox"
+                checked={ids.includes(m.id)}
+                onChange={(e) =>
+                  setIds(e.target.checked ? [...ids, m.id] : ids.filter((id) => id !== m.id))
+                }
+              />
+              {m.name}
+            </label>
+          ))}
+        </fieldset>
+        {kind === 'chat' && chat && (chatWebAvailable ? <>
+          <ChatWebChoice label="本轮允许网页检索" checked={extra.includes('web')}
+            onChange={selected => setExtra(selected ? ['web'] : [])} />
+          <p>勾选后，搜索服务只会收到本轮问题。</p>
+        </> : <p>当前未配置网页检索，仍可使用本地材料问答。</p>)}
+        {kind !== 'chat' && allowed?.tools
+          .filter((t) => t !== 'materials')
+          .map((t) => (
+            <label key={t}>
+              <input
+                type="checkbox"
+                checked={extra.includes(t)}
+                onChange={(e) =>
+                  setExtra(e.target.checked ? [...extra, t] : extra.filter((x) => x !== t))
+                }
+              />
+              {t === 'web' ? '允许网页检索' : '允许论文检索'}
+            </label>
+          ))}
+        <label>
+          本次临时附件
+          <input
+            type="file"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (!file) return;
+              void run(async () => {
+                const form = new FormData();
+                form.append('file', file);
+                const item = await request<{ id: string; name: string }>(
+                  endpoint + '/attachments?session_id=' + encodeURIComponent(session),
+                  { method: 'POST', body: form },
+                );
+                setAttachments((prev) => [...prev, item]);
+              });
+            }}
+          />
+        </label>
+        {attachments.map((a) => (
+          <button
+            key={a.id}
+            onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== a.id))}
+          >
+            移除 {a.name}
+          </button>
+        ))}
+        {snapshot.question && ['chat', 'solve', 'audio', 'diagram', 'book'].includes(kind) && (
+          <label>
+            <input type="checkbox" checked={linked} onChange={(e) => setLinked(e.target.checked)} />
+            关联当前题目「{snapshot.question.prompt}」
+          </label>
+        )}
+        <button
+          disabled={!allowed?.enabled || !prompt.trim()}
+          onClick={() => void run(() => start())}
+        >
+          创建活动
+        </button>
+      </fieldset>
+      <fieldset disabled={busy}>
+        <legend>继续任务或打开作品</legend>
+        <select
+          aria-label="已保存活动"
+          value={job?.id || ''}
+          onChange={(e) => void run(() => open(e.target.value))}
+        >
+          <option value="" disabled>
+            选择活动
+          </option>
+          {jobs.map((j) => (
+            <option key={j.id} value={j.id}>
+              {names[j.activity]} · {j.prompt} · {j.workflow_state ? runStates[j.workflow_state] : states[j.state]}
+            </option>
+          ))}
+        </select>
+        {job && (
+          <>
+            <RunStatus page={progress} events={events} error={progressError}/>
+            {job.error && <p role="alert">{job.error}</p>}
+            {progress && !progress.has_more && ['queued','failed','interrupted'].includes(progress.state)
+              && !['budget_exhausted','missing_evidence','conditions_unresolved','chapter_gap'].includes(progress.reason ?? '') && (
+              <button onClick={() => void run(() => command('retry'))}>从已存步骤恢复</button>
+            )}
+            {job.activity === 'book' && job.state === 'completed' && progress
+              && !progress.has_more && progress.reason === 'chapter_gap' && (
+                <button onClick={() => void run(() => command('retry'))}>仅重试失败章节</button>
+            )}
+            {job.activity === 'research' && job.state === 'completed' && progress
+              && !progress.has_more && ['partial','failed'].includes(progress.state)
+              && job.output.sections?.some((part) => part.unavailable?.length) && (
+                <button onClick={() => void run(() => command('retry'))}>仅重试失败子题</button>
+            )}
+            {progress?.state==='waiting' && !progress.has_more && job.state==='awaiting_confirmation' && (
+              <button onClick={() => void run(() => command(job.output.outline ? 'confirm' : 'confirm-proposal'))}>{job.output.outline ? '确认目录' : '确认提案 · '+job.prompt}</button>
+            )}
+
+            <button onClick={() => void run(async()=>{reconnect();await open(job.id,selectionRef.current?.revision);})}>刷新进度</button>
+            {job.activity === 'chat' && !job.source && chatWebAvailable && (
+              <ChatWebChoice label="重新生成时允许网页检索" checked={regenerateWeb} onChange={setRegenerateWeb} />
+            )}
+            <button onClick={() => void run(() => start(job))}>重新生成一份</button>
+            {job.activity === 'chat' && job.state === 'completed' && job.session_id && (
+              <>
+                <label>
+                  继续追问
+                  <input value={followup} onChange={(e) => setFollowup(e.target.value)} />
+                </label>
+                {!job.source && chatWebAvailable && (
+                  <ChatWebChoice label="本次追问允许网页检索" checked={followupWeb} onChange={setFollowupWeb} />
+                )}
+                <button disabled={!followup.trim()} onClick={() => void run(() => start(job, followup))}>
+                  提交追问
+                </button>
+              </>
+            )}
+            <JobOutput
+              key={[job.id, job.revision || 1, job.output.kind, job.output.steps?.length,
+                job.output.lines?.length, job.output.chapters?.map(part => part.gap ? 'gap' : 'ready').join(','), job.output.nodes?.length].join('.')}
+              update={()=>open(job.id)}
+              job={job}
+              projectId={projectId}
+              objective={snapshot.objective.id}
+              session={session}
+              run={run}
+            />
+            {job.state === 'awaiting_answer' && progress?.reason === 'clarification_required' && !progress.has_more && (
+              <ClarificationInput key={job.id + '.' + progress.last_seq}
+                onAnswer={answer => void run(() => answerClarification(answer))} />
+            )}
+          </>
+        )}
+      </fieldset>
+      {job && progress && ['queued','running','waiting','interrupted'].includes(progress.state) && (
+        <button disabled={canceling} onClick={() => void cancel()}>
+          取消任务
+        </button>
+      )}
+    </section>
+  );
+}

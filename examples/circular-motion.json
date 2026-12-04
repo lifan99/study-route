@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "attempts": [
+    {
+      "id": "jia-first",
+      "learner": "甲",
+      "goal": "说明速率不变时为什么仍有加速度",
+      "situation": "小球在水平面内做匀速圆周运动。",
+      "stage": "initial",
+      "messages": [
+        {
+          "id": "a1",
+          "kind": "answer",
+          "text": "匀速就是速度不变。",
+          "sufficiency": "insufficient"
+        },
+        {
+          "id": "h1",
+          "kind": "key_hint",
+          "text": "比较两个位置的速度方向。",
+          "delivery": "delivered"
+        },
+        {
+          "id": "a2",
+          "kind": "answer",
+          "text": "速率相同，速度方向变了，所以速度发生变化。",
+          "sufficiency": "sufficient"
+        }
+      ]
+    },
+    {
+      "id": "yi-transfer",
+      "learner": "乙",
+      "goal": "说明速率不变时为什么仍有加速度",
+      "situation": "汽车以不变速率沿弯道行驶。",
+      "stage": "transfer",
+      "messages": [
+        {
+          "id": "b1",
+          "kind": "answer",
+          "text": "速率相同，速度方向变了，所以速度发生变化。",
+          "sufficiency": "sufficient"
+        }
+      ]
+    },
+    {
+      "id": "jia-transfer",
+      "learner": "甲",
+      "goal": "说明速率不变时为什么仍有加速度",
+      "situation": "自行车以不变速率绕过街角。",
+      "stage": "transfer",
+      "messages": [
+        {
+          "id": "a3",
+          "kind": "answer",
+          "text": "我懂了。",
+          "sufficiency": "insufficient"
+        },
+        {
+          "id": "c1",
+          "kind": "clarification",
+          "text": "能说说你的理由吗？"
+        },
+        {
+          "id": "a4",
+          "kind": "answer",
+          "text": "即使速率没变，车的速度方向在转弯，速度矢量在变，所以有加速度。",
+          "sufficiency": "sufficient"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,108 @@
+"""Revision-bound human edits retain the cited material and every rendered edition."""
+
+import json
+
+from pydantic import BaseModel, Field
+
+from zhibu.activities import jobs, media, previews
+from zhibu.turns import questions, store
+
+
+class Edit(BaseModel):
+    chapter: int | None = Field(None, ge=0)
+    node: int | None = Field(None, ge=0)
+    text: str = Field(min_length=1, max_length=5000)
+
+
+class Proposal(BaseModel):
+    edit: Edit
+    revision: int = Field(ge=1)
+    token: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+def latest(db, rid):
+    return db.execute(
+        "SELECT COALESCE(MAX(revision),1) FROM artifact_editions WHERE run_id=?", (rid,)
+    ).fetchone()[0]
+
+
+def modified(row, edit):
+    out = json.loads(row["output"])
+    if row["state"] != "completed":
+        raise ValueError("产物尚未完成")
+    if row["activity"] == "book" and edit.node is None:
+        items, index = out["chapters"], edit.chapter
+    elif row["activity"] == "diagram" and edit.chapter is None and len(edit.text) <= 180:
+        items, index = out["nodes"], edit.node
+    else:
+        raise ValueError("修改目标与产物不符")
+    if index is None or index >= len(items):
+        raise ValueError("修改位置超出范围")
+    if row["activity"] == "book" and any(part.get("gap") for part in items):
+        raise ValueError("教材尚有未完成章节，不能创建编辑版本")
+    items[index]["text"] = edit.text
+    return out
+
+
+def preview(db, pid, rid, edit, expected_revision=None):
+    modified(jobs.load(db, pid, rid), edit)
+    rev = latest(db, rid)
+    if expected_revision is not None and rev != expected_revision:
+        raise questions.SubmissionConflict("所查看的产物版本已变化，请打开最新版再修改")
+    return {
+        "edit": edit.model_dump(),
+        "revision": rev,
+        "token": previews.sign(db, ["edit", pid, rid], rev, edit.model_dump()),
+    }
+
+
+def apply(db, pid, rid, proposal=None, undo_revision=None):
+    row = jobs.load(db, pid, rid)
+    rev = latest(db, rid)
+    if proposal:
+        if not previews.accept(
+            db,
+            ["edit", pid, rid],
+            proposal.revision,
+            proposal.edit.model_dump(),
+            proposal.token,
+            rev,
+        ):
+            return jobs.view(row) | {"revision": rev}
+        output = modified(row, proposal.edit)
+        blob = (
+            media.render_diagram(output["title"], output["nodes"], output["edges"])
+            if row["activity"] == "diagram"
+            else None
+        )
+        encoded = store.encode(output)
+    else:
+        if rev != undo_revision or rev <= 1:
+            raise questions.SubmissionConflict("没有此版本可撤销的修改")
+        encoded, blob = db.execute(
+            "SELECT output,content FROM artifact_editions WHERE run_id=? AND revision=?",
+            (rid, rev - 1),
+        ).fetchone()
+    if rev == 1:
+        db.execute(
+            "INSERT INTO artifact_editions VALUES(?,?,?,(SELECT content FROM activity_files WHERE run_id=?))",
+            (rid, rev, row["output"], rid),
+        )
+    db.execute("INSERT INTO artifact_editions VALUES(?,?,?,?)", (rid, rev + 1, encoded, blob))
+    db.execute("UPDATE activity_runs SET output=? WHERE id=?", (encoded, rid))
+    if blob is not None:
+        db.execute("UPDATE activity_files SET content=? WHERE run_id=?", (blob, rid))
+    return jobs.view(jobs.load(db, pid, rid)) | {"revision": rev + 1}
+
+
+def read(db, pid, rid, revision=None):
+    view = jobs.view(jobs.load(db, pid, rid))
+    rev = latest(db, rid)
+    if revision is None or revision == rev:
+        return view | {"revision": rev}
+    row = db.execute(
+        "SELECT output FROM artifact_editions WHERE run_id=? AND revision=?", (rid, revision)
+    ).fetchone()
+    if not row:
+        raise KeyError("找不到该版产物")
+    return view | {"revision": revision, "output": json.loads(row[0])}
