@@ -117,6 +117,7 @@ class Snapshot(BaseModel):
     question: str | None
     text: str | None
     sources: list[dict] = Field(default_factory=list)
+    external_sources: list[dict] = Field(default_factory=list)
     allowed_actions: list[Action]
 
 

@@ -3,7 +3,8 @@ import type { FormEvent } from 'react';
 import { message, post, request } from './api/client';
 import type { ModelStatus, Project } from './api/client';
 import { Overview } from './learning/Overview';
-import { useLearningRoute, projectLink } from './learning/navigation';
+import { useLearningRoute, projectLink, settingsLink } from './learning/navigation';
+import { Settings } from './settings/Settings';
 import { ChatHome } from './study/ChatHome';
 import { Workspace } from './study/Workspace';
 import { Icon } from './ui/Icon';
@@ -85,28 +86,39 @@ export function App() {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState('');
   const [status, setStatus] = useState<ModelStatus | null>(null);
+  const [statusFailed, setStatusFailed] = useState(false);
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [menu, setMenu] = useState(false);
   const route = useLearningRoute();
-  const project = projects.find((p) => p.id === route.id);
+  const project = 'id' in route ? projects.find((p) => p.id === route.id) : undefined;
+  const returnTo = route.view === 'settings' ? route.returnTo : undefined;
+  const settingsProject = projects.find((p) => p.id === returnTo?.id);
   const load = useCallback(async () => {
     setError('');
-    try {
-      const [list, config] = await Promise.all([
-        request<Project[]>('/api/projects'),
-        request<ModelStatus>('/api/status'),
-      ]);
-      setProjects(list);
-      setStatus(config);
-      setReady(true);
-    } catch (e) {
-      setError(message(e));
+    setStatusFailed(false);
+    const [list, config] = await Promise.allSettled([
+      request<Project[]>('/api/projects'),
+      request<ModelStatus>('/api/status'),
+    ]);
+    if (list.status === 'fulfilled') {
+      setProjects(list.value);
+      setProjectsLoaded(true);
     }
+    if (config.status === 'fulfilled') setStatus(config.value);
+    else {
+      setStatus(null);
+      setStatusFailed(true);
+    }
+    if (list.status === 'rejected') setError(message(list.reason));
+    else if (config.status === 'rejected') setError(message(config.reason));
+    else setReady(true);
   }, []);
   useEffect(() => {
     void load();
   }, [load]);
   const pageName = {
     home: '全部学习',
+    settings: '设置',
     new: '新建学习活动',
     chat: '普通聊天',
     path: '掌握路径',
@@ -169,8 +181,14 @@ export function App() {
             ))}
           </nav>
           <div className="rail-footer">
-            <span className={'status-dot ' + (status?.model_configured ? 'connected' : '')}></span>
-            {status ? (status.model_configured ? '模型已配置' : '模型待配置') : '连接服务中'}
+            <span className="rail-model-status">
+              <span className={'status-dot ' + (status?.model_configured ? 'connected' : '')} aria-hidden="true"></span>
+              {status ? (status.model_configured ? '模型已配置' : '模型待配置') : '连接服务中'}
+            </span>
+            <a className="rail-settings" href={settingsLink(returnTo ?? ('href' in route ? route : undefined))}
+              aria-current={route.view === 'settings' ? 'page' : undefined}>
+              <Icon name="settings" size={16} /> 设置
+            </a>
           </div>
         </div>
       </aside>
@@ -192,41 +210,58 @@ export function App() {
             </a>
           )}
         </nav>
-        {error && (
-          <div className="error" role="alert">
-            {error} <button onClick={load}>重新连接</button>
-          </div>
+        {route.view === 'settings' ? (
+          <Settings
+            key={returnTo?.href}
+            status={status}
+            statusFailed={statusFailed}
+            projectContext={settingsProject && returnTo ? {
+              project: settingsProject,
+              session: returnTo.session,
+              returnHref: returnTo.href,
+            } : undefined}
+            waitingForProject={!!returnTo && !projectsLoaded && !error}
+            projectListFailed={!!returnTo && !projectsLoaded && !!error}
+          />
+        ) : (
+          <>
+            {error && (
+              <div className="error" role="alert">
+                {error} <button onClick={load}>重新连接</button>
+              </div>
+            )}
+            {!ready && !error && <p role="status">正在打开工作台…</p>}
+            {ready &&
+              (create ? (
+                <NewProject
+                  onCreate={(p) => {
+                    setProjects((list) => [...list, p]);
+                    window.location.hash = projectLink(p.id);
+                  }}
+                  onCancel={() => {
+                    window.location.hash = '/';
+                  }}
+                />
+              ) : route.view === 'home' ? (
+                <Overview projects={projects} />
+              ) : route.view === 'chat' && project ? (
+                <ChatHome key={project.id} project={project} session={route.params.get('session') || ''}
+                  anchor={route.params.get('message') || ''} />
+              ) : route.view !== 'missing' && project && status ? (
+                <Workspace
+                  key={project.id + '/' + route.view}
+                  project={project}
+                  modelStatus={status}
+                  view={route.view}
+                />
+              ) : (
+                <section className="empty">
+                  <h1>找不到这个学习活动</h1>
+                  <a href="#/">返回全部学习</a>
+                </section>
+              ))}
+          </>
         )}
-        {!ready && !error && <p role="status">正在打开工作台…</p>}
-        {ready &&
-          (create ? (
-            <NewProject
-              onCreate={(p) => {
-                setProjects((list) => [...list, p]);
-                window.location.hash = projectLink(p.id);
-              }}
-              onCancel={() => {
-                window.location.hash = '/';
-              }}
-            />
-          ) : route.view === 'home' ? (
-            <Overview projects={projects} />
-          ) : route.view === 'chat' && project ? (
-            <ChatHome key={project.id} project={project} session={route.params.get('session') || ''}
-              anchor={route.params.get('message') || ''} />
-          ) : route.view !== 'missing' && project && status ? (
-            <Workspace
-              key={project.id + '/' + route.view}
-              project={project}
-              modelStatus={status}
-              view={route.view}
-            />
-          ) : (
-            <section className="empty">
-              <h1>找不到这个学习活动</h1>
-              <a href="#/">返回全部学习</a>
-            </section>
-          ))}
       </main>
     </div>
   );

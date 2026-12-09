@@ -32,16 +32,20 @@ class LocalAuthor(Author):
 
 
 @pytest.fixture
-def routes(tmp_path):
+def routes(tmp_path, request):
     author, queries = LocalAuthor(), []
 
     def lookup(query):
         queries.append(query)
         return [ROW]
 
-    with TestClient(create_app(tmp_path, model=author, research_sources={}), base_url=BASE) as c:
+    with TestClient(
+        create_app(tmp_path, model=author, research_sources={"web": lookup}), base_url=BASE
+    ) as c:
         pid = project(c)
         doc = upload(c, pid, "合成潮汐台铭文为丁香。")
+        if getattr(request, "param", False):
+            finish(c, urls(pid)[0], spec("web", "合成网页问题", tools=["materials", "web"]))
     gate = ChatGateway(
         model=LocalPlanner(),
         allowed_projects=frozenset({pid}),
@@ -72,17 +76,17 @@ def native(c, new, **options):
     return observed(c, new + "/turns/" + tid, "completed")
 
 
+@pytest.mark.parametrize("endpoint", ["/activities", "/runs/activity"])
 @pytest.mark.parametrize("remember", [False, True])
-def test_v1_web_keeps_v2_transcript_with_its_authorized_model(routes, remember):
+def test_v2_parent_cannot_start_legacy_web_or_export_transcript(routes, endpoint, remember):
     c, old, new, author, queries, _ = routes
     parent = native(c, new, memory=remember)
-    _, result = finish(
-        c,
-        old,
-        spec("web", "新合成问题", parent_run_id=parent["turn_id"], tools=["materials", "web"]),
+    response = c.post(
+        old + endpoint,
+        json=spec("web", "新合成问题", parent_run_id=parent["turn_id"], tools=["materials", "web"]),
     )
-    assert result["output"]["external_sources"] and queries == ["新合成问题"]
-    assert author.history == []
+    assert response.status_code == 403
+    assert queries == [] and author.history == []
 
 
 @pytest.mark.parametrize("endpoint", ["/activities", "/runs/activity"])
@@ -117,10 +121,11 @@ def test_v1_cannot_export_selected_editions_under_its_own_model_grant(routes):
     assert response.status_code == 409 and queries == []
 
 
+@pytest.mark.parametrize("routes", [True], indirect=True)
 def test_v1_web_parent_can_switch_off_web_after_v2_rollout(routes):
     c, old, new, author, queries, _ = routes
-    _, first = finish(c, old, spec("web", "合成网页问题", tools=["materials", "web"]))
-    second_spec = spec("local", "合成后续问题", parent_run_id=first["id"])
+    tid = c.get(old + "/runs/activity/receipts/web").raise_for_status().json()["run_id"]
+    second_spec = spec("local", "合成后续问题", parent_run_id=tid)
     _, second = finish(c, old, second_spec)
     assert c.get(new + "/runs/activity/" + second["id"]).json()["engine_version"] == 1
     assert queries == ["合成网页问题"] and any(

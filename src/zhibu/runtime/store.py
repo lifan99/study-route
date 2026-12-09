@@ -30,8 +30,10 @@ def migrate(db: sqlite3.Connection) -> None:
             wait_id TEXT NOT NULL, answer TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(turn_id,wait_id))""",
     ):
         db.execute(statement)
-    if "sources" not in {r[1] for r in db.execute("PRAGMA table_info(runtime_turns)")}:
-        db.execute("ALTER TABLE runtime_turns ADD COLUMN sources TEXT NOT NULL DEFAULT '[]'")
+    columns = {r[1] for r in db.execute("PRAGMA table_info(runtime_turns)")}
+    for column in ("sources", "external_sources"):
+        if column not in columns:
+            db.execute(f"ALTER TABLE runtime_turns ADD COLUMN {column} TEXT NOT NULL DEFAULT '[]'")
     ledger.migrate(db)
 
 
@@ -79,6 +81,7 @@ def snapshot(row: sqlite3.Row) -> Snapshot:
         question=row["question"],
         text=row["result"],
         sources=json.loads(row["sources"]),
+        external_sources=json.loads(row["external_sources"]),
         allowed_actions=actions(row),
     )
 
@@ -94,6 +97,7 @@ def transition(
     question: str | None = None,
     text: str | None = None,
     sources: list[dict] | None = None,
+    external_sources: list[dict] | None = None,
 ) -> sqlite3.Row:
     """Commit state, the public event and its legacy cursor in the owner's transaction.
 
@@ -102,7 +106,7 @@ def transition(
     """
     updated = db.execute(
         """UPDATE runtime_turns SET phase=?,reason=?,revision=revision+1,
-            last_seq=last_seq+1,wait_id=?,question=?,result=?,sources=?,
+            last_seq=last_seq+1,wait_id=?,question=?,result=?,sources=?,external_sources=?,
             lease_until=CASE WHEN ?='running' THEN lease_until END
             WHERE id=? RETURNING *""",
         (
@@ -112,6 +116,7 @@ def transition(
             question,
             text,
             json.dumps(sources or [], ensure_ascii=False),
+            json.dumps(external_sources or [], ensure_ascii=False),
             phase,
             row["id"],
         ),

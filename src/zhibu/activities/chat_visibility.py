@@ -9,7 +9,7 @@ from zhibu.runtime import ledger
 from zhibu.runtime.contracts import Conflict, PublicVisibility, ReadScope
 from zhibu.runtime.gateway import Failure
 
-from . import chat_context
+from . import chat_context, chat_web
 
 if TYPE_CHECKING:
     from .chat_turn import ChatGateway
@@ -54,6 +54,12 @@ def runtime_visibility(
         chat_context.guard(db, pid, tid)
     except Failure:
         return PublicVisibility("unavailable")
+    external = json.loads(row["external_sources"])
+    if external:
+        if sources or editions:
+            return PublicVisibility(citations_valid=False)
+        hits = chat_web.completed_hits(db, tid)
+        return PublicVisibility(citations_valid=chat_web.matches_public(external, hits))
     if not sources:
         return PublicVisibility()
     try:

@@ -4,6 +4,7 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -11,9 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from zhibu.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from zhibu.agent.turn_gateway import ModelFailure
 from zhibu.runtime.contracts import Denied, ReasoningEffort, StepInput, Submission
-from zhibu.runtime.gateway import Execution, Failure, Outcome
+from zhibu.runtime.gateway import STAGE_SCOPE_CHANGED, Execution, Failure, Outcome
 
+from . import chat_context, chat_web
 from .chat_support import SupportReview, answer_claims, supported_claims
+from .research import Provider
 from .turn_tools import TurnGateway
 
 CHAT_STAGE_OUTPUT_TOKENS = 8_000
@@ -21,6 +24,13 @@ CHAT_STAGE_OUTPUT_TOKENS = 8_000
 _MISSING = "当前可核对的依据不足，无法确认所问内容。可以补充原文或缩小问题范围。"
 _UNSUPPORTED = "这份回答的引句或结论未能通过原文核对，暂时无法确认。"
 _PARTIAL = "其余部分在当前资料中缺少可核对的依据。"
+_WEB_PARTIAL = "其余部分在网页摘要中缺少可核对的依据。"
+_WEB_LIMITS = {
+    "web_search_not_allowed": "这轮没有可用于网页检索的公开关键词。可以另发一条只包含公开信息的问题。",
+    "web_search_revoked": "聊天的网页检索授权已变更，这轮不再使用网页结果。",
+    "web_search_unavailable": "网页检索服务暂不可用，本轮未获得可核对的网页结果。",
+    "web_search_empty": "本次网页检索没有找到可核对的摘要。可以换个问法，或补充原文。",
+}
 
 
 class ChatStageModel(Protocol):
@@ -44,7 +54,7 @@ class _StageData(BaseModel):
 
 
 class _Plan(_StageData):
-    action: Literal["answer", "search", "clarify", "insufficient"]
+    action: Literal["answer", "search", "search_web", "clarify", "insufficient"]
     source_required: bool
     query: str | None = Field(default=None, min_length=1, max_length=240)
     question: str | None = Field(default=None, min_length=1, max_length=1000)
@@ -52,7 +62,7 @@ class _Plan(_StageData):
 
     @model_validator(mode="after")
     def check_action(self):
-        if (self.action == "search") != (self.query is not None) or (
+        if (self.action in {"search", "search_web"}) != (self.query is not None) or (
             (self.action == "clarify") != (self.question is not None)
         ):
             raise ValueError("action fields do not match")
@@ -71,14 +81,38 @@ class _Draft(_StageData):
     partial: bool = False
 
 
-def _validated(stage: str, raw: dict) -> dict:
+class _WebCitation(_StageData):
+    web_id: str = Field(min_length=1, max_length=64)
+    quote: str = Field(min_length=1, max_length=1200)
+
+
+class _WebDraft(_StageData):
+    kind: Literal["answer"] = "answer"
+    text: str = Field(min_length=1, max_length=2000)
+    citations: list[_WebCitation] = Field(max_length=5)
+    partial: bool = False
+
+
+def _validated(stage: str, raw: dict, packet: dict) -> dict:
     if stage == "answer" and raw == {"kind": "insufficient"}:
         return raw
-    schema = {"plan": _Plan, "answer": _Draft, "verify": SupportReview}[stage]
+    schema = {
+        "plan": _Plan,
+        "answer": _WebDraft if packet.get("web_evidence") else _Draft,
+        "verify": SupportReview,
+    }[stage]
     try:
-        return schema.model_validate(raw).model_dump()
+        result = schema.model_validate(raw).model_dump()
     except ValidationError:
         raise Failure("model_output_invalid") from None
+    if stage == "plan" and result["action"] == "search_web":
+        query = result.pop("query")
+        result["web_span"] = (
+            chat_web.phrase_span(packet["prompt"], query)
+            if packet.get("may_search_web") and not result["source_required"]
+            else None
+        )
+    return result
 
 
 @dataclass(frozen=True)
@@ -86,6 +120,8 @@ class ChatGateway(TurnGateway):
     """Use existing source authority and citation validation for every ordinary-chat stage."""
 
     model: ChatStageModel | None = field(default=None, repr=False)
+    web_provider: Provider | None = field(default=None, repr=False)
+    web_accepting: bool = False
     stage_output_tokens: int = CHAT_STAGE_OUTPUT_TOKENS
     # Four plans (two searches and one clarification), one answer and one review.
     turn_output_tokens: int = 6 * CHAT_STAGE_OUTPUT_TOKENS
@@ -105,10 +141,42 @@ class ChatGateway(TurnGateway):
             raise Denied("当前对话模型不支持所选思考档位")
         return super().pin(db, pid, req)
 
+    @property
+    def web_route(self) -> str | None:
+        return chat_web.route(self.web_provider) if self.web_accepting else None
+
+    def web_authorized(self, db: sqlite3.Connection, pid: str, tid: str) -> bool:
+        if (
+            pid not in self.allowed_projects
+            or not self.web_route
+            or self.dispatch_blocker(pid, {}) is not None
+        ):
+            return False
+        try:
+            pin = chat_context.load(db, pid, tid).get("web")
+        except Failure:
+            return False
+        return chat_web.has_consent(db, pin, self.web_route)
+
+    def publish_web(
+        self, db: sqlite3.Connection, pid: str, tid: str, step: str, reply: dict
+    ) -> tuple[str, list[dict]]:
+        if step != chat_web.STEP:
+            raise Failure("model_output_invalid")
+        if not self.web_authorized(db, pid, tid):
+            raise Failure("web_search_revoked")
+        if chat_web.contains_model_link(reply["text"]):
+            raise Failure("model_output_invalid")
+        return reply["text"], chat_web.cited(reply["citations"], chat_web.completed_hits(db, tid))
+
     def result(self, reply: dict, passages: list[dict]) -> tuple[str, list[dict]]:
         # These two server-authored limitations may be published even when a search returned
         # passages. A model's uncited prose cannot take that path.
-        if reply.get("kind") == "limitation" and reply["text"] in {_MISSING, _UNSUPPORTED}:
+        if reply.get("kind") == "limitation" and reply["text"] in {
+            _MISSING,
+            _UNSUPPORTED,
+            *_WEB_LIMITS.values(),
+        }:
             return reply["text"], []
         # An implicit history may carry a previous source. A general answer chosen for
         # this prompt sees no old excerpts and cannot acquire a citation to that history.
@@ -121,6 +189,13 @@ def _gap(text: str = _MISSING) -> Outcome:
     return Outcome(
         reply={"kind": "limitation", "text": text, "citations": []},
         completion_reason="unverified_evidence" if text == _UNSUPPORTED else "missing_evidence",
+    )
+
+
+def _web_gap(reason: str) -> Outcome:
+    return Outcome(
+        reply={"kind": "limitation", "text": _WEB_LIMITS[reason], "citations": []},
+        completion_reason=reason,
     )
 
 
@@ -190,8 +265,11 @@ def _stage(
                 "external_result_unknown" if exc.reason == "model_result_unknown" else exc.reason
             ) from None
         # A sent call's complete checkpoint contains only the bounded, validated domain response.
-        return _validated(stage, reply)
+        return _validated(stage, reply, packet)
 
+    if context.get("web_evidence"):
+        authorized = partial(execution.ports.web_authorized, pid=execution.pid, tid=execution.tid)
+        return execution.model(step, invoke, max_tokens=max_tokens, authorized=authorized)
     return execution.model(step, invoke, max_tokens=max_tokens)
 
 
@@ -202,9 +280,10 @@ def _finish(
     output_cap: int,
     reasoning_effort: ReasoningEffort | None,
     answer_policy: str,
+    web_hits: list[dict] | None = None,
 ) -> Outcome:
     passages = _eligible_passages(execution.passages(), packet)
-    if packet["source_required"] and not passages:
+    if packet["source_required"] and not passages and not web_hits:
         return _gap()
     draft = _stage(
         execution,
@@ -225,12 +304,26 @@ def _finish(
     # independently reopens the original rows and rechecks the final reference identities.
     visible = [p | {"text": p["text"][:1600]} for p in passages]
     try:
-        text, verified_refs = execution.ports.result(draft, visible)
+        if web_hits:
+            text = draft["text"]
+            if chat_web.contains_model_link(text):
+                return _gap(_UNSUPPORTED)
+            verified_refs = chat_web.cited(draft["citations"], web_hits)
+        else:
+            text, verified_refs = execution.ports.result(draft, visible)
     except Failure as exc:
         if exc.reason not in {"model_output_invalid", "uncited_answer"}:
             raise
         return _gap(_UNSUPPORTED)
-    citations = [{"passage_id": ref["passage_id"], "quote": ref["quote"]} for ref in verified_refs]
+    if web_hits:
+        citations = [
+            {"web_id": citation["web_id"], "quote": checked["quote"]}
+            for citation, checked in zip(draft["citations"], verified_refs, strict=True)
+        ]
+    else:
+        citations = [
+            {"passage_id": ref["passage_id"], "quote": ref["quote"]} for ref in verified_refs
+        ]
     claims = answer_claims(text, legacy=answer_policy == "legacy")
     if not 1 <= len(claims) <= 32:
         return _gap(_UNSUPPORTED)
@@ -256,9 +349,10 @@ def _finish(
         partial = True
     return Outcome(
         reply={
-            "text": text + ("\n" + _PARTIAL if partial else ""),
+            "text": text + ("\n" + (_WEB_PARTIAL if web_hits else _PARTIAL) if partial else ""),
             "citations": [citation for i, citation in enumerate(citations) if i in used],
-        }
+        },
+        external_step=chat_web.STEP if web_hits else None,
     )
 
 
@@ -298,6 +392,8 @@ def decide(execution: Execution, request: StepInput, frozen: dict) -> Outcome:
         }
         if resolved_question is not None:
             packet["resolved_question"] = resolved_question
+        if frozen.get("web") and not (clarification or required or searches or round_number):
+            packet["may_search_web"] = True
         plan = _stage(
             execution,
             f"plan.{round_number}",
@@ -313,6 +409,40 @@ def decide(execution: Execution, request: StepInput, frozen: dict) -> Outcome:
             resolved_question = resolved_question or plan.get("resolved_question")
             if resolved_question is not None:
                 packet["resolved_question"] = resolved_question
+        if plan["action"] == "search_web":
+            query = chat_web.from_span(request.prompt, plan.get("web_span"))
+            if not packet.get("may_search_web") or not query:
+                return _web_gap("web_search_not_allowed")
+            provider = execution.ports.web_provider
+            if provider is None:
+                return _web_gap("web_search_revoked")
+            result = execution.external(
+                chat_web.STEP,
+                authorized=lambda db: execution.ports.web_authorized(
+                    db, execution.pid, execution.tid
+                ),
+                invoke=partial(chat_web.lookup, provider, query),
+            )
+            if result["status"] != "found":
+                return _web_gap(f"web_search_{result['status']}")
+            hits = result["hits"]
+            try:
+                return _finish(
+                    execution,
+                    packet
+                    | {
+                        "source_required": True,
+                        "web_evidence": [chat_web.model_hit(hit) for hit in hits],
+                    },
+                    output_cap=response_cap,
+                    reasoning_effort=reasoning_effort,
+                    answer_policy=answer_policy,
+                    web_hits=hits,
+                )
+            except Failure as exc:
+                if exc.reason == STAGE_SCOPE_CHANGED:
+                    return _web_gap("web_search_revoked")
+                raise
         required = required or plan["source_required"] or plan["action"] == "search"
         packet["source_required"] = required
         if plan["action"] == "clarify":

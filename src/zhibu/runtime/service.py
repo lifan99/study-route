@@ -129,10 +129,15 @@ class TurnService:
 
     def public_snapshot(self, db, row, snapshot: Snapshot | None = None) -> Snapshot:
         result = snapshot if snapshot is not None else store.snapshot(row)
-        if (result.text is not None or result.question is not None or result.sources) and not (
-            self._public_visibility(db, row, result.sources).answer_visible
-        ):
-            return result.model_copy(update={"sources": [], "text": None, "question": None})
+        if (
+            result.text is not None
+            or result.question is not None
+            or result.sources
+            or result.external_sources
+        ) and not (self._public_visibility(db, row, result.sources).answer_visible):
+            return result.model_copy(
+                update={"sources": [], "external_sources": [], "text": None, "question": None}
+            )
         return result
 
     def command(self, project_id: str, tid: str, cmd: TurnCommand) -> Snapshot:

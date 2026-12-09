@@ -182,7 +182,9 @@ def authorize(req, enabled, providers):
         raise Denied("当前活动未获准读取材料")
 
 
-def start(db, project_id: str, req: Request, enabled: set[str], providers) -> dict:
+def start(
+    db, project_id: str, req: Request, enabled: set[str], providers, *, require_v2_web=False
+) -> dict:
     if req.reasoning_effort is not None:
         raise Denied("此问答入口不支持所选思考档位")
     project = store.get_project(db, project_id)
@@ -230,6 +232,8 @@ def start(db, project_id: str, req: Request, enabled: set[str], providers) -> di
             raise ValueError("选段问答需要唯一对应的材料")
         library.require_current(db, project_id, req.source.material_id, req.source.version)
         _selected_passage(db, project_id, req.source)
+    explicit_legacy_web = require_v2_web and req.activity == "chat" and "web" in req.tools
+    legacy_web_parent = False
     if req.parent_run_id:
         parent_row = load(db, project_id, req.parent_run_id)
         parent = view(parent_row)
@@ -263,6 +267,15 @@ def start(db, project_id: str, req: Request, enabled: set[str], providers) -> di
                 raise questions.SubmissionConflict(
                     "原问答的资料范围需要由原执行器继续，请使用原问答入口或重新提问"
                 )
+        legacy_web_parent = (
+            explicit_legacy_web
+            and parent_row["engine_version"] == 1
+            and used_web_history(db, project_id, parent_row["id"])
+        )
+    if explicit_legacy_web and not legacy_web_parent:
+        # Only a validated, existing web lineage keeps the explicit V1 grant. A fresh
+        # material-free V1 parent from the historical API is not an escape hatch.
+        raise Denied("请在聊天设置开启网页检索，并使用普通对话入口")
     if req.editions is not None and req.editions != editions:
         raise questions.SubmissionConflict("材料版本已改变，请重新选择材料")
     run_id = uuid4().hex

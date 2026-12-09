@@ -4,6 +4,7 @@ import json
 import os
 import time
 from contextlib import asynccontextmanager, closing
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from threading import Thread
@@ -30,6 +31,7 @@ from pypdf import PdfReader
 
 from zhibu.activities import (
     chat_context,
+    chat_settings,
     chat_visibility,
     jobs,
     lessons,
@@ -46,6 +48,7 @@ from zhibu.activities.turn_tools import TurnGateway
 from zhibu.agent.runtime import ModelUnavailable, TutorModel, configured_model
 from zhibu.api import schemas
 from zhibu.api.activity_views import activity_routes
+from zhibu.api.chat_settings import chat_settings_routes
 from zhibu.api.material_views import link_issue, material_routes
 from zhibu.api.organizer_views import organizer_routes
 from zhibu.api.path_views import learning_routes
@@ -142,7 +145,10 @@ def create_app(
         bridge.migrate(db)
         runtime_store.migrate(db)
         chat_context.migrate(db)
+        chat_settings.migrate(db)
         has_v2 = db.execute("SELECT 1 FROM runtime_turns LIMIT 1").fetchone() is not None
+    sources = research.configured_sources() if research_sources is None else research_sources
+    web_provider = sources.get("web")
     capabilities: dict[str, contracts.Capability | gateway.GatewayCapability] = dict(
         runtime_capabilities or {}
     )
@@ -152,18 +158,35 @@ def create_app(
         capabilities["gateway_acceptance"] = gateway.GatewayCapability(turn_gateway)
     if capabilities.keys() & jobs.TOOLS.keys():
         raise ValueError("本批只能显式注册独立能力，已有活动仍由原引擎执行")
+    configured = os.environ.get("ZHIBU_ACTIVITIES")
+    enabled = enabled_activities
+    if enabled is None:
+        enabled = (
+            set(jobs.TOOLS)
+            if configured is None
+            else {name.strip() for name in configured.split(",") if name.strip()}
+        )
+    if enabled - jobs.TOOLS.keys():
+        raise ValueError("工作区配置了未知的活动名称")
     chat_version = None
     if chat_gateway is not None:
         from zhibu.activities.chat_turn import workflow
 
+        chat_gateway = replace(
+            chat_gateway, web_provider=web_provider, web_accepting=runtime_v2 and "chat" in enabled
+        )
         chat = gateway.GatewayCapability(
-            chat_gateway, version=1, workflow=workflow, guard=chat_context.guard
+            chat_gateway,
+            version=1,
+            workflow=workflow,
+            guard=chat_context.guard,
+            publish_external=chat_gateway.publish_web,
         )
         capabilities["chat"] = chat
         chat_version = chat.version
     runtime = TurnService(
         open_db,
-        ActivityProjection(),
+        ActivityProjection(web_route=chat_gateway.web_route if chat_gateway else None),
         capabilities,
         accepting=runtime_v2,
         lease_seconds=runtime_lease_seconds,
@@ -194,25 +217,28 @@ def create_app(
     app.include_router(turn_routes(open_db, runtime), include_in_schema=exposed)
     app.include_router(material_routes(open_db, root))
     app.include_router(quiz_routes(open_db, tutor))
-    configured = os.environ.get("ZHIBU_ACTIVITIES")
-    enabled = enabled_activities
-    if enabled is None:
-        enabled = (
-            set(jobs.TOOLS)
-            if configured is None
-            else {name.strip() for name in configured.split(",") if name.strip()}
-        )
     runtime.closed_capabilities = frozenset({"chat"} - enabled)
-    if enabled - jobs.TOOLS.keys():
-        raise ValueError("工作区配置了未知的活动名称")
     app.include_router(
         activity_routes(
             open_db,
             tutor,
             enabled,
-            research.configured_sources() if research_sources is None else research_sources,
+            sources,
             voice_renderer,
             runtime,
+        )
+    )
+    app.include_router(
+        chat_settings_routes(
+            open_db,
+            configured=web_provider is not None,
+            available=(
+                web_provider is not None
+                and runtime.accepting
+                and chat_gateway is not None
+                and bool(chat_gateway.allowed_projects)
+                and "chat" in enabled
+            ),
         )
     )
     app.include_router(organizer_routes(open_db))

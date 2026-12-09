@@ -133,7 +133,7 @@ def spent(db: sqlite3.Connection, tid: str) -> tuple[int, int, int]:
     row = db.execute(
         """SELECT COALESCE(SUM(CASE WHEN step='search' OR step GLOB 'search.*'
                     THEN attempts ELSE 0 END),0),
-                  COALESCE(SUM(CASE WHEN step!='search' AND step NOT GLOB 'search.*'
+                  COALESCE(SUM(CASE WHEN step!='search' AND step NOT GLOB 'search.*' AND step NOT GLOB 'external.*'
                     THEN attempts ELSE 0 END),0), COALESCE(SUM(max_tokens),0)
            FROM runtime_calls WHERE turn_id=?""",
         (tid,),

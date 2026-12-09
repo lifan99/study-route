@@ -81,11 +81,23 @@ def activity_routes(
         with closing(open_db()) as db, db:
             return jobs.attach(db, project_id, session_id, file.filename or "", raw)
 
+    def start_legacy(db, project_id: str, body: jobs.Request) -> dict:
+        return jobs.start(
+            db,
+            project_id,
+            body,
+            enabled,
+            providers,
+            require_v2_web=(
+                runtime.accepting and gateway is not None and project_id in gateway.allowed_projects
+            ),
+        )
+
     @r.post("/activities", status_code=201)
     def start(project_id: str, body: jobs.Request):
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            job = jobs.start(db, project_id, body, enabled, providers)
+            job = start_legacy(db, project_id, body)
             return visible_activity(
                 db, project_id, job, jobs.load(db, project_id, job["id"])["engine_version"]
             )
@@ -155,7 +167,7 @@ def activity_routes(
                 "SELECT 1 FROM activity_runs WHERE project_id=? AND request_id=?",
                 (project_id, body.request_id),
             ).fetchone()
-            job = jobs.start(db, project_id, body, enabled, providers)
+            job = start_legacy(db, project_id, body)
             if existing is None:
                 jobs.enroll(db, job["id"])
             page = progress.page(db, jobs.load(db, project_id, job["id"]), 0)

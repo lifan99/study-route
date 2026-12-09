@@ -12,6 +12,9 @@ from . import ledger, store
 from .contracts import Conflict, Projection, StepInput, Submission
 from .ledger import Limits
 
+StageAuthorization = Callable[[sqlite3.Connection], bool]
+STAGE_SCOPE_CHANGED = "stage_scope_changed"
+
 
 class Failure(ValueError):
     """A stable, non-sensitive domain reason safe for the public progress view."""
@@ -63,6 +66,7 @@ class Outcome:
     reason: str | None = None
     question: str | None = None
     completion_reason: str | None = None
+    external_step: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,9 @@ class GatewayCapability:
     replay_safe: bool = True
     workflow: Callable[["Execution", StepInput], Outcome] | None = None
     guard: Callable[[sqlite3.Connection, str, str], None] | None = None
+    publish_external: (
+        Callable[[sqlite3.Connection, str, str, str, dict], tuple[str, list[dict]]] | None
+    ) = None
 
 
 class Execution:
@@ -164,6 +171,54 @@ class Execution:
             self._owned(db)
             return aggregated
 
+    def external(
+        self,
+        step: str,
+        *,
+        authorized: Callable[[sqlite3.Connection], bool],
+        invoke: Callable[[], dict],
+    ) -> dict:
+        """An external non-model slot has one fenced send and no token reservation."""
+        if step != "external.1":
+            raise ValueError("invalid external step")
+        revoked = {"status": "revoked", "hits": []}
+        with self.write() as db:
+            self._owned(db)
+            self._scope(db)
+            saved = ledger.call(db, self.tid, step)
+            if saved and saved["state"] == "completed":
+                return json.loads(saved["checkpoint"]) if authorized(db) else revoked
+            if saved or ledger.sent(db, self.tid):
+                raise Failure("external_result_unknown")
+            if not authorized(db):
+                return revoked
+            db.execute(
+                """INSERT INTO runtime_calls(turn_id,step,state,generation,attempts)
+                VALUES(?,?,'sent',?,1)""",
+                (self.tid, step, self.generation),
+            )
+        receipt = invoke()
+        with self.write() as db:
+            self._owned(db)
+            # A worker that sees a response knows the send occurred. If revoked, keep
+            # only that terminal status, not the contents, and never send a second time.
+            try:
+                _, _, blocked = self._scope(db)
+                valid = not blocked and authorized(db)
+            except Failure:
+                valid = False
+            if not valid:
+                receipt = revoked
+            self._owned(db)
+            saved = db.execute(
+                """UPDATE runtime_calls SET state='completed',checkpoint=?
+                   WHERE turn_id=? AND step=? AND generation=? AND state='sent'""",
+                (json.dumps(receipt, ensure_ascii=False), self.tid, step, self.generation),
+            )
+            if saved.rowcount != 1:
+                raise Failure("external_result_unknown")
+        return receipt
+
     def _cap(self, db: sqlite3.Connection, stage_limit: int | None) -> int:
         _, limits, _ = self._scope(db)
         _, starts, reserved = ledger.spent(db, self.tid)
@@ -174,9 +229,11 @@ class Execution:
             raise Failure("budget_exhausted")
         return cap
 
-    def _send(self, step: str, cap: int) -> None:
+    def _send(self, step: str, cap: int, authorized: StageAuthorization | None) -> None:
         with self.write() as db:
             self._owned(db)
+            if authorized and not authorized(db):
+                raise Failure(STAGE_SCOPE_CHANGED)
             self._passages(db, for_model=True)
             if self._cap(db, cap) != cap:
                 raise Failure("budget_exhausted")
@@ -206,17 +263,32 @@ class Execution:
                     (json.dumps(counts), self.tid, step, self.generation),
                 )
 
-    def model(self, step: str, invoke: ModelStage, *, max_tokens: int | None = None) -> dict:
+    def model(
+        self,
+        step: str,
+        invoke: ModelStage,
+        *,
+        max_tokens: int | None = None,
+        authorized: StageAuthorization | None = None,
+    ) -> dict:
         """Checkpoint a parsed stage response. Reopening it never sends or reserves twice."""
-        return self._model(step, invoke, max_tokens, checkpoint=True)
+        return self._model(step, invoke, max_tokens, checkpoint=True, authorized=authorized)
 
     def _model(
-        self, step: str, invoke: ModelStage, max_tokens: int | None, *, checkpoint: bool
+        self,
+        step: str,
+        invoke: ModelStage,
+        max_tokens: int | None,
+        *,
+        checkpoint: bool,
+        authorized: StageAuthorization | None = None,
     ) -> dict:
-        if step == "search" or step.startswith("search."):
+        if step == "search" or step.startswith(("search.", "external.")):
             raise ValueError("invalid model step")
         with self.write() as db:
             self._owned(db)
+            if authorized and not authorized(db):
+                raise Failure(STAGE_SCOPE_CHANGED)
             passages = self._passages(db, for_model=True)
             saved = ledger.call(db, self.tid, step)
             if saved and saved["state"] == "completed" and saved["checkpoint"] is not None:
@@ -232,21 +304,31 @@ class Execution:
         reply = invoke(
             passages,
             max_tokens=cap,
-            before_send=lambda: self._send(step, cap),
+            before_send=lambda: self._send(step, cap, authorized),
             on_usage=lambda counts: self._usage(step, counts),
         )
         if checkpoint:
             with self.write() as db:
                 self._owned(db)
-                self._passages(db, for_model=True)
+                revoked = bool(authorized and not authorized(db))
+                if not revoked:
+                    self._passages(db, for_model=True)
                 self._owned(db)
                 saved = db.execute(
                     """UPDATE runtime_calls SET state='completed',checkpoint=? WHERE
                        turn_id=? AND step=? AND generation=? AND state='sent'""",
-                    (json.dumps(reply, ensure_ascii=False), self.tid, step, self.generation),
+                    (
+                        None if revoked else json.dumps(reply, ensure_ascii=False),
+                        self.tid,
+                        step,
+                        self.generation,
+                    ),
                 )
                 if saved.rowcount != 1:
                     raise Failure("model_dispatch_unverified")
+            if revoked:
+                # Retain the accepted dispatch/usage but never its now-revoked payload.
+                raise Failure(STAGE_SCOPE_CHANGED)
         return reply
 
     def run(self, context: StepInput) -> Outcome:
@@ -276,6 +358,7 @@ class Execution:
         """Publish only after current scope, original quotes and the lease have been rechecked."""
         reason = result.reason
         publication = None
+        external_sources = None
         question = None
         if reason is None and (result.reply is not None or result.question is not None):
             try:
@@ -295,6 +378,13 @@ class Execution:
                     if self.generation >= store.MAX_CLAIMS:
                         raise Failure("budget_exhausted")
                     question = result.question
+                elif result.external_step is not None:
+                    if passages or self.capability.publish_external is None:
+                        raise Failure("model_output_invalid")
+                    text, external_sources = self.capability.publish_external(
+                        db, self.pid, self.tid, result.external_step, result.reply
+                    )
+                    publication = (text, [])
                 else:
                     publication = self.ports.result(result.reply, passages)
             except Failure as exc:
@@ -319,6 +409,10 @@ class Execution:
                     "UPDATE runtime_calls SET state='completed' WHERE turn_id=? AND step='answer'",
                     (self.tid,),
                 )
+            db.execute(
+                "UPDATE runtime_calls SET state='canceled' WHERE turn_id=? AND state='prepared'",
+                (self.tid,),
+            )
             store.transition(
                 db,
                 projection,
@@ -326,6 +420,7 @@ class Execution:
                 "completed",
                 text=text,
                 sources=sources,
+                external_sources=external_sources,
                 reason=result.completion_reason,
             )
             return True

@@ -64,6 +64,9 @@ def from_legacy(req: Request) -> Submission:
 
 
 class ActivityProjection:
+    def __init__(self, *, web_route: str | None = None):
+        self.web_route = web_route
+
     def prior(
         self, db: sqlite3.Connection, project_id: str, submission_id: str
     ) -> sqlite3.Row | None:
@@ -115,7 +118,9 @@ class ActivityProjection:
         )
 
         if submission.capability == "chat":
-            chat_context.freeze(db, project_id, turn_id, submission, spec, editions)
+            chat_context.freeze(
+                db, project_id, turn_id, submission, spec, editions, web_route=self.web_route
+            )
 
     def publish(self, db: sqlite3.Connection, row: sqlite3.Row) -> int:
         """Publish the domain edition and old cursor in the same transaction as the result."""
@@ -130,10 +135,20 @@ class ActivityProjection:
             kind = (
                 "insufficient_evidence"
                 if row["capability"] == "chat"
-                and reason in {"missing_evidence", "unverified_evidence"}
+                and reason
+                in {
+                    "missing_evidence",
+                    "unverified_evidence",
+                    "web_search_not_allowed",
+                    "web_search_revoked",
+                    "web_search_unavailable",
+                    "web_search_empty",
+                }
                 else "answer"
             )
             output = {"kind": kind, "text": text, "sources": json.loads(row["sources"])}
+            if external := json.loads(row["external_sources"]):
+                output["external_sources"] = external
         elif question is not None:
             output = {"kind": "clarification", "text": question}
         if row["capability"] == "chat" and phase == "queued" and row["answer"] is not None:

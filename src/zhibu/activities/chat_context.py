@@ -10,7 +10,7 @@ from zhibu.runtime.contracts import Conflict, Submission
 from zhibu.runtime.gateway import Failure
 from zhibu.turns import questions, store
 
-from . import jobs, organizer
+from . import chat_settings, jobs, organizer
 
 
 def migrate(db: sqlite3.Connection) -> None:
@@ -126,6 +126,20 @@ def requires_source(db: sqlite3.Connection, tid: str, output: dict) -> bool:
     )
 
 
+def _private_binding(row: sqlite3.Row | None) -> bool:
+    if row is None:
+        return False
+    spec = jobs.Request.model_validate_json(row["spec"])
+    return bool(
+        json.loads(row["editions"])
+        or spec.material_ids
+        or spec.source
+        or spec.question_id
+        or spec.import_id
+        or spec.attachment_ids
+    )
+
+
 def freeze(
     db: sqlite3.Connection,
     pid: str,
@@ -133,10 +147,18 @@ def freeze(
     req: Submission,
     spec: jobs.Request,
     editions: dict[str, str],
+    *,
+    web_route: str | None = None,
 ) -> None:
     from .chat_turn import CHAT_STAGE_OUTPUT_TOKENS
 
     parent = _parent(db, pid, spec, editions)
+    # A recent attachment/import is private even if its reply is ineligible for V2
+    # history. A goal or ordinary memories alone do not make a query a private binding.
+    recent = parent or (
+        _previous_chat(db, pid, spec.session_id) if web_route and spec.session_id else None
+    )
+    private_history = _private_binding(recent)
     epoch = organizer.memory_epoch(db, pid)
     history = []
     previous_quotes = []
@@ -150,6 +172,7 @@ def freeze(
     first = parent["id"] if parent else None
     budget = 6000
     while parent and len(history) < 4:
+        private_history = private_history or _private_binding(parent)
         saved = jobs.Request.model_validate_json(parent["spec"])
         if not _same_conversation(spec, saved):
             break
@@ -167,7 +190,9 @@ def freeze(
         pair = {"prompt": saved.prompt}
         clarifications = jobs._clarifications(db, parent["id"])
         same_sources = _same_sources(spec, saved, parent, editions)
-        if parent["engine_version"] == 1 and jobs.used_web_history(db, pid, parent["id"]):
+        if reply.get("external_sources") or (
+            parent["engine_version"] == 1 and jobs.used_web_history(db, pid, parent["id"])
+        ):
             same_sources = False
         if same_sources:
             pair["reply"] = reply.get("text", "")
@@ -233,6 +258,18 @@ def freeze(
         else None,
         **prefs,
     )
+    if web_route and not (
+        editions
+        or spec.source
+        or spec.question_id
+        or spec.import_id
+        or spec.attachment_ids
+        or required
+        or private_history
+    ):
+        enabled, revision = chat_settings.consent(db)
+        if enabled:
+            ctx["web"] = {"route": web_route, "revision": revision}
     db.execute(
         "INSERT INTO runtime_chat_context VALUES(?,?,?,?,?)",
         (tid, first, req.memory, epoch, json.dumps(ctx, ensure_ascii=False)),

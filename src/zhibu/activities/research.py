@@ -3,6 +3,7 @@
 import hashlib
 import os
 from collections.abc import Callable
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import httpx
@@ -35,10 +36,12 @@ class Section(BaseModel):
     search_query: Text | None = None
 
 
-def _fetch(url, params):
+def _fetch(url, params, *, method="GET"):
     with (
         httpx.Client(timeout=10, follow_redirects=False, trust_env=False) as client,
-        client.stream("GET", url, params=params) as response,
+        client.stream(
+            method, url, **({"params": params} if method == "GET" else {"data": params})
+        ) as response,
     ):
         response.raise_for_status()
         body = bytearray()
@@ -49,26 +52,45 @@ def _fetch(url, params):
         return bytes(body)
 
 
+@dataclass(frozen=True)
+class Searxng:
+    base_url: str
+
+    def __post_init__(self):
+        check_endpoint(self.base_url)
+        object.__setattr__(self, "base_url", self.base_url.rstrip("/"))
+
+    @property
+    def route_id(self) -> str:
+        return "searxng:" + hashlib.sha256(self.base_url.encode()).hexdigest()
+
+    def __call__(self, query: str) -> list[dict]:
+        return self._search(query, method="GET")
+
+    def chat_search(self, query: str) -> list[dict]:
+        # Form POST keeps the search phrase out of request URLs/access logs.
+        return self._search(query, method="POST")
+
+    def _search(self, query: str, *, method: str) -> list[dict]:
+        import json
+
+        url, params = self.base_url + "/search", {"q": query, "format": "json"}
+        payload = json.loads(
+            _fetch(url, params) if method == "GET" else _fetch(url, params, method=method)
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            raise ValueError("检索响应缺少结果列表")
+        return [
+            {"title": r.get("title"), "url": r.get("url"), "text": r.get("content")}
+            for r in payload["results"]
+            if isinstance(r, dict)
+        ]
+
+
 def configured_sources() -> dict[str, Provider]:
     providers = {}
     if base := os.environ.get("ZHIBU_SEARXNG_URL"):
-        check_endpoint(base)
-
-        def web(query):
-            import json
-
-            payload = json.loads(
-                _fetch(base.rstrip("/") + "/search", {"q": query, "format": "json"})
-            )
-            if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
-                raise ValueError("检索响应缺少结果列表")
-            return [
-                {"title": r.get("title"), "url": r.get("url"), "text": r.get("content")}
-                for r in payload["results"]
-                if isinstance(r, dict)
-            ]
-
-        providers["web"] = web
+        providers["web"] = Searxng(base)
     if os.environ.get("ZHIBU_ARXIV_ENABLED") == "1":
 
         def papers(query):
