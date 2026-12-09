@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { progressPage } from './runPage';
 
-async function activityPage(page: Page, chatCompleted: () => boolean) {
+async function activityPage(page: Page, chatCompleted: () => boolean, unknown = false) {
   const base = {
     material_ids: [], editions: {}, attachment_ids: [], objective_id: null,
     question_id: null, parent_run_id: null, source: null, tools: ['materials'],
@@ -12,7 +12,8 @@ async function activityPage(page: Page, chatCompleted: () => boolean) {
     state: 'completed', workflow_state: 'completed', output: {},
   };
   const chatJob = (done: boolean) => ({
-    ...chat, state: done ? 'completed' : 'running', workflow_state: done ? 'completed' : 'running',
+    ...chat, state: done ? 'completed' : unknown ? 'interrupted' : 'running',
+    workflow_state: done ? 'completed' : unknown ? 'interrupted' : 'running',
     output: done ? {kind: 'insufficient_evidence', text: '当前可核对的依据不足。', sources: []} : {},
   });
 
@@ -36,8 +37,9 @@ async function activityPage(page: Page, chatCompleted: () => boolean) {
       const id = pathname.split('/').at(-1)!;
       const done = id === report.id || chatCompleted();
       return route.fulfill({json: {
-        ...progressPage('activity', id, done ? ['running', 'completed'] : ['running'], Number(url.searchParams.get('after'))),
-        reason: done ? 'missing_evidence' : null,
+        ...progressPage('activity', id, done ? ['running', 'completed'] : unknown ? ['running', 'interrupted'] : ['running'], Number(url.searchParams.get('after'))),
+        reason: done ? 'missing_evidence' : unknown ? 'external_result_unknown' : null,
+        ...(unknown && {chat_runtime: {phase: 'reconciliation_required', allowed_actions: ['cancel']}}),
       }});
     }
     return route.fulfill({status: 404});
@@ -75,4 +77,12 @@ test('问答和报告的缺依据状态使用各自的文案', async ({page}) =>
   await expect(page.getByRole('heading', {name: '合成报告'})).toBeVisible();
   await expect(status).toContainText('没有取得支撑报告正文的依据');
   await expect(status).not.toContainText('当前资料不足以回答这个问题');
+});
+
+test('外部结果未知时提示不自动重发，不能恢复原执行', async ({page}) => {
+  await activityPage(page, () => false, true);
+  await expect(page.getByRole('status')).toContainText('结果待核对');
+  await expect(page.getByRole('status')).toContainText('不会自动重发');
+  await expect(page.getByRole('button', {name: '从已存步骤恢复'})).toHaveCount(0);
+  await expect(page.getByRole('button', {name: '取消任务'})).toBeVisible();
 });

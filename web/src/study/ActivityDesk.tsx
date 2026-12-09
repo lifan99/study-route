@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { message, post, projectUrl, request } from '../api/client';
+import { ApiError, message, post, projectUrl, request } from '../api/client';
 import type { components } from '../api/generated';
 import type { Citation, Material, Snapshot } from '../api/client';
 import { DeliveryMark, Sources } from './Feedback';
@@ -8,6 +8,9 @@ import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningCh
 import { useVisibleReceipt } from './useVisibleReceipt';
 import { chapterQuiz, repeatablePost, sessionFor, useActivityView } from './activitySession';
 import { rememberActivity, selectedActivity, type ActivityLocation } from './activitySelection';
+import {
+  acceptChatReceipt, clearChatSubmission, listChatSubmissions, startChatSubmission, type ChatSubmission,
+} from './chatSubmission';
 import type { StudySelection } from './LearningPaths';
 
 import {useRunProgress} from './useRunProgress';
@@ -390,6 +393,10 @@ export function ActivityDesk({
   const view = useActivityView();
   const selectionRef=useRef<ActivityLocation|null>(null);
   const openGeneration=useRef(0);
+  const navigation = useRef(0);
+  const doing = useRef(false);
+  const [pending, setPending] = useState(() => listChatSubmissions(sessionStorage, projectId));
+  const syncPending = useCallback(() => setPending(listChatSubmissions(sessionStorage, projectId)), [projectId]);
   const {page:progress,events,error:progressError,reconnect}=useRunProgress(endpoint,'activity',job?.id??null);
   const reload = useCallback(async () => {
     const signal = view.current;
@@ -405,6 +412,7 @@ export function ActivityDesk({
       const signal = view.current;
       if (signal.aborted) return;
       const ticket=++openGeneration.current;
+      if (selectionRef.current?.id !== id || selectionRef.current.revision !== revision) navigation.current++;
       if (selectionRef.current?.id !== id) {
         setJob(null);
         setFollowup('');
@@ -423,19 +431,59 @@ export function ActivityDesk({
           ? { ...item, state: found.state, workflow_state: found.workflow_state }
           : item));
       }
+      return true;
     },
     [endpoint, projectId, view],
   );
+  const lookupChat = useCallback(async (sent: ChatSubmission, signal: AbortSignal) => {
+    if (sent.runId) return sent;
+    try {
+      const receipt = await request<components['schemas']['ChatReceipt']>(
+        endpoint + '/runs/activity/receipts/' + encodeURIComponent(sent.id), {signal},
+      );
+      if (signal.aborted) return null;
+      const accepted = acceptChatReceipt(sessionStorage, projectId, sent, receipt.run_id);
+      syncPending();
+      return accepted;
+    } catch (error) {
+      if (signal.aborted || (error instanceof ApiError && error.status === 404)) return null;
+      throw error;
+    }
+  }, [endpoint, projectId, syncPending]);
+
+  const openChat = useCallback(async (sent: ChatSubmission) => {
+    if (!sent.runId || !await open(sent.runId)) return false;
+    clearChatSubmission(sessionStorage, projectId, sent);
+    syncPending();
+    return true;
+  }, [open, projectId, syncPending]);
+
   useEffect(() => {
     const restored = selectedActivity(projectId);
     const signal = view.current;
-    void reload()
-      .then((list) => {
-        if (!signal.aborted && !selectionRef.current && restored && list.some(j => j.id === restored.id))
-          return open(restored.id, restored.revision);
-      })
-      .catch(e => { if (!signal.aborted) setError(message(e)); });
-  }, [reload, open, projectId, view]);
+    let active = true;
+    const lookupError = (error: unknown) => {
+      if (active && !signal.aborted) setError(message(error));
+    };
+    const list = reload().catch(error => { lookupError(error); return []; });
+    async function recover(initial: boolean) {
+      const ticket = navigation.current;
+      const found = (await Promise.all(listChatSubmissions(sessionStorage, projectId)
+        .map(sent => lookupChat(sent, signal).catch(error => { lookupError(error); return null; }))))
+        .filter((sent): sent is ChatSubmission => sent !== null);
+      if (!active || signal.aborted || navigation.current !== ticket || selectionRef.current) return;
+      if (found.length === 1 && await openChat(found[0]).catch(error => { lookupError(error); return false; })) return;
+      const jobs = initial ? await list : [];
+      if (active && !signal.aborted && navigation.current === ticket && !selectionRef.current
+        && restored && jobs.some(job => job.id === restored.id)) {
+        await open(restored.id, restored.revision).catch(lookupError);
+      }
+    }
+    const online = () => { void recover(false); };
+    window.addEventListener('online', online);
+    void recover(true);
+    return () => { active = false; window.removeEventListener('online', online); };
+  }, [reload, lookupChat, openChat, open, projectId, view]);
   const observedRevision=progress && !progress.has_more ? progress.run_id+'.'+progress.last_seq+'.'+progress.state : '';
   useEffect(()=>{
     const selected=selectionRef.current;
@@ -443,17 +491,49 @@ export function ActivityDesk({
     void open(selected.id,selected.revision).catch(e=>setError(message(e)));
   },[observedRevision,job?.id,open]);
   async function run(f: () => Promise<void>) {
-    if (busy) return;
+    if (doing.current) return;
+    const signal = view.current;
+    doing.current = true;
     setBusy(true);
     setError('');
     try {
       await f();
     } catch (e) {
-      setError(message(e));
+      if (!signal.aborted) setError(message(e));
     } finally {
-      setBusy(false);
+      doing.current = false;
+      if (!signal.aborted) setBusy(false);
     }
   }
+
+  async function sendChat(sent: ChatSubmission) {
+    const signal = view.current;
+    const ticket = navigation.current;
+    let created: RunPage;
+    try {
+      created = await post<RunPage>(endpoint + '/runs/activity', {...sent.body, request_id: sent.id});
+    } catch (error) {
+      // Only errors which reject admission outright may drop the receipt. A timeout is ambiguous.
+      if (error instanceof ApiError && [400, 403, 422].includes(error.status)) {
+        clearChatSubmission(sessionStorage, projectId, sent);
+        if (!signal.aborted) syncPending();
+      }
+      throw error;
+    }
+    const accepted = acceptChatReceipt(sessionStorage, projectId, sent, created.run_id);
+    if (!accepted || signal.aborted) return;
+    syncPending();
+    await reload();
+    if (!signal.aborted && navigation.current === ticket) await openChat(accepted);
+  }
+
+  async function checkChat(sent: ChatSubmission) {
+    const signal = view.current;
+    const ticket = navigation.current;
+    const accepted = await lookupChat(sent, signal);
+    if (accepted && !signal.aborted && navigation.current === ticket) await openChat(accepted);
+  }
+
   async function start(original?: Job, nextPrompt?: string) {
     const signal = view.current;
     const localTools = original ? original.tools.filter(tool => tool !== 'web') : ['materials'];
@@ -493,18 +573,22 @@ export function ActivityDesk({
       && !spec.attachment_ids.length && !('import_id' in spec && spec.import_id)
       && !original?.tools.includes('web')
       ? sessionReasoning(spec.session_id) : 'auto';
-    const created = await repeatablePost<RunPage>(endpoint + '/runs/activity',
-      effort === 'auto' ? spec : { ...spec, reasoning_effort: effort });
-    if (signal.aborted) return;
+    const body = effort === 'auto' ? spec : {...spec, reasoning_effort: effort};
     if (spec.activity === 'chat') {
+      const sent = startChatSubmission(sessionStorage, projectId, body, session);
+      syncPending();
       if (!original) setExtra([]);
       else if (nextPrompt) setFollowupWeb(false);
       else setRegenerateWeb(false);
+      await sendChat(sent);
+    } else {
+      const created = await repeatablePost<RunPage>(endpoint + '/runs/activity', body);
+      if (signal.aborted) return;
+      await reload();
+      if (signal.aborted) return;
+      await open(created.run_id);
     }
-    await reload();
-    if (signal.aborted) return;
-    await open(created.run_id);
-    setFollowup('');
+    if (!signal.aborted) setFollowup('');
   }
   const [canceling, setCanceling] = useState(false);
   async function cancel() {
@@ -525,7 +609,10 @@ export function ActivityDesk({
       await post(base+'/'+action+(action==='cancel'?'':'?after='+progress.last_seq),{});
       await reload();
       if(selectionRef.current?.id===job.id) await open(job.id,selectionRef.current.revision);
-    }finally{reconnect();}
+    } catch (error) {
+      if (!(job.activity === 'chat' && error instanceof ApiError && error.status === 409)) throw error;
+      if (selectionRef.current?.id === job.id) await open(job.id, selectionRef.current.revision);
+    } finally { reconnect(); }
   }
   async function answerClarification(answer: string) {
     if (!job || !progress || progress.has_more || progress.reason !== 'clarification_required') return;
@@ -533,16 +620,48 @@ export function ActivityDesk({
     try {
       await post(runUrl(endpoint, 'activity', job.id) + '/answer', body);
       await reload();
-      if (selectionRef.current?.id === job.id) await open(job.id);
+      if (selectionRef.current?.id === job.id) await open(job.id, selectionRef.current.revision);
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 409)) throw error;
+      if (selectionRef.current?.id === job.id) await open(job.id, selectionRef.current.revision);
     } finally {
       reconnect();
     }
   }
   const allowed = caps.find((c) => c.name === kind);
+  const isChat = job?.activity === 'chat';
+  const controls = isChat ? progress?.chat_runtime : null;
+  const actionsReady = progress && !progress.has_more && !(isChat && progressError);
+  const needsReconciliation = isChat && (controls?.phase === 'reconciliation_required'
+    || progress?.reason === 'external_result_unknown' || progress?.reason === 'capability_changed');
+  const canRetry = actionsReady && (controls
+    ? controls.allowed_actions.includes('retry')
+    : !needsReconciliation && ['queued','failed','interrupted'].includes(progress.state)
+      && !['budget_exhausted','missing_evidence','conditions_unresolved','chapter_gap'].includes(progress.reason ?? ''));
+  const oldCanCancel = progress && ['queued','running','waiting','interrupted'].includes(progress.state);
+  const canCancel = isChat
+    ? actionsReady && (controls ? controls.allowed_actions.includes('cancel') : oldCanCancel)
+    : oldCanCancel;
+  const canAnswer = actionsReady && (!controls || controls.allowed_actions.includes('answer'));
   return (
     <section>
       <h2>学习活动与作品</h2>
       {error && <p role="alert">{error}</p>}
+      {pending.map(sent => <fieldset key={sent.id} disabled={busy}>
+        <legend>上一条聊天发送</legend>
+        {typeof sent.body.prompt === 'string' && <p>{sent.body.prompt}</p>}
+        <p>{sent.runId ? '后端已收到，可以打开原消息。' : '尚未确认后端是否收到，系统不会自动重发。'}</p>
+        <button onClick={() => void run(() => checkChat(sent))}>
+          {sent.runId ? '打开上一条' : '查找上一条'}
+        </button>
+        {!sent.runId && <>
+          <button onClick={() => void run(() => sendChat(sent))}>按原编号补交</button>
+          <button onClick={() => { clearChatSubmission(sessionStorage, projectId, sent); syncPending(); }}>
+            不再从这里找回
+          </button>
+          <p>不再找回不会取消后端可能已经收到的消息，你仍可从已保存活动中查看。</p>
+        </>}
+      </fieldset>)}
       <fieldset disabled={busy}>
         <legend>创建活动</legend>
         <label>
@@ -650,7 +769,7 @@ export function ActivityDesk({
         <select
           aria-label="已保存活动"
           value={job?.id || ''}
-          onChange={(e) => void run(() => open(e.target.value))}
+          onChange={(e) => void run(async () => { await open(e.target.value); })}
         >
           <option value="" disabled>
             选择活动
@@ -664,11 +783,16 @@ export function ActivityDesk({
         {job && (
           <>
             <RunStatus page={progress} events={events} error={progressError}
-              reasonText={job.activity === 'chat' && progress?.reason === 'missing_evidence'
-                ? '当前资料不足以回答这个问题' : undefined} />
+              stateText={needsReconciliation ? '结果待核对' : undefined}
+              reasonText={isChat && progress?.reason === 'missing_evidence' ? '当前资料不足以回答这个问题'
+                : isChat && progress?.reason === 'external_result_unknown' ? '请求可能已被处理，系统不会自动重发'
+                : isChat && progress?.reason === 'capability_changed' ? '当前服务无法继续这次执行'
+                : undefined} />
+            {isChat && progress?.state === 'canceled' && (
+              <p>取消后不会显示迟到的回答。已发出的模型请求仍可能产生用量，可刷新进度核对回执。</p>
+            )}
             {job.error && <p role="alert">{job.error}</p>}
-            {progress && !progress.has_more && ['queued','failed','interrupted'].includes(progress.state)
-              && !['budget_exhausted','missing_evidence','conditions_unresolved','chapter_gap'].includes(progress.reason ?? '') && (
+            {canRetry && (
               <button onClick={() => void run(() => command('retry'))}>从已存步骤恢复</button>
             )}
             {job.activity === 'book' && job.state === 'completed' && progress
@@ -688,6 +812,7 @@ export function ActivityDesk({
             {job.activity === 'chat' && !job.source && chatWebAvailable && (
               <ChatWebChoice label="重新生成时允许网页检索" checked={regenerateWeb} onChange={setRegenerateWeb} />
             )}
+            {needsReconciliation && <p>重新生成会发起新请求，可能再次产生用量。</p>}
             <button onClick={() => void run(() => start(job))}>重新生成一份</button>
             {job.activity === 'chat' && job.state === 'completed' && job.session_id && (
               <>
@@ -713,21 +838,21 @@ export function ActivityDesk({
             <JobOutput
               key={[job.id, job.revision || 1, job.output.kind, job.output.steps?.length,
                 job.output.lines?.length, job.output.chapters?.map(part => part.gap ? 'gap' : 'ready').join(','), job.output.nodes?.length].join('.')}
-              update={()=>open(job.id)}
+              update={async () => { await open(job.id); }}
               job={job}
               projectId={projectId}
               objective={snapshot.objective.id}
               session={session}
               run={run}
             />
-            {job.state === 'awaiting_answer' && progress?.reason === 'clarification_required' && !progress.has_more && (
+            {job.state === 'awaiting_answer' && progress?.reason === 'clarification_required' && canAnswer && (
               <ClarificationInput key={job.id + '.' + progress.last_seq}
                 onAnswer={answer => void run(() => answerClarification(answer))} />
             )}
           </>
         )}
       </fieldset>
-      {job && progress && ['queued','running','waiting','interrupted'].includes(progress.state) && (
+      {job && canCancel && (
         <button disabled={canceling} onClick={() => void cancel()}>
           取消任务
         </button>
