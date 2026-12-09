@@ -42,7 +42,12 @@ test('问答逐轮选择网页；送达不明的同一请求重用编号，成�
   const send = page.getByRole('button', {name:'创建活动', exact:true});
   await send.click();
   await expect(page.getByRole('alert').filter({hasText:'连接中断'})).toBeVisible();
-  await send.click();
+  const recovery = page.getByRole('group', {name:'上一条聊天发送'});
+  await recovery.getByRole('button', {name:'查找上一条'}).click();
+  const resend = recovery.getByRole('button', {name:'按原编号补交'});
+  await expect(resend).toBeEnabled();
+  expect(sent).toHaveLength(1);
+  await resend.click();
   const follow = page.getByRole('checkbox', {name:'本次追问允许网页检索'});
   await expect(follow).not.toBeChecked();
   await expect(create).not.toBeChecked();
