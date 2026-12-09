@@ -10,6 +10,9 @@ from fastapi import APIRouter, File, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 
 from zhibu.activities import editions, jobs, lessons, progress
+from zhibu.activities.runtime_bridge import from_legacy, local_chat
+from zhibu.runtime.contracts import ReasoningEffort
+from zhibu.runtime.service import TurnService
 from zhibu.turns import questions, store
 from zhibu.workflows import RunPage
 
@@ -22,18 +25,36 @@ class Display(BaseModel):
     delivery: Literal["uncertain", "delivered"]
 
 
-def activity_routes(open_db, tutor, enabled, providers, renderer) -> APIRouter:
+def activity_routes(
+    open_db, tutor, enabled, providers, renderer, runtime: TurnService
+) -> APIRouter:
     r = APIRouter(prefix="/api/projects/{project_id}")
+
+    def reasoning_efforts(project_id: str) -> tuple[ReasoningEffort, ...]:
+        from zhibu.activities.chat_turn import ChatGateway
+        from zhibu.runtime.gateway import GatewayCapability
+
+        cap = runtime.capabilities.get("chat")
+        if (
+            "chat" in enabled
+            and runtime.accepting
+            and isinstance(cap, GatewayCapability)
+            and isinstance(cap.ports, ChatGateway)
+        ):
+            return cap.ports.available_reasoning(project_id)
+        return ()
 
     @r.get("/capabilities")
     def capabilities(project_id: str):
         with closing(open_db()) as db:
             store.get_project(db, project_id)
+        efforts = reasoning_efforts(project_id)
         return [
             {
                 "name": name,
                 "enabled": name in enabled,
                 "tools": sorted(tools & {"materials", *providers}),
+                **({"reasoning_efforts": efforts} if name == "chat" and efforts else {}),
             }
             for name, tools in jobs.TOOLS.items()
         ]
@@ -70,8 +91,52 @@ def activity_routes(open_db, tutor, enabled, providers, renderer) -> APIRouter:
             daemon=True,
         ).start()
 
+    def pinned(project_id: str, run_id: str) -> bool:
+        with closing(open_db()) as db:
+            return jobs.load(db, project_id, run_id)["engine_version"] == 2
+
+    def uses_runtime(project_id: str, body: jobs.Request) -> bool:
+        if body.activity != "chat" and body.activity in jobs.TOOLS:
+            return False
+        with closing(open_db()) as db:
+            prior = runtime.projection.prior(db, project_id, body.request_id)
+            if prior:
+                return prior["engine_version"] == 2
+            cap = runtime.capabilities.get(body.activity)
+            if cap is None:
+                return False
+            if body.activity != "chat":
+                return True
+            if not runtime.accepting or "chat" not in enabled or not local_chat(body):
+                return False
+            # A project not opted into the new gateway keeps ordinary legacy chat.
+            from zhibu.activities.chat_turn import ChatGateway
+            from zhibu.runtime.gateway import GatewayCapability
+
+            if (
+                isinstance(cap, GatewayCapability)
+                and isinstance(cap.ports, ChatGateway)
+                and project_id not in cap.ports.allowed_projects
+            ):
+                if (
+                    body.parent_run_id
+                    and jobs.load(db, project_id, body.parent_run_id)["engine_version"] == 2
+                ):
+                    raise jobs.Denied("该项目不再开放此对话入口")
+                return False
+            if body.parent_run_id:
+                parent = jobs.load(db, project_id, body.parent_run_id)
+                # A V1 web conversation can turn off the web tool on its next message.
+                # Keep that lineage in the implementation which understands its original grant.
+                if parent["engine_version"] == 1:
+                    return local_chat(jobs.Request.model_validate_json(parent["spec"]))
+            return True
+
     @r.post("/runs/activity", status_code=202)
     def submit_run(project_id: str, body: jobs.Request) -> RunPage:
+        if uses_runtime(project_id, body):
+            turn = runtime.admit(project_id, from_legacy(body))
+            return read_run(project_id, turn.turn_id, 0)
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
@@ -94,6 +159,9 @@ def activity_routes(open_db, tutor, enabled, providers, renderer) -> APIRouter:
 
     @r.post("/runs/activity/{run_id}/cancel")
     def cancel_run(project_id: str, run_id: str) -> RunPage:
+        if pinned(project_id, run_id):
+            runtime.legacy_command(project_id, run_id, "cancel", terminal_ok=True)
+            return read_run(project_id, run_id, 0)
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = jobs.load(db, project_id, run_id)
@@ -103,6 +171,11 @@ def activity_routes(open_db, tutor, enabled, providers, renderer) -> APIRouter:
 
     @r.post("/runs/activity/{run_id}/answer")
     def answer_run(project_id: str, run_id: str, body: jobs.ClarificationAnswer) -> RunPage:
+        if pinned(project_id, run_id):
+            runtime.legacy_command(
+                project_id, run_id, "answer", after=body.after, answer=body.answer
+            )
+            return read_run(project_id, run_id, body.after)
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = jobs.load(db, project_id, run_id)
@@ -120,6 +193,9 @@ def activity_routes(open_db, tutor, enabled, providers, renderer) -> APIRouter:
         action: Literal["retry", "confirm-proposal", "confirm"],
         after: int = Query(..., ge=0),
     ) -> RunPage:
+        if pinned(project_id, run_id):
+            runtime.legacy_command(project_id, run_id, action, after=after)
+            return read_run(project_id, run_id, after)
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = jobs.load(db, project_id, run_id)
@@ -307,6 +383,10 @@ def activity_routes(open_db, tutor, enabled, providers, renderer) -> APIRouter:
 
     @r.post("/activities/{run_id}/cancel")
     def cancel(project_id: str, run_id: str):
+        if pinned(project_id, run_id):
+            runtime.legacy_command(project_id, run_id, "cancel")
+            with closing(open_db()) as db:
+                return jobs.view(jobs.load(db, project_id, run_id))
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             return jobs.transition(db, project_id, run_id, "cancel")

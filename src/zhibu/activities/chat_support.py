@@ -23,13 +23,52 @@ class SupportReview(BaseModel):
     answers_question: bool
     checks: list[ClaimCheck] = Field(max_length=32)
 
+    def covers(self, claim_count: int, source_count: int) -> bool:
+        """Check coverage and references separately from the reviewer’s judgment."""
+        return (
+            len(self.checks) == claim_count
+            and {item.claim for item in self.checks} == set(range(claim_count))
+            and all(
+                all(0 <= source < source_count for source in item.sources)
+                and (item.verdict != "supported" or bool(item.sources))
+                for item in self.checks
+            )
+        )
+
+
+_LEGACY_BOUNDARY = re.compile(r"(?<=[。！？!?])|(?<=\.)\s+|\n+")
+_CLOSERS = r"[”’」』）》〉】〕］｝)\]]*"
+_SENTENCE_END = re.compile(rf"[。！？!?]{_CLOSERS}|\.{_CLOSERS}(?=\s|$)|\n+")
+
+
+def answer_claims(text: str, *, legacy: bool = False) -> list[str]:
+    """Keep a closing quote with its sentence without joining the following claim."""
+    if legacy:
+        # An already-saved V2 review indexes the original boundaries.
+        return [part.strip() for part in _LEGACY_BOUNDARY.split(text) if part.strip()]
+    start, claims = 0, []
+    for boundary in _SENTENCE_END.finditer(text):
+        if claim := text[start : boundary.end()].strip():
+            claims.append(claim)
+        start = boundary.end()
+    if tail := text[start:].strip():
+        claims.append(tail)
+    return claims
+
+
+def supported_claims(
+    review: SupportReview, claim_count: int, source_count: int
+) -> dict[int, list[int]]:
+    """Reject malformed coverage; each independently supported claim keeps its own real quotes."""
+    if not review.answers_question or not review.covers(claim_count, source_count):
+        return {}
+    return {item.claim: item.sources for item in review.checks if item.verdict == "supported"}
+
 
 def supporting_citations(
     model, question: dict, answer: str, citations: list[dict], passages: dict[str, dict]
 ) -> list[dict]:
-    claims = [
-        part.strip() for part in re.split(r"(?<=[。！？!?])|(?<=\.)\s+|\n+", answer) if part.strip()
-    ]
+    claims = answer_claims(answer)
     if not 1 <= len(claims) <= 32:
         return []
     sources = []
@@ -64,18 +103,8 @@ def supporting_citations(
         )
     except ValidationError:
         return []
-    valid = (
-        review.answers_question
-        and len(review.checks) == len(claims)
-        and {item.claim for item in review.checks} == set(range(len(claims)))
-        and all(
-            item.verdict == "supported"
-            and item.sources
-            and all(0 <= i < len(sources) for i in item.sources)
-            for item in review.checks
-        )
-    )
-    if not valid:
+    by_claim = supported_claims(review, len(claims), len(sources))
+    if len(by_claim) != len(claims):
         return []
-    used = {index for item in review.checks for index in item.sources}
+    used = {index for indices in by_claim.values() for index in indices}
     return [citation for i, citation in enumerate(citations) if i in used]

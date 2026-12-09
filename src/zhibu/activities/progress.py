@@ -36,6 +36,8 @@ def last_seq(db: sqlite3.Connection, run_id: str) -> int:
 def state(row: sqlite3.Row, output: dict) -> tuple[str, str | None]:
     stored = row["state"]
     reason = row["reason"]
+    if "engine_version" in row.keys() and row["engine_version"] == 2:
+        return ("waiting" if stored == "awaiting_answer" else stored), reason
     leased = stored == "running" or (stored == "queued" and row["automatic"])
     if leased and (row["lease_until"] or 0) <= time.time():
         return "interrupted", "worker_lost"
@@ -75,6 +77,18 @@ def page(db: sqlite3.Connection, row: sqlite3.Row, after: int) -> RunPage:
     counts = Counter()
     for (reported,) in db.execute("SELECT counts FROM activity_usage WHERE run_id=?", (run_id,)):
         counts.update(json.loads(reported))
+    checkpoint = has_checkpoint(output)
+    if "engine_version" in row.keys() and row["engine_version"] == 2:
+        checkpoint = (
+            checkpoint
+            or db.execute(
+                "SELECT 1 FROM runtime_calls WHERE turn_id=? AND state='completed'",
+                (run_id,),
+            ).fetchone()
+            is not None
+        )
+        for (reported,) in db.execute("SELECT usage FROM runtime_calls WHERE turn_id=?", (run_id,)):
+            counts.update(json.loads(reported))
     end = last_seq(db, run_id)
     if after > end:
         raise SubmissionConflict("事件位置超出本次运行，请重新载入")
@@ -90,7 +104,7 @@ def page(db: sqlite3.Connection, row: sqlite3.Row, after: int) -> RunPage:
         run_id=run_id,
         state=current,
         reason=reason,
-        has_checkpoint=has_checkpoint(output),
+        has_checkpoint=checkpoint,
         usage=counts,
         after=after,
         last_seq=end,

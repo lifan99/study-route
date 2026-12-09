@@ -3,11 +3,14 @@
 import json
 import os
 import time
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from functools import partial
 from pathlib import Path
 from threading import Thread
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
+
+if TYPE_CHECKING:
+    from zhibu.activities.chat_turn import ChatGateway
 
 from fastapi import (
     FastAPI,
@@ -26,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pypdf import PdfReader
 
 from zhibu.activities import (
+    chat_context,
     jobs,
     lessons,
     margins,
@@ -36,6 +40,8 @@ from zhibu.activities import (
     reading,
     research,
 )
+from zhibu.activities.runtime_bridge import ActivityProjection
+from zhibu.activities.turn_tools import TurnGateway
 from zhibu.agent.runtime import ModelUnavailable, TutorModel, configured_model
 from zhibu.api import schemas
 from zhibu.api.activity_views import activity_routes
@@ -45,8 +51,12 @@ from zhibu.api.path_views import learning_routes
 from zhibu.api.pdf_preview import read_page, region_pdf
 from zhibu.api.quiz_views import quiz_routes
 from zhibu.api.reading_views import reading_routes
+from zhibu.api.turn_views import turn_routes
 from zhibu.db import connect, default_data_dir
 from zhibu.materials import library, ocr
+from zhibu.runtime import bridge, contracts, gateway, worker
+from zhibu.runtime import store as runtime_store
+from zhibu.runtime.service import TurnService
 from zhibu.turns import questions, runs, service
 from zhibu.workflows import RunPage
 
@@ -110,6 +120,11 @@ def create_app(
     enabled_activities: set[str] | None = None,
     research_sources: dict[str, research.Provider] | None = None,
     voice_renderer=media.synthesize,
+    runtime_v2: bool = False,
+    runtime_capabilities: dict[str, contracts.Capability] | None = None,
+    runtime_lease_seconds: float = 180,
+    turn_gateway: TurnGateway | None = None,
+    chat_gateway: "ChatGateway | None" = None,
 ) -> FastAPI:
     root = (data_dir or default_data_dir()).resolve()
     root.mkdir(exist_ok=True, parents=True)
@@ -123,14 +138,49 @@ def create_app(
         jobs.init_db(db)
         reading.init_db(db)
         organizer.init_db(db)
+        bridge.migrate(db)
+        runtime_store.migrate(db)
+        chat_context.migrate(db)
+        has_v2 = db.execute("SELECT 1 FROM runtime_turns LIMIT 1").fetchone() is not None
+    capabilities: dict[str, contracts.Capability | gateway.GatewayCapability] = dict(
+        runtime_capabilities or {}
+    )
+    if turn_gateway is not None:
+        if "gateway_acceptance" in capabilities:
+            raise ValueError("验收能力已注册，不能同时安装两个实现")
+        capabilities["gateway_acceptance"] = gateway.GatewayCapability(turn_gateway)
+    if capabilities.keys() & jobs.TOOLS.keys():
+        raise ValueError("本批只能显式注册独立能力，已有活动仍由原引擎执行")
+    if chat_gateway is not None:
+        from zhibu.activities.chat_turn import workflow
+
+        capabilities["chat"] = gateway.GatewayCapability(
+            chat_gateway, version=1, workflow=workflow, guard=chat_context.guard
+        )
+    runtime = TurnService(
+        open_db,
+        ActivityProjection(),
+        capabilities,
+        accepting=runtime_v2,
+        lease_seconds=runtime_lease_seconds,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        with worker.running(runtime):
+            yield
+
     tutor = model if model is not None else configured_model()
     app = FastAPI(
         title="知步",
+        lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
         responses={status: {"model": schemas.ApiError} for status in (403, 422)},
     )
 
+    exposed = runtime_v2 or has_v2
+    app.include_router(turn_routes(open_db, runtime), include_in_schema=exposed)
     app.include_router(material_routes(open_db, root))
     app.include_router(quiz_routes(open_db, tutor))
     configured = os.environ.get("ZHIBU_ACTIVITIES")
@@ -141,6 +191,7 @@ def create_app(
             if configured is None
             else {name.strip() for name in configured.split(",") if name.strip()}
         )
+    runtime.closed_capabilities = frozenset({"chat"} - enabled)
     if enabled - jobs.TOOLS.keys():
         raise ValueError("工作区配置了未知的活动名称")
     app.include_router(
@@ -150,6 +201,7 @@ def create_app(
             enabled,
             research.configured_sources() if research_sources is None else research_sources,
             voice_renderer,
+            runtime,
         )
     )
     app.include_router(organizer_routes(open_db))
@@ -196,6 +248,7 @@ def create_app(
     async def not_found(request, exc):
         return JSONResponse({"detail": "当前项目中找不到这份记录或材料"}, status_code=404)
 
+    @app.exception_handler(contracts.Conflict)
     @app.exception_handler(service.SubmissionConflict)
     @app.exception_handler(service.TurnBusy)
     async def conflict(request, exc):
@@ -205,6 +258,7 @@ def create_app(
     async def unavailable(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=503)
 
+    @app.exception_handler(contracts.Denied)
     @app.exception_handler(jobs.Denied)
     async def disabled_activity(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=403)
@@ -603,5 +657,41 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="启动知步本机学习工作台")
     parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--chat-v2-project", action="append", default=[], metavar="PROJECT_ID")
+    parser.add_argument(
+        "--chat-v2-material", action="append", default=[], metavar="PROJECT_ID:MATERIAL_ID"
+    )
     args = parser.parse_args()
-    uvicorn.run(create_app(), host="127.0.0.1", port=args.port, access_log=False)
+    chat_gateway = None
+    if args.chat_v2_project or args.chat_v2_material:
+        from zhibu.activities.chat_turn import ChatGateway
+        from zhibu.agent.chat_model import ChatModelGateway
+
+        projects = frozenset(args.chat_v2_project)
+        grants: dict[str, set[str]] = {}
+        for grant in args.chat_v2_material:
+            project, _, material = grant.partition(":")
+            if project not in projects or not material or ":" in material:
+                parser.error("--chat-v2-material 必须是已选择的项目编号:资料编号")
+            grants.setdefault(project, set()).add(material)
+        chat_model = ChatModelGateway(
+            enabled=True,
+            base_url=os.getenv("ZHIBU_CHAT_MODEL_BASE_URL", "https://api.deepseek.com/v1").strip(),
+            model=os.getenv("ZHIBU_CHAT_MODEL", "deepseek-flash").strip(),
+            api_key=os.getenv("ZHIBU_CHAT_MODEL_API_KEY", "").strip(),
+        )
+        if not chat_model.reasoning_efforts:
+            parser.error("思考档位要求已配置官方 DeepSeek API 和支持的模型")
+        chat_gateway = ChatGateway(
+            model=chat_model,
+            allowed_projects=projects,
+            model_materials={
+                project: frozenset(materials) for project, materials in grants.items()
+            },
+        )
+    uvicorn.run(
+        create_app(runtime_v2=chat_gateway is not None, chat_gateway=chat_gateway),
+        host="127.0.0.1",
+        port=args.port,
+        access_log=False,
+    )

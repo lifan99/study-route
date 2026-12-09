@@ -3,11 +3,14 @@
 import json
 import time
 from collections.abc import Callable
+from contextlib import ExitStack, closing
 from contextvars import ContextVar
 from ipaddress import ip_address
 from urllib.parse import urlsplit
 
 import httpx
+
+from zhibu.runtime.contracts import ReasoningEffort
 
 # A synchronous model request can report tokens before validation or a competing cancellation.
 model_usage: ContextVar[Callable[[dict[str, int]], None] | None] = ContextVar(
@@ -28,9 +31,16 @@ def check_call_allowed() -> None:
 class ModelUnavailable(Exception):
     """可展示给学习者的错误，避免在日志或 UI 中暴露响应正文。"""
 
-    def __init__(self, message: str):
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "model_unavailable",
+        usage: dict[str, int] | None = None,
+    ):
         super().__init__(message)
-        self.usage: dict[str, int] = {}
+        self.reason = reason
+        self.usage = usage or {}
 
 
 def is_loopback(host: str) -> bool:
@@ -59,83 +69,173 @@ def check_endpoint(base_url: str) -> None:
         raise ModelUnavailable("模型地址无效。请配置 HTTPS 服务或本机 HTTP 回环地址。")
 
 
+def _read_once(
+    client: httpx.Client, request: httpx.Request, deadline: float
+) -> tuple[int, bytearray | None]:
+    """A lost response cannot establish whether the provider accepted or charged the request."""
+    try:
+        with closing(client.send(request, stream=True)) as response:
+            if response.status_code in (401, 403):
+                raise ModelUnavailable(
+                    "模型服务认证失败。请核对服务端密钥和模型权限。",
+                    reason="model_request_rejected",
+                )
+            if response.status_code == 429:
+                raise ModelUnavailable(
+                    "模型服务已限流或额度不足，请稍后重试。", reason="model_request_rejected"
+                )
+            if not response.is_success:
+                uncertain = response.status_code == 408 or response.is_server_error
+                raise ModelUnavailable(
+                    f"模型服务返回 HTTP {response.status_code}。请核对模型配置后重试。",
+                    reason="model_result_unknown" if uncertain else "model_request_rejected",
+                )
+            raw = bytearray()
+            for chunk in response.iter_bytes():
+                if time.monotonic() > deadline:
+                    raise ModelUnavailable(
+                        "模型回复超时，请稍后重试。", reason="model_result_unknown"
+                    )
+                if len(raw) + len(chunk) > 65536:
+                    return response.status_code, None
+                raw.extend(chunk)
+            return response.status_code, raw
+    except httpx.TimeoutException:
+        raise ModelUnavailable(
+            "模型回复超时，请稍后重试。", reason="model_result_unknown"
+        ) from None
+    except (httpx.HTTPError, ValueError, UnicodeError):
+        raise ModelUnavailable(
+            "无法连接模型服务，请核对地址和网络后重试。", reason="model_result_unknown"
+        ) from None
+
+
+def _parse_envelope(raw: bytearray, *, strict: bool) -> tuple[dict, bool]:
+    """Keep unambiguous billing fields even when duplicate keys invalidate a provider answer."""
+    duplicate = False
+
+    def fields(pairs: list[tuple[str, object]]) -> dict:
+        nonlocal duplicate
+        result = {}
+        for name, value in pairs:
+            if name in result:
+                duplicate = True
+                # No value wins a duplicate. A repeated usage object yields no
+                # counters; a repeated counter leaves other unique counts readable.
+                result[name] = None
+            else:
+                result[name] = value
+        return result
+
+    body = json.loads(raw, object_pairs_hook=fields if strict else None)
+    if not isinstance(body, dict):
+        raise ValueError
+    return body, duplicate
+
+
 def complete(
     *,
     base_url: str,
     model: str,
     api_key: str,
     messages: list[dict],
-    schema: dict,
+    schema: dict | None,
     name: str,
     max_tokens: int,
     deadline: float,
     transport: httpx.BaseTransport | None,
-) -> tuple[str, dict]:
+    trust_env: bool | None = None,
+    reasoning_effort: ReasoningEffort | None = None,
+) -> tuple[str, dict[str, int]]:
+    """Send once. A schema keeps the legacy wire format; JSON-object mode validates locally."""
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     payload = {
         "model": model,
         "messages": messages,
         "temperature": 0,
         "max_tokens": max_tokens,
-        "response_format": {
+        "response_format": {"type": "json_object"}
+        if schema is None
+        else {
             "type": "json_schema",
             "json_schema": {"name": name, "schema": schema, "strict": True},
         },
         "stream": False,
     }
+    if reasoning_effort is not None:
+        # These controls are sent only by the validated DeepSeek chat route.
+        payload.pop("temperature")
+        payload["thinking"] = {"type": "disabled" if reasoning_effort == "off" else "enabled"}
+        if reasoning_effort != "off":
+            payload["reasoning_effort"] = reasoning_effort
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise ModelUnavailable("模型回复超时，请稍后重试。")
-    check_call_allowed()
-    try:
-        with (
-            httpx.Client(
-                timeout=httpx.Timeout(min(55, remaining), connect=min(5, remaining)),
-                transport=transport,
-                trust_env=not is_loopback(urlsplit(base_url).hostname or ""),
-                follow_redirects=False,
-            ) as client,
-            client.stream(
-                "POST", base_url.rstrip("/") + "/chat/completions", json=payload, headers=headers
-            ) as response,
-        ):
-            if response.status_code in (401, 403):
-                raise ModelUnavailable("模型服务认证失败。请核对服务端密钥和模型权限。")
-            if response.status_code == 429:
-                raise ModelUnavailable("模型服务已限流或额度不足，请稍后重试。")
-            if not response.is_success:
-                raise ModelUnavailable(
-                    f"模型服务返回 HTTP {response.status_code}。请核对模型配置后重试。"
+        raise ModelUnavailable("模型回复超时，请稍后重试。", reason="model_configuration")
+    with ExitStack() as resources:
+        try:
+            client = resources.enter_context(
+                httpx.Client(
+                    timeout=httpx.Timeout(min(55, remaining), connect=min(5, remaining)),
+                    transport=transport,
+                    trust_env=not is_loopback(urlsplit(base_url).hostname or "")
+                    if trust_env is None
+                    else trust_env,
+                    follow_redirects=False,
                 )
-            raw = bytearray()
-            for chunk in response.iter_bytes():
-                if time.monotonic() > deadline:
-                    raise ModelUnavailable("模型回复超时，请稍后重试。")
-                if len(raw) + len(chunk) > 65536:
-                    raise ModelUnavailable("模型返回内容超过预算，请重试。")
-                raw.extend(chunk)
-    except httpx.TimeoutException:
-        raise ModelUnavailable("模型回复超时，请稍后重试。") from None
-    except (httpx.HTTPError, ValueError, UnicodeError):
-        raise ModelUnavailable("无法连接模型服务，请核对地址和网络后重试。") from None
+            )
+            request = client.build_request(
+                "POST", base_url.rstrip("/") + "/chat/completions", json=payload, headers=headers
+            )
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError):
+            raise ModelUnavailable(
+                "无法连接模型服务，请核对地址和网络后重试。", reason="model_configuration"
+            ) from None
+        # A rejecting fence belongs to its transaction owner. Keep it outside
+        # the network-error handler, immediately before the only send.
+        check_call_allowed()
+        status, raw = _read_once(client, request, deadline)
 
-    counts = {}
+    # The synchronous JSON-object API specifies HTTP 200 for a completed response.
+    # A 202 receipt can report cost before the result exists; only reconciliation
+    # can resolve that dispatch. Legacy schema clients retain their 2xx handling.
+    pending = schema is None and status != 200
+    invalid_reason = "model_result_unknown" if pending else "model_output_invalid"
+    if raw is None:
+        raise ModelUnavailable("模型返回内容超过预算，请重试。", reason=invalid_reason)
+    invalid = "模型未返回完整的判读，请重试。"
     try:
-        body = json.loads(raw)
+        body, duplicate = _parse_envelope(raw, strict=schema is None)
         usage = body.get("usage") or {}
         counts = {
             name: usage[name]
             for name in ("prompt_tokens", "completion_tokens", "total_tokens")
             if type(usage.get(name)) is int and usage[name] >= 0
         }
-        if counts and (report := model_usage.get()):
-            report(counts)
-        choice = body["choices"][0]
-        content = choice["message"]["content"]
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        raise ModelUnavailable(invalid, reason=invalid_reason) from None
+    if counts and (report := model_usage.get()):
+        report(counts)
+    if pending:
+        raise ModelUnavailable(
+            "模型调用尚无最终回执，请核对。", reason="model_result_unknown", usage=counts
+        )
+    if duplicate:
+        raise ModelUnavailable(invalid, reason="model_output_invalid", usage=counts)
+    try:
+        choices = body["choices"]
+        if schema is None and len(choices) != 1:
+            raise ValueError
+        choice = choices[0]
+        if choice["finish_reason"] == "length":
+            raise ModelUnavailable(invalid, reason="model_output_truncated", usage=counts)
+        message = choice["message"]
+        if choice["finish_reason"] == "content_filter" or message.get("refusal"):
+            raise ModelUnavailable(invalid, reason="model_refused", usage=counts)
+        if schema is None and (message.get("tool_calls") or message.get("server_tool_calls")):
+            raise ValueError
+        content = message["content"]
         if choice["finish_reason"] != "stop" or not isinstance(content, str):
             raise ValueError
     except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-        exc = ModelUnavailable("模型未返回完整的判读，请重试。")
-        exc.usage = counts
-        raise exc from None
+        raise ModelUnavailable(invalid, reason="model_output_invalid", usage=counts) from None
     return content, counts

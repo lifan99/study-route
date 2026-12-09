@@ -1,0 +1,344 @@
+"""Run bounded tool and model stages under one lease without holding SQLite over IO."""
+
+import json
+import sqlite3
+from collections.abc import Callable
+from contextlib import AbstractContextManager, closing
+from dataclasses import dataclass
+from typing import Protocol
+from uuid import uuid4
+
+from . import ledger, store
+from .contracts import Conflict, Projection, StepInput, Submission
+from .ledger import Limits
+
+
+class Failure(ValueError):
+    """A stable, non-sensitive domain reason safe for the public progress view."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class Ports(Protocol):
+    limits: Limits
+    route_id: str
+
+    def dispatch_blocker(self, pid: str, editions: dict) -> str | None: ...
+    def pin(self, db: sqlite3.Connection, pid: str, req: Submission) -> dict[str, str]: ...
+    def read(
+        self, db: sqlite3.Connection, pid: str, editions: dict, refs: list[dict], *, for_model: bool
+    ) -> list[dict]: ...
+    def search(
+        self, db: sqlite3.Connection, pid: str, editions: dict, prompt: str
+    ) -> list[dict]: ...
+    def answer(
+        self,
+        prompt: str,
+        passages: list[dict],
+        *,
+        max_tokens: int,
+        before_send: Callable[[], None],
+        on_usage: Callable[[dict[str, int]], None],
+    ) -> dict: ...
+    def result(self, reply: dict, passages: list[dict]) -> tuple[str, list[dict]]: ...
+
+
+class ModelStage(Protocol):
+    def __call__(
+        self,
+        passages: list[dict],
+        /,
+        *,
+        max_tokens: int,
+        before_send: Callable[[], None],
+        on_usage: Callable[[dict[str, int]], None],
+    ) -> dict: ...
+
+
+@dataclass(frozen=True)
+class Outcome:
+    reply: dict | None = None
+    reason: str | None = None
+    question: str | None = None
+    completion_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class GatewayCapability:
+    ports: Ports
+    version: int = 1
+    # A durable sent intent overrides replay_safe for every external stage.
+    replay_safe: bool = True
+    workflow: Callable[["Execution", StepInput], Outcome] | None = None
+    guard: Callable[[sqlite3.Connection, str, str], None] | None = None
+
+
+class Execution:
+    def __init__(
+        self,
+        open_db: Callable[[], sqlite3.Connection],
+        write: Callable[[], AbstractContextManager[sqlite3.Connection]],
+        capability: GatewayCapability,
+        pid: str,
+        tid: str,
+        generation: int,
+    ):
+        self.open_db, self.write = open_db, write
+        self.capability, self.ports = capability, capability.ports
+        self.pid, self.tid, self.generation = pid, tid, generation
+
+    def _owned(self, db: sqlite3.Connection) -> None:
+        if not store.owns(store.load(db, self.pid, self.tid), self.generation):
+            raise Conflict("回合执行权已失效")
+
+    def _scope(self, db: sqlite3.Connection) -> tuple[dict, Limits, str | None]:
+        if self.capability.guard:
+            self.capability.guard(db, self.pid, self.tid)
+        pinned = ledger.scope(db, self.tid)
+        if pinned["route_id"] != self.ports.route_id:
+            raise Failure("scope_changed")
+        limits = Limits(**json.loads(pinned["limits_json"])).restricted_by(self.ports.limits)
+        return json.loads(pinned["editions"]), limits, pinned["dispatch_blocker"]
+
+    def admitted_limits(self) -> Limits:
+        """Use the admission-time limits to reconstruct decisions; each new send rechecks live limits."""
+        with closing(self.open_db()) as db:
+            pinned = ledger.scope(db, self.tid)
+            return Limits(**json.loads(pinned["limits_json"]))
+
+    def _passages(self, db: sqlite3.Connection, *, for_model: bool) -> list[dict]:
+        editions, _, blocked = self._scope(db)
+        if for_model and blocked:
+            raise Failure(blocked)
+        return self.ports.read(
+            db, self.pid, editions, ledger.evidence(db, self.tid), for_model=for_model
+        )
+
+    def passages(self) -> list[dict]:
+        """Return authorized originals in immutable checkpoint order, without reranking."""
+        with closing(self.open_db()) as db:
+            db.execute("BEGIN")
+            self._owned(db)
+            return self._passages(db, for_model=False)
+
+    def search(self, step: str, query: str) -> list[dict]:
+        """A stable slot reopens its checkpoint. Only a new local start consumes search budget."""
+        if step != "search" and not step.startswith("search."):
+            raise ValueError("invalid search step")
+        with self.write() as db:
+            self._owned(db)
+            editions, limits, _ = self._scope(db)
+            current = self.ports.read(
+                db, self.pid, editions, ledger.evidence(db, self.tid), for_model=False
+            )
+            saved = ledger.call(db, self.tid, step)
+            if not editions or (saved and saved["state"] == "completed"):
+                return current
+            starts, _, _ = ledger.spent(db, self.tid)
+            if starts >= limits.max_searches:
+                raise Failure("budget_exhausted")
+            self._owned(db)
+            db.execute(
+                """INSERT INTO runtime_calls(turn_id,step,state,generation,attempts)
+                VALUES(?,?,'prepared',?,1) ON CONFLICT(turn_id,step) DO UPDATE SET
+                generation=excluded.generation, attempts=attempts+1""",
+                (self.tid, step, self.generation),
+            )
+        with closing(self.open_db()) as reader:
+            reader.execute("BEGIN")
+            refs = self.ports.search(reader, self.pid, editions, query)
+        with self.write() as db:
+            self._owned(db)
+            self._scope(db)
+            self.ports.read(db, self.pid, editions, refs, for_model=False)
+            db.execute(
+                """UPDATE runtime_calls SET state='completed',checkpoint=?
+                WHERE turn_id=? AND step=?""",
+                (json.dumps(refs, ensure_ascii=False), self.tid, step),
+            )
+            aggregated = self.ports.read(
+                db, self.pid, editions, ledger.evidence(db, self.tid), for_model=False
+            )
+            self._owned(db)
+            return aggregated
+
+    def _cap(self, db: sqlite3.Connection, stage_limit: int | None) -> int:
+        _, limits, _ = self._scope(db)
+        _, starts, reserved = ledger.spent(db, self.tid)
+        cap = min(limits.stage_output_tokens, limits.turn_output_tokens - reserved)
+        if stage_limit is not None:
+            cap = min(cap, stage_limit)
+        if cap <= 0 or starts >= limits.max_model_calls:
+            raise Failure("budget_exhausted")
+        return cap
+
+    def _send(self, step: str, cap: int) -> None:
+        with self.write() as db:
+            self._owned(db)
+            self._passages(db, for_model=True)
+            if self._cap(db, cap) != cap:
+                raise Failure("budget_exhausted")
+            self._owned(db)
+            claimed = db.execute(
+                """UPDATE runtime_calls SET state='sent',attempts=1,max_tokens=?,generation=?
+                   WHERE turn_id=? AND step=? AND state='prepared' AND attempts=0""",
+                (cap, self.generation, self.tid, step),
+            )
+            if claimed.rowcount != 1:
+                raise Failure("external_result_unknown")
+
+    def _usage(self, step: str, counts: dict[str, int]) -> None:
+        # A late receipt can report its original dispatch's cost, never grant publication rights.
+        counts = {
+            k: v
+            for k, v in counts.items()
+            if k in {"prompt_tokens", "completion_tokens", "total_tokens"}
+            and type(v) is int
+            and v >= 0
+        }
+        if counts:
+            with self.write() as db:
+                db.execute(
+                    """UPDATE runtime_calls SET usage=? WHERE turn_id=? AND step=?
+                    AND generation=? AND attempts=1 AND usage='{}'""",
+                    (json.dumps(counts), self.tid, step, self.generation),
+                )
+
+    def model(self, step: str, invoke: ModelStage, *, max_tokens: int | None = None) -> dict:
+        """Checkpoint a parsed stage response. Reopening it never sends or reserves twice."""
+        return self._model(step, invoke, max_tokens, checkpoint=True)
+
+    def _model(
+        self, step: str, invoke: ModelStage, max_tokens: int | None, *, checkpoint: bool
+    ) -> dict:
+        if step == "search" or step.startswith("search."):
+            raise ValueError("invalid model step")
+        with self.write() as db:
+            self._owned(db)
+            passages = self._passages(db, for_model=True)
+            saved = ledger.call(db, self.tid, step)
+            if saved and saved["state"] == "completed" and saved["checkpoint"] is not None:
+                return json.loads(saved["checkpoint"])
+            if ledger.sent(db, self.tid):
+                raise Failure("external_result_unknown")
+            cap = self._cap(db, max_tokens)
+            db.execute(
+                """INSERT INTO runtime_calls(turn_id,step,state,generation)
+                VALUES(?,?,'prepared',?) ON CONFLICT(turn_id,step) DO NOTHING""",
+                (self.tid, step, self.generation),
+            )
+        reply = invoke(
+            passages,
+            max_tokens=cap,
+            before_send=lambda: self._send(step, cap),
+            on_usage=lambda counts: self._usage(step, counts),
+        )
+        if checkpoint:
+            with self.write() as db:
+                self._owned(db)
+                self._passages(db, for_model=True)
+                self._owned(db)
+                saved = db.execute(
+                    """UPDATE runtime_calls SET state='completed',checkpoint=? WHERE
+                       turn_id=? AND step=? AND generation=? AND state='sent'""",
+                    (json.dumps(reply, ensure_ascii=False), self.tid, step, self.generation),
+                )
+                if saved.rowcount != 1:
+                    raise Failure("model_dispatch_unverified")
+        return reply
+
+    def run(self, context: StepInput) -> Outcome:
+        try:
+            if self.capability.workflow:
+                self.passages()
+                return self.capability.workflow(self, context)
+            # Preserve the original gateway's evidence requirement and atomic final receipt.
+            self.search("search", context.prompt)
+            with closing(self.open_db()) as db:
+                db.execute("BEGIN")
+                editions, _, _ = self._scope(db)
+                if editions and not ledger.evidence(db, self.tid):
+                    self.ports.read(db, self.pid, editions, [], for_model=False)
+                    raise Failure("missing_evidence")
+
+            def answer(passages: list[dict], **kwargs) -> dict:
+                return self.ports.answer(context.prompt, passages, **kwargs)
+
+            return Outcome(reply=self._model("answer", answer, None, checkpoint=False))
+        except Failure as exc:
+            return Outcome(reason=exc.reason)
+
+    def publish(
+        self, db: sqlite3.Connection, projection: Projection, row: sqlite3.Row, result: Outcome
+    ) -> bool:
+        """Publish only after current scope, original quotes and the lease have been rechecked."""
+        reason = result.reason
+        publication = None
+        question = None
+        if reason is None and (result.reply is not None or result.question is not None):
+            try:
+                if self.capability.workflow is not None and ledger.sent(db, self.tid):
+                    raise Failure("external_result_unknown")
+                passages = self._passages(db, for_model=True)
+                if self.capability.workflow is None:
+                    sent = ledger.call(db, self.tid, "answer")
+                    if not sent or sent["state"] != "sent" or sent["generation"] != self.generation:
+                        raise Failure("model_dispatch_unverified")
+                if result.question is not None:
+                    if (
+                        not isinstance(result.question, str)
+                        or not 0 < len(result.question.strip()) <= 2000
+                    ):
+                        raise Failure("model_output_invalid")
+                    if self.generation >= store.MAX_CLAIMS:
+                        raise Failure("budget_exhausted")
+                    question = result.question
+                else:
+                    publication = self.ports.result(result.reply, passages)
+            except Failure as exc:
+                reason = exc.reason
+        if not store.owns(row, self.generation):
+            return False
+        if question is not None:
+            store.transition(
+                db,
+                projection,
+                row,
+                "waiting_input",
+                reason="clarification_required",
+                wait_id=uuid4().hex,
+                question=question,
+            )
+            return True
+        if publication is not None:
+            text, sources = publication
+            if self.capability.workflow is None:
+                db.execute(
+                    "UPDATE runtime_calls SET state='completed' WHERE turn_id=? AND step='answer'",
+                    (self.tid,),
+                )
+            store.transition(
+                db,
+                projection,
+                row,
+                "completed",
+                text=text,
+                sources=sources,
+                reason=result.completion_reason,
+            )
+            return True
+        if not reason:
+            reason = "external_result_unknown" if ledger.sent(db, self.tid) else "gateway_failed"
+        if reason == "external_result_unknown":
+            ledger.abandon(db, self.tid)
+            store.transition(db, projection, row, "reconciliation_required", reason=reason)
+        else:
+            db.execute(
+                """UPDATE runtime_calls SET state='failed' WHERE turn_id=?
+                          AND state IN ('sent','prepared')""",
+                (self.tid,),
+            )
+            store.transition(db, projection, row, "failed", reason=reason)
+        return True

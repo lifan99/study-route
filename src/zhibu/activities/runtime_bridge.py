@@ -1,0 +1,169 @@
+"""Project the new engine into the old activity records in the turn owner's transaction."""
+
+import json
+import sqlite3
+import time
+
+from zhibu.runtime.contracts import Denied, Submission
+
+from . import chat_context
+from .jobs import Request
+
+
+def local_chat(req: Request) -> bool:
+    return (
+        req.activity == "chat"
+        and set(req.tools) <= {"materials"}
+        and not req.attachment_ids
+        and not req.import_id
+    )
+
+
+def from_legacy(req: Request) -> Submission:
+    """Translate only the tool grant representable by a pinned material selection."""
+    if local_chat(req):
+        if req.material_ids and "materials" not in req.tools:
+            raise Denied("本轮未授权检索资料")
+        return Submission(
+            capability="chat",
+            submission_id=req.request_id,
+            **req.model_dump(
+                include={
+                    "prompt",
+                    "editions",
+                    "material_ids",
+                    "session_id",
+                    "parent_run_id",
+                    "objective_id",
+                    "question_id",
+                    "source",
+                    "reasoning_effort",
+                }
+            ),
+        )
+    if any(
+        (
+            req.tools != (["materials"] if req.material_ids else []),
+            req.session_id,
+            req.source,
+            req.import_id,
+            req.parent_run_id,
+            req.attachment_ids,
+            req.objective_id,
+            req.question_id,
+        )
+    ):
+        raise Denied("本执行入口未授权所请求的工具或上下文")
+    return Submission(
+        capability=req.activity,
+        submission_id=req.request_id,
+        prompt=req.prompt,
+        material_ids=req.material_ids,
+        editions=req.editions,
+    )
+
+
+class ActivityProjection:
+    def prior(
+        self, db: sqlite3.Connection, project_id: str, submission_id: str
+    ) -> sqlite3.Row | None:
+        if db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
+            raise KeyError("找不到本项目")
+        return db.execute(
+            """SELECT turn_id,engine_version FROM turn_run_aliases
+            WHERE project_id=? AND kind='activity' AND submission_id=?""",
+            (project_id, submission_id),
+        ).fetchone()
+
+    def reserve(
+        self,
+        db: sqlite3.Connection,
+        project_id: str,
+        turn_id: str,
+        submission: Submission,
+        editions: dict[str, str],
+    ) -> None:
+        spec = Request(
+            activity=submission.capability,
+            request_id=submission.submission_id,
+            prompt=submission.prompt,
+            tools=["materials"]
+            if submission.material_ids or submission.capability == "chat"
+            else [],
+            session_id=submission.session_id,
+            parent_run_id=submission.parent_run_id,
+            objective_id=submission.objective_id,
+            question_id=submission.question_id,
+            reasoning_effort=submission.reasoning_effort,
+            source=submission.source.model_dump() if submission.source else None,
+            material_ids=submission.material_ids,
+            editions=submission.editions,
+        )
+        if submission.capability == "chat":
+            spec = chat_context.bind_goal(db, project_id, spec)
+        db.execute(
+            """INSERT INTO activity_runs(id,project_id,request_id,activity,spec,editions,state,engine_version)
+                      VALUES(?,?,?,?,?,?,'queued',2)""",
+            (
+                turn_id,
+                project_id,
+                submission.submission_id,
+                submission.capability,
+                spec.model_dump_json(),
+                json.dumps(editions),
+            ),
+        )
+
+        if submission.capability == "chat":
+            chat_context.freeze(db, project_id, turn_id, submission, spec, editions)
+
+    def publish(self, db: sqlite3.Connection, row: sqlite3.Row) -> int:
+        """Publish the domain edition and old cursor in the same transaction as the result."""
+        phase, reason = row["phase"], row["reason"]
+        text, question = row["result"], row["question"]
+        state = {"waiting_input": "awaiting_answer", "reconciliation_required": "interrupted"}.get(
+            phase, phase
+        )
+        public = "waiting" if phase == "waiting_input" else state
+        output = {}
+        if text is not None:
+            kind = (
+                "insufficient_evidence"
+                if row["capability"] == "chat" and reason == "missing_evidence"
+                else "answer"
+            )
+            output = {"kind": kind, "text": text, "sources": json.loads(row["sources"])}
+        elif question is not None:
+            output = {"kind": "clarification", "text": question}
+        if row["capability"] == "chat" and phase == "queued" and row["answer"] is not None:
+            # Keep the accepted clarification in the same historical projection used
+            # by V1. Subsequent replays cannot create another answer for that wait.
+            previous = db.execute(
+                """SELECT seq FROM activity_events WHERE run_id=? AND state='awaiting_answer' ORDER BY seq DESC LIMIT 1""",
+                (row["id"],),
+            ).fetchone()
+            if previous:
+                prior = db.execute(
+                    "SELECT output FROM activity_runs WHERE id=?", (row["id"],)
+                ).fetchone()
+                prior_output = json.loads(prior[0])
+                if prior_output.get("kind") == "clarification":
+                    db.execute(
+                        "INSERT OR IGNORE INTO chat_clarifications VALUES(?,?,?,?)",
+                        (row["id"], previous[0], prior_output["text"], row["answer"]),
+                    )
+        encoded = json.dumps(output, ensure_ascii=False)
+        db.execute(
+            "UPDATE activity_runs SET state=?,reason=?,output=? WHERE id=? AND engine_version=2",
+            (state, reason, encoded, row["id"]),
+        )
+        if phase == "completed":
+            db.execute(
+                "INSERT INTO artifact_editions(run_id,revision,output) VALUES(?,1,?)",
+                (row["id"], encoded),
+            )
+        return db.execute(
+            """INSERT INTO activity_events(run_id,seq,state,occurred_at,public_state)
+            SELECT ?,coalesce(max(seq),0)+1,?,?,? FROM activity_events WHERE run_id=? RETURNING seq""",
+            (row["id"], state, time.time(), public, row["id"]),
+        ).fetchone()[0]

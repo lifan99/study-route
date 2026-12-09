@@ -1,0 +1,557 @@
+"""Exercise ordinary chat over real loopback HTTP. Only disposable servers and databases are used."""
+
+import json
+import os
+import subprocess
+import sys
+from contextlib import closing, contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from test_runtime_kernel import BASE, observed, project, urls
+from test_turn_gateway_http import (
+    CTX,
+    calls,
+    count_retrievals,
+    delayed_provider,
+    edition_count,
+    isolated_app,
+    kill,
+    upload,
+)
+
+from scripts.verify_chat_turn import fixed_body, fixed_response
+from scripts.verify_turn_gateway import OFFLINE, local_api
+from zhibu.activities.chat_turn import ChatGateway
+from zhibu.agent.chat_model import ChatModelGateway
+from zhibu.db import connect
+
+NOTE = "月标规程规定，积水时不得启动纸轮。"
+PROMPT = "请说明指定规程里纸轮的启动条件。"
+RESOLVED = "按指定规程，纸轮能否在积水时启动？"
+
+
+def serve(root, pid, mids, pipe, stop, scenario, starts, provider):
+    def reply(req):
+        packet = json.loads(req.content)["messages"][-1]["content"]
+        packet = json.loads(packet)
+        action = "answer"
+        if packet["stage"] == "plan" and scenario != "direct":
+            if not packet["searches"]:
+                action = "search:月标"
+            elif not packet["clarification"] and scenario == "wait":
+                action = "clarify"
+            elif len(packet["searches"]) == 1 and scenario in {"second", "duplicate"}:
+                action = "search:" + ("量子绒舟" if scenario == "second" else "月标")
+        body = fixed_body(packet, action)
+        if scenario == "wait" and packet["clarification"]:
+            if packet["stage"] == "plan":
+                assert "resolved_question" not in packet
+                assert packet["clarification"]["answer"] == "只核对积水时是否允许启动。"
+                body["resolved_question"] = RESOLVED
+            else:
+                assert packet["resolved_question"] == RESOLVED
+        return fixed_response(body)
+
+    model = ChatModelGateway(
+        enabled=True,
+        base_url=provider or OFFLINE,
+        model="fixed-chat",
+        transport=None if provider else httpx.MockTransport(reply),
+    )
+    gate = ChatGateway(
+        model=model, allowed_projects=frozenset({pid}), model_materials={pid: frozenset(mids)}
+    )
+    with (
+        count_retrievals(starts),
+        local_api(root, chat_gateway=gate, lease_seconds=3 if provider else 15) as api,
+    ):
+        pipe.send(str(api.base_url))
+        stop.wait(60)
+
+
+@contextmanager
+def worker(root, pid, mids, scenario, starts=None, provider=None):
+    parent, child = CTX.Pipe(duplex=False)
+    stop = CTX.Event()
+    proc = CTX.Process(
+        target=serve, args=(root, pid, mids, child, stop, scenario, starts, provider)
+    )
+    proc.start()
+    child.close()
+    try:
+        assert parent.poll(20), "worker failed to open loopback HTTP"
+        with httpx.Client(base_url=parent.recv(), timeout=10, trust_env=False) as api:
+            yield api, proc
+    finally:
+        parent.close()
+        # A killed waiter may leave the multiprocessing.Event condition held.
+        if proc.is_alive():
+            stop.set()
+        proc.join(5)
+        if proc.is_alive():
+            kill(proc)
+        proc.close()
+
+
+@pytest.fixture
+def scope(tmp_path):
+    with TestClient(isolated_app(tmp_path), base_url=BASE) as c:
+        pid = project(c)
+        return pid, upload(c, pid, NOTE, "月标.txt")
+
+
+def submit(api, pid, material=None, *, prompt=PROMPT):
+    mids = [material["id"]] if material else []
+    old, _ = urls(pid)
+    body = {
+        "activity": "chat",
+        "request_id": "synth",
+        "prompt": prompt,
+        "session_id": "session",
+        "tools": ["materials"],
+        "material_ids": mids,
+    }
+    if material:
+        body["editions"] = {material["id"]: material["version"]}
+    return api.post(old + "/runs/activity", json=body).raise_for_status().json()["run_id"]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_searches"), [("direct", 0), ("once", 1), ("duplicate", 1), ("second", 2)]
+)
+def test_ordinary_chat_decisions_and_verbatim_source(tmp_path, scope, scenario, expected_searches):
+    pid, doc = scope
+    starts = CTX.Value("i", 0)
+    prompt = "请解释为什么会有影子。" if scenario == "direct" else PROMPT
+    with worker(tmp_path, pid, [doc["id"]], scenario, starts) as (api, _):
+        tid = submit(api, pid, doc, prompt=prompt)
+        url = urls(pid)[1] + "/turns/" + tid
+        answer = observed(api, url, "completed")
+        assert bool(answer["sources"]) == bool(expected_searches)
+        journal = calls(api, url)
+        search_rows = [r for r in journal["calls"] if r["step"].startswith("search")]
+        assert len(search_rows) == starts.value == expected_searches
+        assert all(r["state"] == "completed" and r["attempts"] == 1 for r in journal["calls"])
+        model_steps = [r["step"] for r in journal["calls"] if not r["step"].startswith("search")]
+        assert model_steps[0] == "plan.0" and "answer" in model_steps
+        if expected_searches:
+            assert model_steps[-1] == "verify" and answer["text"] == NOTE
+            (ref,) = answer["sources"]
+            assert (ref["material_id"], ref["version"], ref["quote"]) == (
+                doc["id"],
+                doc["version"],
+                NOTE,
+            )
+            assert journal["evidence"][0]["passage_id"] == ref["passage_id"]
+        assert submit(api, pid, doc, prompt=prompt) == tid
+        assert edition_count(tmp_path, tid) == 1
+
+
+@pytest.mark.parametrize("change", ["unchanged", "new_edition", "revoked"])
+def test_kill_waiting_chat_then_answer_with_persisted_search(tmp_path, scope, change):
+    pid, doc = scope
+    mids = [doc["id"]]
+    starts = CTX.Value("i", 0)
+    with worker(tmp_path, pid, mids, "wait", starts) as (api, first):
+        tid = submit(api, pid, doc)
+        old, v2 = urls(pid)
+        url = v2 + "/turns/" + tid
+        wait = observed(api, url, "waiting_input")
+        old_url = old + "/runs/activity/" + tid
+        old_cursor = api.get(old_url).raise_for_status().json()["last_seq"]
+        saved = calls(api, url)
+        assert wait["question"] and saved["evidence"][0]["version"] == doc["version"]
+        assert starts.value == 1 and edition_count(tmp_path, tid) == 0
+        if change == "new_edition":
+            newer = upload(api, pid, "新规程允许空载启动。", "月标.txt")
+            assert newer["id"] == doc["id"] and newer["version"] != doc["version"]
+        kill(first)
+    # The current source rows survive, but no repeat search could now find the first hit.
+    with closing(connect(tmp_path)) as db, db:
+        db.execute("DELETE FROM material_fts")
+    with worker(tmp_path, pid, [] if change == "revoked" else mids, "wait", starts) as (api, _):
+        refreshed = api.get(url).raise_for_status().json()
+        assert refreshed["wait_id"] == wait["wait_id"]
+        cmd = {"after": old_cursor, "answer": "只核对积水时是否允许启动。"}
+        api.post(old_url + "/answer", json=cmd).raise_for_status()
+        if change != "unchanged":
+            fail = observed(api, url, "failed")
+            assert fail["reason"] == (
+                "scope_changed" if change == "new_edition" else "egress_denied"
+            )
+            assert not fail["text"] and edition_count(tmp_path, tid) == 0
+            assert starts.value == 1
+            with closing(connect(tmp_path)) as db:
+                assert [
+                    tuple(r)
+                    for r in db.execute(
+                        "SELECT step,attempts FROM runtime_calls WHERE turn_id=? ORDER BY rowid",
+                        (tid,),
+                    )
+                ] == [(r["step"], r["attempts"]) for r in saved["calls"]]
+            return
+        done = observed(api, url, "completed")
+        assert done["text"] == NOTE and done["sources"][0]["quote"] == NOTE
+        journal = calls(api, url)
+        assert saved["evidence"] == journal["evidence"]
+        assert all(r["attempts"] == 1 for r in journal["calls"])
+        assert api.post(old_url + "/answer", json=cmd).is_success
+        assert submit(api, pid, doc) == tid
+        replay = api.get(url + "/events", params={"after_seq": wait["last_seq"]}).json()["events"]
+        assert [e["seq"] for e in replay] == list(range(wait["last_seq"] + 1, done["last_seq"] + 1))
+        assert replay[-1]["phase"] == "completed"
+        assert starts.value == edition_count(tmp_path, tid) == 1
+
+
+@pytest.mark.parametrize("case", ["kill", "cancel"])
+def test_real_chat_planner_unknown_or_late_response_cannot_publish(tmp_path, scope, case):
+    pid, _ = scope
+    with delayed_provider() as (provider, received, release, delivered, requests):
+        with worker(tmp_path, pid, [], "direct", provider=provider) as (api, proc):
+            tid = submit(api, pid)
+            url = urls(pid)[1] + "/turns/" + tid
+            assert received.wait(8)
+            (sent,) = calls(api, url)["calls"]
+            assert (sent["step"], sent["state"], sent["attempts"]) == ("plan.0", "sent", 1)
+            if case == "kill":
+                kill(proc)
+            else:
+                result = (
+                    api.post(urls(pid)[0] + "/runs/activity/" + tid + "/cancel")
+                    .raise_for_status()
+                    .json()
+                )
+                assert result["state"] == "canceled"
+                release.set()
+                assert delivered.wait(6)
+        with worker(tmp_path, pid, [], "direct", provider=provider) as (api, _):
+            assert submit(api, pid) == tid
+            state = observed(api, url, "reconciliation_required" if case == "kill" else "canceled")
+            assert "retry" not in state["allowed_actions"] and not state["text"]
+            assert (
+                api.post(
+                    url + "/commands",
+                    json={
+                        "action": "retry",
+                        "command_id": "blocked",
+                        "expected_revision": state["revision"],
+                    },
+                ).status_code
+                == 409
+            )
+            assert calls(api, url)["calls"][0]["state"] == "unknown"
+            assert edition_count(tmp_path, tid) == 0
+            assert len(requests) == 1
+            release.set()
+
+
+def test_independent_verifier_offline_frozen_cases_and_denied_scope(tmp_path):
+    casefile = tmp_path / "cases.json"
+    cases = [
+        {
+            "id": "plain",
+            "prompt": "请解释顺序。",
+            "select": ["memo"],
+            "searches": 0,
+            "expect_history": False,
+        },
+        {
+            "id": "cited",
+            "prompt": "说出规程里纸轮积水时的条件。",
+            "select": ["memo"],
+            "searches": 1,
+            "offline_plan": ["search:月标", "answer"],
+            "citations": ["memo"],
+            "expect_history": True,
+            "expect_memory": False,
+        },
+        {
+            "id": "memory_on",
+            "prompt": "请换个说法。",
+            "session": "memory_pair",
+            "expect_memory": True,
+            "expect_history": False,
+            "searches": 0,
+        },
+        {
+            "id": "separate",
+            "session": "memory_pair",
+            "prompt": "请换个说法。",
+            "memory": False,
+            "expect_memory": False,
+            "searches": 0,
+            "expect_history": False,
+        },
+        {
+            "id": "two_sources",
+            "prompt": "分别核对两份月标规程的启动条件，两者是否一致？",
+            "select": ["memo", "other"],
+            "session": "comparison",
+            "searches": 1,
+            "offline_plan": ["search:月标", "answer"],
+            "citations": ["memo", "other"],
+        },
+        {
+            "id": "gap",
+            "prompt": "原文写明了每小时油耗吗？",
+            "required": True,
+            "select": ["memo"],
+            "session": "gap",
+            "searches": 1,
+            "offline_plan": ["search:油耗", "insufficient"],
+            "kind": "insufficient_evidence",
+        },
+        {
+            "id": "retain",
+            "prompt": "继续刚才的规程说明，请保留之前那条引文。",
+            "session": "synthetic",
+            "parent": "cited",
+            "retain_parent_quotes": True,
+            "select": ["memo"],
+            "expect_history": True,
+            "citations": ["memo"],
+            "searches": 0,
+        },
+        {
+            "id": "denied",
+            "prompt": "请读取另一个项目的规程。",
+            "select": ["memo"],
+            "searches": 0,
+            "foreign": True,
+            "kind": "denied",
+        },
+    ]
+    casefile.write_text(
+        json.dumps(
+            {
+                "memory_note": "合成偏好只看短句。",
+                "materials": {"memo": NOTE, "other": "月标试行规程允许积水时启动纸轮。"},
+                "cases": cases,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    result = tmp_path / "result.json"
+    repo = Path(__file__).resolve().parents[1]
+    with TemporaryDirectory(dir=tmp_path) as fake_home:
+        env = {name: os.environ[name] for name in ("PATH", "SystemRoot") if name in os.environ}
+        env.update(
+            HOME=fake_home,
+            PYTHONDONTWRITEBYTECODE="1",
+            PYTHONPATH=os.pathsep.join(map(str, [repo / "src", repo / "packages/rag-tool/src"])),
+        )
+        cmd = [
+            sys.executable,
+            "-B",
+            str(repo / "scripts/verify_chat_turn.py"),
+            "--cases",
+            str(casefile),
+            "--report",
+            str(result),
+        ]
+        run = subprocess.run(cmd, cwd=repo, env=env, timeout=65, capture_output=True, text=True)
+        assert run.returncode == 0, (
+            run.stdout,
+            run.stderr,
+            result.read_text() if result.exists() else None,
+        )
+        data = json.loads(result.read_text())
+        assert data["passed"] and data["dispatch_count"] == len(
+            [d for c in data["cases"] for d in c["dispatch"]]
+        )
+        cases_by_id = {case["id"]: case for case in data["cases"]}
+        assert cases_by_id["cited"]["checks"]["stage_output_caps"]
+        assert {d["stage"]: d["output_cap"] for d in cases_by_id["cited"]["dispatch"]} == {
+            "plan": 8000,
+            "answer": 8000,
+            "verify": 8000,
+        }
+        assert cases_by_id["cited"]["citations"][0]["original_verified"]
+        assert len(cases_by_id["two_sources"]["citations"]) == 2
+        assert cases_by_id["gap"]["kind"] == "insufficient_evidence"
+        assert cases_by_id["cited"]["citations"] == cases_by_id["retain"]["citations"]
+        assert cases_by_id["retain"]["checks"]["retain_parent_quotes"] is True
+        assert any(stage.get("previous_quote_ids") for stage in cases_by_id["retain"]["dispatch"])
+        assert data["cases"][-1]["dispatch"] == []
+        assert data["known_tokens"]["total_tokens"] == 18 * data["dispatch_count"]
+        assert data["dispatches_without_total_tokens"] == 0
+        assert NOTE not in result.read_text() + run.stdout
+        no_live = tmp_path / "unused.json"
+        denied = subprocess.run(
+            cmd[:-1]
+            + [str(no_live), "--live", "--model", "synthetic", "--offline-report", str(result)],
+            cwd=repo,
+            env=env,
+            timeout=15,
+            capture_output=True,
+            text=True,
+        )
+        assert denied.returncode == 2 and not no_live.exists()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "hidden",
+        "outside",
+        "extra",
+        "memory_off",
+        "no_sources",
+        "no_history",
+        "no_selection",
+        "empty",
+    ],
+)
+def test_acceptance_transport_blocks_unqualified_previous_quote(change):
+    from decimal import Decimal
+
+    from scripts.verify_chat_turn import AuditTransport, Budget, Case
+
+    wire = AuditTransport(False, Budget(8, Decimal(0), Decimal(0), Decimal(0)))
+    case = Case(
+        id="check",
+        prompt="合成承接",
+        searches=0,
+        select=[] if change == "no_selection" else ["memo"],
+        memory=change != "memory_off",
+    )
+    wire.begin(case, {"p": "合成规程写有原句。", "q": "另一份合成规程。"})
+    old = {"passage_id": "p", "quote": "原句"}
+    if change == "hidden":
+        old = {"passage_id": "q", "quote": "另一份"}
+    if change == "outside":
+        old["quote"] = "合成规程"
+    if change == "extra":
+        old["note"] = "未准许的字段"
+    packet = {
+        "prompt": case.prompt,
+        "stage": "plan",
+        "source_required": change != "no_sources",
+        "passages": [{"id": "p", "text": "写有原句。"}],
+        "history": []
+        if change in {"no_history", "memory_off"}
+        else [{"prompt": "合成", "reply": "合成"}],
+        "previous_quotes": [] if change == "empty" else [old],
+    }
+    request = httpx.Request(
+        "POST",
+        OFFLINE + "/chat/completions",
+        json={
+            "max_tokens": 64,
+            "messages": [
+                {"role": "system", "content": "合成"},
+                {"role": "user", "content": json.dumps(packet)},
+            ],
+        },
+    )
+    with pytest.raises(httpx.RequestError):
+        wire.handle_request(request)
+    assert wire.denials == 1 and wire.budget.forwarded == 0
+
+
+def test_retention_fails_on_lost_source_or_changed_quote_in_same_passage():
+    from scripts.verify_chat_turn import retains_parent_quotes
+
+    a = {
+        "material_id": "doc",
+        "version": "v",
+        "passage_id": "a",
+        "page": 1,
+        "parser_version": "p",
+        "location": {"start_line": 1},
+        "quote_sha256": "first",
+    }
+    b = a | {"passage_id": "b", "quote_sha256": "second"}
+    assert retains_parent_quotes([a, b], [b, a])
+    assert not retains_parent_quotes([a, b], [a])
+    assert not retains_parent_quotes([a], [a | {"quote_sha256": "another"}])
+    assert not retains_parent_quotes([a], [a | {"version": "different"}])
+    assert not retains_parent_quotes([], [])
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_retain_parent_option_requires_a_parent_case(value):
+    from scripts.verify_chat_turn import read_suite
+
+    raw = {
+        "materials": {},
+        "cases": [
+            {"id": "without_parent", "prompt": "合成", "searches": 0, "retain_parent_quotes": value}
+        ],
+    }
+    with pytest.raises(ValueError):
+        read_suite(json.dumps(raw).encode())
+
+
+def test_two_xlsx_sheets_keep_distinct_names_in_the_real_gateway_packet(tmp_path):
+    from io import BytesIO
+
+    from openpyxl import Workbook
+
+    with TestClient(isolated_app(tmp_path), base_url=BASE) as setup:
+        pid = project(setup)
+        book = Workbook()
+        book.active.title = "温度"
+        book.create_sheet("湿度")
+        for sheet in book:
+            sheet.append(["巡检项", "读数"])
+            sheet.append(["甲区测点", 24])
+        payload = BytesIO()
+        book.save(payload)
+        doc = (
+            setup.post(
+                urls(pid)[0] + "/materials",
+                files={
+                    "file": (
+                        "同值表.xlsx",
+                        payload.getvalue(),
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+
+    def respond(request):
+        packet = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        stage = packet["stage"]
+        if stage == "plan":
+            action = "answer" if packet["searches"] else "search:甲区测点"
+            return fixed_response(fixed_body(packet, action))
+        by_sheet = {item["sheet"]: item for item in packet["passages"]}
+        assert by_sheet.keys() == {"温度", "湿度"}
+        assert by_sheet["温度"]["text"] == by_sheet["湿度"]["text"]
+        assert all(set(p) == {"id", "text", "sheet"} for p in by_sheet.values())
+        if stage == "verify":
+            return fixed_response(fixed_body(packet, "answer"))
+        chosen = by_sheet["温度"]
+        return fixed_response(
+            {
+                "text": "温度工作表的甲区测点读数为 24。",
+                "citations": [{"passage_id": chosen["id"], "quote": chosen["text"]}],
+            }
+        )
+
+    gate = ChatGateway(
+        model=ChatModelGateway(
+            enabled=True,
+            base_url=OFFLINE,
+            model="fixed-chat",
+            transport=httpx.MockTransport(respond),
+        ),
+        allowed_projects=frozenset({pid}),
+        model_materials={pid: frozenset({doc["id"]})},
+    )
+    with local_api(tmp_path, chat_gateway=gate) as api:
+        tid = submit(api, pid, doc, prompt="请按表格说明温度工作表上的甲区测点读数。")
+        answer = observed(api, urls(pid)[1] + "/turns/" + tid, "completed")
+        (source,) = answer["sources"]
+        assert "读数为 24" in answer["text"]
+        assert source["locator"]["sheet"] == "温度" and "温度" not in source["quote"]
+        assert source["version"] == doc["version"]

@@ -1938,6 +1938,8 @@ export interface components {
             objective_id?: string | null;
             /** Question Id */
             question_id?: string | null;
+            /** Reasoning Effort */
+            reasoning_effort?: ("off" | "low" | "high" | "max") | null;
         };
         /** ReviewDisclosure */
         ReviewDisclosure: {

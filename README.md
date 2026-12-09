@@ -21,6 +21,17 @@ python3 -m venv .venv
 
 不配置模型也能管理项目和材料。要启用 AI 辅导，在服务端设置 `ZHIBU_MODEL_BASE_URL`（含 `/v1`）、`ZHIBU_MODEL`，按需设置 `ZHIBU_MODEL_API_KEY` 后重启。使用外部服务前，确认允许发送所选讲义片段和作答。资料和学习记录默认存在本机，不要把密钥写入仓库。
 
+## 试用新的资料问答
+
+默认启动方式不变。要为指定项目打开新问答，先在本机进程环境中配置 `ZHIBU_CHAT_MODEL_API_KEY`，再运行：
+
+```bash
+.venv/bin/python -m pip install -c requirements-dev.lock -e ./packages/rag-tool
+.venv/bin/zhibu-study --chat-v2-project PROJECT_ID --chat-v2-material PROJECT_ID:MATERIAL_ID
+```
+
+每份允许发给模型的材料都要显式指定，可重复使用 `--chat-v2-material`。未选中的项目仍走原来的聊天流程。新问答会核对回答、引句和资料范围；资料不全时只答有依据的部分。这个入口使用官方 DeepSeek 服务，会发送问题和获准的必要片段。
+
 ## 代码从哪里读
 
 - `src/zhibu/turns/`：作答、提示和续接。

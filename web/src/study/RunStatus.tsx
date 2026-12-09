@@ -1,11 +1,17 @@
 import { runReasons, runStates, type RunPage } from './runProgress';
 
-export function RunStatus({page, events, error}: {page: RunPage | null; events: RunPage['events']; error: string}) {
+export function RunStatus({page, events, error, reasonText}: {
+  page: RunPage | null;
+  events: RunPage['events'];
+  error: string;
+  reasonText?: string;
+}) {
+  const reason = page?.reason && (reasonText ?? runReasons[page.reason]);
   return <>
     {page && <p role="status">
       {runStates[page.state]} · 已读事件 {page.cursor}/{page.last_seq}
       {page.has_checkpoint && ' · 有已保存记录'}
-      {page.reason && runReasons[page.reason] && ' · ' + runReasons[page.reason]}
+      {reason && ' · ' + reason}
       {page.usage.total_tokens !== undefined
         ? ' · 已报告 ' + page.usage.total_tokens + ' token'
         : Object.keys(page.usage).length === 0 && ' · 暂无用量回执'}

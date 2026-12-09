@@ -1,0 +1,172 @@
+"""Local durable call identities; callers own the SQLite transaction and publication fence."""
+
+import json
+import sqlite3
+from dataclasses import asdict, dataclass
+from typing import Literal
+
+from pydantic import BaseModel
+
+from .contracts import Submission
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Token reservations bound output. Model-call and local-search counts have distinct units."""
+
+    stage_output_tokens: int = 768
+    turn_output_tokens: int = 1024
+    max_model_calls: int = 1
+    max_searches: int = 1
+
+    def __post_init__(self):
+        if any(type(v) is not int or v < 0 or v > 65536 for v in asdict(self).values()):
+            raise ValueError("网关预算超出范围")
+
+    def restricted_by(self, live: "Limits") -> "Limits":
+        return Limits(**{k: min(v, getattr(live, k)) for k, v in asdict(self).items()})
+
+
+class Call(BaseModel):
+    step: str
+    state: Literal["prepared", "sent", "completed", "failed", "unknown", "canceled"]
+    attempts: int
+    max_tokens: int
+    usage: dict[str, int]
+
+
+class History(BaseModel):
+    calls: list[Call]
+    evidence: list[dict]
+
+
+def migrate(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS runtime_gateway_scopes(
+        turn_id TEXT PRIMARY KEY REFERENCES runtime_turns(id), selection TEXT NOT NULL,
+        editions TEXT NOT NULL, limits_json TEXT NOT NULL, route_id TEXT NOT NULL, dispatch_blocker TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS runtime_calls(
+        turn_id TEXT NOT NULL REFERENCES runtime_turns(id), step TEXT NOT NULL,
+        state TEXT NOT NULL, generation INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+        max_tokens INTEGER NOT NULL DEFAULT 0, usage TEXT NOT NULL DEFAULT '{}',
+        checkpoint TEXT, PRIMARY KEY(turn_id,step))""")
+
+
+def selection(req: Submission) -> str:
+    # An omitted edition map asks the server to pin versions. Its receipt must stay
+    # distinct from a different client assertion, and survive material replacement.
+    fields = [req.material_ids, req.editions]
+    if req.capability == "chat":
+        fields.append(
+            req.model_dump(
+                include={
+                    "session_id",
+                    "parent_run_id",
+                    "source",
+                    "source_required",
+                    "memory",
+                    "objective_id",
+                    "question_id",
+                },
+                mode="json",
+            )
+        )
+        # The old receipt format (and Auto) stays byte-identical.
+        if req.reasoning_effort is not None:
+            fields[-1]["reasoning_effort"] = req.reasoning_effort
+    return json.dumps(fields, sort_keys=True, separators=(",", ":"))
+
+
+def pin(
+    db: sqlite3.Connection,
+    tid: str,
+    req: Submission,
+    editions: dict,
+    limits: Limits,
+    route: str,
+    dispatch_blocker: str | None,
+) -> None:
+    db.execute(
+        "INSERT INTO runtime_gateway_scopes(turn_id,selection,editions,limits_json,route_id,dispatch_blocker) VALUES(?,?,?,?,?,?)",
+        (
+            tid,
+            selection(req),
+            json.dumps(editions),
+            json.dumps(asdict(limits)),
+            route,
+            dispatch_blocker,
+        ),
+    )
+
+
+def scope(db: sqlite3.Connection, tid: str) -> sqlite3.Row | None:
+    return db.execute("SELECT * FROM runtime_gateway_scopes WHERE turn_id=?", (tid,)).fetchone()
+
+
+def call(db: sqlite3.Connection, tid: str, step: str) -> sqlite3.Row | None:
+    return db.execute(
+        "SELECT * FROM runtime_calls WHERE turn_id=? AND step=?", (tid, step)
+    ).fetchone()
+
+
+def evidence(db: sqlite3.Connection, tid: str) -> list[dict]:
+    """Keep the first position of each verified hit, including a pinned source or follow-up."""
+    rows = db.execute(
+        """SELECT checkpoint FROM runtime_calls WHERE turn_id=? AND state='completed'
+           AND (step='search' OR step GLOB 'search.*') ORDER BY rowid""",
+        (tid,),
+    )
+    ordered = {}
+    for (checkpoint,) in rows:
+        for ref in json.loads(checkpoint):
+            key = (ref["material_id"], ref["version"], ref["passage_id"])
+            ordered.setdefault(key, ref)
+    return list(ordered.values())
+
+
+def spent(db: sqlite3.Connection, tid: str) -> tuple[int, int, int]:
+    """Count physical starts and reserved output across all stages, including pre-crash debits."""
+    row = db.execute(
+        """SELECT COALESCE(SUM(CASE WHEN step='search' OR step GLOB 'search.*'
+                    THEN attempts ELSE 0 END),0),
+                  COALESCE(SUM(CASE WHEN step!='search' AND step NOT GLOB 'search.*'
+                    THEN attempts ELSE 0 END),0), COALESCE(SUM(max_tokens),0)
+           FROM runtime_calls WHERE turn_id=?""",
+        (tid,),
+    ).fetchone()
+    return tuple(row)
+
+
+def sent(db: sqlite3.Connection, tid: str) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM runtime_calls WHERE turn_id=? AND state='sent' LIMIT 1", (tid,)
+        ).fetchone()
+        is not None
+    )
+
+
+def abandon(db: sqlite3.Connection, tid: str) -> bool:
+    """A durable send intent survives loss of its worker, including explicit cancellation."""
+    dispatched = db.execute(
+        """UPDATE runtime_calls SET state='unknown'
+           WHERE turn_id=? AND state='sent'""",
+        (tid,),
+    ).rowcount
+    return bool(dispatched)
+
+
+def history(db: sqlite3.Connection, tid: str, visible: list[dict]) -> History:
+    rows = db.execute("SELECT * FROM runtime_calls WHERE turn_id=? ORDER BY rowid", (tid,))
+    return History(
+        calls=[
+            Call(
+                step=r["step"],
+                state=r["state"],
+                attempts=r["attempts"],
+                max_tokens=r["max_tokens"],
+                usage=json.loads(r["usage"]),
+            )
+            for r in rows
+        ],
+        evidence=visible,
+    )

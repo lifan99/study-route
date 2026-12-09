@@ -4,6 +4,7 @@ import type { components } from '../api/generated';
 import type { Citation, Material, Snapshot } from '../api/client';
 import { DeliveryMark, Sources } from './Feedback';
 import { ChatWebSources, type ChatWebSource } from './ChatWebSources';
+import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningChoice, type ReasoningEffort } from './ChatReasoningChoice';
 import { useVisibleReceipt } from './useVisibleReceipt';
 import { chapterQuiz, repeatablePost, sessionFor, useActivityView } from './activitySession';
 import { rememberActivity, selectedActivity, type ActivityLocation } from './activitySelection';
@@ -32,7 +33,7 @@ const states: Record<string, string> = {
   failed: '失败，可重试',
   canceled: '已取消',
 };
-type Capability = { name: string; enabled: boolean; tools: string[] };
+type Capability = { name: string; enabled: boolean; tools: string[]; reasoning_efforts?: ReasoningEffort[] };
 type Part = {
   title?: string;
   text: string;
@@ -364,8 +365,20 @@ export function ActivityDesk({
   const [followup, setFollowup] = useState('');
   const [followupWeb, setFollowupWeb] = useState(false);
   const [regenerateWeb, setRegenerateWeb] = useState(false);
+  const [reasoning, setReasoning] = useState<Record<string, ReasoningChoice>>({});
   const chat = caps.find(c => c.name === 'chat');
   const chatWebAvailable = !!chat?.enabled && chat.tools.includes('web');
+  const reasoningEfforts = chat?.reasoning_efforts ?? [];
+  function sessionReasoning(sessionId: string) {
+    const key = reasoningKey(projectId, sessionId);
+    return supportedReasoning(reasoningEfforts, reasoning[key] ?? localStorage.getItem(key));
+  }
+  function rememberReasoning(sessionId: string, choice: ReasoningChoice) {
+    const key = reasoningKey(projectId, sessionId);
+    if (choice === 'auto') localStorage.removeItem(key);
+    else localStorage.setItem(key, choice);
+    setReasoning(previous => ({ ...previous, [key]: choice }));
+  }
   const [kind, setKind] = useState('chat'),
     [prompt, setPrompt] = useState(''),
     [ids, setIds] = useState(selected),
@@ -404,6 +417,12 @@ export function ActivityDesk({
       if(ticket!==openGeneration.current)return;
       if (!rememberActivity(projectId, {id, revision}, signal)) return;
       setJob(found);
+      // 查看历史版本时，不用该版本的状态覆盖活动列表中的当前状态。
+      if (revision === undefined) {
+        setJobs(previous => previous.map(item => item.id === found.id
+          ? { ...item, state: found.state, workflow_state: found.workflow_state }
+          : item));
+      }
     },
     [endpoint, projectId, view],
   );
@@ -470,7 +489,12 @@ export function ActivityDesk({
               ? snapshot.question?.question_id
               : null,
         };
-    const created = await repeatablePost<RunPage>(endpoint + '/runs/activity', spec);
+    const effort = spec.activity === 'chat' && spec.session_id && !spec.tools.includes('web')
+      && !spec.attachment_ids.length && !('import_id' in spec && spec.import_id)
+      && !original?.tools.includes('web')
+      ? sessionReasoning(spec.session_id) : 'auto';
+    const created = await repeatablePost<RunPage>(endpoint + '/runs/activity',
+      effort === 'auto' ? spec : { ...spec, reasoning_effort: effort });
     if (signal.aborted) return;
     if (spec.activity === 'chat') {
       if (!original) setExtra([]);
@@ -542,6 +566,11 @@ export function ActivityDesk({
           学习任务
           <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} />
         </label>
+        {kind === 'chat' && reasoningEfforts.length > 0 && !attachments.length
+          && !(chatWebAvailable && extra.includes('web')) && (
+          <ChatReasoningChoice label="思考档位" options={reasoningEfforts}
+            value={sessionReasoning(session)} onChange={choice => rememberReasoning(session, choice)} />
+        )}
         <fieldset>
           <legend>本次选材</legend>
           {materials.map((m) => (
@@ -634,7 +663,9 @@ export function ActivityDesk({
         </select>
         {job && (
           <>
-            <RunStatus page={progress} events={events} error={progressError}/>
+            <RunStatus page={progress} events={events} error={progressError}
+              reasonText={job.activity === 'chat' && progress?.reason === 'missing_evidence'
+                ? '当前资料不足以回答这个问题' : undefined} />
             {job.error && <p role="alert">{job.error}</p>}
             {progress && !progress.has_more && ['queued','failed','interrupted'].includes(progress.state)
               && !['budget_exhausted','missing_evidence','conditions_unresolved','chapter_gap'].includes(progress.reason ?? '') && (
@@ -666,6 +697,13 @@ export function ActivityDesk({
                 </label>
                 {!job.source && chatWebAvailable && (
                   <ChatWebChoice label="本次追问允许网页检索" checked={followupWeb} onChange={setFollowupWeb} />
+                )}
+                {reasoningEfforts.length > 0 && !job.attachment_ids.length && !job.import_id
+                  && !job.tools.includes('web')
+                  && !(chatWebAvailable && followupWeb) && (
+                  <ChatReasoningChoice label="追问思考档位" options={reasoningEfforts}
+                    value={sessionReasoning(job.session_id)}
+                    onChange={choice => { if (job.session_id) rememberReasoning(job.session_id, choice); }} />
                 )}
                 <button disabled={!followup.trim()} onClick={() => void run(() => start(job, followup))}>
                   提交追问

@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from zhibu.agent.model import ModelUnavailable
 from zhibu.materials import library
 from zhibu.materials.ingest import prepare_material
+from zhibu.runtime.contracts import ReasoningEffort
 from zhibu.turns import questions, store
 
 from . import book, chat, media, organizer, progress, reading, research, solve
@@ -48,6 +49,7 @@ class Request(BaseModel):
     tools: list[str] = Field(default_factory=lambda: ["materials"], max_length=6)
     objective_id: Identifier | None = None
     question_id: Identifier | None = None
+    reasoning_effort: ReasoningEffort | None = None
 
 
 class ClarificationAnswer(BaseModel):
@@ -150,6 +152,7 @@ def view(row) -> dict:
                 "question_id",
                 "tools",
                 "attachment_ids",
+                "reasoning_effort",
             )
         },
         "id": row["id"],
@@ -178,6 +181,8 @@ def authorize(req, enabled, providers):
 
 
 def start(db, project_id: str, req: Request, enabled: set[str], providers) -> dict:
+    if req.reasoning_effort is not None:
+        raise Denied("此问答入口不支持所选思考档位")
     project = store.get_project(db, project_id)
     row = db.execute(
         "SELECT * FROM activity_runs WHERE project_id=? AND request_id=?",
@@ -224,7 +229,8 @@ def start(db, project_id: str, req: Request, enabled: set[str], providers) -> di
         library.require_current(db, project_id, req.source.material_id, req.source.version)
         _selected_passage(db, project_id, req.source)
     if req.parent_run_id:
-        parent = view(load(db, project_id, req.parent_run_id))
+        parent_row = load(db, project_id, req.parent_run_id)
+        parent = view(parent_row)
         requested = json.loads(spec)
         scope = (
             "session_id",
@@ -246,6 +252,15 @@ def start(db, project_id: str, req: Request, enabled: set[str], providers) -> di
             raise questions.SubmissionConflict("追问与原问答的会话、目标或资料范围不同")
         if parent["editions"] != editions:
             raise questions.SubmissionConflict("原问答的来源已更新，请用当前资料重新提问")
+        if "engine_version" in parent_row.keys() and parent_row["engine_version"] == 2:
+            from . import chat_context
+
+            # The legacy worker cannot enforce a V2 material's original export grant or
+            # replace missing local evidence with a web result.
+            if editions or chat_context.requires_source(db, parent["id"], parent["output"]):
+                raise questions.SubmissionConflict(
+                    "原问答的资料范围需要由原执行器继续，请使用原问答入口或重新提问"
+                )
     if req.editions is not None and req.editions != editions:
         raise questions.SubmissionConflict("材料版本已改变，请重新选择材料")
     run_id = uuid4().hex
@@ -306,7 +321,12 @@ def _chat_context(db, project_id, req, run_id):
         stamp = db.execute("SELECT epoch FROM chat_epochs WHERE run_id=?", (parent_id,)).fetchone()
         if (stamp[0] if stamp else 0) != epoch:
             break
-        parent = view(load(db, project_id, parent_id))
+        parent_row = load(db, project_id, parent_id)
+        if "engine_version" in parent_row.keys() and parent_row["engine_version"] == 2:
+            # V1 has no live grant for the V2 model route. Even a previously enabled
+            # memory does not authorize handing that transcript to a different model.
+            break
+        parent = view(parent_row)
         pair = {"prompt": parent["prompt"], "reply": parent["output"]["text"]}
         clarified = _clarifications(db, parent_id)
         if clarified:
@@ -438,6 +458,8 @@ def advance(
         with db:
             db.execute("BEGIN IMMEDIATE")
             row = load(db, project_id, run_id)
+            if "engine_version" in row.keys() and row["engine_version"] == 2:
+                raise questions.SubmissionConflict("此回合由统一运行入口推进")
             req = Request.model_validate_json(row["spec"])
             cursor = progress.last_seq(db, run_id)
             if after is not None and after != cursor:
@@ -631,6 +653,8 @@ def advance(
 
 def transition(db, project_id, run_id, action, *, expected: int | None = None):
     row = load(db, project_id, run_id)
+    if "engine_version" in row.keys() and row["engine_version"] == 2:
+        raise questions.SubmissionConflict("此回合由统一运行入口推进")
     if row["automatic"] and action != "cancel" and expected is None:
         raise questions.SubmissionConflict("请先核对当前活动的阶段和事件序号")
     if expected is not None and expected != progress.last_seq(db, run_id):

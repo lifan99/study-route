@@ -1,0 +1,268 @@
+"""Freeze the chat's authorized lineage at admission and recheck revocation before dispatch."""
+
+import json
+import sqlite3
+from collections.abc import Mapping
+
+from zhibu.materials import library, turn_evidence
+from zhibu.materials.quotes import original_quote
+from zhibu.runtime.contracts import Conflict, Submission
+from zhibu.runtime.gateway import Failure
+from zhibu.turns import questions, store
+
+from . import jobs, organizer
+
+
+def migrate(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS runtime_chat_context(
+        turn_id TEXT PRIMARY KEY REFERENCES activity_runs(id), parent TEXT,
+        memory INTEGER NOT NULL, epoch INTEGER NOT NULL, context TEXT NOT NULL)""")
+
+
+def bind_goal(db: sqlite3.Connection, pid: str, spec: jobs.Request) -> jobs.Request:
+    goal = questions.objective_for(db, store.get_project(db, pid), spec.objective_id)
+    if spec.question_id and not questions.public_card(db, goal["id"], spec.question_id):
+        raise KeyError("关联题目不在项目目标中")
+    return spec.model_copy(update={"objective_id": goal["id"]})
+
+
+def _previous_chat(
+    db: sqlite3.Connection, pid: str, session_id: str, *, before: str | None = None
+) -> sqlite3.Row | None:
+    return db.execute(
+        """SELECT * FROM activity_runs WHERE project_id=? AND activity='chat'
+        AND state='completed' AND json_extract(spec,'$.session_id')=?
+        AND (? IS NULL OR rowid < (
+            SELECT rowid FROM activity_runs WHERE project_id=? AND id=?
+        ))
+        ORDER BY rowid DESC LIMIT 1""",
+        (pid, session_id, before, pid, before),
+    ).fetchone()
+
+
+def _parent(db, pid, spec, editions):
+    if spec.parent_run_id:
+        row = jobs.load(db, pid, spec.parent_run_id)
+    elif spec.session_id:
+        row = _previous_chat(db, pid, spec.session_id)
+        if row is None:
+            return None
+    else:
+        # An absent session never authorizes automatic history discovery.
+        return None
+    saved = jobs.Request.model_validate_json(row["spec"])
+    if row["state"] == "completed" and _same_conversation(spec, saved):
+        if not spec.parent_run_id or _same_sources(spec, saved, row, editions):
+            return row
+    if spec.parent_run_id:
+        raise Conflict("原问答与当前会话、目标或资料版本不符")
+    return None
+
+
+def _same_conversation(spec: jobs.Request, saved: jobs.Request) -> bool:
+    return (
+        saved.activity == "chat"
+        and not saved.attachment_ids
+        and saved.import_id is None
+        and set(saved.tools) <= {"materials"}
+        and saved.session_id == spec.session_id
+        and saved.objective_id == spec.objective_id
+        and saved.question_id == spec.question_id
+    )
+
+
+def _same_sources(
+    spec: jobs.Request, saved: jobs.Request, row: sqlite3.Row, editions: dict
+) -> bool:
+    return saved.source == spec.source and json.loads(row["editions"]) == editions
+
+
+def _citations(db, pid, editions, sources):
+    """Only the exact published quote on the current parser/edition can seed a follow-up."""
+    refs = []
+    for source in sources:
+        mid = source.get("material_id")
+        if mid not in editions or source.get("version") != editions[mid]:
+            raise Conflict("原引用已超出所选版本")
+        rows = library.read_passages(
+            db,
+            pid,
+            [mid],
+            [{"material_id": mid, "id": source["passage_id"], "version": editions[mid]}],
+        )
+        if (
+            not rows
+            or source.get("parser_version") != rows[0]["parser_version"]
+            or source.get("page") != rows[0]["page"]
+        ):
+            raise Conflict("原引用无法按当前版次回读")
+        quote = original_quote(rows[0]["text"], source.get("quote", ""))
+        if quote is None:
+            raise Conflict("原引用无法按当前版次回读")
+        ref = turn_evidence.reference(rows[0])
+        if any(source[key] != ref.get(key) for key in ("locator", "box") if key in source):
+            raise Conflict("原引用的定位已改变")
+        refs.append((ref, quote))
+    return refs
+
+
+def requires_source(db: sqlite3.Connection, tid: str, output: dict) -> bool:
+    """Carry an established source obligation even after a no-answer or a memory opt-out."""
+    pinned = db.execute(
+        "SELECT json_extract(context,'$.source_required') FROM runtime_chat_context WHERE turn_id=?",
+        (tid,),
+    ).fetchone()
+    planned = db.execute(
+        """SELECT 1 FROM runtime_calls WHERE turn_id=?
+        AND step LIKE 'plan.%' AND state='completed' AND
+        (json_extract(checkpoint,'$.source_required')=1 OR json_extract(checkpoint,'$.action')='search') LIMIT 1""",
+        (tid,),
+    ).fetchone()
+    return bool(
+        output.get("sources")
+        or output.get("kind") == "insufficient_evidence"
+        or (pinned and pinned[0])
+        or planned
+    )
+
+
+def freeze(
+    db: sqlite3.Connection,
+    pid: str,
+    tid: str,
+    req: Submission,
+    spec: jobs.Request,
+    editions: dict[str, str],
+) -> None:
+    from .chat_turn import CHAT_STAGE_OUTPUT_TOKENS
+
+    parent = _parent(db, pid, spec, editions)
+    epoch = organizer.memory_epoch(db, pid)
+    history = []
+    previous_quotes = []
+    seed = {}
+    required = req.source_required or spec.source is not None
+    if spec.source:
+        if editions != {spec.source.material_id: spec.source.version}:
+            raise Conflict("选段只能绑定到本轮唯一的资料版本")
+        for passage in jobs._selected_passage(db, pid, spec.source):
+            seed[passage["id"]] = turn_evidence.reference(passage)
+    first = parent["id"] if parent else None
+    budget = 6000
+    while parent and len(history) < 4:
+        saved = jobs.Request.model_validate_json(parent["spec"])
+        if not _same_conversation(spec, saved):
+            break
+        stamp = db.execute(
+            "SELECT epoch FROM chat_epochs WHERE run_id=?", (parent["id"],)
+        ).fetchone()
+        old = db.execute(
+            "SELECT parent,memory FROM runtime_chat_context WHERE turn_id=?", (parent["id"],)
+        ).fetchone()
+        reply = json.loads(parent["output"])
+        if req.parent_run_id and parent["id"] == first:
+            required = required or requires_source(db, first, reply)
+        if not req.memory or (old and not old["memory"]) or (stamp[0] if stamp else 0) != epoch:
+            break
+        pair = {"prompt": saved.prompt}
+        clarifications = jobs._clarifications(db, parent["id"])
+        same_sources = _same_sources(spec, saved, parent, editions)
+        if same_sources:
+            pair["reply"] = reply.get("text", "")
+            if not pair["reply"]:
+                break
+        else:
+            # Assistant prose and follow-up questions can carry original text too.
+            # Across source scopes retain only text the user entered, not old evidence.
+            clarifications = [{"answer": item["answer"]} for item in clarifications]
+        if clarifications:
+            pair["clarifications"] = clarifications
+        pair_size = len(json.dumps(pair, ensure_ascii=False))
+        if pair_size > budget:
+            break
+        published = reply.get("sources", []) if same_sources else []
+        if spec.source and any(c.get("passage_id") != spec.source.passage_id for c in published):
+            # A legacy answer may have cited a different passage in the same edition.
+            break
+        cited = _citations(db, pid, editions, published)
+        if len(set(seed) | {ref["passage_id"] for ref, _ in cited}) > 5:
+            break
+        # History remembers the adopted slice independently of the evidence checkpoint.
+        # The checkpoint identity still describes the full, currently readable paragraph.
+        quotes = []
+        for ref, quote in cited:
+            item = {"passage_id": ref["passage_id"], "quote": quote}
+            if len(quote) <= 1600 and item not in previous_quotes and item not in quotes:
+                quotes.append(item)
+        size = pair_size + (len(json.dumps(quotes, ensure_ascii=False)) if quotes else 0)
+        if size > budget:
+            break
+        history.append(pair)
+        previous_quotes.extend(quotes)
+        budget -= size
+        for ref, _ in cited:
+            seed.setdefault(ref["passage_id"], ref)
+        ancestor = old["parent"] if old else saved.parent_run_id
+        if ancestor:
+            parent = jobs.load(db, pid, ancestor)
+        elif old and saved.session_id:
+            # Older V2 receipts could lose their parent on a source change.
+            # Restore chronological history without looking for a matching source set.
+            parent = _previous_chat(db, pid, saved.session_id, before=parent["id"])
+        else:
+            break
+    prefs = (
+        organizer.context(db, pid)
+        if req.memory and not editions
+        else {"memories": [], "style": organizer.settings(db, pid)["style"]}
+    )
+    ctx = dict(
+        stage_output_cap=CHAT_STAGE_OUTPUT_TOKENS,
+        answer_policy="review",
+        reasoning_effort=req.reasoning_effort,
+        history=list(reversed(history)),
+        previous_quotes=previous_quotes,
+        source_required=required,
+        editions=editions,
+        source=spec.source.model_dump(exclude_none=True) if spec.source else None,
+        goal=questions.objective_for(db, store.get_project(db, pid), spec.objective_id)["goal"],
+        question=questions.public_card(db, spec.objective_id, spec.question_id)
+        if spec.question_id
+        else None,
+        **prefs,
+    )
+    db.execute(
+        "INSERT INTO runtime_chat_context VALUES(?,?,?,?,?)",
+        (tid, first, req.memory, epoch, json.dumps(ctx, ensure_ascii=False)),
+    )
+    db.execute("INSERT INTO chat_epochs VALUES(?,?)", (tid, epoch))
+    if seed:
+        db.execute(
+            """INSERT INTO runtime_calls(turn_id,step,state,generation,checkpoint)
+            VALUES(?,'search.seed','completed',0,?)""",
+            (tid, json.dumps(list(seed.values()), ensure_ascii=False)),
+        )
+
+
+def _checked(db: sqlite3.Connection, pid: str, tid: str) -> Mapping:
+    row = db.execute(
+        """SELECT c.*,a.editions FROM runtime_chat_context c JOIN activity_runs a ON a.id=c.turn_id
+         WHERE a.project_id=? AND c.turn_id=?""",
+        (pid, tid),
+    ).fetchone()
+    if not row or (row["memory"] and row["epoch"] != organizer.memory_epoch(db, pid)):
+        raise Failure("scope_changed")
+    try:
+        turn_evidence.check_scope(db, pid, json.loads(row["editions"]))
+    except turn_evidence.ScopeChanged:
+        raise Failure("scope_changed") from None
+    return row
+
+
+def guard(db: sqlite3.Connection, pid: str, tid: str) -> None:
+    """A revoked memory epoch cannot be used by a model or its late publication."""
+    _checked(db, pid, tid)
+
+
+def load(db: sqlite3.Connection, pid: str, tid: str) -> dict:
+    return json.loads(_checked(db, pid, tid)["context"])
