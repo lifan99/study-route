@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from zhibu.runtime.contracts import Action, Phase
 from zhibu.turns.questions import SubmissionConflict
 
 RunKind = Literal["study", "activity"]
@@ -53,6 +54,11 @@ class RunEvent(BaseModel):
     state: RunState
 
 
+class ChatRuntimeStatus(BaseModel):
+    phase: Phase
+    allowed_actions: list[Action]
+
+
 class RunPage(BaseModel):
     kind: RunKind
     run_id: str
@@ -64,6 +70,7 @@ class RunPage(BaseModel):
     cursor: int
     last_seq: int
     has_more: bool
+    chat_runtime: ChatRuntimeStatus | None = None
 
 
 def make_page(
@@ -77,6 +84,7 @@ def make_page(
     after: int,
     last_seq: int,
     events: Iterable[tuple[int, RunState]],
+    chat_runtime: ChatRuntimeStatus | None = None,
 ) -> RunPage:
     if after < 0 or after > last_seq:
         raise SubmissionConflict("事件位置超出本次运行，请重新载入")
@@ -107,4 +115,5 @@ def make_page(
         cursor=cursor,
         last_seq=last_seq,
         has_more=cursor < last_seq,
+        chat_runtime=chat_runtime,
     )

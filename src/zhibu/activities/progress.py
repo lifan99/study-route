@@ -8,8 +8,9 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 from zhibu.agent.model import before_model_call, model_usage
+from zhibu.runtime import store as runtime_store
 from zhibu.turns.questions import SubmissionConflict
-from zhibu.workflows import RunPage, make_page
+from zhibu.workflows import ChatRuntimeStatus, RunPage, make_page
 
 
 def init_db(db: sqlite3.Connection) -> None:
@@ -78,6 +79,7 @@ def page(db: sqlite3.Connection, row: sqlite3.Row, after: int) -> RunPage:
     for (reported,) in db.execute("SELECT counts FROM activity_usage WHERE run_id=?", (run_id,)):
         counts.update(json.loads(reported))
     checkpoint = has_checkpoint(output)
+    chat_runtime = None
     if "engine_version" in row.keys() and row["engine_version"] == 2:
         checkpoint = (
             checkpoint
@@ -89,6 +91,12 @@ def page(db: sqlite3.Connection, row: sqlite3.Row, after: int) -> RunPage:
         )
         for (reported,) in db.execute("SELECT usage FROM runtime_calls WHERE turn_id=?", (run_id,)):
             counts.update(json.loads(reported))
+        if row["activity"] == "chat":
+            # Use the caller's progress snapshot, not a second connection that may see a newer turn.
+            turn = runtime_store.load(db, row["project_id"], run_id)
+            chat_runtime = ChatRuntimeStatus(
+                phase=turn["phase"], allowed_actions=runtime_store.actions(turn)
+            )
     end = last_seq(db, run_id)
     if after > end:
         raise SubmissionConflict("事件位置超出本次运行，请重新载入")
@@ -109,6 +117,7 @@ def page(db: sqlite3.Connection, row: sqlite3.Row, after: int) -> RunPage:
         after=after,
         last_seq=end,
         events=events,
+        chat_runtime=chat_runtime,
     )
 
 

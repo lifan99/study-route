@@ -4,9 +4,11 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 
 import httpx
 import pytest
@@ -162,7 +164,12 @@ def test_kill_waiting_chat_then_answer_with_persisted_search(tmp_path, scope, ch
         url = v2 + "/turns/" + tid
         wait = observed(api, url, "waiting_input")
         old_url = old + "/runs/activity/" + tid
-        old_cursor = api.get(old_url).raise_for_status().json()["last_seq"]
+        progress = api.get(old_url).raise_for_status().json()
+        assert progress["chat_runtime"] == {
+            "phase": "waiting_input",
+            "allowed_actions": ["answer", "cancel"],
+        }
+        old_cursor = progress["last_seq"]
         saved = calls(api, url)
         assert wait["question"] and saved["evidence"][0]["version"] == doc["version"]
         assert starts.value == 1 and edition_count(tmp_path, tid) == 0
@@ -232,6 +239,11 @@ def test_real_chat_planner_unknown_or_late_response_cannot_publish(tmp_path, sco
             assert submit(api, pid) == tid
             state = observed(api, url, "reconciliation_required" if case == "kill" else "canceled")
             assert "retry" not in state["allowed_actions"] and not state["text"]
+            old_progress = api.get(urls(pid)[0] + "/runs/activity/" + tid).raise_for_status().json()
+            assert old_progress["chat_runtime"] == {
+                "phase": "reconciliation_required" if case == "kill" else "canceled",
+                "allowed_actions": ["cancel"] if case == "kill" else [],
+            }
             assert (
                 api.post(
                     url + "/commands",
@@ -555,3 +567,89 @@ def test_two_xlsx_sheets_keep_distinct_names_in_the_real_gateway_packet(tmp_path
         assert "读数为 24" in answer["text"]
         assert source["locator"]["sheet"] == "温度" and "温度" not in source["quote"]
         assert source["version"] == doc["version"]
+
+
+def test_chat_receipt_get_does_not_create_or_redispatch(tmp_path, scope):
+    pid, _ = scope
+    old, new = urls(pid)
+    receipt = old + "/runs/activity/receipts/synth"
+    with worker(tmp_path, pid, [], "direct") as (api, _):
+        assert api.get(receipt).status_code == 404
+        with ThreadPoolExecutor(2) as pool:
+            first, second = (pool.submit(submit, api, pid) for _ in range(2))
+            assert (tid := first.result()) == second.result()
+        url = new + "/turns/" + tid
+        observed(api, url, "completed")
+        journal = calls(api, url)
+        assert api.get(receipt).raise_for_status().json() == {"run_id": tid}
+        assert api.get(receipt).headers["cache-control"] == "no-store"
+        assert api.get(receipt.replace(old, urls(project(api))[0])).status_code == 404
+        assert submit(api, pid) == tid
+        assert api.get(receipt).json() == {"run_id": tid}
+        assert calls(api, url) == journal
+        assert edition_count(tmp_path, tid) == 1
+
+
+def test_chat_progress_keeps_actions_and_events_on_one_read_snapshot(tmp_path, scope, monkeypatch):
+    from zhibu.activities import progress
+    from zhibu.agent.runtime import OpenAICompatibleModel
+    from zhibu.app import create_app
+
+    pid, _ = scope
+    provider_started, release_provider = Event(), Event()
+    armed, reader_snapshot, resume_reader = Event(), Event(), Event()
+
+    def provider(_request):
+        provider_started.set()
+        assert release_provider.wait(8)
+        return fixed_response({"action": "answer", "source_required": False})
+
+    original = progress.page
+
+    def pause_before_progress(db, row, after):
+        if armed.is_set():
+            armed.clear()
+            reader_snapshot.set()
+            assert resume_reader.wait(8)
+        return original(db, row, after)
+
+    monkeypatch.setattr(progress, "page", pause_before_progress)
+    gate = ChatGateway(
+        model=ChatModelGateway(
+            enabled=True,
+            base_url=OFFLINE,
+            model="fixed-chat",
+            transport=httpx.MockTransport(provider),
+        ),
+        allowed_projects=frozenset({pid}),
+        model_materials={},
+    )
+    app = create_app(
+        tmp_path,
+        OpenAICompatibleModel(base_url="", model=""),
+        runtime_v2=True,
+        chat_gateway=gate,
+        enabled_activities={"chat"},
+        research_sources={},
+    )
+    with TestClient(app, base_url=BASE) as c, ThreadPoolExecutor(1) as pool:
+        progress_url = urls(pid)[0] + "/runs/activity/" + submit(c, pid)
+        try:
+            assert provider_started.wait(8)
+            armed.set()
+            read_before_cancel = pool.submit(c.get, progress_url)
+            assert reader_snapshot.wait(8)
+            canceled = c.post(progress_url + "/cancel").raise_for_status().json()
+            assert canceled["chat_runtime"] == {"phase": "canceled", "allowed_actions": []}
+            resume_reader.set()
+            prior = read_before_cancel.result().raise_for_status().json()
+            assert prior["state"] == "running"
+            assert prior["chat_runtime"] == {"phase": "running", "allowed_actions": ["cancel"]}
+            assert all(event["seq"] <= prior["last_seq"] for event in prior["events"])
+            fresh = (
+                c.get(progress_url, params={"after": prior["last_seq"]}).raise_for_status().json()
+            )
+            assert fresh["state"] == "canceled" and fresh["events"][-1]["state"] == "canceled"
+        finally:
+            resume_reader.set()
+            release_provider.set()

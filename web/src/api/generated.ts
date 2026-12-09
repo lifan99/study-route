@@ -308,6 +308,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/runs/activity/receipts/{request_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Chat Receipt */
+        get: operations["chat_receipt_api_projects__project_id__runs_activity_receipts__request_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project_id}/runs/activity/{run_id}": {
         parameters: {
             query?: never;
@@ -1524,6 +1541,21 @@ export interface components {
             /** Answers */
             answers: string[];
         };
+        /** ChatReceipt */
+        ChatReceipt: {
+            /** Run Id */
+            run_id: string;
+        };
+        /** ChatRuntimeStatus */
+        ChatRuntimeStatus: {
+            /**
+             * Phase
+             * @enum {string}
+             */
+            phase: "queued" | "running" | "waiting_input" | "completed" | "failed" | "canceled" | "interrupted" | "reconciliation_required";
+            /** Allowed Actions */
+            allowed_actions: ("answer" | "cancel" | "retry")[];
+        };
         /** ChoiceCard */
         ChoiceCard: {
             /** Question Id */
@@ -2010,6 +2042,7 @@ export interface components {
             last_seq: number;
             /** Has More */
             has_more: boolean;
+            chat_runtime?: components["schemas"]["ChatRuntimeStatus"] | null;
         };
         /** Settings */
         Settings: {
@@ -3208,6 +3241,47 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RunPage"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    chat_receipt_api_projects__project_id__runs_activity_receipts__request_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatReceipt"];
                 };
             };
             /** @description Forbidden */

@@ -6,7 +6,7 @@ from threading import Thread
 from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, uuid5
 
-from fastapi import APIRouter, File, Query, Request, Response, UploadFile
+from fastapi import APIRouter, File, HTTPException, Path, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 
 from zhibu.activities import editions, jobs, lessons, progress
@@ -23,6 +23,10 @@ class Display(BaseModel):
     index: int = Field(default=0, ge=0)
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
     delivery: Literal["uncertain", "delivered"]
+
+
+class ChatReceipt(BaseModel):
+    run_id: str
 
 
 def activity_routes(
@@ -150,6 +154,25 @@ def activity_routes(
         if existing is None:
             dispatch(project_id, page)
         return page
+
+    @r.get("/runs/activity/receipts/{request_id}")
+    def chat_receipt(
+        project_id: str,
+        request_id: Annotated[str, Path(min_length=1, max_length=128)],
+        response: Response,
+    ) -> ChatReceipt:
+        # Both engines register the submission before executing the activity. Read only this project.
+        headers = {"Cache-Control": "no-store"}
+        with closing(open_db()) as db:
+            store.get_project(db, project_id)
+            row = db.execute(
+                "SELECT id FROM activity_runs WHERE project_id=? AND request_id=? AND activity='chat'",
+                (project_id, request_id),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(404, "未找到这次聊天发送", headers=headers)
+        response.headers.update(headers)
+        return ChatReceipt(run_id=row["id"])
 
     @r.get("/runs/activity/{run_id}")
     def read_run(project_id: str, run_id: str, after: int = Query(0, ge=0)) -> RunPage:
