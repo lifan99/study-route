@@ -29,6 +29,7 @@ PUBLIC_REASONS = {
     "material_changed",
     "scope_changed",
     "missing_evidence",
+    "unverified_evidence",
     "execution_failed",
     "external_result_unknown",
     "capability_changed",

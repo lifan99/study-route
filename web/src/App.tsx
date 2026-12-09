@@ -4,6 +4,7 @@ import { message, post, request } from './api/client';
 import type { ModelStatus, Project } from './api/client';
 import { Overview } from './learning/Overview';
 import { useLearningRoute, projectLink } from './learning/navigation';
+import { ChatHome } from './study/ChatHome';
 import { Workspace } from './study/Workspace';
 import { Icon } from './ui/Icon';
 
@@ -107,6 +108,7 @@ export function App() {
   const pageName = {
     home: '全部学习',
     new: '新建学习活动',
+    chat: '普通聊天',
     path: '掌握路径',
     study: '学习对话',
     records: '学习记录',
@@ -209,6 +211,9 @@ export function App() {
             />
           ) : route.view === 'home' ? (
             <Overview projects={projects} />
+          ) : route.view === 'chat' && project ? (
+            <ChatHome key={project.id} project={project} session={route.params.get('session') || ''}
+              anchor={route.params.get('message') || ''} />
           ) : route.view !== 'missing' && project && status ? (
             <Workspace
               key={project.id + '/' + route.view}

@@ -37,8 +37,8 @@ export function Overview({ projects }: { projects: Project[] }) {
       <h1 className="shelf-heading">我的学习</h1>
       <div className="activity-grid">
         {matches.flatMap((p) =>
-          (['path', 'practice'] as const)
-            .filter((type) => filter === 'all' || filter === type)
+          (['chat', 'path', 'practice'] as const)
+            .filter((type) => filter === 'all' ? type === 'chat' : filter === type)
             .map((type) => (
               <a className="activity" href={projectLink(p.id, type)} key={p.id + type}>
                 <span className="tile-icon">
@@ -46,7 +46,7 @@ export function Overview({ projects }: { projects: Project[] }) {
                 </span>
                 <span className="tile-body">
                   <strong>{p.title}</strong>
-                  <small>{type === 'path' ? '掌握路径' : '练习'}</small>
+                  <small>{type === 'chat' ? '普通聊天' : type === 'path' ? '掌握路径' : '练习'}</small>
                 </span>
                 <Icon name="right" size={15} />
               </a>

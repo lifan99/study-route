@@ -459,7 +459,8 @@ export function ActivityDesk({
   }, [open, projectId, syncPending]);
 
   useEffect(() => {
-    const restored = selectedActivity(projectId);
+    const requested = new URLSearchParams(window.location.hash.split('?')[1]).get('run');
+    const restored = requested ? {id: requested, revision: undefined} : selectedActivity(projectId);
     const signal = view.current;
     let active = true;
     const lookupError = (error: unknown) => {
@@ -472,7 +473,7 @@ export function ActivityDesk({
         .map(sent => lookupChat(sent, signal).catch(error => { lookupError(error); return null; }))))
         .filter((sent): sent is ChatSubmission => sent !== null);
       if (!active || signal.aborted || navigation.current !== ticket || selectionRef.current) return;
-      if (found.length === 1 && await openChat(found[0]).catch(error => { lookupError(error); return false; })) return;
+      if (!requested && found.length === 1 && await openChat(found[0]).catch(error => { lookupError(error); return false; })) return;
       const jobs = initial ? await list : [];
       if (active && !signal.aborted && navigation.current === ticket && !selectionRef.current
         && restored && jobs.some(job => job.id === restored.id)) {

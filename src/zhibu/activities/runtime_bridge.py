@@ -129,7 +129,8 @@ class ActivityProjection:
         if text is not None:
             kind = (
                 "insufficient_evidence"
-                if row["capability"] == "chat" and reason == "missing_evidence"
+                if row["capability"] == "chat"
+                and reason in {"missing_evidence", "unverified_evidence"}
                 else "answer"
             )
             output = {"kind": kind, "text": text, "sources": json.loads(row["sources"])}

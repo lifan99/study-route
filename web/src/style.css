@@ -883,3 +883,13 @@ fieldset select, fieldset textarea, fieldset input, audio { max-width: 100%; }
   gap: .25rem;
 }
 .study-calendar button { overflow-wrap: anywhere; }
+
+.chat-retrieval {
+  border-top: 1px solid currentColor;
+  border-color: color-mix(in srgb, currentColor 18%, transparent);
+  margin-top: .65rem;
+  padding-top: .55rem;
+}
+.chat-retrieval > summary { cursor: pointer; width: fit-content; }
+.chat-retrieval > ol > li + li { margin-top: .5rem; }
+.chat-retrieval code { overflow-wrap: anywhere; }

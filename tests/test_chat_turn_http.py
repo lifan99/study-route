@@ -9,6 +9,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -30,6 +31,7 @@ from scripts.verify_turn_gateway import OFFLINE, local_api
 from zhibu.activities.chat_turn import ChatGateway
 from zhibu.agent.chat_model import ChatModelGateway
 from zhibu.db import connect
+from zhibu.runtime import gateway
 
 NOTE = "月标规程规定，积水时不得启动纸轮。"
 PROMPT = "请说明指定规程里纸轮的启动条件。"
@@ -46,9 +48,16 @@ def serve(root, pid, mids, pipe, stop, scenario, starts, provider):
                 action = "search:月标"
             elif not packet["clarification"] and scenario == "wait":
                 action = "clarify"
-            elif len(packet["searches"]) == 1 and scenario in {"second", "duplicate"}:
-                action = "search:" + ("量子绒舟" if scenario == "second" else "月标")
+            elif len(packet["searches"]) == 1 and scenario in {"second", "duplicate", "repeat_hit"}:
+                action = (
+                    "search:"
+                    + {"second": "量子绒舟", "duplicate": "月标", "repeat_hit": "纸轮"}[scenario]
+                )
         body = fixed_body(packet, action)
+        if scenario == "invalid_cite" and packet["stage"] == "answer":
+            body["citations"][0]["quote"] = "这段话不在资料中。"
+        if scenario == "invalid_model" and packet["stage"] == "answer":
+            body = {"unsupported_shape": True}
         if scenario == "wait" and packet["clarification"]:
             if packet["stage"] == "plan":
                 assert "resolved_question" not in packet
@@ -67,7 +76,16 @@ def serve(root, pid, mids, pipe, stop, scenario, starts, provider):
     gate = ChatGateway(
         model=model, allowed_projects=frozenset({pid}), model_materials={pid: frozenset(mids)}
     )
+
+    def broken_search(*args, **kwargs):
+        raise gateway.Failure("execution_failed")
+
+    from contextlib import nullcontext
+
     with (
+        patch.object(ChatGateway, "search", broken_search)
+        if scenario == "search_error"
+        else nullcontext(),
         count_retrievals(starts),
         local_api(root, chat_gateway=gate, lease_seconds=3 if provider else 15) as api,
     ):
@@ -123,7 +141,8 @@ def submit(api, pid, material=None, *, prompt=PROMPT):
 
 
 @pytest.mark.parametrize(
-    ("scenario", "expected_searches"), [("direct", 0), ("once", 1), ("duplicate", 1), ("second", 2)]
+    ("scenario", "expected_searches"),
+    [("direct", 0), ("once", 1), ("duplicate", 1), ("second", 2), ("repeat_hit", 2)],
 )
 def test_ordinary_chat_decisions_and_verbatim_source(tmp_path, scope, scenario, expected_searches):
     pid, doc = scope
@@ -149,8 +168,50 @@ def test_ordinary_chat_decisions_and_verbatim_source(tmp_path, scope, scenario, 
                 NOTE,
             )
             assert journal["evidence"][0]["passage_id"] == ref["passage_id"]
+        saved = api.get(urls(pid)[0] + "/chats/session").raise_for_status().json()["messages"][0]
+        process = saved["retrieval"]
+        assert process["status"] == "recorded"
+        assert [step["kind"] for step in process["steps"]] == ["initial", "followup"][
+            :expected_searches
+        ]
+        second_status = "repeated" if scenario == "repeat_hit" else "empty"
+        assert [step["status"] for step in process["steps"]] == ["found", second_status][
+            :expected_searches
+        ]
+        assert all(step["attempts"] == 1 for step in process["steps"])
+        if expected_searches:
+            source = process["steps"][0]["sources"][0]
+            assert source["passage_id"] == answer["sources"][0]["passage_id"]
+            assert source["version"] == doc["version"]
+            assert NOTE in source["quote"]
+            assert "text_sha256" not in source and "checkpoint" not in process
+        assert (
+            api.get(urls(pid)[0] + "/chats/session").json()["messages"][0]["retrieval"] == process
+        )
         assert submit(api, pid, doc, prompt=prompt) == tid
         assert edition_count(tmp_path, tid) == 1
+
+
+@pytest.mark.parametrize(
+    ("scenario", "phase", "reason", "step_status"),
+    [
+        ("invalid_cite", "completed", "unverified_evidence", "found"),
+        ("invalid_model", "failed", "model_output_invalid", "found"),
+        ("search_error", "failed", "execution_failed", "failed"),
+    ],
+)
+def test_chat_process_distinguishes_evidence_review_and_service_errors(
+    tmp_path, scope, scenario, phase, reason, step_status
+):
+    pid, doc = scope
+    with worker(tmp_path, pid, [doc["id"]], scenario) as (api, _):
+        tid = submit(api, pid, doc)
+        old, new = urls(pid)
+        result = observed(api, new + "/turns/" + tid, phase)
+        assert result["reason"] == reason and result["sources"] == []
+        saved = api.get(old + "/chats/session").raise_for_status().json()["messages"][0]
+        assert saved["reason"] == reason
+        assert saved["retrieval"]["steps"][0]["status"] == step_status
 
 
 @pytest.mark.parametrize("change", ["unchanged", "new_edition", "revoked"])
@@ -183,6 +244,17 @@ def test_kill_waiting_chat_then_answer_with_persisted_search(tmp_path, scope, ch
     with worker(tmp_path, pid, [] if change == "revoked" else mids, "wait", starts) as (api, _):
         refreshed = api.get(url).raise_for_status().json()
         assert refreshed["wait_id"] == wait["wait_id"]
+        current = api.get(urls(pid)[0] + "/chats/session").raise_for_status().json()["messages"][0]
+        if change == "unchanged":
+            assert current["retrieval"]["steps"][0]["status"] == "found"
+        else:
+            assert current["retrieval"] == {
+                "status": "version_changed" if change == "new_edition" else "unavailable",
+                "steps": [],
+            }
+            assert current["sources"] == [] and current["text"] is None
+            assert NOTE not in json.dumps(current, ensure_ascii=False)
+            assert calls(api, url)["evidence"] == []
         cmd = {"after": old_cursor, "answer": "只核对积水时是否允许启动。"}
         api.post(old_url + "/answer", json=cmd).raise_for_status()
         if change != "unchanged":
@@ -653,3 +725,117 @@ def test_chat_progress_keeps_actions_and_events_on_one_read_snapshot(tmp_path, s
         finally:
             resume_reader.set()
             release_provider.set()
+
+
+def test_source_free_history_survives_chat_gateway_configuration(tmp_path, scope):
+    pid, _ = scope
+    starts = CTX.Value("i", 0)
+    old, new = urls(pid)
+    with worker(tmp_path, pid, [], "direct", starts) as (api, _):
+        other = project(api)
+        tid = submit(api, pid, prompt="为什么会有影子？")
+        url = new + "/turns/" + tid
+        assert observed(api, url, "completed")["text"] == "离线固定回答。"
+        original_calls = calls(api, url)
+        assert original_calls["evidence"] == []
+
+    # The configured project must not affect access to a different project's saved answer.
+    for selected in (None, other, pid):
+        manager = (
+            local_api(tmp_path)
+            if selected is None
+            else worker(tmp_path, selected, [], "direct", starts)
+        )
+        with manager as instance:
+            api = instance if selected is None else instance[0]
+            assert api.get(url).raise_for_status().json()["text"] == "离线固定回答。"
+            detail = api.get(old + "/activities/" + tid).raise_for_status().json()
+            assert detail["output"]["text"] == "离线固定回答。"
+            (saved,) = api.get(old + "/chats/session").raise_for_status().json()["messages"]
+            assert saved["text"] == "离线固定回答。" and saved["notice"] == ""
+            assert calls(api, url) == original_calls
+    assert starts.value == 0
+
+
+@pytest.mark.parametrize("changed", ["uncited", "cited"])
+def test_history_separates_published_quote_from_other_search_hits(tmp_path, scope, changed):
+    pid, cited_doc = scope
+    with TestClient(isolated_app(tmp_path), base_url=BASE) as setup:
+        unused_doc = upload(setup, pid, "月标规程对桌面灯泡另有说明。", "附件.txt")
+    docs = [cited_doc, unused_doc]
+    stages = []
+
+    def respond(request):
+        packet = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        stage = packet["stage"]
+        stages.append(stage)
+        if stage == "answer":
+            cited = next(p for p in packet["passages"] if p["text"] == NOTE)
+            return fixed_response(
+                {"text": NOTE, "citations": [{"passage_id": cited["id"], "quote": NOTE}]}
+            )
+        action = "search:月标" if stage == "plan" and not packet["searches"] else "answer"
+        return fixed_response(fixed_body(packet, action))
+
+    gate = ChatGateway(
+        model=ChatModelGateway(
+            enabled=True,
+            base_url=OFFLINE,
+            model="fixed-chat",
+            transport=httpx.MockTransport(respond),
+        ),
+        allowed_projects=frozenset({pid}),
+        model_materials={pid: frozenset(d["id"] for d in docs)},
+    )
+    old, new = urls(pid)
+    with local_api(tmp_path, chat_gateway=gate) as api:
+        body = {
+            "prompt": PROMPT,
+            "activity": "chat",
+            "tools": ["materials"],
+            "request_id": "synth",
+            "session_id": "session",
+            "material_ids": [d["id"] for d in docs],
+            "editions": {d["id"]: d["version"] for d in docs},
+        }
+        tid = api.post(old + "/runs/activity", json=body).raise_for_status().json()["run_id"]
+        url = new + "/turns/" + tid
+        answer = observed(api, url, "completed")
+        assert answer["text"] == NOTE
+        (ref,) = answer["sources"]
+        journal = calls(api, url)
+        assert {r["material_id"] for r in journal["evidence"]} == {d["id"] for d in docs}
+        earlier = list(stages)
+
+        # Simulate a passage reparse without an edition change in this disposable database.
+        with closing(connect(tmp_path)) as db, db:
+            db.execute(
+                "UPDATE material_passages SET text=? WHERE material_id=?",
+                ("月标规程已重排，原段落不再存在。", docs[changed == "uncited"]["id"]),
+            )
+
+        expected_text, expected_sources = (NOTE, [ref]) if changed == "uncited" else (None, [])
+        (saved,) = api.get(old + "/chats/session").raise_for_status().json()["messages"]
+        assert saved["retrieval"] == {"status": "unavailable", "steps": []}
+        assert (saved["text"], saved["sources"]) == (expected_text, expected_sources)
+        snapshot = api.get(url).raise_for_status().json()
+        assert (snapshot["text"], snapshot["sources"]) == (expected_text, expected_sources)
+        detail = api.get(old + "/activities/" + tid).raise_for_status().json()["output"]
+        assert detail["sources"] == expected_sources
+        if changed == "uncited":
+            assert detail["text"] == NOTE
+        else:
+            assert NOTE not in detail["text"]
+        native = {k: v for k, v in body.items() if k not in {"activity", "tools", "request_id"}} | {
+            "capability": "chat",
+            "submission_id": body["request_id"],
+        }
+        replay = api.post(new + "/turns", json=native).raise_for_status().json()
+        assert (replay["turn_id"], replay["text"], replay["sources"]) == (
+            tid,
+            expected_text,
+            expected_sources,
+        )
+        refreshed_calls = calls(api, url)
+        assert refreshed_calls["evidence"] == [] and refreshed_calls["calls"] == journal["calls"]
+        assert stages == earlier

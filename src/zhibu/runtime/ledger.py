@@ -108,16 +108,21 @@ def call(db: sqlite3.Connection, tid: str, step: str) -> sqlite3.Row | None:
     ).fetchone()
 
 
-def evidence(db: sqlite3.Connection, tid: str) -> list[dict]:
-    """Keep the first position of each verified hit, including a pinned source or follow-up."""
-    rows = db.execute(
-        """SELECT checkpoint FROM runtime_calls WHERE turn_id=? AND state='completed'
+def search_rows(db: sqlite3.Connection, tid: str) -> list[sqlite3.Row]:
+    return db.execute(
+        """SELECT step,state,attempts,checkpoint FROM runtime_calls WHERE turn_id=?
            AND (step='search' OR step GLOB 'search.*') ORDER BY rowid""",
         (tid,),
-    )
+    ).fetchall()
+
+
+def evidence(db: sqlite3.Connection, tid: str) -> list[dict]:
+    """Keep the first position of each verified hit, including a pinned source or follow-up."""
     ordered = {}
-    for (checkpoint,) in rows:
-        for ref in json.loads(checkpoint):
+    for row in search_rows(db, tid):
+        if row["state"] != "completed":
+            continue
+        for ref in json.loads(row["checkpoint"]):
             key = (ref["material_id"], ref["version"], ref["passage_id"])
             ordered.setdefault(key, ref)
     return list(ordered.values())

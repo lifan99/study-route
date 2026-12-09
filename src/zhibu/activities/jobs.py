@@ -65,6 +65,8 @@ def init_db(db: sqlite3.Connection) -> None:
         """CREATE TABLE IF NOT EXISTS activity_runs(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),request_id TEXT NOT NULL,
         activity TEXT NOT NULL,spec TEXT NOT NULL,editions TEXT NOT NULL,state TEXT NOT NULL,output TEXT NOT NULL DEFAULT '{}',
         owner TEXT,lease_until REAL,error TEXT,UNIQUE(project_id,request_id))""",
+        """CREATE INDEX IF NOT EXISTS activity_chat_session
+        ON activity_runs(project_id,json_extract(spec,'$.session_id')) WHERE activity='chat'""",
         """CREATE TABLE IF NOT EXISTS activity_events(run_id TEXT NOT NULL REFERENCES activity_runs(id),seq INTEGER NOT NULL,state TEXT NOT NULL,
         occurred_at REAL NOT NULL,PRIMARY KEY(run_id,seq))""",
         """CREATE TABLE IF NOT EXISTS chat_clarifications(
@@ -306,6 +308,21 @@ def _clarifications(db: sqlite3.Connection, run_id: str) -> list[dict]:
     ]
 
 
+def used_web_history(db: sqlite3.Connection, project_id: str, run_id: str) -> bool:
+    """Older V1 replies could paraphrase an earlier web answer after web was switched off."""
+    return (
+        db.execute(
+            """WITH RECURSIVE lineage(id) AS (
+            SELECT ? UNION SELECT json_extract(r.spec,'$.parent_run_id') FROM activity_runs r
+            JOIN lineage l ON l.id=r.id WHERE r.project_id=? AND r.engine_version=1
+        ) SELECT 1 FROM lineage l JOIN activity_runs r ON r.id=l.id, json_each(r.spec,'$.tools') t
+        WHERE r.project_id=? AND t.value='web' LIMIT 1""",
+            (run_id, project_id, project_id),
+        ).fetchone()
+        is not None
+    )
+
+
 def _chat_context(db, project_id, req, run_id):
     goal = (
         questions.objective_for(db, store.get_project(db, project_id), req.objective_id)["goal"]
@@ -327,8 +344,14 @@ def _chat_context(db, project_id, req, run_id):
             # memory does not authorize handing that transcript to a different model.
             break
         parent = view(parent_row)
-        pair = {"prompt": parent["prompt"], "reply": parent["output"]["text"]}
+        # A legacy reply or clarification may quote a web result even without a
+        # separate citation. Do not carry it across a withdrawn per-turn grant.
+        pair = {"prompt": parent["prompt"]}
         clarified = _clarifications(db, parent_id)
+        if "web" not in req.tools and used_web_history(db, project_id, parent_id):
+            clarified = [{"answer": item["answer"]} for item in clarified]
+        else:
+            pair["reply"] = parent["output"]["text"]
         if clarified:
             pair["clarifications"] = clarified
         size = len(store.encode(pair))

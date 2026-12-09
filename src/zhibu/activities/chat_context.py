@@ -77,8 +77,8 @@ def _same_sources(
     return saved.source == spec.source and json.loads(row["editions"]) == editions
 
 
-def _citations(db, pid, editions, sources):
-    """Only the exact published quote on the current parser/edition can seed a follow-up."""
+def checked_citations(db, pid, editions, sources):
+    """Resolve only exact published quotes on the current parser and edition."""
     refs = []
     for source in sources:
         mid = source.get("material_id")
@@ -167,6 +167,8 @@ def freeze(
         pair = {"prompt": saved.prompt}
         clarifications = jobs._clarifications(db, parent["id"])
         same_sources = _same_sources(spec, saved, parent, editions)
+        if parent["engine_version"] == 1 and jobs.used_web_history(db, pid, parent["id"]):
+            same_sources = False
         if same_sources:
             pair["reply"] = reply.get("text", "")
             if not pair["reply"]:
@@ -184,7 +186,7 @@ def freeze(
         if spec.source and any(c.get("passage_id") != spec.source.passage_id for c in published):
             # A legacy answer may have cited a different passage in the same edition.
             break
-        cited = _citations(db, pid, editions, published)
+        cited = checked_citations(db, pid, editions, published)
         if len(set(seed) | {ref["passage_id"] for ref, _ in cited}) > 5:
             break
         # History remembers the adopted slice independently of the evidence checkpoint.

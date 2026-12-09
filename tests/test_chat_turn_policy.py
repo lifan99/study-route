@@ -272,7 +272,7 @@ def test_a_clicked_paragraph_excludes_another_paragraph_even_within_same_edition
         [p["id"] for p in packet["passages"]] == [PASSAGE["id"]]
         for _, packet in steps.model_api.packets
     )
-    assert result.completion_reason == "missing_evidence" and not result.reply["citations"]
+    assert result.completion_reason == "unverified_evidence" and not result.reply["citations"]
 
 
 def test_a_tutoring_question_wait_replays_the_actual_neutral_question():
@@ -349,7 +349,7 @@ def test_complete_review_with_no_supported_claims_is_still_insufficient():
     steps = Steps(plan("answer", True), draft(), review("unknown"))
     steps.visible = [PASSAGE]
     result = run(steps, source_required=True)
-    assert result.completion_reason == "missing_evidence"
+    assert result.completion_reason == "unverified_evidence"
     assert result.reply["citations"] == []
 
 

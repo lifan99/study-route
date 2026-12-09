@@ -43,7 +43,8 @@ def turn_routes(open_db: Callable[[], sqlite3.Connection], service: TurnService)
     @router.get("/turns/{turn_id}")
     def read(project_id: str, turn_id: str) -> Snapshot:
         with closing(open_db()) as db:
-            return store.snapshot(store.load(db, project_id, turn_id))
+            db.execute("BEGIN")
+            return service.public_snapshot(db, store.load(db, project_id, turn_id))
 
     @router.get("/turns/{turn_id}/calls")
     def calls(project_id: str, turn_id: str) -> ledger.History:

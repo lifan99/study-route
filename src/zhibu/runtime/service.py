@@ -16,6 +16,8 @@ from .contracts import (
     Denied,
     Finish,
     Projection,
+    PublicReader,
+    PublicVisibility,
     Snapshot,
     StepInput,
     Stop,
@@ -43,12 +45,14 @@ class TurnService:
         *,
         accepting: bool,
         lease_seconds: float,
+        public_readers: Mapping[str, PublicReader] | None = None,
     ):
         if not 0 < lease_seconds <= 3600:
             raise ValueError("执行期限须大于零且不超过一小时")
         self.open_db = open_db
         self.projection = projection
         self.capabilities = dict(capabilities)
+        self.public_readers = dict(public_readers or {})
         self.closed_capabilities: frozenset[str] = frozenset()
         self.accepting = accepting
         self.lease_seconds = lease_seconds
@@ -82,7 +86,7 @@ class TurnService:
                     req.prompt,
                 ):
                     raise Conflict("同一发送的内容或能力已改变")
-                return store.snapshot(row)
+                return self.public_snapshot(db, row)
             cap = self.capabilities.get(req.capability)
             if not self.accepting or cap is None or req.capability in self.closed_capabilities:
                 raise Denied("工作区未开放此能力的新回合")
@@ -111,9 +115,30 @@ class TurnService:
                 )
             return store.snapshot(store.transition(db, self.projection, row, "queued"))
 
+    def _public_visibility(self, db, row, sources: list[dict]) -> PublicVisibility:
+        policy = self.public_readers.get(row["capability"])
+        return policy(db, row, sources) if policy else PublicVisibility()
+
+    def saved_visibility(self, db, pid: str, tid: str, sources: list[dict]) -> PublicVisibility:
+        """Check a saved projection inside the caller's read transaction."""
+        try:
+            row = store.load(db, pid, tid)
+        except KeyError:
+            return PublicVisibility("unavailable")
+        return self._public_visibility(db, row, sources)
+
+    def public_snapshot(self, db, row, snapshot: Snapshot | None = None) -> Snapshot:
+        result = snapshot if snapshot is not None else store.snapshot(row)
+        if (result.text is not None or result.question is not None or result.sources) and not (
+            self._public_visibility(db, row, result.sources).answer_visible
+        ):
+            return result.model_copy(update={"sources": [], "text": None, "question": None})
+        return result
+
     def command(self, project_id: str, tid: str, cmd: TurnCommand) -> Snapshot:
         with self._write() as db:
-            return self._apply(db, store.load(db, project_id, tid), cmd, "v2")
+            row = store.load(db, project_id, tid)
+            return self.public_snapshot(db, row, self._apply(db, row, cmd, "v2"))
 
     def legacy_command(
         self,
@@ -343,11 +368,13 @@ class TurnService:
             ):
                 refs = ledger.evidence(db, tid)
                 try:
-                    if cap.guard:
-                        cap.guard(db, project_id, tid)
-                    cap.ports.read(
-                        db, project_id, json.loads(pinned["editions"]), refs, for_model=False
-                    )
+                    editions = json.loads(pinned["editions"])
+                    if self._public_visibility(db, row, []).scope != "visible":
+                        refs = []
+                    else:
+                        if cap.guard:
+                            cap.guard(db, project_id, tid)
+                        cap.ports.read(db, project_id, editions, refs, for_model=False)
                 except gateway.Failure:
                     refs = []
             return ledger.history(db, tid, refs)

@@ -272,6 +272,22 @@ def ingest(
     return {"id": material_id, "name": name, "version": version, "pages": pages, "format": fmt}
 
 
+def current_versions(
+    conn: sqlite3.Connection, project_id: str, material_ids: list[str]
+) -> dict[str, str]:
+    """Read just the active versions of the requested materials."""
+    if not material_ids:
+        return {}
+    selected = ",".join("?" for _ in material_ids)
+    rows = conn.execute(
+        f"""SELECT m.id, m.version FROM current_materials m
+            JOIN material_versions v ON v.material_id=m.id AND v.version=m.version
+            WHERE m.project_id=? AND m.id IN ({selected})""",
+        (project_id, *material_ids),
+    )
+    return dict(rows)
+
+
 def list_materials(conn: sqlite3.Connection, project_id: str) -> list[dict]:
     rows = conn.execute(
         """SELECT m.id, m.name, m.version, v.pages, v.format

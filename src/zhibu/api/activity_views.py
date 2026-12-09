@@ -34,10 +34,18 @@ def activity_routes(
 ) -> APIRouter:
     r = APIRouter(prefix="/api/projects/{project_id}")
 
-    def reasoning_efforts(project_id: str) -> tuple[ReasoningEffort, ...]:
-        from zhibu.activities.chat_turn import ChatGateway
-        from zhibu.runtime.gateway import GatewayCapability
+    from zhibu.activities.chat_turn import ChatGateway
+    from zhibu.api.chat_history import history_routes
+    from zhibu.runtime.gateway import GatewayCapability
 
+    chat = runtime.capabilities.get("chat")
+    gateway = (
+        chat.ports
+        if isinstance(chat, GatewayCapability) and isinstance(chat.ports, ChatGateway)
+        else None
+    )
+
+    def reasoning_efforts(project_id: str) -> tuple[ReasoningEffort, ...]:
         cap = runtime.capabilities.get("chat")
         if (
             "chat" in enabled
@@ -77,7 +85,10 @@ def activity_routes(
     def start(project_id: str, body: jobs.Request):
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            return jobs.start(db, project_id, body, enabled, providers)
+            job = jobs.start(db, project_id, body, enabled, providers)
+            return visible_activity(
+                db, project_id, job, jobs.load(db, project_id, job["id"])["engine_version"]
+            )
 
     def dispatch(project_id: str, page: RunPage) -> None:
         Thread(
@@ -114,9 +125,6 @@ def activity_routes(
             if not runtime.accepting or "chat" not in enabled or not local_chat(body):
                 return False
             # A project not opted into the new gateway keeps ordinary legacy chat.
-            from zhibu.activities.chat_turn import ChatGateway
-            from zhibu.runtime.gateway import GatewayCapability
-
             if (
                 isinstance(cap, GatewayCapability)
                 and isinstance(cap.ports, ChatGateway)
@@ -229,12 +237,33 @@ def activity_routes(
         dispatch(project_id, page)
         return page
 
+    def visible_activity(db, project_id, job, engine):
+        # Older activities retain their saved answer and broken old-version backlink;
+        # 6A-02 adds revocable receipts only for the new chat path.
+        if (
+            engine == 2
+            and job["activity"] == "chat"
+            and job["output"]
+            and not runtime.saved_visibility(
+                db, project_id, job["id"], job["output"].get("sources", [])
+            ).answer_visible
+        ):
+            return job | {
+                "output": {
+                    "kind": "insufficient_evidence",
+                    "text": "本轮资料权限或版本已变更，原答复暂不可展示。",
+                    "sources": [],
+                }
+            }
+        return job
+
     @r.get("/activities")
     def activities(project_id: str):
         with closing(open_db()) as db:
+            db.execute("BEGIN")
             store.get_project(db, project_id)
             return [
-                jobs.view(row)
+                visible_activity(db, project_id, jobs.view(row), row["engine_version"])
                 for row in db.execute(
                     "SELECT * FROM activity_runs WHERE project_id=? ORDER BY rowid DESC",
                     (project_id,),
@@ -245,7 +274,13 @@ def activity_routes(
     def read(project_id: str, run_id: str, revision: int | None = None):
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            return editions.read(db, project_id, run_id, revision)
+            row = jobs.load(db, project_id, run_id)
+            return visible_activity(
+                db,
+                project_id,
+                editions.read(db, project_id, run_id, revision),
+                row["engine_version"],
+            )
 
     @r.get("/activities/{run_id}/download")
     def download(project_id: str, run_id: str, request: Request, revision: int | None = None):
@@ -323,7 +358,14 @@ def activity_routes(
 
     @r.post("/activities/{run_id}/advance")
     def advance(project_id: str, run_id: str, after: int | None = Query(None, ge=0)):
-        return jobs.advance(open_db, tutor, enabled, project_id, run_id, after, providers, renderer)
+        result = jobs.advance(
+            open_db, tutor, enabled, project_id, run_id, after, providers, renderer
+        )
+        with closing(open_db()) as db:
+            db.execute("BEGIN")
+            return visible_activity(
+                db, project_id, result, jobs.load(db, project_id, run_id)["engine_version"]
+            )
 
     @r.post("/activities/{run_id}/display")
     def display(project_id: str, run_id: str, body: Display):
@@ -331,7 +373,12 @@ def activity_routes(
             db.execute("BEGIN IMMEDIATE")
             row = jobs.load(db, project_id, run_id)
             spec = json.loads(row["spec"])
-            viewed = editions.read(db, project_id, run_id, body.revision)
+            viewed = visible_activity(
+                db,
+                project_id,
+                editions.read(db, project_id, run_id, body.revision),
+                row["engine_version"],
+            )
             output = viewed["output"]
             parts = output.get(
                 "steps", output.get("nodes", output.get("lines", output.get("chapters", [])))
@@ -409,10 +456,13 @@ def activity_routes(
         if pinned(project_id, run_id):
             runtime.legacy_command(project_id, run_id, "cancel")
             with closing(open_db()) as db:
-                return jobs.view(jobs.load(db, project_id, run_id))
+                db.execute("BEGIN")
+                row = jobs.load(db, project_id, run_id)
+                return visible_activity(db, project_id, jobs.view(row), row["engine_version"])
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            return jobs.transition(db, project_id, run_id, "cancel")
+            result = jobs.transition(db, project_id, run_id, "cancel")
+            return visible_activity(db, project_id, result, 1)
 
     def confirm_book(project_id: str, run_id: str, action: str, after: int | None) -> dict:
         with closing(open_db()) as db, db:
@@ -432,4 +482,7 @@ def activity_routes(
     def confirm(project_id: str, run_id: str, after: int | None = Query(None, ge=0)):
         return confirm_book(project_id, run_id, "confirm", after)
 
+    r.include_router(
+        history_routes(open_db, gateway if runtime.accepting else None, enabled, tutor, runtime)
+    )
     return r

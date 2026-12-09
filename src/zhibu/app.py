@@ -30,6 +30,7 @@ from pypdf import PdfReader
 
 from zhibu.activities import (
     chat_context,
+    chat_visibility,
     jobs,
     lessons,
     margins,
@@ -151,18 +152,28 @@ def create_app(
         capabilities["gateway_acceptance"] = gateway.GatewayCapability(turn_gateway)
     if capabilities.keys() & jobs.TOOLS.keys():
         raise ValueError("本批只能显式注册独立能力，已有活动仍由原引擎执行")
+    chat_version = None
     if chat_gateway is not None:
         from zhibu.activities.chat_turn import workflow
 
-        capabilities["chat"] = gateway.GatewayCapability(
+        chat = gateway.GatewayCapability(
             chat_gateway, version=1, workflow=workflow, guard=chat_context.guard
         )
+        capabilities["chat"] = chat
+        chat_version = chat.version
     runtime = TurnService(
         open_db,
         ActivityProjection(),
         capabilities,
         accepting=runtime_v2,
         lease_seconds=runtime_lease_seconds,
+        public_readers={
+            "chat": partial(
+                chat_visibility.runtime_visibility,
+                chat_gateway=chat_gateway,
+                gateway_version=chat_version,
+            )
+        },
     )
 
     @asynccontextmanager

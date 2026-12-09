@@ -120,7 +120,7 @@ class ChatGateway(TurnGateway):
 def _gap(text: str = _MISSING) -> Outcome:
     return Outcome(
         reply={"kind": "limitation", "text": text, "citations": []},
-        completion_reason="missing_evidence",
+        completion_reason="unverified_evidence" if text == _UNSUPPORTED else "missing_evidence",
     )
 
 

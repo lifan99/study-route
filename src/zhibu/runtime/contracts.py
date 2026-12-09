@@ -21,6 +21,20 @@ Phase = Literal[
     "reconciliation_required",
 ]
 Action = Literal["answer", "cancel", "retry"]
+ReadScope = Literal["visible", "unavailable", "version_changed"]
+
+
+@dataclass(frozen=True)
+class PublicVisibility:
+    scope: ReadScope = "visible"
+    citations_valid: bool = True
+
+    @property
+    def answer_visible(self) -> bool:
+        return self.scope == "visible" and self.citations_valid
+
+
+PublicReader = Callable[[sqlite3.Connection, sqlite3.Row, list[dict]], PublicVisibility]
 
 
 class Conflict(ValueError):
