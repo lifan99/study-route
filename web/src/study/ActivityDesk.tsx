@@ -632,16 +632,17 @@ export function ActivityDesk({
   const allowed = caps.find((c) => c.name === kind);
   const isChat = job?.activity === 'chat';
   const controls = isChat ? progress?.chat_runtime : null;
+  const actions = controls?.allowed_actions ?? progress?.allowed_actions;
   const actionsReady = progress && !progress.has_more && !(isChat && progressError);
-  const needsReconciliation = isChat && (controls?.phase === 'reconciliation_required'
+  const needsReconciliation = (isChat || !!actions) && (controls?.phase === 'reconciliation_required'
     || progress?.reason === 'external_result_unknown' || progress?.reason === 'capability_changed');
-  const canRetry = actionsReady && (controls
-    ? controls.allowed_actions.includes('retry')
+  const canRetry = actionsReady && (actions
+    ? actions.includes('retry')
     : !needsReconciliation && ['queued','failed','interrupted'].includes(progress.state)
       && !['budget_exhausted','missing_evidence','conditions_unresolved','chapter_gap'].includes(progress.reason ?? ''));
   const oldCanCancel = progress && ['queued','running','waiting','interrupted'].includes(progress.state);
-  const canCancel = isChat
-    ? actionsReady && (controls ? controls.allowed_actions.includes('cancel') : oldCanCancel)
+  const canCancel = isChat || actions
+    ? actionsReady && (actions ? actions.includes('cancel') : oldCanCancel)
     : oldCanCancel;
   const canAnswer = actionsReady && (!controls || controls.allowed_actions.includes('answer'));
   return (
@@ -801,7 +802,7 @@ export function ActivityDesk({
                 <button onClick={() => void run(() => command('retry'))}>仅重试失败章节</button>
             )}
             {job.activity === 'research' && job.state === 'completed' && progress
-              && !progress.has_more && ['partial','failed'].includes(progress.state)
+              && !progress.has_more && (!actions || actions.includes('retry-partial')) && ['partial','failed'].includes(progress.state)
               && job.output.sections?.some((part) => part.unavailable?.length) && (
                 <button onClick={() => void run(() => command('retry'))}>仅重试失败子题</button>
             )}

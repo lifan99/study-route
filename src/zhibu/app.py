@@ -121,6 +121,7 @@ def create_app(
     activity_admissions: frozenset[str] = frozenset(),
     paused_activities: frozenset[str] = frozenset(),
     solve_v2: bool = False,
+    research_v2: bool = False,
     activity_permits=None,
     turn_gateway: TurnGateway | None = None,
     chat_gateway: "ChatGateway | None" = None,
@@ -194,15 +195,18 @@ def create_app(
         chat_version = chat.version
     tutor = model if model is not None else configured_model()
     from zhibu.activities.durable import SolveActivity
+    from zhibu.activities.research_native import ResearchActivity
 
-    if "solve" not in activities:
-        capabilities["solve"] = SolveActivity(
-            tutor, enabled, sources, activity_permits or (lambda *_: False)
-        )
-    if solve_v2:
-        if "solve" in paused_activities:
-            raise ValueError("解题不能同时接单和排空")
-        activity_admissions = activity_admissions | {"solve"}
+    for factory, accepting in ((SolveActivity, solve_v2), (ResearchActivity, research_v2)):
+        name = factory.name
+        if name not in activities:
+            capabilities[name] = factory(
+                tutor, enabled, sources, activity_permits or (lambda *_: False)
+            )
+        if accepting:
+            if name in paused_activities:
+                raise ValueError("同一活动不能同时接单和排空")
+            activity_admissions = activity_admissions | {name}
     study = study_native.StudyCapability(tutor, study_permits or (lambda pid, editions: False))
     if "study" in capabilities:
         raise ValueError("正式学习只允许通过教学执行入口注册")
@@ -675,6 +679,7 @@ def main() -> None:
         metavar="PROJECT_ID:MATERIAL_ID",
         help="允许教学模型使用此项目的指定材料，可重复",
     )
+    parser.add_argument("--research-v2", action="store_true", help="为新研究启用共享执行")
     parser.add_argument("--solve-v2", action="store_true", help="为新解题启用共享执行")
     parser.add_argument(
         "--activity-model-project", action="append", default=[], metavar="ACTIVITY:PROJECT_ID"
@@ -749,6 +754,7 @@ def main() -> None:
             chat_gateway=chat_gateway,
             study_v2=args.study_v2,
             solve_v2=args.solve_v2,
+            research_v2=args.research_v2,
             activity_permits=activity_permits,
             study_permits=lambda pid, editions: (
                 pid in study_grants and editions.keys() <= study_grants[pid]

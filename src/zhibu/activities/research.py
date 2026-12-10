@@ -112,6 +112,7 @@ def configured_sources() -> dict[str, Provider]:
                 for e in root.findall(ns + "entry")
             ]
 
+        papers.route_id = "arxiv:api/query:v1"
         providers["papers"] = papers
     return providers
 

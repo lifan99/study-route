@@ -83,6 +83,13 @@ def init_db(db: sqlite3.Connection) -> None:
     db.execute("""CREATE TABLE IF NOT EXISTS activity_input_pins(
         run_id TEXT PRIMARY KEY REFERENCES activity_runs(id), question TEXT,
         attachment_digest TEXT NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS activity_continuations(
+        run_id TEXT PRIMARY KEY REFERENCES activity_runs(id), pending TEXT NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS research_provider_pins(
+        run_id TEXT PRIMARY KEY REFERENCES activity_runs(id), routes TEXT NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS activity_edition_states(
+        run_id TEXT NOT NULL REFERENCES activity_runs(id), revision INTEGER NOT NULL,
+        state TEXT NOT NULL, public_state TEXT NOT NULL, PRIMARY KEY(run_id,revision))""")
     progress.init_db(db)
 
 

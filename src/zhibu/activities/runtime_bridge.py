@@ -263,5 +263,10 @@ def publish_artifact(db, row):
     )
     run = jobs.load(db, row["project_id"], rid)
     public, _ = progress.state(run, json.loads(run["output"]))
+    if revision:
+        db.execute(
+            "INSERT OR IGNORE INTO activity_edition_states VALUES(?,?,?,?)",
+            (rid, revision, state, public),
+        )
     jobs.event(db, rid, state, public)
     return progress.last_seq(db, rid)

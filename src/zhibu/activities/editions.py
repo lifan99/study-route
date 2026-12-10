@@ -98,7 +98,21 @@ def apply(db, pid, rid, proposal=None, undo_revision=None):
 def read(db, pid, rid, revision=None):
     view = jobs.view(jobs.load(db, pid, rid))
     rev = latest(db, rid)
-    if revision is None or revision == rev:
+    if revision is None:
+        return view | {"revision": rev}
+    snapshot = db.execute(
+        """SELECT e.output,s.state,s.public_state FROM activity_edition_states s
+        JOIN artifact_editions e USING(run_id,revision) WHERE s.run_id=? AND s.revision=?""",
+        (rid, revision),
+    ).fetchone()
+    if snapshot:
+        return view | {
+            "revision": revision,
+            "output": json.loads(snapshot["output"]),
+            "state": snapshot["state"],
+            "workflow_state": snapshot["public_state"],
+        }
+    if revision == rev:
         return view | {"revision": rev}
     row = db.execute(
         "SELECT output FROM artifact_editions WHERE run_id=? AND revision=?", (rid, revision)

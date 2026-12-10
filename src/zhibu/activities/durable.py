@@ -3,14 +3,14 @@
 import hashlib
 import json
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from zhibu.agent.model import ModelUnavailable, before_model_call, model_usage
 from zhibu.agent.routing import RoutedModel
 from zhibu.agent.runtime import OpenAICompatibleModel
 from zhibu.materials import library
 from zhibu.runtime import gateway, ledger, store
-from zhibu.runtime.contracts import ActivitySubmission, Denied
+from zhibu.runtime.contracts import ActivitySubmission, Conflict, Denied
 from zhibu.runtime.native import ActivityCapability, NativeResult, Publication
 from zhibu.turns import questions
 from zhibu.turns.basis import read_frozen_sources
@@ -186,6 +186,12 @@ class DurableActivity(ActivityCapability[Result]):
     def inputs(self, db, pid, req, editions, artifact):
         return jobs.read_scope(db, pid, req, editions, req.prompt)
 
+    def working_artifact(self, db, run_id, artifact):
+        return artifact
+
+    def external_steps(self, revision, req):
+        return frozenset()
+
     def step(self, author, context, artifact, sources, req, stages):
         raise NotImplementedError
 
@@ -197,7 +203,7 @@ class DurableActivity(ActivityCapability[Result]):
             activity = jobs.load(db, pid, tid)
             req = jobs.Request.model_validate_json(activity["spec"])
             editions = json.loads(activity["editions"])
-            artifact = json.loads(activity["output"])
+            artifact = self.working_artifact(db, tid, json.loads(activity["output"]))
         try:
             with closing(execution.open_db()) as db:
                 db.execute("BEGIN")
@@ -222,7 +228,9 @@ class DurableActivity(ActivityCapability[Result]):
             stages = gateway.Execution(
                 execution.open_db,
                 execution.write,
-                gateway.GatewayCapability(ports),
+                gateway.GatewayCapability(
+                    ports, external_steps=self.external_steps(row["artifact_revision"], req)
+                ),
                 pid,
                 tid,
                 execution.generation,
@@ -262,3 +270,51 @@ class SolveActivity(DurableActivity):
             reason=output.get("stop_reason"),
             public_state="partial" if phase == "failed" and output["steps"] else None,
         )
+
+
+class RetryActivity(DurableActivity):
+    """Persist only the still-valid domain indices, outside the public report."""
+
+    commands = frozenset({"retry-partial"})
+    pending_key: str
+
+    def retry_indices(self, artifact):
+        raise NotImplementedError
+
+    def prepare_command(self, db, row, command):
+        if command.action != "retry-partial":
+            return super().prepare_command(db, row, command)
+        indices = self.retry_indices(json.loads(row["artifact"]))
+        if not indices:
+            raise Conflict("当前产物没有可补做的部分")
+        run = jobs.load(db, row["project_id"], row["id"])
+        try:
+            self.authorize(
+                db,
+                row["project_id"],
+                jobs.Request.model_validate_json(run["spec"]),
+                json.loads(run["editions"]),
+            )
+        except gateway.Failure as exc:
+            raise Denied("活动权限已改变") from exc
+        self.save_pending(db, row["id"], indices)
+
+    def save_pending(self, db, rid, indices):
+        db.execute(
+            "INSERT INTO activity_continuations VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET pending=excluded.pending",
+            (rid, json.dumps(indices)),
+        )
+
+    def working_artifact(self, db, run_id, artifact):
+        saved = db.execute(
+            "SELECT pending FROM activity_continuations WHERE run_id=?", (run_id,)
+        ).fetchone()
+        if saved and (indices := json.loads(saved[0])):
+            return artifact | {self.pending_key: indices}
+        return artifact
+
+    def commit(self, db, owner, result):
+        publication = super().commit(db, owner, result)
+        output = dict(publication.artifact)
+        self.save_pending(db, owner.turn_id, output.pop(self.pending_key, []))
+        return replace(publication, artifact=output)
