@@ -80,6 +80,9 @@ def init_db(db: sqlite3.Connection) -> None:
     db.execute("""CREATE TABLE IF NOT EXISTS activity_operation_views(
         run_id TEXT NOT NULL REFERENCES activity_runs(id), seq INTEGER NOT NULL,
         progress TEXT NOT NULL, activity TEXT NOT NULL, PRIMARY KEY(run_id,seq))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS activity_input_pins(
+        run_id TEXT PRIMARY KEY REFERENCES activity_runs(id), question TEXT,
+        attachment_digest TEXT NOT NULL)""")
     progress.init_db(db)
 
 
@@ -186,7 +189,14 @@ def authorize(req, enabled, providers):
 
 
 def start(
-    db, project_id: str, req: Request, enabled: set[str], providers, *, require_v2_web=False
+    db,
+    project_id: str,
+    req: Request,
+    enabled: set[str],
+    providers,
+    *,
+    require_v2_web=False,
+    runtime_id=None,
 ) -> dict:
     if req.reasoning_effort is not None:
         raise Denied("此问答入口不支持所选思考档位")
@@ -281,7 +291,7 @@ def start(
         raise Denied("请在聊天设置开启网页检索，并使用普通对话入口")
     if req.editions is not None and req.editions != editions:
         raise questions.SubmissionConflict("材料版本已改变，请重新选择材料")
-    run_id = uuid4().hex
+    run_id = runtime_id or uuid4().hex
     db.execute(
         """INSERT INTO activity_runs(id,project_id,request_id,activity,spec,editions,state)
         VALUES(?,?,?,?,?,?,'queued')""",
@@ -292,7 +302,10 @@ def start(
             "UPDATE activity_runs SET output=? WHERE id=?",
             (store.encode({"confirm_proposal": True}), run_id),
         )
-    event(db, run_id, "queued")
+    if runtime_id:
+        db.execute("UPDATE activity_runs SET engine_version=2 WHERE id=?", (run_id,))
+    else:
+        event(db, run_id, "queued")
     return view(load(db, project_id, run_id))
 
 

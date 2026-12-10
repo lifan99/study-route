@@ -372,7 +372,16 @@ class OpenAICompatibleModel:
         policy = self.teaching_policy
         return policy if route == self._teaching_route(policy) else None
 
-    def compose(self, *, name: str, instructions: str, context: dict, schema: dict) -> dict:
+    def compose(
+        self,
+        *,
+        name: str,
+        instructions: str,
+        context: dict,
+        schema: dict,
+        max_tokens: int = 2200,
+        require_final_200: bool = False,
+    ) -> dict:
         if not self.configured:
             raise ModelUnavailable(self.status)
         raw, _ = complete(
@@ -386,7 +395,8 @@ class OpenAICompatibleModel:
                 {"role": "system", "content": instructions},
                 {"role": "user", "content": encode_context(context)},
             ],
-            max_tokens=2200,
+            max_tokens=max_tokens,
+            require_final_200=require_final_200,
             deadline=time.monotonic() + 60,
         )
         return json.loads(raw)

@@ -120,6 +120,8 @@ def create_app(
     activity_capabilities=None,
     activity_admissions: frozenset[str] = frozenset(),
     paused_activities: frozenset[str] = frozenset(),
+    solve_v2: bool = False,
+    activity_permits=None,
     turn_gateway: TurnGateway | None = None,
     chat_gateway: "ChatGateway | None" = None,
 ) -> FastAPI:
@@ -191,6 +193,16 @@ def create_app(
         capabilities["chat"] = chat
         chat_version = chat.version
     tutor = model if model is not None else configured_model()
+    from zhibu.activities.durable import SolveActivity
+
+    if "solve" not in activities:
+        capabilities["solve"] = SolveActivity(
+            tutor, enabled, sources, activity_permits or (lambda *_: False)
+        )
+    if solve_v2:
+        if "solve" in paused_activities:
+            raise ValueError("解题不能同时接单和排空")
+        activity_admissions = activity_admissions | {"solve"}
     study = study_native.StudyCapability(tutor, study_permits or (lambda pid, editions: False))
     if "study" in capabilities:
         raise ValueError("正式学习只允许通过教学执行入口注册")
@@ -663,7 +675,41 @@ def main() -> None:
         metavar="PROJECT_ID:MATERIAL_ID",
         help="允许教学模型使用此项目的指定材料，可重复",
     )
+    parser.add_argument("--solve-v2", action="store_true", help="为新解题启用共享执行")
+    parser.add_argument(
+        "--activity-model-project", action="append", default=[], metavar="ACTIVITY:PROJECT_ID"
+    )
+    parser.add_argument(
+        "--activity-model-material",
+        action="append",
+        default=[],
+        metavar="ACTIVITY:PROJECT_ID:MATERIAL_ID",
+    )
+    parser.add_argument(
+        "--activity-model-attachment",
+        action="append",
+        default=[],
+        metavar="ACTIVITY:PROJECT_ID:ATTACHMENT_ID",
+    )
     args = parser.parse_args()
+
+    def parse_grants(entries, size):
+        tuples = [tuple(entry.split(":")) for entry in entries]
+        if any(len(item) != size or not all(item) for item in tuples):
+            parser.error("活动外发授权的能力、项目或来源编号不完整")
+        return set(tuples)
+
+    activity_projects = parse_grants(args.activity_model_project, 2)
+    materials = parse_grants(args.activity_model_material, 3)
+    attachments = parse_grants(args.activity_model_attachment, 3)
+
+    def activity_permits(name, pid, req, editions):
+        return (
+            (name, pid) in activity_projects
+            and all((name, pid, mid) in materials for mid in editions)
+            and all((name, pid, aid) in attachments for aid in req.attachment_ids)
+        )
+
     study_grants = {}
     for grant in args.study_model_material:
         project, sep, material = grant.partition(":")
@@ -702,6 +748,8 @@ def main() -> None:
             runtime_v2=chat_gateway is not None,
             chat_gateway=chat_gateway,
             study_v2=args.study_v2,
+            solve_v2=args.solve_v2,
+            activity_permits=activity_permits,
             study_permits=lambda pid, editions: (
                 pid in study_grants and editions.keys() <= study_grants[pid]
             ),

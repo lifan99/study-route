@@ -442,6 +442,17 @@ def activity_routes(
 
     @r.post("/activities/{run_id}/advance")
     def advance(project_id: str, run_id: str, after: int | None = Query(None, ge=0)):
+        with closing(open_db()) as db:
+            db.execute("BEGIN")
+            job = jobs.load(db, project_id, run_id)
+            if (
+                job["engine_version"] == 2
+                and db.execute(
+                    "SELECT 1 FROM activity_input_pins WHERE run_id=?", (run_id,)
+                ).fetchone()
+            ):
+                # A manual V1 client polling its next step observes the owned worker.
+                return visible_activity(db, project_id, editions.read(db, project_id, run_id), 2)
         result = jobs.advance(
             open_db, tutor, enabled, project_id, run_id, after, providers, renderer
         )
