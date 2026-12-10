@@ -117,6 +117,9 @@ def create_app(
     study_permits=None,
     runtime_capabilities: dict[str, contracts.Capability] | None = None,
     runtime_lease_seconds: float = 180,
+    activity_capabilities=None,
+    activity_admissions: frozenset[str] = frozenset(),
+    paused_activities: frozenset[str] = frozenset(),
     turn_gateway: TurnGateway | None = None,
     chat_gateway: "ChatGateway | None" = None,
 ) -> FastAPI:
@@ -149,6 +152,18 @@ def create_app(
         capabilities["gateway_acceptance"] = gateway.GatewayCapability(turn_gateway)
     if capabilities.keys() & jobs.TOOLS.keys():
         raise ValueError("本批只能显式注册独立能力，已有活动仍由原引擎执行")
+    from zhibu.runtime.native import ActivityCapability
+
+    activities = dict(activity_capabilities or {})
+    if any(not isinstance(cap, ActivityCapability) for cap in activities.values()):
+        raise ValueError("活动执行实现须声明产物与兼容接入")
+    if activities.keys() & (capabilities.keys() | {"chat", "study"}):
+        raise ValueError("同一能力不能安装两个执行实现")
+    if paused_activities & activity_admissions:
+        raise ValueError("同一活动不能同时接单和排空")
+    if activity_admissions - activities.keys():
+        raise ValueError("开放的活动缺少兼容实现")
+    capabilities.update(activities)
     configured = os.environ.get("ZHIBU_ACTIVITIES")
     enabled = enabled_activities
     if enabled is None:
@@ -186,6 +201,8 @@ def create_app(
         ActivityProjection(web_route=chat_gateway.web_route if chat_gateway else None),
         capabilities,
         accepting=runtime_v2,
+        activity_admissions=frozenset(activity_admissions - (jobs.TOOLS.keys() - enabled)),
+        paused_activities=paused_activities,
         native_publishers={"study": study_projection.publish},
         lease_seconds=runtime_lease_seconds,
         public_readers={
@@ -210,7 +227,7 @@ def create_app(
         responses={status: {"model": schemas.ApiError} for status in (403, 422)},
     )
 
-    exposed = runtime_v2 or has_v2
+    exposed = runtime_v2 or has_v2 or bool(runtime.activity_admissions)
     app.include_router(turn_routes(open_db, runtime), include_in_schema=exposed)
     app.include_router(material_routes(open_db, root))
     app.include_router(quiz_routes(open_db, tutor))

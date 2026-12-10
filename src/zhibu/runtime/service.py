@@ -10,7 +10,9 @@ from uuid import uuid4
 
 from . import gateway, ledger, store
 from .contracts import (
+    ActivitySubmission,
     Answer,
+    ArtifactCommand,
     Capability,
     Conflict,
     Denied,
@@ -25,7 +27,14 @@ from .contracts import (
     TurnCommand,
     Wait,
 )
-from .native import Execution, NativeCapability, NativeResult, Ownership
+from .native import (
+    ActivityCapability,
+    Execution,
+    NativeCapability,
+    NativeResult,
+    Ownership,
+    Publication,
+)
 
 
 @dataclass(frozen=True)
@@ -46,6 +55,8 @@ class TurnService:
         *,
         accepting: bool,
         lease_seconds: float,
+        activity_admissions: frozenset[str] = frozenset(),
+        paused_activities: frozenset[str] = frozenset(),
         native_publishers: Mapping[str, Callable[[sqlite3.Connection, sqlite3.Row], int]]
         | None = None,
         public_readers: Mapping[str, PublicReader] | None = None,
@@ -58,6 +69,8 @@ class TurnService:
         self.native_publishers = dict(native_publishers or {})
         self.public_readers = dict(public_readers or {})
         self.closed_capabilities: frozenset[str] = frozenset()
+        self.activity_admissions = activity_admissions
+        self.paused_activities = paused_activities
         self.accepting = accepting
         self.lease_seconds = lease_seconds
 
@@ -71,70 +84,116 @@ class TurnService:
         publisher = self.native_publishers.get(row["capability"], self.projection.publish)
         return publisher(db, row)
 
-    def enqueue_native(self, db, pid, tid, name, route):
+    def enqueue_native(
+        self, db, pid, tid, name, route, *, submission: ActivitySubmission | None = None
+    ):
         cap = self.capabilities.get(name)
         if not isinstance(cap, NativeCapability) or not cap.supports_route(route):
-            raise Denied("教学执行实现尚未注册")
+            raise Denied("原执行能力或路由尚未注册")
         row = db.execute(
             """INSERT INTO runtime_turns(id,project_id,capability,capability_version,replay_safe,
-               prompt,phase,native_route) VALUES(?,?,?,?,1,'','queued',?) RETURNING *""",
-            (tid, pid, name, cap.version, route),
+               prompt,phase,native_route,artifact,artifact_revision,submission)
+               VALUES(?,?,?,?,?,?,'queued',?,?,?,?) RETURNING *""",
+            (
+                tid,
+                pid,
+                name,
+                cap.version,
+                cap.replay_safe,
+                submission.prompt if submission else "",
+                route,
+                "{}" if submission else None,
+                0 if submission else None,
+                submission.model_dump_json() if submission else None,
+            ),
         ).fetchone()
-        store.transition(db, self, row, "queued")
+        return store.transition(db, self, row, "queued")
 
-    def admit(self, project_id: str, req: Submission) -> Snapshot:
+    def admit(self, project_id: str, req: Submission | ActivitySubmission) -> Snapshot:
         """Resolve the authorized native receipt before the new-admission switch.
 
         Both transports share the activity's project-scoped send key. A matching V1
         receipt stays with V1. The native projection and queued work appear together.
         """
         with self._write() as db:
-            if req.capability in self.native_publishers:
-                raise Denied("请使用此能力的专用入口")
-            prior = self.projection.prior(db, project_id, req.submission_id)
-            if prior is not None:
-                if prior["engine_version"] != 2:
-                    raise Conflict("原发送已由旧入口接收")
-                row = store.load(db, project_id, prior["turn_id"])
-                scope = ledger.scope(db, row["id"])
-                selection_matches = (
-                    scope["selection"] == ledger.selection(req)
-                    if scope
-                    else not req.material_ids and req.editions is None
+            return self.admit_locked(db, project_id, req)
+
+    def admit_locked(self, db, project_id, req):
+        """Caller holds BEGIN IMMEDIATE across the compatibility routing decision."""
+        if req.capability in self.native_publishers:
+            raise Denied("请使用此能力的专用入口")
+        prior = self.projection.prior(db, project_id, req.submission_id)
+        if prior is not None:
+            if prior["engine_version"] != 2:
+                raise Conflict("原发送已由旧入口接收")
+            row = store.load(db, project_id, prior["turn_id"])
+            if row["submission"] is not None:
+                submitted = ActivitySubmission.model_validate(req.model_dump(exclude_unset=True))
+                if json.loads(row["submission"]) != submitted.model_dump(mode="json"):
+                    raise Conflict("同一发送的内容或权限已改变")
+                return self.public_snapshot(
+                    db, row, Snapshot.model_validate_json(row["admission_receipt"])
                 )
-                if not selection_matches or (row["capability"], row["prompt"]) != (
-                    req.capability,
-                    req.prompt,
-                ):
-                    raise Conflict("同一发送的内容或能力已改变")
-                return self.public_snapshot(db, row)
-            cap = self.capabilities.get(req.capability)
-            if not self.accepting or cap is None or req.capability in self.closed_capabilities:
-                raise Denied("工作区未开放此能力的新回合")
-            editions = {}
-            if isinstance(cap, gateway.GatewayCapability):
-                editions = cap.ports.pin(db, project_id, req)
-            elif req.material_ids or req.editions is not None:
-                raise Denied("此能力未获准使用资料")
-            tid = uuid4().hex
-            row = db.execute(
-                """INSERT INTO runtime_turns
-                (id,project_id,capability,capability_version,replay_safe,prompt,phase)
-                VALUES(?,?,?,?,?,?,'queued') RETURNING *""",
-                (tid, project_id, req.capability, cap.version, cap.replay_safe, req.prompt),
-            ).fetchone()
-            self.projection.reserve(db, project_id, tid, req, editions)
-            if isinstance(cap, gateway.GatewayCapability):
-                ledger.pin(
-                    db,
-                    tid,
-                    req,
-                    editions,
-                    cap.ports.limits,
-                    cap.ports.route_id,
-                    cap.ports.dispatch_blocker(project_id, editions),
-                )
-            return store.snapshot(store.transition(db, self, row, "queued"))
+            if isinstance(req, ActivitySubmission):
+                raise Conflict("同一发送的内容或权限已改变")
+            scope = ledger.scope(db, row["id"])
+            selection_matches = (
+                scope["selection"] == ledger.selection(req)
+                if scope
+                else not req.material_ids and req.editions is None
+            )
+            if not selection_matches or (row["capability"], row["prompt"]) != (
+                req.capability,
+                req.prompt,
+            ):
+                raise Conflict("同一发送的内容或能力已改变")
+            return self.public_snapshot(db, row)
+        cap = self.capabilities.get(req.capability)
+        if isinstance(cap, ActivityCapability):
+            return self._admit_activity(db, project_id, req, cap)
+        if isinstance(req, ActivitySubmission):
+            raise Denied("此能力未接受这些工具或附件")
+        if not self.accepting or cap is None or req.capability in self.closed_capabilities:
+            raise Denied("工作区未开放此能力的新回合")
+        editions = {}
+        if isinstance(cap, gateway.GatewayCapability):
+            editions = cap.ports.pin(db, project_id, req)
+        elif req.material_ids or req.editions is not None:
+            raise Denied("此能力未获准使用资料")
+        tid = uuid4().hex
+        row = db.execute(
+            """INSERT INTO runtime_turns
+            (id,project_id,capability,capability_version,replay_safe,prompt,phase)
+            VALUES(?,?,?,?,?,?,'queued') RETURNING *""",
+            (tid, project_id, req.capability, cap.version, cap.replay_safe, req.prompt),
+        ).fetchone()
+        self.projection.reserve(db, project_id, tid, req, editions)
+        if isinstance(cap, gateway.GatewayCapability):
+            ledger.pin(
+                db,
+                tid,
+                req,
+                editions,
+                cap.ports.limits,
+                cap.ports.route_id,
+                cap.ports.dispatch_blocker(project_id, editions),
+            )
+        return store.snapshot(store.transition(db, self, row, "queued"))
+
+    def _admit_activity(self, db, project_id, req, cap):
+        if req.capability not in self.activity_admissions:
+            raise Denied("此能力已停止接收新回合")
+        tid = uuid4().hex
+        req = ActivitySubmission.model_validate(req.model_dump(exclude_unset=True))
+        route = cap.reserve(db, project_id, tid, req)
+        updated = self.enqueue_native(db, project_id, tid, req.capability, route, submission=req)
+        receipt = store.snapshot(updated)
+        self.projection.record_operation(db, updated)
+        db.execute(
+            "UPDATE runtime_turns SET admission_receipt=? WHERE id=?",
+            (receipt.model_dump_json(), tid),
+        )
+        return receipt
 
     def _public_visibility(self, db, row, sources: list[dict]) -> PublicVisibility:
         policy = self.public_readers.get(row["capability"])
@@ -154,10 +213,17 @@ class TurnService:
             result.text is not None
             or result.question is not None
             or result.sources
+            or result.artifact
             or result.external_sources
         ) and not (self._public_visibility(db, row, result.sources).answer_visible):
             return result.model_copy(
-                update={"sources": [], "external_sources": [], "text": None, "question": None}
+                update={
+                    "sources": [],
+                    "external_sources": [],
+                    "text": None,
+                    "question": None,
+                    "artifact": None,
+                }
             )
         return result
 
@@ -177,6 +243,7 @@ class TurnService:
         after: int | None = None,
         answer: str | None = None,
         terminal_ok: bool = False,
+        command_id: str | None = None,
     ) -> Snapshot:
         """Translate the observed legacy event to its exact revision and wait slot."""
         with self._write() as db:
@@ -190,13 +257,20 @@ class TurnService:
                 if not 0 < after <= 2**63 - 1:
                     raise Conflict("找不到所观察的活动阶段")
                 observed = db.execute(
-                    "SELECT revision,wait_id FROM runtime_events WHERE turn_id=? AND legacy_seq=?",
+                    "SELECT revision,wait_id,artifact_revision,phase FROM runtime_events WHERE turn_id=? AND legacy_seq=?",
                     (tid, after),
                 ).fetchone()
                 if observed is None:
                     raise Conflict("找不到所观察的活动阶段")
-                revision, wait_id = observed
-            key = f"{action}-{after}" if after is not None else action
+                revision, wait_id, artifact_revision, observed_phase = observed
+                if (
+                    action == "retry"
+                    and row["artifact"] is not None
+                    and observed_phase == "completed"
+                ):
+                    action = "retry-partial"
+            fallback = f"{action}-{after}" if after is not None else action
+            key = command_id or (f"{tid}-{fallback}" if row["artifact"] is not None else fallback)
             cmd: TurnCommand
             if action == "answer" and wait_id and answer is not None:
                 cmd = Answer(
@@ -206,11 +280,35 @@ class TurnService:
                     wait_id=wait_id,
                     answer=answer,
                 )
+            elif (
+                action in {"confirm-proposal", "confirm", "retry-partial"}
+                and after
+                and artifact_revision
+            ):
+                cmd = ArtifactCommand(
+                    action=action,
+                    command_id=key,
+                    expected_revision=revision,
+                    wait_id=wait_id,
+                    artifact_revision=artifact_revision,
+                )
             elif action in {"cancel", "retry"}:
                 # The old cancel has no observed cursor. A repeated cancel returns current state.
-                if action == "cancel" and (
-                    row["phase"] == "canceled"
-                    or (terminal_ok and row["phase"] in {"completed", "failed"})
+                if action == "cancel" and row["artifact"] is not None and after is None:
+                    prior = db.execute(
+                        """SELECT request FROM runtime_commands WHERE turn_id=? AND origin='activity'
+                           AND command_id=?""",
+                        (tid, key),
+                    ).fetchone()
+                    if prior:
+                        revision = json.loads(prior[0])["expected_revision"]
+                if (
+                    action == "cancel"
+                    and row["artifact"] is None
+                    and (
+                        row["phase"] == "canceled"
+                        or (terminal_ok and row["phase"] in {"completed", "failed"})
+                    )
                 ):
                     return store.snapshot(row)
                 cmd = Stop(action=action, command_id=key, expected_revision=revision)
@@ -226,6 +324,17 @@ class TurnService:
     ) -> Snapshot:
         tid = row["id"]
         request = cmd.model_dump_json()
+        # Preserve historical receipts in their original namespace. Activity transports
+        # share the same key for every newly accepted command on a structured turn.
+        if row["artifact"] is not None:
+            origin = "activity"
+            other = db.execute(
+                """SELECT 1 FROM runtime_commands c JOIN runtime_turns t ON t.id=c.turn_id
+                   WHERE c.origin='activity' AND c.command_id=? AND t.project_id=? AND t.id<>?""",
+                (cmd.command_id, row["project_id"], tid),
+            ).fetchone()
+            if other:
+                raise Conflict("操作编号已用于本项目的其他回合")
         saved = db.execute(
             "SELECT request,receipt FROM runtime_commands WHERE turn_id=? AND origin=? AND command_id=?",
             (tid, origin, cmd.command_id),
@@ -251,6 +360,19 @@ class TurnService:
             if cmd.wait_id != row["wait_id"]:
                 raise Conflict("等待问题已改变")
             db.execute("UPDATE runtime_turns SET answer=? WHERE id=?", (cmd.answer, tid))
+        if isinstance(cmd, ArtifactCommand):
+            if cmd.wait_id != row["wait_id"] or cmd.artifact_revision != row["artifact_revision"]:
+                raise Conflict("等待位置或产物版本已改变")
+            cap = self.capabilities.get(row["capability"])
+            if not isinstance(cap, ActivityCapability) or cap.version != row["capability_version"]:
+                raise Conflict("原能力版本尚未安装")
+            if (
+                not cap.can_continue
+                or cmd.action not in cap.commands
+                or not cap.supports_route(row["native_route"])
+            ):
+                raise Conflict("此实现不接受该命令或路由")
+            cap.prepare_command(db, row, cmd)
         if cmd.action == "cancel":
             ledger.abandon(db, tid)
             db.execute(
@@ -265,6 +387,8 @@ class TurnService:
             reason="canceled" if cmd.action == "cancel" else None,
         )
         result = store.snapshot(updated)
+        if updated["artifact"] is not None:
+            self.projection.record_operation(db, updated)
         if isinstance(cmd, Answer):
             db.execute(
                 "INSERT INTO runtime_answers VALUES(?,?,?,?)",
@@ -326,6 +450,8 @@ class TurnService:
         def matches(row: sqlite3.Row) -> bool:
             cap = self.capabilities.get(row["capability"])
             if cap is None or cap.version != row["capability_version"]:
+                return False
+            if isinstance(cap, ActivityCapability) and not cap.can_continue:
                 return False
             if row["native_route"] is not None or isinstance(cap, NativeCapability):
                 return isinstance(cap, NativeCapability) and cap.supports_route(row["native_route"])
@@ -438,7 +564,28 @@ class TurnService:
                     phase, reason = "reconciliation_required", "external_result_unknown"
                 elif isinstance(decision, claim.capability.result_type):
                     owner = Ownership(claim.project_id, claim.turn_id, claim.generation)
-                    phase, reason = claim.capability.commit(db, owner, decision)
+                    publication = claim.capability.commit(db, owner, decision)
+                    if isinstance(publication, Publication):
+                        db.execute(
+                            """UPDATE runtime_turns SET artifact=?,artifact_revision=artifact_revision+1,
+                            artifact_actions=?,artifact_state=? WHERE id=?""",
+                            (
+                                json.dumps(publication.artifact, ensure_ascii=False),
+                                json.dumps(publication.actions),
+                                publication.public_state,
+                                row["id"],
+                            ),
+                        )
+                        store.transition(
+                            db,
+                            self,
+                            row,
+                            publication.phase,
+                            reason=publication.reason,
+                            wait_id=uuid4().hex if publication.phase == "waiting_input" else None,
+                        )
+                        return True
+                    phase, reason = publication
                 else:
                     phase, reason = "failed", "processing_failed"
                 store.transition(db, self, row, phase, reason=reason)
@@ -456,7 +603,7 @@ class TurnService:
                     return True
                 store.transition(
                     db,
-                    self.projection,
+                    self,
                     row,
                     "waiting_input",
                     reason="clarification_required",
@@ -474,7 +621,7 @@ class TurnService:
             else:
                 store.transition(
                     db,
-                    self.projection,
+                    self,
                     row,
                     "reconciliation_required",
                     reason="external_result_unknown",

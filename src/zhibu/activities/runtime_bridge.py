@@ -5,7 +5,7 @@ import sqlite3
 import time
 
 from zhibu.runtime import ledger
-from zhibu.runtime.contracts import Denied, Submission
+from zhibu.runtime.contracts import ActivitySubmission, Denied, Submission
 
 from . import chat_context, learning_handoff
 from .jobs import Request
@@ -20,8 +20,23 @@ def local_chat(req: Request) -> bool:
     )
 
 
-def from_legacy(req: Request) -> Submission:
+def from_legacy(req: Request, *, structured: bool = False) -> Submission | ActivitySubmission:
     """Translate only the tool grant representable by a pinned material selection."""
+    if structured:
+        if req.source or req.parent_run_id or req.import_id or req.reasoning_effort:
+            raise Denied("本活动未授权会话上下文")
+        return ActivitySubmission(
+            capability=req.activity,
+            submission_id=req.request_id,
+            prompt=req.prompt,
+            session_id=req.session_id,
+            objective_id=req.objective_id,
+            question_id=req.question_id,
+            editions=req.editions,
+            material_ids=req.material_ids,
+            tools=req.tools,
+            attachment_ids=req.attachment_ids,
+        )
     if local_chat(req):
         if req.material_ids and "materials" not in req.tools:
             raise Denied("本轮未授权检索资料")
@@ -123,8 +138,24 @@ class ActivityProjection:
                 db, project_id, turn_id, submission, spec, editions, web_route=self.web_route
             )
 
+    def record_operation(self, db, row):
+        from . import editions, jobs, progress
+
+        run = jobs.load(db, row["project_id"], row["id"])
+        db.execute(
+            "INSERT INTO activity_operation_views VALUES(?,?,?,?)",
+            (
+                row["id"],
+                progress.last_seq(db, row["id"]),
+                progress.page(db, run, 0).model_dump_json(),
+                json.dumps(editions.read(db, row["project_id"], row["id"]), ensure_ascii=False),
+            ),
+        )
+
     def publish(self, db: sqlite3.Connection, row: sqlite3.Row) -> int:
         """Publish the domain edition and old cursor in the same transaction as the result."""
+        if row["artifact"] is not None:
+            return publish_artifact(db, row)
         phase, reason = row["phase"], row["reason"]
         text, question = row["result"], row["question"]
         state = {"waiting_input": "awaiting_answer", "reconciliation_required": "interrupted"}.get(
@@ -199,3 +230,38 @@ class ActivityProjection:
             SELECT ?,coalesce(max(seq),0)+1,?,?,? FROM activity_events WHERE run_id=? RETURNING seq""",
             (row["id"], state, time.time(), public, row["id"]),
         ).fetchone()[0]
+
+
+def publish_artifact(db, row):
+    """A structured domain result survives queue, claim, cancellation and reopening."""
+    from . import jobs, progress
+
+    phase = row["phase"]
+    state = {
+        "waiting_input": "awaiting_confirmation",
+        "reconciliation_required": "interrupted",
+    }.get(phase, phase)
+    rid = row["id"]
+    revision = row["artifact_revision"]
+    # The domain creates a new edition only when it commits a result. Commands
+    # and recovery events keep the latest human-edited compatibility projection.
+    if (
+        revision
+        and not db.execute(
+            "SELECT 1 FROM artifact_editions WHERE run_id=? AND revision=?", (rid, revision)
+        ).fetchone()
+    ):
+        db.execute(
+            "INSERT INTO artifact_editions(run_id,revision,output) VALUES(?,?,?)",
+            (rid, revision, row["artifact"]),
+        )
+        db.execute("UPDATE activity_runs SET output=? WHERE id=?", (row["artifact"], rid))
+    public_state = row["artifact_state"] if phase in {"failed", "completed"} else None
+    db.execute(
+        "UPDATE activity_runs SET state=?,reason=?,projected_state=? WHERE id=?",
+        (state, row["reason"], public_state, rid),
+    )
+    run = jobs.load(db, row["project_id"], rid)
+    public, _ = progress.state(run, json.loads(run["output"]))
+    jobs.event(db, rid, state, public)
+    return progress.last_seq(db, rid)

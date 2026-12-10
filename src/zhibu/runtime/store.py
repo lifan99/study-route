@@ -26,6 +26,8 @@ def migrate(db: sqlite3.Connection) -> None:
         """CREATE TABLE IF NOT EXISTS runtime_commands(turn_id TEXT NOT NULL REFERENCES runtime_turns(id),
             origin TEXT NOT NULL, command_id TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL,
             PRIMARY KEY(turn_id,origin,command_id))""",
+        """CREATE INDEX IF NOT EXISTS runtime_activity_command_key ON runtime_commands(command_id)
+           WHERE origin='activity'""",
         """CREATE TABLE IF NOT EXISTS runtime_answers(turn_id TEXT NOT NULL REFERENCES runtime_turns(id),
             wait_id TEXT NOT NULL, answer TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(turn_id,wait_id))""",
     ):
@@ -36,6 +38,18 @@ def migrate(db: sqlite3.Connection) -> None:
             db.execute(f"ALTER TABLE runtime_turns ADD COLUMN {column} TEXT NOT NULL DEFAULT '[]'")
     if "native_route" not in columns:
         db.execute("ALTER TABLE runtime_turns ADD COLUMN native_route TEXT")
+    for name, declaration in (
+        ("artifact", "TEXT"),
+        ("artifact_revision", "INTEGER"),
+        ("artifact_actions", "TEXT"),
+        ("artifact_state", "TEXT"),
+        ("submission", "TEXT"),
+        ("admission_receipt", "TEXT"),
+    ):
+        if name not in columns:
+            db.execute(f"ALTER TABLE runtime_turns ADD COLUMN {name} {declaration}")
+    if "artifact_revision" not in {r[1] for r in db.execute("PRAGMA table_info(runtime_events)")}:
+        db.execute("ALTER TABLE runtime_events ADD COLUMN artifact_revision INTEGER")
     ledger.migrate(db)
 
 
@@ -59,6 +73,9 @@ def owns(row: sqlite3.Row, generation: int) -> bool:
 
 def actions(row: sqlite3.Row) -> list[Action]:
     phase = row["phase"]
+    if row["artifact"] is not None and phase in {"waiting_input", "completed", "failed"}:
+        offered = json.loads(row["artifact_actions"] or "[]")
+        return offered + (["cancel"] if phase == "waiting_input" else [])
     if phase == "waiting_input":
         return ["answer", "cancel"]
     if phase == "failed":
@@ -85,6 +102,8 @@ def snapshot(row: sqlite3.Row) -> Snapshot:
         text=row["result"],
         sources=json.loads(row["sources"]),
         external_sources=json.loads(row["external_sources"]),
+        artifact=json.loads(row["artifact"]) if row["artifact"] is not None else None,
+        artifact_revision=row["artifact_revision"],
         allowed_actions=actions(row),
     )
 
@@ -110,6 +129,8 @@ def transition(
     updated = db.execute(
         """UPDATE runtime_turns SET phase=?,reason=?,revision=revision+1,
             last_seq=last_seq+1,wait_id=?,question=?,result=?,sources=?,external_sources=?,
+            artifact_actions=CASE WHEN ?='running' THEN NULL ELSE artifact_actions END,
+            artifact_state=CASE WHEN ?='running' THEN NULL ELSE artifact_state END,
             lease_until=CASE WHEN ?='running' THEN lease_until END
             WHERE id=? RETURNING *""",
         (
@@ -121,13 +142,24 @@ def transition(
             json.dumps(sources or [], ensure_ascii=False),
             json.dumps(external_sources or [], ensure_ascii=False),
             phase,
+            phase,
+            phase,
             row["id"],
         ),
     ).fetchone()
     legacy = projection.publish(db, updated)
     db.execute(
-        "INSERT INTO runtime_events VALUES(?,?,?,?,?,?)",
-        (row["id"], updated["last_seq"], phase, updated["revision"], legacy, wait_id),
+        """INSERT INTO runtime_events(turn_id,seq,phase,revision,legacy_seq,wait_id,artifact_revision)
+           VALUES(?,?,?,?,?,?,?)""",
+        (
+            row["id"],
+            updated["last_seq"],
+            phase,
+            updated["revision"],
+            legacy,
+            wait_id,
+            updated["artifact_revision"],
+        ),
     )
     return updated
 

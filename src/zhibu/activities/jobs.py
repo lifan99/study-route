@@ -77,6 +77,9 @@ def init_db(db: sqlite3.Connection) -> None:
     ]
     for s in statements:
         db.execute(s)
+    db.execute("""CREATE TABLE IF NOT EXISTS activity_operation_views(
+        run_id TEXT NOT NULL REFERENCES activity_runs(id), seq INTEGER NOT NULL,
+        progress TEXT NOT NULL, activity TEXT NOT NULL, PRIMARY KEY(run_id,seq))""")
     progress.init_db(db)
 
 

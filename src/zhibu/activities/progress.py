@@ -15,6 +15,8 @@ from zhibu.workflows import ChatRuntimeStatus, RunPage, make_page
 
 def init_db(db: sqlite3.Connection) -> None:
     columns = {r[1] for r in db.execute("PRAGMA table_info(activity_runs)")}
+    if "projected_state" not in columns:
+        db.execute("ALTER TABLE activity_runs ADD COLUMN projected_state TEXT")
     if "automatic" not in columns:
         db.execute("ALTER TABLE activity_runs ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0")
     if "reason" not in columns:
@@ -38,7 +40,11 @@ def state(row: sqlite3.Row, output: dict) -> tuple[str, str | None]:
     stored = row["state"]
     reason = row["reason"]
     if "engine_version" in row.keys() and row["engine_version"] == 2:
-        return ("waiting" if stored == "awaiting_answer" else stored), reason
+        if stored in {"awaiting_answer", "awaiting_confirmation"}:
+            return "waiting", reason
+        if row["projected_state"] is not None:
+            return row["projected_state"], reason
+        return stored, reason
     leased = stored == "running" or (stored == "queued" and row["automatic"])
     if leased and (row["lease_until"] or 0) <= time.time():
         return "interrupted", "worker_lost"
