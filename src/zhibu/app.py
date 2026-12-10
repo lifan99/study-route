@@ -106,6 +106,7 @@ def public_turn(turn: dict) -> dict:
 
 
 class Submission(BaseModel):
+    editions: dict[str, str] | None = Field(default=None, max_length=32)
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
     path_id: str | None = Field(default=None, min_length=1, max_length=128)
     question_id: str | None = Field(default=None, min_length=1, max_length=128)
@@ -646,6 +647,7 @@ def create_app(
             objective_id=body.objective_id,
             session_id=body.session_id,
             path_id=body.path_id,
+            editions=body.editions,
             **reference,
         )
 

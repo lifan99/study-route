@@ -83,7 +83,8 @@ try {
     const id = (await response.json()).id;
     const root = '/api/projects/' + id;
     await expect(page.getByRole('heading', {name: projectTitle})).toBeVisible();
-    const activities = page.getByRole('navigation', {name: '项目视图'}).getByRole('button', {name: '学习活动与作品'});
+    const activities = page.getByRole('navigation', {name: '聊天导航', exact: true})
+      .getByRole('link', {name: '学习活动与作品', exact: true});
     await expect(activities).toBeVisible();
     await page.screenshot({path: join(artifacts, label + '-project-entry.png'), fullPage: true});
     await activities.click();

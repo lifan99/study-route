@@ -18,6 +18,8 @@ e2e: check-web
 	node tests/e2e/run_browser.mjs
 	node tests/e2e/run_browser.mjs --review-old-hint
 	node tests/e2e/run_browser.mjs --multi-materials
+	node tests/e2e/run_browser.mjs --learning-submit-retry
+	node tests/e2e/run_browser.mjs --learning-attempt-review
 	node tests/e2e/chat_web_workflow.mjs
 
 .PHONY: acceptance

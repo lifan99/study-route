@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
 import { post, projectUrl } from '../api/client';
-import { projectLink } from '../learning/navigation';
+import { projectRoute, studyLink } from '../learning/navigation';
 import { repeatableRequest } from './activityRequest';
 import type { StudySelection } from './LearningPaths';
 
@@ -31,12 +31,11 @@ export async function repeatablePost<T>(url: string, body: Record<string, unknow
   return repeatableRequest('zhibu.command.' + url, body, id => post<T>(url, { ...body, request_id: id }));
 }
 
-export function openPaper(projectId: string, id: string, questionId?: string) {
+export function rememberPaper(projectId: string, id: string, questionId?: string) {
   const key = projectUrl(projectId);
   sessionStorage.setItem('zhibu.quiz.open.' + key, id);
   if (questionId) sessionStorage.setItem('zhibu.quiz.question.' + key, questionId);
   else sessionStorage.removeItem('zhibu.quiz.question.' + key);
-  window.location.hash = projectLink(projectId, 'practice');
 }
 
 export async function chapterQuiz(
@@ -59,5 +58,6 @@ export async function chapterQuiz(
     const spec = { ...body, request_id: id };
     return post<{ id: string }>(route, source ? { source, body: spec } : spec);
   }, 'encoded');
-  openPaper(projectId, paper.id);
+  rememberPaper(projectId, paper.id);
+  window.location.hash = studyLink(projectId, 'practice', projectRoute(window.location.hash)?.origin);
 }

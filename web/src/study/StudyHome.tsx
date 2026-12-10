@@ -1,0 +1,178 @@
+import { useEffect, useState } from 'react';
+import { message, projectUrl, request } from '../api/client';
+import type { Material, ModelStatus, Project, Snapshot } from '../api/client';
+import type { components } from '../api/generated';
+import { studyLink, type ChatOrigin } from '../learning/navigation';
+import { AnswerCard } from './QuizPractice';
+import { guidedDraftKey, questionDraft, loadDraft, saveDraft, emptyDraft } from './draft';
+import { SelectedWorkspace, type BoundQuestion } from './Workspace';
+import type { StudySelection } from './LearningPaths';
+
+type Paper = components['schemas']['QuizSet'];
+type Card = Paper['questions'][number];
+type Next = {parent_id: string | null; objective_id: string; goal: string; reason: string; card: Card | null; paper_id: string | null; session_id: string | null};
+type Home = {paths: {id: string; name: string}[]; path_id: string | null; next: Next | null;
+  last: {id: string; prompt: string; answer: string; status: string | null; score: string | null;
+    feedback: string | null; feedback_protected: boolean} | null};
+type Activity = {selection: StudySelection; bound: BoundQuestion; card: Card; paper: Paper | null};
+
+const reasons: Record<string, string> = {answer_pending: '续做待答原题', review: '复习当前知识点',
+  teach: '查看讲解并练习', practice: '继续练习', assess: '解释并检验', probe: '尝试原题'};
+const results: Record<string, string> = {independent: '独立', assisted: '受助', unconfirmed: '待确认',
+  correct: '答对', incorrect: '答错'};
+
+function homeDraft(project: string, home: Home | null) {
+  const next = home?.next;
+  if (!home?.path_id || !next?.card) return;
+  const selection = {pathId: home.path_id, objectiveId: next.objective_id,
+    sessionId: next.session_id ?? 'unissued:' + (next.parent_id ?? '')};
+  const question = next.card.question_id;
+  const legacy = next.paper_id ? ['quiz', home.path_id, next.paper_id, question].join('.') :
+    [project, home.path_id, next.objective_id].join('.');
+  return questionDraft(project, selection, question, legacy);
+}
+
+function savedStudyEditions(projectId: string, home: Home | null): Record<string, string> {
+  const next = home?.next;
+  const draft = homeDraft(projectId, home)?.draft;
+  if (!draft || !next?.card) return {};
+  if (draft.editions) return draft.editions;
+  const {pending} = draft;
+  if (!pending || pending.path_id !== home?.path_id || pending.objective_id !== next.objective_id ||
+      pending.session_id !== next.session_id || pending.question_id !== next.card.question_id ||
+      (pending.in_reply_to ?? null) !== next.parent_id) return {};
+  const editions = pending.editions;
+  if (!editions || Object.keys(editions).length !== pending.material_ids.length ||
+      !pending.material_ids.every(id => typeof editions[id] === 'string')) return {};
+  return editions;
+}
+
+export function StudyHome({project, modelStatus, origin, path}: {project: Project; modelStatus: ModelStatus; origin?: ChatOrigin; path: string | null}) {
+  const base = projectUrl(project.id);
+  const [home, setHome] = useState<Home | null>(null);
+  const [materials, setMaterials] = useState<Material[]>([]);
+  const [activity, setActivity] = useState<Activity | null>(null);
+  const [error, setError] = useState('');
+  const [generation, setGeneration] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const selectedEditions = savedStudyEditions(project.id, home);
+  const currentSelection = materials.filter(m => selectedEditions[m.id] === m.version);
+  const unavailable = currentSelection.length !== Object.keys(selectedEditions).length;
+  const url = base + '/learning-home' + (path ? '?path_id=' + encodeURIComponent(path) : '');
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    Promise.all([request<Home>(url, {signal}), request<Material[]>(base + '/materials', {signal})])
+      .then(([data, docs]) => {
+        if (signal.aborted) return;
+        if (path && data.path_id !== path) throw new Error('找不到所选学习路径。');
+        setError(''); setHome(data); setMaterials(docs);
+      }).catch(e => { if (!signal.aborted) setError(message(e)); });
+    return () => controller.abort();
+  }, [base, generation, url, path]);
+
+  function chooseMaterials(editions: Record<string, string>) {
+    const target = homeDraft(project.id, home);
+    if (!home || !target) return;
+    saveDraft(target.key, {...target.draft, editions});
+    setHome({...home});
+  }
+
+  async function resume() {
+    if (!home?.next?.card || busy) return;
+    const address = window.location.hash;
+    const shown = home.next;
+    setBusy(true);
+    setError('');
+    try {
+      const [fresh, docs] = await Promise.all([request<Home>(url), request<Material[]>(base + '/materials')]);
+      const next = fresh.next;
+      if (!next?.card || !fresh.path_id || fresh.path_id !== home.path_id ||
+        next.card.question_id !== shown.card?.question_id || next.session_id !== shown.session_id ||
+        next.reason !== shown.reason || next.parent_id !== shown.parent_id || next.paper_id !== shown.paper_id) {
+        setHome(fresh);
+        throw new Error('路径或原题已变化，请重新选择。');
+      }
+      const confirmed = docs.filter(m => selectedEditions[m.id] === m.version);
+      if (confirmed.length !== Object.keys(selectedEditions).length) {
+        setMaterials(docs);
+        throw new Error('所选材料已变化，请重新确认版本。');
+      }
+      let paper: Paper | null = null;
+      let parent: string | null = null;
+      if (next.paper_id) {
+        paper = await request<Paper>(base + '/quizzes/' + encodeURIComponent(next.paper_id));
+        if (!paper.questions.some(q => q.question_id === next.card!.question_id)) throw new Error('找不到原题');
+      } else {
+        const snap = await request<Snapshot>(base + '?objective_id=' + encodeURIComponent(next.objective_id));
+        if (snap.question?.question_id !== next.card.question_id || snap.in_reply_to !== next.parent_id) throw new Error('原题已更新，请重新选择。');
+        parent = snap.in_reply_to;
+      }
+      if (window.location.hash !== address) return;
+      const selection = {pathId: fresh.path_id, objectiveId: next.objective_id,
+        goal: next.goal, sessionId: next.session_id || crypto.randomUUID()};
+      const key = guidedDraftKey(project.id, selection, next.card.question_id);
+      const prior = homeDraft(project.id, fresh);
+      saveDraft(key, {...(prior?.key === key ? prior.draft : loadDraft(key)), editions: selectedEditions});
+      if (prior && prior.key !== key) saveDraft(prior.key, emptyDraft);
+      setActivity({paper, card: next.card, selection,
+        bound: {id: next.card.question_id, parent, materials: confirmed,
+          issued: next.reason === 'answer_pending' && !!next.session_id}});
+    } catch (e) { setError(message(e)); }
+    finally { setBusy(false); }
+  }
+  function homeAgain() {
+    setActivity(null); setHome(null); setGeneration(n => n + 1);
+  }
+  if (activity) return <section>
+    <button onClick={homeAgain}>回学习首页</button>
+    {activity.paper ? <AnswerCard endpoint={base} paper={activity.paper} card={activity.card}
+      selection={activity.selection} confirmed={activity.bound.materials} alreadyIssued={activity.bound.issued}
+      onSettled={() => setGeneration(n => n + 1)} />
+      : <SelectedWorkspace project={project} modelStatus={modelStatus} view="study"
+        selection={activity.selection} bound={activity.bound} origin={origin} onStudy={homeAgain} />}
+  </section>;
+  return <section><h1>引导学习</h1>
+    {origin?.topic && <p>来自聊天的主题 · {origin.topic}</p>}
+    {error && <p role="alert">{error} <button onClick={() => setGeneration(n => n + 1)}>刷新</button></p>}
+    {!home ? error ? (path && <a href={studyLink(project.id, 'learn', origin)}>返回默认路径重新选择</a>) : <p role="status">正在读取路径…</p> : <>
+      {home.paths.length > 0 ? <label>学习路径<select value={home.path_id || ''} disabled={busy}
+        onChange={e => { window.location.hash = studyLink(project.id, 'learn', origin, {pathId: e.target.value}); }}>
+        {home.paths.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+      </select></label> : <p>这个项目还没有学习路径。</p>}
+      <article className="card"><h2>{home.next?.goal || '暂无待学知识点'}</h2>
+        <p>上次结果 · {home.last ? [home.last.prompt, results[home.last.score || ''], results[home.last.status || '']]
+          .filter(Boolean).join(' · ') : '还没有正式作答'}</p>
+        {home.last && <details key={home.last.id}>
+          <summary>回看上次作答</summary>
+          <section aria-label="原作答和反馈" className="record-detail">
+            <h3>当时的问题</h3>
+            <p>{home.last.prompt}</p>
+            <h3>我的原话</h3>
+            <p className="verbatim">{home.last.answer}</p>
+            {home.last.feedback && <>
+              <h3>作答后的回复</h3>
+              <p className="verbatim">{home.last.feedback}</p>
+            </>}
+            {home.last.feedback_protected && <p className="model-note">这条回复可能含关键提示，请在答题页按需查看。</p>}
+          </section>
+        </details>}
+        {home.next && <p>下一步 · {reasons[home.next.reason] || '查看学习路径'}</p>}
+        {home.next?.card && <p>{home.next.card.prompt}</p>}
+        {home.next?.card && materials.length > 0 && <fieldset disabled={busy}><legend>这次学习使用的材料</legend>
+          {materials.map(m => <label key={m.id}><input type="checkbox" checked={selectedEditions[m.id] === m.version}
+            onChange={e => { const next = {...selectedEditions}; if (e.target.checked) next[m.id] = m.version;
+              else delete next[m.id]; chooseMaterials(next); }} />{m.name} · {m.version}</label>)}
+        </fieldset>}
+        {unavailable && <p className="model-note">原选材有更新或已不可用。请勾选要使用的版本，或
+          <button type="button" className="inline-button" disabled={busy}
+            onClick={() => chooseMaterials(Object.fromEntries(currentSelection.map(m => [m.id, m.version])))}>
+            清除不可用的原选材
+          </button>
+        </p>}
+        {home.next?.card && <button className="primary" disabled={busy} onClick={() => void resume()}>继续上次</button>}
+        <a href={studyLink(project.id, 'path', origin, {create: true})}>新建学习</a>
+      </article>
+    </>}
+  </section>;
+}

@@ -122,8 +122,8 @@ def encode(value: object) -> str:
 
 
 _TURN_WITH_CARD = (
-    "SELECT t.*, a.path_id AS learning_path_id,q.id AS next_question_id, coalesce(answered.purpose,'study') AS purpose FROM study_turns t "
-    "LEFT JOIN attempt_paths a ON a.turn_id=t.id "
+    "SELECT t.*, s.session_id,a.path_id AS learning_path_id,q.id AS next_question_id, coalesce(answered.purpose,'study') AS purpose FROM study_turns t "
+    "LEFT JOIN turn_sessions s ON s.turn_id=t.id LEFT JOIN attempt_paths a ON a.turn_id=t.id "
     "LEFT JOIN study_questions answered ON answered.id=t.question_id "
     "LEFT JOIN study_questions q ON q.origin_turn_id=t.id AND q.purpose='study' "
 )
@@ -146,6 +146,7 @@ def turn_view(row: sqlite3.Row) -> dict:
     return {
         "purpose": row["purpose"],
         "learning_path_id": row["learning_path_id"],
+        "session_id": row["session_id"],
         "id": row["id"],
         "submission_id": row["submission_id"],
         "question_id": row["question_id"],

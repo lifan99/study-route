@@ -126,7 +126,7 @@ class OfflineProvider:
             cite = {"passage_id": self.selected["id"], "quote": "24"}
             result = {
                 "sufficiency": "unknown",
-                "evidence_quote": "",
+                "answer_excerpt_id": "",
                 "support": [cite],
                 "help_kind": "key_hint",
                 "citations": [cite],

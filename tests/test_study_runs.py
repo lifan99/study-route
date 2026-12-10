@@ -475,3 +475,31 @@ def test_replaced_material_while_model_is_running_fences_new_question_and_eviden
         turn = c.get(url).json()["turns"][0]
         assert turn["answer"] == body["answer"] and turn["status"] is None
         assert not turn["text"] and turn["next_question_id"] is None
+
+
+def test_unrecognized_student_excerpt_is_public_invalid_output(tmp_path):
+    import httpx
+    from test_agent import envelope, model, output
+
+    def provider(_):
+        return httpx.Response(200, json=envelope(output(answer_excerpt_id="a99")))
+
+    with api(tmp_path, model(provider)) as c:
+        url, body = submission(c)
+        # Even if an unavailable ID occurs literally in the learner's answer,
+        # it must not be reinterpreted as a quotation.
+        body["answer"] += " a99"
+        entry = url + "/runs/study"
+        receipt = c.post(entry, json=body).raise_for_status().json()
+        run = entry + "/" + receipt["run_id"]
+        failed = observed(c, run, "failed")
+        assert failed["reason"] == "invalid_output"
+        assert failed["usage"] == {
+            "prompt_tokens": 228,
+            "completion_tokens": 76,
+            "total_tokens": 304,
+        }
+        turn = c.get(url).json()["turns"][0]
+        assert turn["status"] is None and not turn["text"] and turn["next_question_id"] is None
+        assert "作答编号" in turn["error"]
+        assert "a99" not in turn["error"] and "PRIVATE" not in turn["error"]

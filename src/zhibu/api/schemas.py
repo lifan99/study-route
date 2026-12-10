@@ -148,6 +148,7 @@ QuestionCard = Annotated[ChoiceCard | TextCard, Field(discriminator="question_ty
 
 
 class Turn(ResponseModel):
+    session_id: str | None = None
     learning_path_id: str | None = None
     purpose: Literal["study", "practice"] = "study"
     score: Literal["correct", "incorrect", "unconfirmed"] | None = None

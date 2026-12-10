@@ -58,6 +58,76 @@ def learning_routes(open_db, tutor) -> APIRouter:
                 ],
             }
 
+    @router.get("/learning-home")
+    def learning_home(project_id: str, path_id: str | None = None):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            project = store.get_project(db, project_id)
+            options = [
+                {"id": row["id"], "name": json.loads(row["spec"])["name"]}
+                for row in db.execute(
+                    "SELECT id,spec FROM learning_paths WHERE project_id=? ORDER BY rowid",
+                    (project_id,),
+                )
+            ]
+            if path_id is None:
+                active = db.execute(
+                    "SELECT path_id FROM active_paths WHERE project_id=?", (project_id,)
+                ).fetchone()
+                path_id = active[0] if active else None
+            next_item = (
+                review.queue(db, project_id, path_id, time.time())["next"] if path_id else None
+            )
+            target = None
+            if next_item:
+                oid = next_item["objective_id"]
+                goal = questions.objective_for(db, project, oid)["goal"]
+                qid = next_item.get("question_id")
+                card = (
+                    questions.public_card(db, oid, qid)
+                    if qid
+                    else questions.active_study_card(db, project, oid)
+                )
+                paper = db.execute(
+                    """SELECT i.quiz_id FROM quiz_items i JOIN quiz_sets s ON s.id=i.quiz_id
+                    WHERE i.question_id=? AND s.project_id=? AND s.objective_id=?""",
+                    (qid, project_id, oid),
+                ).fetchone()
+                previous = questions.latest_completed(
+                    db, project_id, questions.objective_for(db, project, oid)
+                )
+                target = {
+                    "parent_id": previous["id"] if previous and not paper else None,
+                    "objective_id": oid,
+                    "goal": goal,
+                    "reason": next_item["reason"],
+                    "card": card,
+                    "session_id": next_item.get("session_id"),
+                    "paper_id": paper[0] if paper else None,
+                }
+            last = db.execute(
+                """SELECT t.id,t.prompt,t.answer,t.result FROM study_turns t
+                   JOIN attempt_paths a ON a.turn_id=t.id WHERE t.project_id=? AND a.path_id=?
+                   AND t.state='completed' ORDER BY t.seq DESC LIMIT 1""",
+                (project_id, path_id),
+            ).fetchone()
+            last_attempt = None
+            if last:
+                result = json.loads(last["result"])
+                text = result.get("text")
+                # Keep help that can change the next assessment in the existing hint flow.
+                safe = result.get("help_kind") == "clarification" and not result.get("citations")
+                last_attempt = {
+                    "id": last["id"],
+                    "prompt": last["prompt"],
+                    "answer": last["answer"],
+                    "status": result.get("status"),
+                    "score": result.get("score"),
+                    "feedback": text if safe else None,
+                    "feedback_protected": bool(text and not safe),
+                }
+            return {"paths": options, "path_id": path_id, "next": target, "last": last_attempt}
+
     @router.post("/paths", status_code=201)
     def create(project_id: str, body: paths.PathSpec):
         with closing(open_db()) as db, db:
@@ -220,6 +290,12 @@ def learning_routes(open_db, tutor) -> APIRouter:
                 (path_id, objective_id, body.state),
             )
             return paths.path_view(db, project_id, path_id)
+
+    @router.post("/question-hints")
+    def question_hint(project_id: str, body: lessons.QuestionHint):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return lessons.open_question_hint(db, project_id, body)
 
     @router.post("/lessons", status_code=201)
     def teach(project_id: str, body: lessons.LessonRequest):

@@ -24,6 +24,7 @@ async function fixture(page: Page, {
     if (path === '/api/projects/p/capabilities') return projectReadFails
       ? route.fulfill({ status: 403 })
       : json([{ name: 'chat', enabled: true, tools: oldWeb ? ['materials', 'web'] : ['materials'] }]);
+    if (path === '/api/projects/p/learning-home') return json({ paths: [], next: null, last: null });
     if (path === '/api/projects/p/materials') return json([]);
     if (path === '/api/projects/p/chats') return json({
       sessions: [{ session_id: 'kept-session', legacy_id: null, title: '要保留的会话' }], before: null,
@@ -43,6 +44,83 @@ async function fixture(page: Page, {
   });
   return calls;
 }
+
+test('从引导学习打开设置并刷新，返回后仍能回到原聊天消息', async ({ page }) => {
+  const calls = await fixture(page);
+  await page.goto('/' + chat);
+  await expect(page.getByText('保留这段聊天')).toBeVisible();
+  await page.getByRole('navigation', { name: '学习导航' }).getByRole('link', { name: '引导学习' }).click();
+  const backToChat = page.getByRole('link', { name: '返回原聊天消息' });
+  await expect(backToChat).toHaveAttribute('href', chat);
+
+  const learning = '#/projects/p/learn?' + new URLSearchParams({
+    fromProject: 'p', fromSession: 'kept-session', fromMessage: 'reply-1',
+  });
+  calls.length = 0;
+  await page.locator('.rail-footer').getByRole('link', { name: '设置' }).click();
+  await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible();
+  await page.reload();
+  await page.getByRole('link', { name: '返回原项目' }).click();
+  await expect(page).toHaveURL(url => url.hash === learning);
+  await expect(backToChat).toHaveAttribute('href', chat);
+  expect(calls.some(call => call.path.includes('/chats'))).toBe(false);
+  await backToChat.click();
+  await expect(page).toHaveURL(url => url.hash === chat);
+  await expect(page.locator('#chat-message-reply-1')).toBeFocused();
+  expect(calls.every(call => call.method === 'GET')).toBe(true);
+});
+
+for (const completed of [false, true]) {
+  test(`从新建路径经设置返回，再从${completed ? '记录' : '学习'}快捷入口回到旧聊天`, async ({ page }) => {
+    await fixture(page);
+    const project = {id: 'p', title: '我的项目', goal: '验证设置'};
+    await page.route('**/api/projects/p', route => route.fulfill({json: {
+      project, objective: {id: 'g', goal: '复习'}, turns: [], study_state: completed ? 'completed' : 'awaiting_answer', prompt: '原题',
+    }}));
+    await page.goto('/' + chat);
+    await page.getByRole('link', {name: '从这条消息去学习'}).click();
+    await page.getByRole('link', {name: '新建学习', exact: true}).click();
+    const editor = page.getByRole('group', {name: '编辑路径'});
+    await expect(editor).toBeVisible();
+    await page.locator('.rail-settings').click();
+    await page.getByRole('link', {name: '返回原项目'}).click();
+    await expect(editor).toBeVisible();
+    await page.getByRole('link', {name: completed ? '回看学习记录' : '开始学习'}).click();
+    await page.getByRole('link', {name: '返回原聊天消息'}).click();
+    await expect(page.locator('#chat-message-reply-1')).toBeFocused();
+  });
+}
+
+test('从已有试卷进入复习作答，再返回原聊天消息', async ({ page }) => {
+  await fixture(page);
+  const project = {id: 'p', title: '我的项目', goal: '验证设置'};
+  const objective = {id: 'g', goal: '复习'};
+  await page.route('**/api/projects/p{,?*}', route => route.fulfill({json: {project, objective, turns: [], prompt: '原题'}}));
+  await page.route('**/paths', route => route.fulfill({json: {active_path_id: 'a', paths: []}}));
+  await page.route('**/objectives', route => route.fulfill({json: [objective]}));
+  await page.route('**/queue', route => route.fulfill({json: {reviews: [{objective_id: 'g', attempt_ids: []}]}}));
+  await page.route('**/quizzes', route => route.fulfill({json: [{id:'paper', objective_id:'g', material_ids: [], questions: [{question_id:'card', objective_id:'g', question_type:'short_answer', prompt:'复习题'}]}]}));
+  await page.route('**/questions', route => route.fulfill({json: {}}));
+  await page.route('**/practice/mistakes', route => route.fulfill({json: []}));
+  await page.goto('/#/projects/p/practice?fromProject=p&fromSession=kept-session&fromMessage=reply-1');
+  await page.getByRole('button', {name: '进入复习作答'}).click();
+  await expect(page.getByLabel('已保存题组')).toHaveValue('paper');
+  await page.getByRole('link', {name: '返回原聊天消息'}).click();
+  await expect(page.locator('#chat-message-reply-1')).toBeFocused();
+});
+
+test('设置仅保留同项目的学习来源，并过滤无关参数', async ({ page }) => {
+  await fixture(page);
+  const topic = '方向?大小 & 速度';
+  const learn = '#/projects/p/learn';
+  const origin = { fromProject: 'p', fromSession: 'kept-session', fromMessage: 'reply-1', topic };
+  const safe = learn + '?' + new URLSearchParams(origin);
+  const back = page.getByRole('link', { name: '返回原项目' });
+  await page.goto('/' + settings(safe + '&unknown=1'));
+  await expect(back).toHaveAttribute('href', safe);
+  await page.goto('/' + settings(learn + '?' + new URLSearchParams({ ...origin, fromProject: 'elsewhere' })));
+  await expect(back).toHaveAttribute('href', learn);
+});
 
 test('设置在侧栏模型状态旁，从聊天打开、刷新、返回均不更换会话或发起写请求', async ({ page }) => {
   const calls = await fixture(page);

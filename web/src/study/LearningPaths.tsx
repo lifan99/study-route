@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { editionUrl, message, post, request, unitViewUrl } from '../api/client';
 import type { Citation, Material } from '../api/client';
-import { openPaper, rememberSelection } from './activitySession';
+import { rememberPaper, rememberSelection } from './activitySession';
 import { DeliveryMark, Sources } from './Feedback';
 import { useVisibleReceipt } from './useVisibleReceipt';
 
@@ -140,6 +140,7 @@ function LessonView({
 }
 
 export function LearningPaths({
+  newPath,
   projectId,
   endpoint,
   materials,
@@ -150,6 +151,7 @@ export function LearningPaths({
   endpoint: string;
   materials: Material[];
   selected: string[];
+  newPath?: boolean;
   onStudy: (s: StudySelection, v?: 'study' | 'practice') => void;
 }) {
   const [paths, setPaths] = useState<{ id: string; name: string }[]>([]);
@@ -168,7 +170,7 @@ export function LearningPaths({
   const [lesson, setLesson] = useState<{ objective: string; data: Lesson } | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState(!!newPath);
   const reload = useCallback(async () => {
     const [all, objectives] = await Promise.all([
       request<{ active_path_id: string | null; paths: { id: string; name: string }[] }>(
@@ -313,7 +315,7 @@ export function LearningPaths({
           (!item.question_id || p.questions.some((q) => q.question_id === item.question_id)),
       );
       if (paper) {
-        openPaper(projectId, paper.id, item.question_id);
+        rememberPaper(projectId, paper.id, item.question_id);
         onStudy(link, 'practice');
         return;
       }

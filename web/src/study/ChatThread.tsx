@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiError, message, post, projectUrl, request } from '../api/client';
 import type { Material } from '../api/client';
-import { chatLink } from '../learning/navigation';
+import { chatLink, studyLink, type ChatOrigin } from '../learning/navigation';
 import { ChatMessage, type SavedChat } from './ChatMessage';
 import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningEffort } from './ChatReasoningChoice';
 import { acceptChatReceipt, clearChatSubmission, listChatSubmissions, startChatSubmission, type ChatSubmission } from './chatSubmission';
@@ -12,8 +12,8 @@ import type { RunPage } from './runProgress';
 type History = {messages: SavedChat[]; before: number | null; modern: boolean; can_send: boolean};
 type Capability = {name: string; reasoning_efforts?: ReasoningEffort[]};
 
-export function ChatThread({project, session, anchor, onSent}: {
-  project: string; session: string; anchor: string; onSent: () => void;
+export function ChatThread({project, session, anchor, onSent, onPosition}: {
+  project: string; session: string; anchor: string; onSent: () => void; onPosition: (value: ChatOrigin) => void;
 }) {
   const base = projectUrl(project);
   const endpoint = base + '/chats/' + encodeURIComponent(session);
@@ -63,6 +63,11 @@ export function ChatThread({project, session, anchor, onSent}: {
     void load().catch(e => { if (!signal.aborted) setError(message(e)); });
     return () => controller.abort();
   }, [anchor, base, draftKey, endpoint, generation, project, readPending]);
+
+  const location = anchor || history?.messages.at(-1)?.id;
+  useEffect(() => {
+    onPosition({project, session, message: location});
+  }, [project, session, location, onPosition]);
 
   const anchored = !!anchor && history?.messages.some(item => item.id === anchor);
   useEffect(() => {
@@ -162,7 +167,8 @@ export function ChatThread({project, session, anchor, onSent}: {
   return <>
     {error && <p className="error" role="alert">{error} <button onClick={() => setGeneration(n => n + 1)}>刷新历史</button></p>}
     {history?.before && <button onClick={() => void earlier()}>更早的消息</button>}
-    {history?.messages.map(item => <ChatMessage key={item.id} project={project} item={item} refresh={refresh} />)}
+    {history?.messages.map(item => <ChatMessage key={item.id} project={project} item={item} refresh={refresh}
+      isOrigin={anchor === item.id} learnHref={studyLink(project, 'learn', {project, session, message: item.id})} />)}
     {archivedPage && <a href={chatLink(project, session)}>回到最新消息</a>}
     {pending && <div role="status"> {busy ? '正在确认接收…' : '发送结果待确认。'}
       <button disabled={busy} onClick={() => void recover()}>按原编号查询</button>

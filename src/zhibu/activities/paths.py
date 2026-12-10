@@ -191,7 +191,9 @@ def path_view(conn: sqlite3.Connection, project_id: str, path_id: str) -> dict:
     for goal in goals(spec):
         oid = goal["objective_id"]
         rows = conn.execute(
-            """SELECT t.id,t.question_id,t.result,t.stage,t.submitted_at FROM study_turns t JOIN attempt_paths a ON a.turn_id=t.id
+            """SELECT t.id,t.question_id,t.result,t.stage,t.submitted_at,q.prompt,q.question_type,
+                    q.public_fields,q.grading,q.origin_turn_id FROM study_turns t
+             JOIN attempt_paths a ON a.turn_id=t.id JOIN study_questions q ON q.id=t.question_id
              WHERE t.project_id=? AND a.path_id=? AND t.objective_id=? AND t.question_id IS NOT NULL
              AND t.state='completed' ORDER BY t.submitted_at DESC,t.seq DESC""",
             (project_id, path_id, oid),
@@ -205,14 +207,32 @@ def path_view(conn: sqlite3.Connection, project_id: str, path_id: str) -> dict:
             independent = result.get("status") == "independent"
             # Retakes stay in history. Only the latest scored attempt on each distinct
             # card contributes to the five-card quantitative window.
-            qid = row["question_id"]
-            if (
-                result.get("score") in ("correct", "incorrect")
-                and qid not in scores_by_question
-                and len(scores_by_question) < 5
-            ):
-                scores_by_question[qid] = int(independent and result["score"] == "correct")
-                evidence_ids.append(row["id"])
+            if result.get("score") in ("correct", "incorrect") and len(scores_by_question) < 5:
+                grading = json.loads(row["grading"])
+                source = {
+                    "references": sorted(
+                        {
+                            (
+                                ref.get("material_id", ""),
+                                ref.get("version", ""),
+                                ref.get("parser_version") or "",
+                                ref.get("passage_id", ""),
+                            )
+                            for ref in grading.get("sources", [])
+                        }
+                    ),
+                    "origin": grading.get("origin"),
+                    "origin_turn": row["origin_turn_id"],
+                }
+                identity = (
+                    row["question_type"],
+                    row["prompt"],
+                    json.dumps(json.loads(row["public_fields"]).get("options"), sort_keys=True),
+                    json.dumps(source, sort_keys=True),
+                )
+                if identity not in scores_by_question:
+                    scores_by_question[identity] = int(independent and result["score"] == "correct")
+                    evidence_ids.append(row["id"])
             if (
                 independent
                 and row["stage"] == "transfer"

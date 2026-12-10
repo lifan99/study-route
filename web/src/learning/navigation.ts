@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 
-export type ProjectView = 'chat' | 'path' | 'study' | 'records' | 'practice' | 'library' | 'activities' | 'organizer';
+export type ProjectView = 'chat' | 'learn' | 'path' | 'study' | 'records' | 'practice' | 'library' | 'activities' | 'organizer';
 
 export const projectLink = (id: string, view: ProjectView = 'chat') =>
   '#/projects/' + encodeURIComponent(id) + '/' + view;
@@ -11,14 +11,41 @@ export function chatLink(project: string, session: string, message?: string) {
   return projectLink(project) + '?' + params;
 }
 
+export type ChatOrigin = {project: string; session: string; message?: string; topic?: string};
+
+function setChatOriginParams(params: URLSearchParams, project: string, origin?: ChatOrigin) {
+  if (origin?.project === project && origin.session) {
+    params.set('fromProject', project);
+    params.set('fromSession', origin.session);
+    if (origin.message) params.set('fromMessage', origin.message);
+    if (origin.topic?.trim()) params.set('topic', origin.topic.trim().slice(0, 120));
+  }
+}
+
+export function studyLink(project: string, view: ProjectView, origin?: ChatOrigin,
+  options: {create?: boolean; pathId?: string | null} = {}) {
+  const params = new URLSearchParams();
+  if (view === 'path' && options.create) params.set('new', '1');
+  if (view === 'learn' && options.pathId) params.set('path_id', options.pathId);
+  setChatOriginParams(params, project, origin);
+  return projectLink(project, view) + (params.size ? '?' + params : '');
+}
+
+export function chatOrigin(project: string, params: URLSearchParams): ChatOrigin | undefined {
+  const session = params.get('fromSession');
+  if (params.get('fromProject') !== project || !session) return;
+  return {project, session, message: params.get('fromMessage') || undefined,
+    topic: params.get('topic')?.slice(0, 120) || undefined};
+}
+
 function subscribe(notify: () => void) {
   window.addEventListener('hashchange', notify);
   return () => window.removeEventListener('hashchange', notify);
 }
 
-function projectRoute(hash: string) {
+export function projectRoute(hash: string) {
   const [pathname, search] = hash.split('?');
-  const match = /^#\/projects\/([^/#]+)(?:\/(chat|path|study|records|practice|library|activities|organizer))?$/.exec(pathname);
+  const match = /^#\/projects\/([^/#]+)(?:\/(chat|learn|path|study|records|practice|library|activities|organizer))?$/.exec(pathname);
   if (!match) return;
   try {
     const id = decodeURIComponent(match[1]);
@@ -30,11 +57,18 @@ function projectRoute(hash: string) {
       const value = params.get(key);
       if (value) returnParams.set(key, value);
     }
+    const origin = chatOrigin(id, params);
+    if (view === 'activities') setChatOriginParams(returnParams, id, origin);
+    const pathId = view === 'learn' ? params.get('path_id') : null;
+    const create = view === 'path' && params.get('new') === '1';
+    const href = view === 'chat' || view === 'activities'
+      ? projectLink(id, view) + (returnParams.size ? '?' + returnParams : '')
+      : studyLink(id, view, origin, {pathId, create});
     const session = view === 'chat' ? params.get('session') : null;
     return {
-      id, view, params,
+      id, view, params, pathId, create, origin,
       session: session && /^[\w-]{1,128}$/.test(session) ? session : null,
-      href: projectLink(id, view) + (returnParams.size ? '?' + returnParams : ''),
+      href,
     };
   } catch {
     // A malformed bookmark opens the recovery screen.

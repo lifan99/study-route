@@ -1,12 +1,15 @@
 // Node 22+, installed web dependencies and Chromium. All study data lives in a temporary directory.
 import assert from "node:assert/strict";
 import { verifyLearningWorkflow } from "./workflow_learning.mjs";
+import { verifyLearningAttemptReview } from "./learning-attempt-review.mjs";
+import { verifyLearningQuizRetry } from "./learning-quiz-retry.mjs";
+import { verifyLearningSubmitRetry } from "./learning-submit-retry.mjs";
 import { verifyMigration } from "./migration.mjs";
 import { verifyMaterials } from "./materials.mjs";
 import { completedStudyTurn, submitExplanation } from "./study-run.mjs";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
@@ -27,6 +30,13 @@ const real = process.argv.includes("--real-model");
 const review = process.argv.includes("--review-old-hint");
 const missing = process.argv.includes("--missing-source");
 const lostResponse = process.argv.includes("--lost-submit-response");
+const learningAttemptReview = process.argv.includes("--learning-attempt-review");
+const learningSubmitRetry = process.argv.includes("--learning-submit-retry");
+assert.ok(
+  !(learningSubmitRetry || learningAttemptReview) ||
+    !(organizer || migration || multi || real || review || missing || lostResponse || (learningSubmitRetry && learningAttemptReview)),
+  "Learning recovery scenarios only run with the fixed model and one selected scenario",
+);
 assert.ok(
   !lostResponse || !(multi || real || review || missing),
   "--lost-submit-response only runs the fixed-model recovery scenario",
@@ -40,7 +50,7 @@ const server = spawn(
     data,
     ...(real ? ["--real-model"] : []),
     ...(multi ? ["--multi-materials"] : []),
-    ...(migration ? ["--migration"] : []),
+    ...(migration || learningSubmitRetry ? ["--migration"] : []),
     ...(migrationDev ? ["--transcript-only"] : []),
   ],
   { cwd: repo, env: { ...process.env, ZHIBU_WEB_DIR: join(repo, "web/dist"), PYTHONPATH: [join(repo, "src"), join(repo, "tests"), process.env.PYTHONPATH].filter(Boolean).join(delimiter) }, stdio: ["ignore", "pipe", "inherit"] },
@@ -78,6 +88,11 @@ try {
 }
 
 async function runAcceptance(page, url) {
+  if (learningAttemptReview) return verifyLearningAttemptReview(page, url, expect);
+  if (learningSubmitRetry) {
+    await verifyLearningQuizRetry(page, url, expect);
+    return verifyLearningSubmitRetry(page, url, expect);
+  }
   if (workflowLearning) return verifyLearningWorkflow(page, url, expect);
   if (organizer) {
     const project = await page.request.post(url + "/api/projects", {data:{title:"合成地质观察",goal:"解释地层记录"}});
@@ -112,19 +127,25 @@ async function runAcceptance(page, url) {
     (r) => r.url().endsWith("/api/projects") && r.request().method() === "POST",
   );
   await page.getByRole("button", { name: "创建项目" }).click();
+  await page.getByRole("link", { name: "学习活动与作品", exact: true }).click();
+  await page.getByRole("button", { name: "学习路径与复习", exact: true }).click();
   await page.getByRole("link", { name: "开始学习", exact: true }).click();
   const project = await (await created).json();
   assert.ok(project.id);
   const path = "/api/projects/" + project.id;
   const files = lostResponse ? ["速度与方向.pdf"] : ["速度与方向.pdf", "仪表盘观察.pdf"];
+  const upload = page.getByLabel("导入学习材料", { exact: true });
   for (const file of files) {
-    const saved = page.waitForResponse(
-      (r) => r.url().endsWith("/materials") && r.request().method() === "POST",
-    );
-    await page
-      .locator("input[type=file]")
-      .setInputFiles(join(repo, "examples/materials", file));
-    assert.equal((await saved).status(), 201);
+    await expect(upload).toBeEnabled();
+    // Pass bytes to Chromium rather than relying on its view of the test runner's filesystem.
+    const buffer = await readFile(join(repo, "examples/materials", file));
+    const [saved] = await Promise.all([
+      page.waitForResponse(
+        (r) => new URL(r.url()).pathname === path + "/materials" && r.request().method() === "POST",
+      ),
+      upload.setInputFiles({ name: file, mimeType: "application/pdf", buffer }),
+    ]);
+    assert.equal(saved.status(), 201);
     await expect(
       page.getByRole("checkbox", { name: new RegExp(file) }),
     ).toBeChecked();

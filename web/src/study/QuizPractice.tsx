@@ -1,12 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { message, post, request } from '../api/client';
 import type { Material, Turn } from '../api/client';
 import type { components } from '../api/generated';
 import type { StudySelection } from './LearningPaths';
+import { QuestionHint } from './QuestionHint';
 import { sessionFor } from './activitySession';
 import { formatQuizAnswer } from './quizAnswer';
-import { emptyDraft, loadDraft, prepareSubmission, saveDraft } from './draft';
+import { emptyDraft, questionDraft, loadDraft, prepareSubmission, saveDraft } from './draft';
 
 type Schemas = components['schemas'];
 type Paper = Schemas['QuizSet'];
@@ -22,23 +23,35 @@ const labels: Record<Kind, string> = {
 };
 const kinds = Object.keys(labels) as Kind[];
 
-function AnswerCard({
+export function AnswerCard({
   endpoint,
   paper,
   card,
   onSettled,
   selection,
+  confirmed,
+  alreadyIssued,
 }: {
+  confirmed?: Material[];
+  alreadyIssued?: boolean;
   endpoint: string;
   paper: Paper;
   card: Card;
   onSettled: () => void;
   selection: StudySelection | null;
 }) {
-  const storageKey = 'quiz.' + (selection?.pathId || '') + '.' + paper.id + '.' + card.question_id;
+  const projectId = decodeURIComponent(endpoint.split('/').at(-1)!);
+  const session = sessionFor(projectId, selection);
+  const linkPath = selection?.objectiveId === card.objective_id ? selection.pathId : undefined;
+  const legacyKey = 'quiz.' + (selection?.pathId || '') + '.' + paper.id + '.' + card.question_id;
+  const readAnswer = useCallback(() => linkPath
+    ? questionDraft(projectId, {pathId: linkPath, objectiveId: card.objective_id, sessionId: session}, card.question_id, legacyKey)
+    : {key: legacyKey, draft: loadDraft(legacyKey)},
+    [projectId, linkPath, card.objective_id, card.question_id, session, legacyKey]);
+  const {key: storageKey, draft: savedDraft} = readAnswer();
   const size = card.question_type === 'fill_in_blank' ? card.prompt.split('____').length - 1 : 1;
   const [fields, setFields] = useState<string[]>(() => {
-    const saved = loadDraft(storageKey).answer;
+    const saved = savedDraft.answer;
     if (size === 1) return [saved];
     try {
       const parts: unknown = JSON.parse(saved);
@@ -58,8 +71,6 @@ function AnswerCard({
   const [busy, setBusy] = useState(false);
   const [ready, setReady] = useState(false);
   const [generation, retry] = useState(0);
-  const session = sessionFor(decodeURIComponent(endpoint.split('/').at(-1)!), selection);
-  const linkPath = selection?.objectiveId === card.objective_id ? selection.pathId : undefined;
   const opened = storageKey + '.issue.' + session;
   useEffect(() => {
     let live = true;
@@ -74,12 +85,12 @@ function AnswerCard({
           (t) =>
             t.question_id === card.question_id &&
             t.state === 'completed' &&
-            t.purpose === 'practice',
+            t.purpose === 'practice' && (!confirmed || (t.learning_path_id === linkPath && t.session_id === session)),
         )
         .at(-1);
-      const stored = loadDraft(storageKey);
+      const stored = readAnswer().draft;
       let id = sessionStorage.getItem(opened);
-      if (previous && (!id || previous.submission_id === stored.pending?.submission_id)) {
+      if (previous && ((!alreadyIssued && !id) || previous.submission_id === stored.pending?.submission_id)) {
         if (live) {
           setTurn(previous);
           sessionStorage.removeItem(opened);
@@ -88,6 +99,11 @@ function AnswerCard({
         }
         return;
       }
+      if (alreadyIssued && !id) {
+        if (live) setReady(true);
+        return;
+      }
+      if (!live) return;
       id = id || crypto.randomUUID();
       sessionStorage.setItem(opened, id);
       await post(endpoint + '/questions', {
@@ -113,14 +129,16 @@ function AnswerCard({
     linkPath,
     opened,
     session,
-    storageKey,
+    storageKey, readAnswer,
     generation,
+    confirmed,
+    alreadyIssued,
   ]);
   function edit(index: number, value: string) {
     const next = fields.map((old, i) => (i === index ? value : old));
     setFields(next);
     saveDraft(storageKey, {
-      ...loadDraft(storageKey),
+      ...readAnswer().draft,
       answer: size === 1 ? value : JSON.stringify(next),
     });
   }
@@ -130,11 +148,13 @@ function AnswerCard({
     if (!answer || busy || !ready) return;
     setBusy(true);
     setError('');
-    const draft = loadDraft(storageKey);
+    const draft = readAnswer().draft;
     const link = { path_id: linkPath, session_id: session };
+    const previous = draft.pending?.session_id === session ? draft.pending : null;
+    const editions = confirmed && Object.fromEntries(confirmed.map(m => [m.id, m.version]));
+    const prepared = prepareSubmission(answer, confirmed?.map(m => m.id) ?? paper.material_ids, previous, null, editions);
     const pending = {
-      ...link,
-      ...prepareSubmission(answer, paper.material_ids, draft.pending),
+      ...link, ...prepared,
       objective_id: card.objective_id,
       question_id: card.question_id,
     };
@@ -164,6 +184,9 @@ function AnswerCard({
   return (
     <section className="card">
       <h3>{card.prompt}</h3>
+      {ready && !turn && confirmed && selection && <QuestionHint project={projectId}
+        objective={card.objective_id} question={card.question_id} session={session}
+        path={selection.pathId} materials={confirmed} />}
       {turn ? (
         <>
           <p role="status">{turn.text}</p>

@@ -28,6 +28,13 @@ class LessonRequest(BaseModel):
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
+class QuestionHint(LessonRequest):
+    path_id: paths.Id
+    question_id: paths.Id
+    session_id: paths.Id
+    editions: dict[paths.Id, paths.Id] = Field(max_length=32)
+
+
 class Reference(BaseModel):
     passage_id: str
     quote: str
@@ -223,3 +230,58 @@ def prior_exposures(
         if shown.get("explicit_hint") or library.read_passages(conn, project_id, selected, matches):
             result[row["id"]] = "delivered" if row["delivered_at"] is not None else "uncertain"
     return result
+
+
+def open_question_hint(conn: sqlite3.Connection, project_id: str, req: QuestionHint) -> dict:
+    """Expose a published learning-path lesson after the learner opens this exact question."""
+    issued = conn.execute(
+        """SELECT 1 FROM study_issue_requests r JOIN issue_context c
+        ON c.project_id=r.project_id AND c.request_id=r.request_id
+        WHERE r.project_id=? AND r.objective_id=? AND r.question_id=? AND c.path_id=? AND c.session_id=?""",
+        (project_id, req.objective_id, req.question_id, req.path_id, req.session_id),
+    ).fetchone()
+    if not issued:
+        raise questions.SubmissionConflict("请先签领原题再查看提示")
+    paths.require_goal(conn, project_id, req.path_id, req.objective_id)
+    versions = {m["id"]: m["version"] for m in library.list_materials(conn, project_id)}
+    if set(req.material_ids) != req.editions.keys() or any(
+        versions.get(mid) != version for mid, version in req.editions.items()
+    ):
+        raise questions.SubmissionConflict("请重新确认本题材料版本")
+
+    keys = card_sources(conn, req.objective_id, req.question_id)
+    rows = conn.execute(
+        """SELECT l.id,l.body,l.session_id,l.question_id FROM learning_lessons l
+        JOIN lesson_paths p ON p.lesson_id=l.id WHERE l.project_id=? AND l.objective_id=?
+        AND p.path_id=? AND (l.question_id IS NULL OR l.question_id=?)
+        AND json_extract(l.body,'$.coverage') IN ('full','partial')
+        ORDER BY (l.session_id=? AND l.question_id=?) DESC, l.rowid DESC""",
+        (
+            project_id,
+            req.objective_id,
+            req.path_id,
+            req.question_id,
+            req.session_id,
+            req.question_id,
+        ),
+    )
+    for row in rows:
+        content = json.loads(row["body"])
+        refs = content["sources"]
+        if keys is None or (keys and not any(source_key(ref) in keys for ref in refs)):
+            continue
+        if not read_frozen_sources(conn, project_id, req.material_ids, refs):
+            continue
+        lid = row["id"]
+        if row["session_id"] != req.session_id or row["question_id"] != req.question_id:
+            # A different question/session owns its original exposure. Start a new receipt.
+            lid = uuid4().hex
+            conn.execute(
+                """INSERT INTO learning_lessons(id,project_id,objective_id,session_id,question_id,body)
+                VALUES(?,?,?,?,?,?)""",
+                (lid, project_id, req.objective_id, req.session_id, req.question_id, row["body"]),
+            )
+            conn.execute("INSERT INTO lesson_paths VALUES(?,?)", (lid, req.path_id))
+        display(conn, project_id, lid, "uncertain")
+        return {"id": lid, "text": content["text"], "sources": refs}
+    raise ValueError("当前题目没有与本次选材匹配的已存讲解。")

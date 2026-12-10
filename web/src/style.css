@@ -1018,3 +1018,27 @@ fieldset select, fieldset textarea, fieldset input, audio { max-width: 100%; }
 .settings-web-search .settings-feedback {
   margin: 4px 0 8px;
 }
+
+.chat-home {
+  display: grid;
+  gap: 1rem;
+}
+.chat-home .actions {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  margin: 0;
+}
+.chat-navigation {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding-block: .55rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+.chat-message {
+  scroll-margin-block-start: 7rem;
+}
+.chat-message:focus {
+  outline: 2px solid var(--accent);
+}

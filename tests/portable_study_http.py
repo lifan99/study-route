@@ -47,7 +47,7 @@ class OfflineProvider:
             # 故意让教学阶段在 partial 时也返回充分，验证应用最终能否拦住。
             result = {
                 "sufficiency": "sufficient",
-                "evidence_quote": "a1",
+                "answer_excerpt_id": "a1",
                 "support": [{"passage_id": passage["id"], "quote": quote}],
                 "help_kind": "clarification",
                 "citations": [],

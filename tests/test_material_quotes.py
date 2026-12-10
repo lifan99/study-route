@@ -10,7 +10,7 @@ from zhibu.evidence.adjudication import checked_quotes
 def check_model(source, proposed, answer="我的原话", evidence="a1"):
     ref = {"passage_id": "p1", "quote": proposed}
     output = {
-        "evidence_quote": evidence,
+        "answer_excerpt_id": evidence,
         "sufficiency": "insufficient",
         "help_kind": "key_hint",
         "text": "请核对原页。",

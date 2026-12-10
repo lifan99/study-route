@@ -31,7 +31,7 @@ def arguments(**changes):
 def output(**changes):
     return {
         "sufficiency": "sufficient",
-        "evidence_quote": "方向改变，所以速度变了",
+        "answer_excerpt_id": "a1",
         "text": "你是怎样判断的？",
         "help_kind": "clarification",
         "support": [QUOTE],
@@ -100,7 +100,7 @@ def test_a_grounded_judgment_can_use_a_source_without_showing_the_clue():
     assert len(seen) == 1
     assert reply.coverage == "full"
     assert reply.sufficiency == "sufficient"
-    assert reply.evidence_quote == "方向改变，所以速度变了"
+    assert reply.evidence_quote == ANSWER
     assert reply.support == [QUOTE]
     assert reply.help_kind == "clarification"
     assert reply.citations == [] and reply.text == NEUTRAL_QUESTION
@@ -111,7 +111,6 @@ def test_a_grounded_judgment_can_use_a_source_without_showing_the_clue():
 def test_key_hint_shows_only_verified_source_text_and_preserves_student_quote():
     result = output(
         sufficiency="insufficient",
-        evidence_quote="表针没动",
         help_kind="key_hint",
         text="读这句，再想想你用表针判断时漏掉了什么。",
         citations=[QUOTE],
@@ -119,7 +118,7 @@ def test_key_hint_shows_only_verified_source_text_and_preserves_student_quote():
     reply = model(lambda _: httpx.Response(200, json=envelope(result))).reply(**arguments())
     assert reply.help_kind == "key_hint"
     assert reply.text == result["text"] and reply.citations == [QUOTE]
-    assert reply.evidence_quote == "表针没动"
+    assert reply.evidence_quote == ANSWER
 
 
 @pytest.mark.parametrize(
@@ -127,7 +126,7 @@ def test_key_hint_shows_only_verified_source_text_and_preserves_student_quote():
     [
         ("citations", [{"passage_id": "another-project", "quote": "速度兼有大小和方向"}]),
         ("support", [{"passage_id": "p1", "quote": "教材从来没说过"}]),
-        ("evidence_quote", "私人合成错误原话"),
+        ("answer_excerpt_id", "私人合成错误原话"),
         ("sufficiency", "mastered"),
     ],
 )
@@ -142,9 +141,9 @@ def test_untrusted_output_cannot_publish_forged_or_out_of_scope_evidence(field, 
 @pytest.mark.parametrize(
     "result,answer",
     [
-        (output(sufficiency="sufficient", evidence_quote="我懂了"), "我懂了！"),
-        (output(support=[], evidence_quote="表针没动"), ANSWER),
-        (output(evidence_quote=""), ANSWER),
+        (output(sufficiency="sufficient"), "我懂了！"),
+        (output(support=[]), ANSWER),
+        (output(answer_excerpt_id=""), ANSWER),
     ],
 )
 def test_acknowledgement_or_missing_support_cannot_confirm_understanding(result, answer):
@@ -157,7 +156,7 @@ def test_acknowledgement_or_missing_support_cannot_confirm_understanding(result,
 def test_material_gap_is_explicit_and_cannot_produce_a_hint():
     result = output(
         sufficiency="unknown",
-        evidence_quote="",
+        answer_excerpt_id="",
         support=[],
         citations=[],
         text="教材确认了正确答案",
@@ -249,7 +248,7 @@ def test_request_constrains_output_schema_before_validating_actual_values():
             return httpx.Response(200, json=envelope(output(help_kind="clarity")))
         schema = format["json_schema"]["schema"]
         assert schema["additionalProperties"] is False
-        assert "support" in schema["required"] and "evidence_quote" in schema["required"]
+        assert "support" in schema["required"] and "answer_excerpt_id" in schema["required"]
         assert set(schema["properties"]["help_kind"]["enum"]) == {
             "clarification",
             "key_hint",
@@ -355,7 +354,7 @@ def test_model_cites_only_the_selected_sentence_from_the_current_answer():
     def handler(request):
         selected = json.loads(json.loads(request.content)["messages"][-1]["content"])["answer"]
         assert selected["a2"] == "现在知道速度也看方向。"
-        return httpx.Response(200, json=envelope(output(evidence_quote="a2")))
+        return httpx.Response(200, json=envelope(output(answer_excerpt_id="a2")))
 
     reply = model(handler).reply(
         **arguments(answer=answer, history=[{"answer": "我已经乱猜过一次。"}])
@@ -651,7 +650,7 @@ def test_both_model_requests_receive_the_short_table_with_headers_rows_and_units
         if name == "material_coverage":
             result = {"status": "full", "missing_basis": ""}
         else:
-            result = output(evidence_quote="a1", support=[{"passage_id": "p1", "quote": tsv}])
+            result = output(answer_excerpt_id="a1", support=[{"passage_id": "p1", "quote": tsv}])
         return httpx.Response(200, json=envelope(result))
 
     reply = model(inspect, coverage=inspect).reply(
@@ -663,3 +662,20 @@ def test_both_model_requests_receive_the_short_table_with_headers_rows_and_units
     )
     assert observed == ["material_coverage", "teaching_suggestion"]
     assert reply.support == [{"passage_id": "confirmed-table", "quote": tsv}]
+
+
+def test_teaching_wire_limits_excerpt_choices_to_current_answer():
+    answer = "第一段。第二段。"
+
+    def handler(request):
+        payload = json.loads(request.content)
+        schema = payload["response_format"]["json_schema"]["schema"]
+        sent = json.loads(payload["messages"][-1]["content"])["answer"]
+        assert sent == {"a1": "第一段。", "a2": "第二段。"}
+        choices = schema["properties"].get("answer_excerpt_id", {}).get("enum")
+        assert choices is not None and set(choices) == {*sent, ""}
+        assert "evidence_quote" not in schema["properties"]
+        return httpx.Response(200, json=envelope(output(answer_excerpt_id="a2")))
+
+    reply = model(handler).reply(**arguments(answer=answer))
+    assert reply.evidence_quote == "第二段。"

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from zhibu.activities import lessons, paths
 from zhibu.agent.model import before_model_call
-from zhibu.agent.runtime import ModelUnavailable, TutorReply
+from zhibu.agent.runtime import INVALID_ANSWER_EXCERPT, ModelUnavailable, TutorReply
 from zhibu.evidence.adjudication import TRANSFER_PROMPT, adjudicate_reply
 from zhibu.materials import library
 from zhibu.materials.quotes import source_reference
@@ -308,6 +308,7 @@ def reserve(
     objective_id: str | None = None,
     session_id: str | None = None,
     path_id: str | None = None,
+    editions: dict[str, str] | None = None,
     replay: bool = False,
 ) -> tuple[str, str | None]:
     if not submission_id.strip() or not answer.strip():
@@ -321,6 +322,17 @@ def reserve(
         "SELECT id,run_editions FROM study_turns WHERE project_id=? AND submission_id=?",
         (project_id, submission_id),
     ).fetchone()
+    if editions is not None:
+        # Replays retain the versions accepted with the original submission.
+        current = (
+            json.loads(existing["run_editions"])
+            if existing and existing["run_editions"]
+            else {m["id"]: m["version"] for m in library.list_materials(conn, project_id)}
+        )
+        if set(selected) != editions.keys() or any(
+            current.get(mid) != ver for mid, ver in editions.items()
+        ):
+            raise SubmissionConflict("本题选材版本已改变，请重新确认")
     requested_path = path_id
     if existing:
         prior = conn.execute(
@@ -348,7 +360,9 @@ def reserve(
         question_id,
         practice,
         session_id,
-        replay or (existing is not None and existing["run_editions"] is not None),
+        replay
+        or editions is not None
+        or (existing is not None and existing["run_editions"] is not None),
     )
     if not existing:
         if path_id:
@@ -525,15 +539,21 @@ def execute(
         except ModelUnavailable as exc:
             # Custom models can put request content in an exception. Only known
             # user-facing diagnostics may cross this boundary.
-            message = str(exc)
-            if message not in {
-                "模型回复超时，请稍后重试。",
-                "模型服务认证失败。请核对服务端密钥和模型权限。",
-                "模型服务已限流或额度不足，请稍后重试。",
-                "尚未配置模型，请配置后重试。",
-            }:
-                message = "教学模型暂时无法回复，请检查模型配置后重试。"
-            result = {"error_code": "model_unavailable", "error": message}
+            if exc.reason == INVALID_ANSWER_EXCERPT:
+                result = {
+                    "error_code": "invalid_model_reply",
+                    "error": "教学判读返回的作答编号无效，可重试原话。",
+                }
+            else:
+                message = str(exc)
+                if message not in {
+                    "模型回复超时，请稍后重试。",
+                    "模型服务认证失败。请核对服务端密钥和模型权限。",
+                    "模型服务已限流或额度不足，请稍后重试。",
+                    "尚未配置模型，请配置后重试。",
+                }:
+                    message = "教学模型暂时无法回复，请检查模型配置后重试。"
+                result = {"error_code": "model_unavailable", "error": message}
             state = "failed"
         except TurnBusy:
             raise
@@ -602,6 +622,7 @@ def submit(
     objective_id: str | None = None,
     session_id: str | None = None,
     path_id: str | None = None,
+    editions: dict[str, str] | None = None,
 ) -> dict:
     with closing(connect()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -616,6 +637,7 @@ def submit(
             objective_id=objective_id,
             session_id=session_id,
             path_id=path_id,
+            editions=editions,
         )
         if owner is None:
             return store.saved_turn(conn, turn_id)

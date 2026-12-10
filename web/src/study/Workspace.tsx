@@ -2,27 +2,29 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiError, message, post, projectUrl, request } from '../api/client';
 import type { Material, ModelStatus, Project, Snapshot } from '../api/client';
+import { ReviewRow } from '../evidence/ReviewHistory';
 import { EvidencePane } from '../evidence/EvidencePane';
 import { MaterialPane } from '../materials/MaterialPane';
 import { Icon } from '../ui/Icon';
 import { LearningPath } from '../learning/LearningPath';
 import { Practice } from '../learning/Practice';
-import { projectLink, type ProjectView } from '../learning/navigation';
+import { studyLink, type ChatOrigin, type ProjectView } from '../learning/navigation';
 import { sessionFor, rememberSelection } from './activitySession';
 import { Organizer } from './Organizer';
 import { ReadingDesk } from './ReadingDesk';
 import { useRunProgress } from './useRunProgress';
 import { runUrl, type RunPage } from './runProgress';
 import { RunStatus } from './RunStatus';
+import { QuestionHint } from './QuestionHint';
 import { ActivityDesk } from './ActivityDesk';
 import type { StudySelection } from './LearningPaths';
 
 import { ArchivedDrafts } from './ArchivedDrafts';
-import { loadDraft, prepareSubmission, reconcileDraft, saveDraft } from './draft';
+import { questionDraft, loadDraft, matchesSubmission, prepareSubmission, reconcileDraft, saveDraft } from './draft';
 import type { Draft } from './draft';
 import { DeliveryMark, Feedback } from './Feedback';
 
-type WorkspaceProps = { project: Project; modelStatus: ModelStatus; view: ProjectView };
+type WorkspaceProps = { project: Project; modelStatus: ModelStatus; view: ProjectView; newPath?: boolean; origin?: ChatOrigin };
 
 export function Workspace(props: WorkspaceProps) {
   const key = 'zhibu.selection.' + props.project.id;
@@ -49,16 +51,21 @@ export function Workspace(props: WorkspaceProps) {
   );
 }
 
-function SelectedWorkspace({
+export type BoundQuestion = {id: string; parent: string | null; issued: boolean; materials: Material[]};
+
+export function SelectedWorkspace({
   project,
   modelStatus,
   view,
+  newPath,
+  origin,
   selection,
   onStudy,
-}: WorkspaceProps & { selection: StudySelection | null; onStudy: (s: StudySelection) => void }) {
-  const draftKey = selection
-    ? [project.id, selection.pathId, selection.objectiveId].join('.')
-    : project.id;
+  bound,
+}: WorkspaceProps & { bound?: BoundQuestion; selection: StudySelection | null; onStudy: (s: StudySelection) => void }) {
+  const legacyKey = selection ? [project.id, selection.pathId, selection.objectiveId].join('.') : project.id;
+  const studySession = sessionFor(project.id, selection);
+  const [draftKey, setDraftKey] = useState(legacyKey);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [materials, setMaterials] = useState<Material[]>([]);
   const [draft, setDraft] = useState(() => loadDraft(draftKey));
@@ -110,8 +117,22 @@ function SelectedWorkspace({
     if (!alive.current || number !== requestNumber.current) return;
     setSnapshot(data);
     setMaterials(docs);
-    updateDraft((d) => reconcileDraft(d, data));
-  }, [endpoint, updateDraft, selection]);
+    const question = bound?.id ?? data.question?.question_id;
+    const exact = selection && question && view === 'study'
+      ? questionDraft(project.id, {...selection, sessionId: studySession}, question, legacyKey) : null;
+    const key = exact?.key ?? legacyKey;
+    const scoped = exact ? {...data, turns: data.turns.filter(t => t.question_id === question &&
+      t.learning_path_id === selection?.pathId && t.session_id === studySession)} : data;
+    const next = reconcileDraft(exact?.draft ?? loadDraft(key), scoped);
+    if (exact && next.pending && !next.pending.question_id) {
+      next.pending = {...next.pending, question_id: question, objective_id: data.objective.id,
+        path_id: selection?.pathId, session_id: studySession};
+    }
+    setDraftKey(key);
+    saveDraft(key, next);
+    setDraft(next);
+    setChosenRun(sessionStorage.getItem('zhibu.study.run.' + key));
+  }, [endpoint, project.id, legacyKey, selection, studySession, view, bound]);
   useEffect(() => {
     alive.current = true;
     refresh().catch((e) => {
@@ -124,7 +145,7 @@ function SelectedWorkspace({
   const showFresh = useCallback(
     (nextView: ProjectView) => {
       if (view !== nextView) {
-        window.location.hash = projectLink(project.id, nextView);
+        window.location.hash = studyLink(project.id, nextView, origin);
         return;
       }
       setSnapshot(null);
@@ -133,7 +154,7 @@ function SelectedWorkspace({
         if (alive.current) setError(message(e));
       });
     },
-    [refresh, view, project.id],
+    [refresh, view, project.id, origin],
   );
   useEffect(() => {
     function updated(event: StorageEvent) {
@@ -149,10 +170,15 @@ function SelectedWorkspace({
       document.removeEventListener('visibilitychange', visible);
     };
   }, [project.id, showFresh, view, reconnect]);
-  const selected =
+  const storedEditions = selection && view === 'study' ? draft.editions : undefined;
+  const selected = bound ? bound.materials.map(m => m.id) : storedEditions ?
+    materials.filter(m => storedEditions[m.id] === m.version).map(m => m.id) :
     draft.selected === null
       ? materials.map((m) => m.id)
       : draft.selected.filter((id) => materials.some((m) => m.id === id));
+  const editionsFor = (ids: string[]) => Object.fromEntries(materials.filter(m => ids.includes(m.id)).map(m => [m.id, m.version]));
+  const editions = bound ? Object.fromEntries(bound.materials.map(m => [m.id, m.version])) : storedEditions;
+  const materialMismatch = !bound && storedEditions && selected.length !== Object.keys(storedEditions).length;
   const observedRevision = runPage && !runPage.has_more
     ? [runPage.run_id, runPage.last_seq, runPage.state].join('.')
     : '';
@@ -185,12 +211,13 @@ function SelectedWorkspace({
   }
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (locked || !draft.answer.trim()) return;
+    if (locked || materialMismatch || !draft.answer.trim() || (bound && (!issued || !sameQuestion))) return;
     const prepared = prepareSubmission(
       draft.answer,
       selected,
       pendingTurn?.id === runPage?.run_id && needsNewRun ? null : draft.pending,
       snapshot?.in_reply_to ?? null,
+      editions,
     );
     if (prepared === draft.pending && pendingTurn?.id === runPage?.run_id &&
         (runPage?.state === 'failed' || runPage?.state === 'interrupted')) {
@@ -228,11 +255,13 @@ function SelectedWorkspace({
       if (alive.current) setWorking(false);
     }
   }
-  const studySession = sessionFor(project.id, selection);
   const card = snapshot?.question,
     parent = snapshot?.in_reply_to;
+  const sameQuestion = !bound || (card?.question_id === bound.id && (parent ?? null) === bound.parent);
+  const [issued, setIssued] = useState(bound?.issued || false);
+  const [issueAttempt, setIssueAttempt] = useState(0);
   useEffect(() => {
-    if (!selection || !card || view !== 'study') return;
+    if (!selection || !card || view !== 'study' || !sameQuestion || bound?.issued) return;
     const key = [
       'zhibu.study.issue',
       selection.pathId,
@@ -250,14 +279,18 @@ function SelectedWorkspace({
       question_id: card.question_id,
       request_id: id,
       in_reply_to: parent ?? null,
-    }).catch((e) => {
+    }).then(() => { if (live) setIssued(true); }).catch((e) => {
       if (live) setError(message(e));
     });
     return () => {
       live = false;
     };
-  }, [view, selection, card, parent, endpoint, studySession]);
+  }, [view, selection, card, parent, endpoint, studySession, sameQuestion, bound, issueAttempt]);
   const latest = snapshot?.turns.find((t) => t.id === snapshot.in_reply_to);
+  const priorHint = bound && snapshot?.turns.findLast(t =>
+    t.purpose === 'study' && t.state === 'completed' && t.learning_path_id === selection?.pathId
+    && (t.help_kind === 'key_hint' || t.help_kind === 'uncertain')
+    && t.citations.every(ref => bound.materials.some(m => m.id === ref.material_id && m.version === ref.version)));
   const completed = snapshot?.study_state === 'completed';
   const waitingReceipt =
     snapshot?.stage === 'transfer' && latest && latest.delivery !== 'delivered';
@@ -275,7 +308,7 @@ function SelectedWorkspace({
           </p>
         </div>
       </header>
-      <nav className="tabs" aria-label="项目视图">
+      {!bound && <nav className="tabs" aria-label="项目视图">
         <button
           className={view === 'study' ? 'active' : ''}
           aria-pressed={view === 'study'}
@@ -305,7 +338,7 @@ function SelectedWorkspace({
         <button aria-pressed={view === 'activities'} onClick={() => showFresh('activities')}>
           学习活动与作品
         </button>
-      </nav>
+      </nav>}
       {error && (
         <div className="error" role="alert">
           {error}{' '}
@@ -327,12 +360,14 @@ function SelectedWorkspace({
         <>
           {view === 'path' ? (
             <LearningPath
+              newPath={newPath}
+              origin={origin}
               snapshot={snapshot}
               materials={materials}
               selected={selected}
               onStudy={(s, v) => {
                 onStudy(s);
-                window.location.hash = projectLink(project.id, v || 'study');
+                window.location.hash = studyLink(project.id, v || 'study', origin);
               }}
             />
           ) : view === 'practice' ? (
@@ -363,7 +398,7 @@ function SelectedWorkspace({
           ) : view === 'records' ? (
             <EvidencePane snapshot={snapshot} />
           ) : (
-            <div className="study-layout">
+            <div className={bound ? 'focused-study' : 'study-layout'}>
               <section ref={content} className="card conversation">
                 <ArchivedDrafts
                   items={draft.archived}
@@ -384,7 +419,8 @@ function SelectedWorkspace({
                   </span>
                   <h2>
                     {snapshot.stage === 'transfer' && <DeliveryMark />}
-                    {completed ? '已完成本次学习目标' : snapshot.prompt || project.goal}
+                    {!sameQuestion ? '原题已推进，请回学习首页查看最新结果。' :
+                      completed ? '已完成本次学习目标' : snapshot.prompt || project.goal}
                     {snapshot.stage === 'transfer' && <DeliveryMark />}
                   </h2>
                 </div>
@@ -393,7 +429,14 @@ function SelectedWorkspace({
                 {busyRun && <button type="button" disabled={working} onClick={()=>void commandRun('cancel')}>停止本轮</button>}
                 {(runPage?.state==='failed'||runPage?.state==='interrupted') && !needsNewRun &&
                   <button type="button" disabled={working} onClick={()=>void commandRun('retry')}>恢复原回合</button>}
-                {completed ? (
+                {bound && !issued && sameQuestion && <button onClick={() => setIssueAttempt(n => n + 1)}>重新签领原题</button>}
+                {bound && issued && sameQuestion && selection && (priorHint && snapshot.in_reply_to
+                  ? <ol className="records"><ReviewRow key={priorHint.id + snapshot.in_reply_to}
+                      turn={priorHint} projectId={project.id} anchor={snapshot.in_reply_to}
+                      index={snapshot.turns.indexOf(priorHint)} /></ol>
+                  : <QuestionHint project={project.id} question={bound.id} objective={selection.objectiveId}
+                      path={selection.pathId} session={studySession} materials={bound.materials} />)}
+                {bound && !sameQuestion ? null : completed ? (
                   <button className="quiet" onClick={() => showFresh('records')}>
                     回看学习记录
                     <Icon name="arrow" size={15} />
@@ -413,6 +456,7 @@ function SelectedWorkspace({
                         updateDraft((d) => ({
                           ...d,
                           answer,
+                          ...(selection && !bound && !d.editions ? {editions: editionsFor(selected)} : {}),
                           question: answer
                             ? (d.question ?? {
                                 id: snapshot.in_reply_to ?? null,
@@ -422,6 +466,10 @@ function SelectedWorkspace({
                         }));
                       }}
                     />
+                    {materialMismatch && <p className="model-note">原选材料已换版或不可用。请重新勾选，或
+                      <button type="button" onClick={() => updateDraft(d => ({...d, selected, editions: editionsFor(selected)}))}>
+                        清除不可用的原选材
+                      </button></p>}
                     {stale && (
                       <p className="model-note">
                         问题已经更新。请核对上方提问，再决定是否沿用草稿。
@@ -453,7 +501,7 @@ function SelectedWorkspace({
                       <button
                         className="primary"
                         disabled={
-                          locked || !draft.answer.trim() || Boolean(waitingReceipt || stale)
+                          locked || materialMismatch || !draft.answer.trim() || Boolean(waitingReceipt || stale) || (!!bound && !issued)
                         }
                       >
                         <Icon name="send" size={16} />
@@ -461,7 +509,7 @@ function SelectedWorkspace({
                           ? '等待回复…'
                           : needsNewRun
                             ? '作为新回合提交'
-                            : draft.pending?.answer === draft.answer
+                            : matchesSubmission(draft.answer, selected, draft.pending, editions)
                             ? (pendingTurn?.id === runPage?.run_id && (runPage?.state === 'failed' || runPage?.state === 'interrupted') ? '恢复原回合提交' : '重试提交')
                             : '提交解释'}
                       </button>
@@ -474,12 +522,12 @@ function SelectedWorkspace({
                   </p>
                 )}
               </section>
-              <MaterialPane
+              {!bound && <MaterialPane
                 projectId={project.id}
                 materials={materials}
                 selected={selected}
                 locked={locked}
-                change={(ids) => updateDraft((d) => ({ ...d, selected: ids }))}
+                change={(ids) => updateDraft((d) => ({ ...d, selected: ids, ...(selection ? {editions: editionsFor(ids)} : {}) }))}
                 uploaded={async (m) => {
                   const docs = await request<Material[]>(endpoint + '/materials');
                   if (!alive.current) return;
@@ -489,7 +537,7 @@ function SelectedWorkspace({
                     selected: d.selected === null ? null : [...new Set([...d.selected, m.id])],
                   }));
                 }}
-              />
+              />}
             </div>
           )}
         </>

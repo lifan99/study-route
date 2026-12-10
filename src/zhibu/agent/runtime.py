@@ -81,9 +81,12 @@ class _ReadingCoverage(_Coverage):
     readable_basis: bool
 
 
+INVALID_ANSWER_EXCERPT = "invalid_answer_excerpt"
+
+
 class _Suggestion(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    evidence_quote: str = Field(max_length=4096)
+    answer_excerpt_id: str
     support: list[_Citation] = Field(max_length=5)
     sufficiency: Sufficiency
     help_kind: HelpKind
@@ -226,11 +229,19 @@ def _checked_reply(
 ) -> TutorReply:
     try:
         suggestion = _Suggestion.model_validate_json(content)
-    except ValidationError:
+    except ValidationError as exc:
+        if any(issue["loc"] == ("answer_excerpt_id",) for issue in exc.errors(include_input=False)):
+            raise ModelUnavailable(
+                "模型返回的作答编号无效，请重试。", reason=INVALID_ANSWER_EXCERPT
+            ) from None
         raise ModelUnavailable("模型返回的判读格式无效，请重试。") from None
-    evidence = _answer_excerpts(answer).get(suggestion.evidence_quote, suggestion.evidence_quote)
-    if evidence and evidence not in answer:
-        raise ModelUnavailable("模型引用的作答与本轮原话不一致，请重试。")
+    excerpts = _answer_excerpts(answer)
+    excerpt_id = suggestion.answer_excerpt_id
+    # Providers may accept a schema without enforcing its enum. Never interpret
+    # an unknown identifier as raw learner text.
+    if excerpt_id and excerpt_id not in excerpts:
+        raise ModelUnavailable("模型返回的作答编号无效，请重试。", reason=INVALID_ANSWER_EXCERPT)
+    evidence = excerpts.get(excerpt_id, "")
 
     def original_ref(ref: _Citation) -> dict:
         source = visible_passages.get(ref.passage_id)
@@ -429,9 +440,11 @@ class OpenAICompatibleModel:
                 instructions += "\n" + TABLE_INSTRUCTIONS
             if reading_issues:
                 instructions += "\n" + READING_INSTRUCTIONS
+            schema = _Suggestion.model_json_schema()
+            schema["properties"]["answer_excerpt_id"]["enum"] = ["", *data["answer"]]
             content = ask(
                 "teaching_suggestion",
-                _Suggestion.model_json_schema(),
+                schema,
                 [
                     {"role": "system", "content": instructions},
                     *examples(),

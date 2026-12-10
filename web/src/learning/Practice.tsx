@@ -3,7 +3,7 @@ import { message, request } from '../api/client';
 import type { Material, Snapshot } from '../api/client';
 import { QuizPractice } from '../study/QuizPractice';
 import type { StudySelection } from '../study/LearningPaths';
-import { openPaper } from '../study/activitySession';
+import { rememberPaper } from '../study/activitySession';
 
 type Due = { objective_id: string; due_local: string; attempt_ids: string[] };
 export function Practice({
@@ -50,7 +50,7 @@ export function Practice({
     }
     const sets = await request<{ id: string; objective_id: string }[]>(endpoint + '/quizzes');
     const paper = sets.find((p) => p.objective_id === target);
-    if (paper) openPaper(projectId, paper.id);
+    if (paper) rememberPaper(projectId, paper.id);
     else sessionStorage.removeItem('zhibu.quiz.open.' + endpoint);
     onStudy({
       pathId: path,

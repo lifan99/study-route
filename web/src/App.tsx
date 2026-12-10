@@ -3,8 +3,9 @@ import type { FormEvent } from 'react';
 import { message, post, request } from './api/client';
 import type { ModelStatus, Project } from './api/client';
 import { Overview } from './learning/Overview';
-import { useLearningRoute, projectLink, settingsLink } from './learning/navigation';
+import { useLearningRoute, projectLink, settingsLink, chatLink, studyLink, type ChatOrigin } from './learning/navigation';
 import { Settings } from './settings/Settings';
+import { StudyHome } from './study/StudyHome';
 import { ChatHome } from './study/ChatHome';
 import { Workspace } from './study/Workspace';
 import { Icon } from './ui/Icon';
@@ -89,6 +90,7 @@ export function App() {
   const [statusFailed, setStatusFailed] = useState(false);
   const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [menu, setMenu] = useState(false);
+  const [chatPosition, setChatPosition] = useState<ChatOrigin>();
   const route = useLearningRoute();
   const project = 'id' in route ? projects.find((p) => p.id === route.id) : undefined;
   const returnTo = route.view === 'settings' ? route.returnTo : undefined;
@@ -121,6 +123,7 @@ export function App() {
     settings: '设置',
     new: '新建学习活动',
     chat: '普通聊天',
+    learn: '引导学习',
     path: '掌握路径',
     study: '学习对话',
     records: '学习记录',
@@ -129,6 +132,12 @@ export function App() {
     missing: '页面未找到',
   }[route.view];
   const create = route.view === 'new';
+  const projectParams = 'id' in route ? route.params : undefined;
+  const session = projectParams?.get('session') || '';
+  const origin = 'id' in route ? route.origin : undefined;
+  const chatHere = project && route.view === 'chat' && session
+    ? (chatPosition?.project === project.id && chatPosition.session === session ? chatPosition :
+      {project: project.id, session, message: route.params.get('message') || undefined}) : origin;
   return (
     <div className="app-shell">
       <aside className={'rail' + (menu ? ' expanded' : '')}>
@@ -156,6 +165,11 @@ export function App() {
             <Icon name="book" size={16} /> 学习
           </div>
           <nav aria-label="学习导航">
+            {project && <a className={'project-link' + (route.view === 'learn' ? ' selected' : '')}
+              href={studyLink(project.id, 'learn', chatHere, {pathId: 'id' in route ? route.pathId : null})}><Icon name="book" />引导学习</a>}
+            {project && <a className={'project-link' + (route.view === 'chat' ? ' selected' : '')}
+              href={origin ? chatLink(project.id, origin.session, origin.message) : projectLink(project.id)}>
+              <Icon name="chat" />普通聊天</a>}
             <a href="#/new" className={'project-link' + (route.view === 'new' ? ' selected' : '')}>
               <Icon name="plus" />
               新建学习活动
@@ -225,6 +239,9 @@ export function App() {
           />
         ) : (
           <>
+            {project && route.view !== 'chat' && origin && <p>
+              <a href={chatLink(project.id, origin.session, origin.message)}>返回原聊天{origin.message ? '消息' : ''}</a>
+            </p>}
             {error && (
               <div className="error" role="alert">
                 {error} <button onClick={load}>重新连接</button>
@@ -244,15 +261,19 @@ export function App() {
                 />
               ) : route.view === 'home' ? (
                 <Overview projects={projects} />
+              ) : route.view === 'learn' && project && status ? (
+                <StudyHome key={JSON.stringify([project.id, route.pathId])} path={route.pathId} project={project} modelStatus={status} origin={origin} />
               ) : route.view === 'chat' && project ? (
                 <ChatHome key={project.id} project={project} session={route.params.get('session') || ''}
-                  anchor={route.params.get('message') || ''} />
+                  anchor={route.params.get('message') || ''} onPosition={setChatPosition} />
               ) : route.view !== 'missing' && project && status ? (
                 <Workspace
                   key={project.id + '/' + route.view}
                   project={project}
                   modelStatus={status}
                   view={route.view}
+                  origin={origin}
+                  newPath={route.create}
                 />
               ) : (
                 <section className="empty">

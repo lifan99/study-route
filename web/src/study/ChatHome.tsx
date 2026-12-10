@@ -1,18 +1,29 @@
 import { useCallback, useEffect, useState } from 'react';
 import { message, post, projectUrl, request } from '../api/client';
 import type { Project } from '../api/client';
-import { chatLink, projectLink } from '../learning/navigation';
+import { chatLink, projectLink, studyLink, type ChatOrigin } from '../learning/navigation';
 import { ChatThread } from './ChatThread';
 
 type Session = {session_id: string | null; legacy_id: string | null; title: string};
 type SessionPage = {sessions: Session[]; before: number | null};
 
-export function ChatHome({project, session, anchor}: {
-  project: Project; session: string; anchor: string;
+export function ChatHome({project, session, anchor, onPosition}: {
+  project: Project; session: string; anchor: string; onPosition: (value: ChatOrigin) => void;
 }) {
   const endpoint = projectUrl(project.id) + '/chats';
   const newSession = useCallback(() => post<{session_id: string}>(endpoint, {}), [endpoint]);
   const [list, setList] = useState<SessionPage>({sessions: [], before: null});
+  const [position, setPosition] = useState<ChatOrigin>();
+  const [topicDraft, setTopicDraft] = useState({session: '', text: ''});
+  const topic = topicDraft.session === session ? topicDraft.text : '';
+  const here = position?.project === project.id && position.session === session ? position :
+    {project: project.id, session, message: anchor || undefined};
+  const updatePosition = useCallback((value: ChatOrigin) => {
+    setPosition(value);
+  }, []);
+  useEffect(() => {
+    if (position?.session === session) onPosition({...position, topic});
+  }, [onPosition, position, session, topic]);
   const [error, setError] = useState('');
   const [generation, setGeneration] = useState(0);
   const refreshList = useCallback(() => setGeneration(n => n + 1), []);
@@ -47,10 +58,12 @@ export function ChatHome({project, session, anchor}: {
       } : old);
     } catch (e) { setError(message(e)); }
   }
-  return <section>
-    <header className="project-heading"><h1>{project.title}</h1>
-      <nav className="actions"><a href={projectLink(project.id, 'activities')}>学习活动与作品</a></nav>
-    </header>
+  return <section className="chat-home">
+    <h1>{project.title}</h1>
+    <nav className="actions chat-navigation" aria-label="聊天导航">
+        <a className="primary" href={studyLink(project.id, 'learn', {...here, topic})}>去学习</a>
+        <label>学习主题（可选）<input maxLength={120} value={topic} onChange={e => setTopicDraft({session, text: e.target.value})} /></label>
+        <a href={projectLink(project.id, 'activities')}>学习活动与作品</a></nav>
     <div className="actions">
       <label>聊天会话 <select value={'chat:' + session} onChange={e => {
         const value = e.target.value;
@@ -69,6 +82,6 @@ export function ChatHome({project, session, anchor}: {
     </div>
     {error && <p role="alert">{error} <button onClick={refreshList}>重新读取</button></p>}
     {session && <ChatThread key={JSON.stringify([project.id, session, anchor])} project={project.id}
-      session={session} anchor={anchor} onSent={refreshList} />}
+      session={session} anchor={anchor} onSent={refreshList} onPosition={updatePosition} />}
   </section>;
 }

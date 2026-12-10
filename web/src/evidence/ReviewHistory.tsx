@@ -6,7 +6,7 @@ import { useVisibleReceipt } from '../study/useVisibleReceipt';
 import { Icon } from '../ui/Icon';
 import { CoverageNote } from './CoverageNote';
 
-function ReviewRow({
+export function ReviewRow({
   turn,
   projectId,
   anchor,

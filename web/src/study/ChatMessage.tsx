@@ -16,8 +16,8 @@ export type SavedChat = {
   retrieval?: RetrievalTrace; reason?: string | null;
 };
 
-export function ChatMessage({project, item, refresh}: {
-  project: string; item: SavedChat; refresh: (id: string) => Promise<void>;
+export function ChatMessage({project, item, refresh, learnHref, isOrigin}: {
+  isOrigin: boolean; learnHref: string; project: string; item: SavedChat; refresh: (id: string) => Promise<void>;
 }) {
   const base = projectUrl(project);
   const terminal = ['completed', 'canceled', 'partial'].includes(item.state);
@@ -58,7 +58,8 @@ export function ChatMessage({project, item, refresh}: {
       setBusy(false);
     }
   }
-  return <article className="card" id={'chat-message-' + item.id} tabIndex={-1}>
+  return <article className="card chat-message" id={'chat-message-' + item.id} tabIndex={-1}>
+    {isOrigin && <small>从学习返回的位置</small>}
     <h3 className="verbatim">{item.prompt}</h3>
     {item.clarifications.map((c, i) => <div key={i}>
       {c.question && <p>{c.question}</p>}<p>我的补充 · {c.answer}</p>
@@ -78,6 +79,7 @@ export function ChatMessage({project, item, refresh}: {
     </label>}
     {retry && <button onClick={() => void command('retry')}>从已存步骤恢复</button>}
     {cancel && <button onClick={() => void command('cancel')}>停止本轮</button>}
+    <a className="quiet" href={learnHref}>从这条消息去学习</a>
     {problem && <p role="alert">{problem}</p>}
   </article>;
 }

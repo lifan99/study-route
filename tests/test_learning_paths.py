@@ -252,26 +252,78 @@ def test_related_material_selection_does_not_link_another_passage_to_this_card(t
         assert turn["status"] == "independent" and not turn["key_hint_ids"]
 
 
+class MasteryQuizAuthor(FixedAuthor):
+    # Distinct questions from the same passage: input, output, and the mapping direction.
+    questions = (
+        ("What does this index take as input?", ["A label", "An address", "A date", "A weight"]),
+        (
+            "What does the index return for a label?",
+            ["An address", "A label", "A date", "A weight"],
+        ),
+        (
+            "In which direction does the index map?",
+            ["Label to address", "Address to label", "Date to weight", "Weight to date"],
+        ),
+    )
+
+    def compose(self, *, name, instructions, context, schema):
+        card = super().compose(name=name, instructions=instructions, context=context, schema=schema)
+        prompt, options = self.questions[context["position"] - 1]
+        return card | {"prompt": prompt, "options": options}
+
+
+def _start_quantitative_path(client, url, objective_id, kind):
+    return (
+        client.post(
+            url + "/paths",
+            json={
+                "name": "跨题掌握",
+                "strategy": "probe_first",
+                "modules": [
+                    {"name": "练习", "objectives": [{"objective_id": objective_id, "kind": kind}]}
+                ],
+            },
+        )
+        .raise_for_status()
+        .json()["id"]
+    )
+
+
+def _submit_practice_card(client, url, req, path, question_id, key, answer="A"):
+    client.post(
+        url + "/questions",
+        json={
+            "objective_id": req["objective_id"],
+            "question_id": question_id,
+            "request_id": "issue-" + key,
+            "path_id": path,
+            "in_reply_to": None,
+        },
+    ).raise_for_status()
+    return (
+        client.post(
+            url + "/turns",
+            json={
+                "question_id": question_id,
+                "objective_id": req["objective_id"],
+                "path_id": path,
+                "submission_id": key,
+                "material_ids": req["material_ids"],
+                "answer": answer,
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+
+
 @pytest.mark.parametrize("kind", ["memory", "procedure"])
 def test_quantitative_mastery_counts_distinct_cards_and_keeps_each_retake(tmp_path, kind):
     """Reopen and correctly retake one card three times, then solve two unseen cards."""
-    with api(tmp_path, FixedAuthor()) as client:
+    with api(tmp_path, MasteryQuizAuthor()) as client:
         url, req = setup_quiz(client)
         oid = req["objective_id"]
-        path = (
-            client.post(
-                url + "/paths",
-                json={
-                    "name": "跨题掌握",
-                    "strategy": "probe_first",
-                    "modules": [
-                        {"name": "练习", "objectives": [{"objective_id": oid, "kind": kind}]}
-                    ],
-                },
-            )
-            .raise_for_status()
-            .json()["id"]
-        )
+        path = _start_quantitative_path(client, url, oid, kind)
         path_url = url + "/paths/" + path
         paper = (
             client.post(url + "/quizzes", json=req | {"count": 3, "question_types": ["choice"]})
@@ -281,29 +333,7 @@ def test_quantitative_mastery_counts_distinct_cards_and_keeps_each_retake(tmp_pa
         cards = [q["question_id"] for q in paper["questions"]]
 
         def submit(index, key, answer="A"):
-            issue = {
-                "objective_id": oid,
-                "question_id": cards[index],
-                "request_id": "issue-" + key,
-                "path_id": path,
-                "in_reply_to": None,
-            }
-            client.post(url + "/questions", json=issue).raise_for_status()
-            return (
-                client.post(
-                    url + "/turns",
-                    json={
-                        "question_id": cards[index],
-                        "objective_id": oid,
-                        "path_id": path,
-                        "submission_id": key,
-                        "material_ids": req["material_ids"],
-                        "answer": answer,
-                    },
-                )
-                .raise_for_status()
-                .json()
-            )
+            return _submit_practice_card(client, url, req, path, cards[index], key, answer)
 
         repeats = [submit(0, str(i)) for i in range(3)]
         assert len({t["attempt_id"] for t in repeats}) == 3
@@ -357,6 +387,38 @@ def test_quantitative_mastery_counts_distinct_cards_and_keeps_each_retake(tmp_pa
         submit(0, "new-error", "D")
         assert not client.get(path_url).json()["progress"][oid]["assessed_mastered"]
         assert len(client.get(url).json()["turns"]) == 6
+
+
+def test_quantitative_mastery_counts_reissued_identical_questions_once(tmp_path):
+    with api(tmp_path, MasteryQuizAuthor()) as client:
+        url, req = setup_quiz(client)
+        oid = req["objective_id"]
+        path = _start_quantitative_path(client, url, oid, "memory")
+        cards = [
+            client.post(
+                url + "/quizzes",
+                json=req | {"request_id": f"quiz-{i}", "count": 1, "question_types": ["choice"]},
+            )
+            .raise_for_status()
+            .json()["questions"][0]
+            for i in range(3)
+        ]
+        assert len({card["question_id"] for card in cards}) == 3
+        assert [card["prompt"] for card in cards] == [cards[0]["prompt"]] * 3
+
+        attempts = [
+            _submit_practice_card(client, url, req, path, card["question_id"], f"answer-{i}")
+            for i, card in enumerate(cards)
+        ]
+        assert all(attempt["status"] == "independent" for attempt in attempts)
+        history = client.get(url).raise_for_status().json()["turns"]
+        assert {turn["id"] for turn in history} == {attempt["id"] for attempt in attempts}
+        assert len(history) == 3
+
+        progress = client.get(f"{url}/paths/{path}").raise_for_status().json()["progress"][oid]
+        assert progress["evidence_ids"] == [attempts[-1]["id"]]
+        assert progress["score"] == 0.5
+        assert not progress["assessed_mastered"]
 
 
 def test_reopened_workspace_keeps_chat_path_and_reader_on_the_same_edition(tmp_path):

@@ -66,7 +66,7 @@ class ModelHistoryScopeTest(unittest.TestCase):
             ref = {"passage_id": page["id"], "quote": quote}
             sufficient = "我的完整解释" in data["answer"]["a1"]
             result = {
-                "evidence_quote": "a1",
+                "answer_excerpt_id": "a1",
                 "sufficiency": "sufficient" if sufficient else "insufficient",
                 "support": [ref],
                 "help_kind": "clarification" if sufficient else "key_hint",

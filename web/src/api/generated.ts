@@ -1031,6 +1031,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/learning-home": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Learning Home */
+        get: operations["learning_home_api_projects__project_id__learning_home_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project_id}/courses": {
         parameters: {
             query?: never;
@@ -1145,6 +1162,23 @@ export interface paths {
         put?: never;
         /** Prefer */
         post: operations["prefer_api_projects__project_id__paths__path_id__objectives__objective_id__preference_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/question-hints": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Question Hint */
+        post: operations["question_hint_api_projects__project_id__question_hints_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1964,6 +1998,23 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** QuestionHint */
+        QuestionHint: {
+            /** Path Id */
+            path_id: string;
+            /** Objective Id */
+            objective_id: string;
+            /** Material Ids */
+            material_ids: string[];
+            /** Question Id */
+            question_id: string;
+            /** Session Id */
+            session_id: string;
+            /** Editions */
+            editions: {
+                [key: string]: string;
+            };
+        };
         /** QuestionRequest */
         QuestionRequest: {
             /** Session Id */
@@ -2188,6 +2239,10 @@ export interface components {
         };
         /** Submission */
         Submission: {
+            /** Editions */
+            editions?: {
+                [key: string]: string;
+            } | null;
             /** Session Id */
             session_id?: string | null;
             /** Path Id */
@@ -2221,6 +2276,8 @@ export interface components {
         };
         /** Turn */
         Turn: {
+            /** Session Id */
+            session_id?: string | null;
             /** Learning Path Id */
             learning_path_id?: string | null;
             /**
@@ -5533,6 +5590,48 @@ export interface operations {
             };
         };
     };
+    learning_home_api_projects__project_id__learning_home_get: {
+        parameters: {
+            query?: {
+                path_id?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     generate_course_api_projects__project_id__courses_post: {
         parameters: {
             query?: never;
@@ -5851,6 +5950,50 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["Preference"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    question_hint_api_projects__project_id__question_hints_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuestionHint"];
             };
         };
         responses: {
