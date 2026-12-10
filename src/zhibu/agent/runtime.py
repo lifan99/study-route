@@ -1,10 +1,11 @@
 """围绕当前作答进行一次有材料依据的教学判读。"""
 
+import hashlib
 import json
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from heapq import nsmallest
 from typing import Literal, Protocol
 
@@ -12,7 +13,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from zhibu.activities.transfer import transfer_question
-from zhibu.agent.model import ModelUnavailable, check_endpoint, complete
+from zhibu.agent.model import ModelUnavailable, check_endpoint, complete, provider_reasoning_efforts
 from zhibu.agent.prompt import (
     INSTRUCTIONS,
     READING_INSTRUCTIONS,
@@ -22,6 +23,7 @@ from zhibu.agent.prompt import (
 )
 from zhibu.evidence.rules import is_self_report
 from zhibu.materials.quotes import original_quote
+from zhibu.runtime.contracts import ReasoningEffort
 
 Sufficiency = Literal["sufficient", "insufficient", "unknown"]
 CoverageLevel = Literal["full", "partial", "missing"]
@@ -81,6 +83,7 @@ class _ReadingCoverage(_Coverage):
     readable_basis: bool
 
 
+INVALID_SUGGESTION = "invalid_teaching_suggestion"
 INVALID_ANSWER_EXCERPT = "invalid_answer_excerpt"
 
 
@@ -226,7 +229,9 @@ def _checked_reply(
     coverage: CoverageLevel,
     focus: str,
     readable_basis: bool = False,
+    staged: bool = False,
 ) -> TutorReply:
+    contract_reason = INVALID_SUGGESTION if staged else "model_unavailable"
     try:
         suggestion = _Suggestion.model_validate_json(content)
     except ValidationError as exc:
@@ -234,7 +239,7 @@ def _checked_reply(
             raise ModelUnavailable(
                 "模型返回的作答编号无效，请重试。", reason=INVALID_ANSWER_EXCERPT
             ) from None
-        raise ModelUnavailable("模型返回的判读格式无效，请重试。") from None
+        raise ModelUnavailable("模型返回的判读格式无效，请重试。", reason=contract_reason) from None
     excerpts = _answer_excerpts(answer)
     excerpt_id = suggestion.answer_excerpt_id
     # Providers may accept a schema without enforcing its enum. Never interpret
@@ -247,7 +252,7 @@ def _checked_reply(
         source = visible_passages.get(ref.passage_id)
         quote = original_quote(source[1], ref.quote) if source is not None else None
         if quote is None:
-            raise ModelUnavailable("模型引句无法在本轮材料中核对，请重试。")
+            raise ModelUnavailable("模型引句无法在本轮材料中核对，请重试。", reason=contract_reason)
         return {"passage_id": source[0], "quote": quote}
 
     support = [original_ref(ref) for ref in suggestion.support]
@@ -270,7 +275,7 @@ def _checked_reply(
             citations = checked_citations
             text = suggestion.text
         elif help_kind == "key_hint":
-            raise ModelUnavailable("模型提示缺少可核对的展示引句，请重试。")
+            raise ModelUnavailable("模型提示缺少可核对的展示引句，请重试。", reason=contract_reason)
         else:
             help_kind = "clarification"
     if coverage == "partial":
@@ -299,6 +304,22 @@ def _checked_reply(
     )
 
 
+READING_COVERAGE_MAX_TOKENS = 120
+TEACHING_SUGGESTION_MAX_TOKENS = 8192
+
+
+@dataclass(frozen=True)
+class TeachingPolicy:
+    suggestion_tokens: int = TEACHING_SUGGESTION_MAX_TOKENS
+    coverage_effort: ReasoningEffort | None = None
+    suggestion_effort: ReasoningEffort | None = None
+
+
+# The original V2 pinned URL and model only. Already admitted work must still
+# finish (or be reconciled) with its exact original request and budget.
+_LEGACY_TEACHING_POLICY = TeachingPolicy(suggestion_tokens=760)
+
+
 class OpenAICompatibleModel:
     def __init__(
         self,
@@ -307,11 +328,13 @@ class OpenAICompatibleModel:
         model: str,
         api_key: str = "",
         transport: httpx.BaseTransport | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
     ) -> None:
         self._base_url = base_url
         self._model = model
         self._api_key = api_key
         self._transport = transport
+        self._reasoning_effort = reasoning_effort
         self.configured = False
         self.status = (
             "尚未配置教学模型。请设置 ZHIBU_MODEL_BASE_URL 和 ZHIBU_MODEL，再重新启动服务。"
@@ -324,6 +347,30 @@ class OpenAICompatibleModel:
             else:
                 self.configured = True
                 self.status = "已配置教学模型。"
+
+    @property
+    def teaching_policy(self) -> TeachingPolicy:
+        efforts = provider_reasoning_efforts(self._base_url, self._model)
+        return TeachingPolicy(
+            coverage_effort="off" if efforts else None,
+            suggestion_effort=self._reasoning_effort if self._reasoning_effort in efforts else None,
+        )
+
+    def _teaching_route(self, policy: TeachingPolicy | None) -> str:
+        identity = {"url": self._base_url, "model": self._model}
+        if policy is not None:
+            identity = identity | {"protocol": 2, "policy": asdict(policy)}
+        return hashlib.sha256(encode_context(identity).encode()).hexdigest()
+
+    @property
+    def teaching_route(self) -> str:
+        return self._teaching_route(self.teaching_policy)
+
+    def teaching_policy_for(self, route: str) -> TeachingPolicy | None:
+        if route == self._teaching_route(None):
+            return _LEGACY_TEACHING_POLICY
+        policy = self.teaching_policy
+        return policy if route == self._teaching_route(policy) else None
 
     def compose(self, *, name: str, instructions: str, context: dict, schema: dict) -> dict:
         if not self.configured:
@@ -353,6 +400,8 @@ class OpenAICompatibleModel:
         history: list[dict],
         passages: list[dict],
         reading_issues: list[dict] | None = None,
+        stage_transport=None,
+        teaching_policy: TeachingPolicy | None = None,
     ) -> TutorReply:
         if not self.configured:
             raise ModelUnavailable(self.status)
@@ -370,9 +419,17 @@ class OpenAICompatibleModel:
         data.update(reading_context)
         deadline = time.monotonic() + 60
         usage: dict[str, int] = {}
+        policy = teaching_policy or self.teaching_policy
 
-        def ask(name: str, schema: dict, messages: list[dict], max_tokens: int) -> str:
-            content, counts = complete(
+        def ask(
+            name: str,
+            schema: dict,
+            messages: list[dict],
+            max_tokens: int,
+            effort: ReasoningEffort | None,
+        ) -> str:
+            send = stage_transport or complete
+            content, counts = send(
                 base_url=self._base_url,
                 model=self._model,
                 api_key=self._api_key,
@@ -382,6 +439,7 @@ class OpenAICompatibleModel:
                 messages=messages,
                 max_tokens=max_tokens,
                 deadline=deadline,
+                reasoning_effort=effort,
             )
             for key, count in counts.items():
                 usage[key] = usage.get(key, 0) + count
@@ -395,7 +453,6 @@ class OpenAICompatibleModel:
                 coverage_type.model_json_schema(),
                 coverage_messages(
                     goal,
-                    answer,
                     data["passages"]
                     if reading_issues or has_table or any("location" in p for p in data["passages"])
                     else [text for _, text in visible.values()],
@@ -403,7 +460,8 @@ class OpenAICompatibleModel:
                     reading_context=reading_context,
                     has_table=has_table,
                 ),
-                120 if reading_issues else 90,
+                READING_COVERAGE_MAX_TOKENS if reading_issues else 90,
+                policy.coverage_effort,
             )
             try:
                 coverage = coverage_type.model_validate_json(raw)
@@ -412,10 +470,10 @@ class OpenAICompatibleModel:
                     return _reading_gap(usage)
                 raise ModelUnavailable("模型未能核对材料是否充分，请重试。") from None
             missing = coverage.missing_basis.strip()
-            # 缺项只可回显用户看过的措辞，不能把模型自拟结论泄露给学生。
+            # 材料缺项只能来自目标或题面，不能把作答或模型推测变成额外要求。
             focus = (
                 missing
-                if missing and any(missing in item for item in (goal, data["question"], answer))
+                if missing and any(missing in item for item in (goal, data["question"]))
                 else goal
             )
             status = coverage.status
@@ -450,10 +508,20 @@ class OpenAICompatibleModel:
                     *examples(),
                     {"role": "user", "content": context},
                 ],
-                760,
+                policy.suggestion_tokens,
+                policy.suggestion_effort,
             )
             return _checked_reply(
-                content, answer, visible, usage, goal, context, status, focus, readable_basis
+                content,
+                answer,
+                visible,
+                usage,
+                goal,
+                context,
+                status,
+                focus,
+                readable_basis,
+                staged=stage_transport is not None,
             )
         except ModelUnavailable as error:
             for key, count in error.usage.items():

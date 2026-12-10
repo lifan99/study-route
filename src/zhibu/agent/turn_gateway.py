@@ -6,7 +6,6 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import ClassVar
-from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,9 +16,8 @@ from zhibu.runtime.contracts import ReasoningEffort
 from .model import (
     ModelUnavailable,
     before_model_call,
-    check_endpoint,
     complete,
-    is_loopback,
+    endpoint_identity,
     model_usage,
 )
 
@@ -75,21 +73,6 @@ def _checked_answer(raw: dict, visible: dict[str, str]) -> dict:
     return {"text": text, "citations": citations}
 
 
-def _endpoint_identity(base_url: str) -> tuple[str, str, int, str] | None:
-    try:
-        check_endpoint(base_url)
-    except ModelUnavailable:
-        return None
-    address = urlsplit(base_url)
-    host = address.hostname or ""
-    port = address.port if address.port is not None else (443 if address.scheme == "https" else 80)
-    path = address.path.rstrip("/")
-    official = address.scheme == "https" and host == "api.deepseek.com" and port == 443
-    if path not in {"", "/v1"} or not (is_loopback(host) or official):
-        return None
-    return address.scheme, host, port, path
-
-
 @dataclass(frozen=True, kw_only=True)
 class ModelGateway:
     """Explicit model transport. The runtime owns project, material and budget authorization."""
@@ -104,13 +87,13 @@ class ModelGateway:
     @property
     def route_id(self) -> str:
         """Pin protocol, endpoint and model across processes. A pause or key rotation preserves it."""
-        identity = (self.protocol, _endpoint_identity(self.base_url), self.model)
+        identity = (self.protocol, endpoint_identity(self.base_url), self.model)
         return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
 
     def _check_route(self) -> None:
         if not self.enabled:
             raise ModelFailure("model_disabled")
-        endpoint = _endpoint_identity(self.base_url)
+        endpoint = endpoint_identity(self.base_url)
         if (
             endpoint is None
             or (endpoint[1] == "api.deepseek.com" and not self.api_key)

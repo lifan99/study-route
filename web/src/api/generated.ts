@@ -1467,10 +1467,28 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** Current Study */
+        get: operations["current_study_api_projects__project_id__runs_study_get"];
         put?: never;
         /** Start Study */
         post: operations["start_study_api_projects__project_id__runs_study_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/runs/study/{run_id}/attempt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Study Attempt */
+        get: operations["study_attempt_api_projects__project_id__runs_study__run_id__attempt_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1587,6 +1605,27 @@ export interface components {
         ApiError: {
             /** Detail */
             detail: string;
+        };
+        /** AttemptReview */
+        AttemptReview: {
+            /** Id */
+            id: string;
+            /** Prompt */
+            prompt: string;
+            /** Answer */
+            answer: string;
+            /** Options */
+            options: {
+                [key: string]: string;
+            };
+            /** Status */
+            status: string | null;
+            /** Score */
+            score: string | null;
+            /** Feedback */
+            feedback: string | null;
+            /** Feedback Protected */
+            feedback_protected: boolean;
         };
         /** Block */
         Block: {
@@ -2190,6 +2229,10 @@ export interface components {
             /** Has More */
             has_more: boolean;
             chat_runtime?: components["schemas"]["ChatRuntimeStatus"] | null;
+            /** Engine Version */
+            engine_version?: 2 | null;
+            /** Allowed Actions */
+            allowed_actions?: ("answer" | "cancel" | "retry")[] | null;
         };
         /** Settings */
         Settings: {
@@ -6960,6 +7003,53 @@ export interface operations {
             };
         };
     };
+    current_study_api_projects__project_id__runs_study_get: {
+        parameters: {
+            query: {
+                objective_id: string;
+                question_id: string;
+                session_id?: string | null;
+                path_id?: string | null;
+                in_reply_to?: string | null;
+                submission_id?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunPage"] | null;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     start_study_api_projects__project_id__runs_study_post: {
         parameters: {
             query?: never;
@@ -6982,6 +7072,47 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RunPage"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    study_attempt_api_projects__project_id__runs_study__run_id__attempt_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttemptReview"];
                 };
             };
             /** @description Forbidden */
@@ -7149,6 +7280,16 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Turn"];
+                };
+            };
+            /** @description 已接单，查询同一教学运行 */
+            202: {
+                headers: {
+                    Location?: string;
                     [name: string]: unknown;
                 };
                 content: {

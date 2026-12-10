@@ -8,22 +8,31 @@ from zhibu.evidence.rules import assess_answer, is_self_report
 from .basis import read_frozen_sources
 
 
-def grade_practice(
-    conn: sqlite3.Connection, turn: sqlite3.Row, card: sqlite3.Row, selected: list[str]
-) -> dict:
+def practice_basis(conn, turn, card, selected):
     rules = json.loads(card["grading"])
     sources = read_frozen_sources(conn, turn["project_id"], selected, rules.get("sources", []))
-    answer = turn["answer"].strip()
-    kind = card["question_type"]
-    expected = rules.get("answers", [])
-    outcome = None
-    imported_key = (
-        bool(expected)
+    imported = (
+        rules.get("answers")
         and conn.execute(
             "SELECT 1 FROM imported_cards WHERE question_id=?", (card["id"],)
         ).fetchone()
-        is not None
     )
+    return {"sources": [p["id"] for p in sources], "imported": bool(imported)}
+
+
+def grade_practice(
+    conn: sqlite3.Connection, turn: sqlite3.Row, card: sqlite3.Row, selected: list[str]
+) -> dict:
+    return grade_frozen(turn, card, practice_basis(conn, turn, card, selected))
+
+
+def grade_frozen(turn, card, basis):
+    sources = basis["sources"]
+    expected = json.loads(card["grading"]).get("answers", [])
+    imported_key = bool(expected) and basis["imported"]
+    kind = card["question_type"]
+    answer = turn["answer"].strip()
+    outcome = None
     if (sources or imported_key) and expected and not is_self_report(answer):
         if kind == "choice" and answer.upper() in ("A", "B", "C", "D"):
             outcome = [answer.upper()] == expected

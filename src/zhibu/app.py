@@ -7,7 +7,6 @@ from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from threading import Thread
 from typing import TYPE_CHECKING, Annotated, Literal
 
 if TYPE_CHECKING:
@@ -56,14 +55,16 @@ from zhibu.api.path_views import learning_routes
 from zhibu.api.pdf_preview import read_page, region_pdf
 from zhibu.api.quiz_views import quiz_routes
 from zhibu.api.reading_views import reading_routes
+from zhibu.api.study_runs import public_turn, study_routes
 from zhibu.api.turn_views import turn_routes
 from zhibu.db import connect, default_data_dir
 from zhibu.materials import library, ocr
 from zhibu.runtime import bridge, contracts, gateway, worker
 from zhibu.runtime import store as runtime_store
 from zhibu.runtime.service import TurnService
-from zhibu.turns import questions, runs, service
-from zhibu.workflows import RunPage
+from zhibu.turns import native as study_native
+from zhibu.turns import projection as study_projection
+from zhibu.turns import questions, service
 
 MAX_MATERIAL_BYTES = 24 * 1024 * 1024
 
@@ -103,29 +104,6 @@ class QuestionRequest(BaseModel):
     in_reply_to: str | None = Field(max_length=128)
 
 
-def public_turn(turn: dict) -> dict:
-    if turn["question_id"] and turn["next_action"] == "complete_goal":
-        return turn
-    # A failed initial read retains its original diagnostic locators. A transfer
-    # would reveal its private pinned passages through those same locators.
-    if turn["stage"] == "initial" and turn["state"] == "failed":
-        return turn | {"support": []}
-    return turn | {"support": [], "retrieved": []}
-
-
-class Submission(BaseModel):
-    editions: dict[str, str] | None = Field(default=None, max_length=32)
-    session_id: str | None = Field(default=None, min_length=1, max_length=128)
-    path_id: str | None = Field(default=None, min_length=1, max_length=128)
-    question_id: str | None = Field(default=None, min_length=1, max_length=128)
-    objective_id: str | None = Field(default=None, min_length=1, max_length=128)
-    model_config = ConfigDict(extra="forbid")
-    in_reply_to: str | None = Field(default=None, max_length=128)
-    submission_id: str = Field(min_length=1, max_length=128)
-    answer: str = Field(min_length=1, max_length=4096, pattern=r"\S")
-    material_ids: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(max_length=32)
-
-
 def create_app(
     data_dir: Path | None = None,
     model: TutorModel | None = None,
@@ -134,6 +112,9 @@ def create_app(
     research_sources: dict[str, research.Provider] | None = None,
     voice_renderer=media.synthesize,
     runtime_v2: bool = False,
+    study_v2: bool = False,
+    study_installed: bool = True,
+    study_permits=None,
     runtime_capabilities: dict[str, contracts.Capability] | None = None,
     runtime_lease_seconds: float = 180,
     turn_gateway: TurnGateway | None = None,
@@ -155,6 +136,7 @@ def create_app(
         runtime_store.migrate(db)
         chat_context.migrate(db)
         chat_settings.migrate(db)
+        has_native = db.execute("SELECT 1 FROM study_execution LIMIT 1").fetchone() is not None
         has_v2 = db.execute("SELECT 1 FROM runtime_turns LIMIT 1").fetchone() is not None
     sources = research.configured_sources() if research_sources is None else research_sources
     web_provider = sources.get("web")
@@ -193,11 +175,18 @@ def create_app(
         )
         capabilities["chat"] = chat
         chat_version = chat.version
+    tutor = model if model is not None else configured_model()
+    study = study_native.StudyCapability(tutor, study_permits or (lambda pid, editions: False))
+    if "study" in capabilities:
+        raise ValueError("正式学习只允许通过教学执行入口注册")
+    if study_installed:
+        capabilities["study"] = study
     runtime = TurnService(
         open_db,
         ActivityProjection(web_route=chat_gateway.web_route if chat_gateway else None),
         capabilities,
         accepting=runtime_v2,
+        native_publishers={"study": study_projection.publish},
         lease_seconds=runtime_lease_seconds,
         public_readers={
             "chat": partial(
@@ -213,7 +202,6 @@ def create_app(
         with worker.running(runtime):
             yield
 
-    tutor = model if model is not None else configured_model()
     app = FastAPI(
         title="知步",
         lifespan=lifespan,
@@ -345,9 +333,12 @@ def create_app(
                    WHERE t.project_id=?
                    UNION ALL
                    SELECT json_extract(t.result,'$.usage') FROM study_turns t
-                   WHERE t.project_id=? AND NOT EXISTS
-                     (SELECT 1 FROM study_run_usage u WHERE u.turn_id=t.id)""",
-                (project_id, project_id),
+                   WHERE t.project_id=? AND t.engine_version=1 AND NOT EXISTS
+                     (SELECT 1 FROM study_run_usage u WHERE u.turn_id=t.id)
+                   UNION ALL
+                   SELECT c.usage FROM runtime_calls c JOIN study_turns t ON t.id=c.turn_id
+                   WHERE t.project_id=? AND t.engine_version=2""",
+                (project_id, project_id, project_id),
             )
             for (counts,) in receipts:
                 for key, n in json.loads(counts or "{}").items():
@@ -598,82 +589,7 @@ def create_app(
         except ocr.OcrUnavailable as exc:
             raise HTTPException(503, str(exc)) from exc
 
-    def dispatch_study(project_id: str, run_id: str, owner: str) -> None:
-        Thread(
-            target=service.execute_background,
-            args=(open_db, tutor, project_id, run_id, owner),
-            daemon=True,
-        ).start()
-
-    @app.post("/api/projects/{project_id}/runs/study", status_code=202, response_model=RunPage)
-    def start_study(project_id: str, body: Submission):
-        with closing(open_db()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            run_id, owner = service.reserve(
-                db, project_id, **body.model_dump(exclude_unset=True), replay=True
-            )
-            page = runs.page(db, project_id, run_id)
-        if owner is not None:
-            dispatch_study(project_id, run_id, owner)
-        return page
-
-    @app.get("/api/projects/{project_id}/runs/study/{run_id}", response_model=RunPage)
-    def study_run(project_id: str, run_id: str, after: int = Query(0, ge=0)):
-        with closing(open_db()) as db:
-            db.execute("BEGIN")
-            return runs.page(db, project_id, run_id, after)
-
-    @app.post("/api/projects/{project_id}/runs/study/{run_id}/cancel", response_model=RunPage)
-    def cancel_study(project_id: str, run_id: str):
-        with closing(open_db()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            return runs.cancel(db, project_id, run_id)
-
-    @app.post(
-        "/api/projects/{project_id}/runs/study/{run_id}/retry",
-        status_code=202,
-        response_model=RunPage,
-    )
-    def retry_study(project_id: str, run_id: str, after: int = Query(ge=0)):
-        with closing(open_db()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            owner = service.retry(db, project_id, run_id, after)
-            page = runs.page(db, project_id, run_id, after)
-        if owner is not None:
-            dispatch_study(project_id, run_id, owner)
-        return page
-
-    @app.post(
-        "/api/projects/{project_id}/turns",
-        response_model=schemas.Turn,
-        responses={
-            404: {"model": schemas.ApiError},
-            409: {"model": schemas.ApiError},
-            503: {"model": schemas.ApiError},
-        },
-    )
-    def submit(project_id: str, body: Submission):
-        # Older API clients omit the question reference. A browser explicitly
-        # sending null is answering the first question visible in that tab.
-        reference = (
-            {"in_reply_to": body.in_reply_to} if "in_reply_to" in body.model_fields_set else {}
-        )
-        turn = service.submit(
-            open_db,
-            tutor,
-            project_id,
-            body.submission_id,
-            body.answer,
-            body.material_ids,
-            question_id=body.question_id,
-            objective_id=body.objective_id,
-            session_id=body.session_id,
-            path_id=body.path_id,
-            editions=body.editions,
-            **reference,
-        )
-
-        return public_turn(turn)
+    app.include_router(study_routes(open_db, tutor, runtime, study, study_v2, has_native))
 
     @app.post(
         "/api/projects/{project_id}/turns/{turn_id}/receipt",
@@ -717,12 +633,26 @@ def main() -> None:
     import uvicorn
 
     parser = argparse.ArgumentParser(description="启动知步本机学习工作台")
+    parser.add_argument("--study-v2", action="store_true", help="为新正式作答启用共享执行服务")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--chat-v2-project", action="append", default=[], metavar="PROJECT_ID")
     parser.add_argument(
         "--chat-v2-material", action="append", default=[], metavar="PROJECT_ID:MATERIAL_ID"
     )
+    parser.add_argument(
+        "--study-model-material",
+        action="append",
+        default=[],
+        metavar="PROJECT_ID:MATERIAL_ID",
+        help="允许教学模型使用此项目的指定材料，可重复",
+    )
     args = parser.parse_args()
+    study_grants = {}
+    for grant in args.study_model_material:
+        project, sep, material = grant.partition(":")
+        if not project or not sep or not material or ":" in material:
+            parser.error("--study-model-material 需要项目编号:材料编号")
+        study_grants.setdefault(project, set()).add(material)
     chat_gateway = None
     if args.chat_v2_project or args.chat_v2_material:
         from zhibu.activities.chat_turn import ChatGateway
@@ -751,7 +681,14 @@ def main() -> None:
             },
         )
     uvicorn.run(
-        create_app(runtime_v2=chat_gateway is not None, chat_gateway=chat_gateway),
+        create_app(
+            runtime_v2=chat_gateway is not None,
+            chat_gateway=chat_gateway,
+            study_v2=args.study_v2,
+            study_permits=lambda pid, editions: (
+                pid in study_grants and editions.keys() <= study_grants[pid]
+            ),
+        ),
         host="127.0.0.1",
         port=args.port,
         access_log=False,

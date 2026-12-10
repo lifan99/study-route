@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from zhibu.activities import lessons, paths, previews, reading, review
 from zhibu.materials import library
 from zhibu.turns import questions, store
+from zhibu.turns.review import review as attempt_review
 
 
 class Course(BaseModel):
@@ -113,19 +114,9 @@ def learning_routes(open_db, tutor) -> APIRouter:
             ).fetchone()
             last_attempt = None
             if last:
-                result = json.loads(last["result"])
-                text = result.get("text")
-                # Keep help that can change the next assessment in the existing hint flow.
-                safe = result.get("help_kind") == "clarification" and not result.get("citations")
-                last_attempt = {
-                    "id": last["id"],
-                    "prompt": last["prompt"],
-                    "answer": last["answer"],
-                    "status": result.get("status"),
-                    "score": result.get("score"),
-                    "feedback": text if safe else None,
-                    "feedback_protected": bool(text and not safe),
-                }
+                last_attempt = attempt_review(db, last).model_dump(exclude_defaults=True)
+                if not last_attempt["options"]:
+                    last_attempt.pop("options")
             return {"paths": options, "path_id": path_id, "next": target, "last": last_attempt}
 
     @router.post("/paths", status_code=201)

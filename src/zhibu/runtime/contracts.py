@@ -157,7 +157,11 @@ class Capability:
     replay_safe: bool = False
 
 
-class Projection(Protocol):
+class Publisher(Protocol):
+    def publish(self, db: sqlite3.Connection, row: sqlite3.Row) -> int: ...
+
+
+class Projection(Publisher, Protocol):
     def prior(
         self, db: sqlite3.Connection, project_id: str, submission_id: str
     ) -> sqlite3.Row | None: ...
@@ -169,4 +173,3 @@ class Projection(Protocol):
         submission: Submission,
         editions: dict[str, str],
     ) -> None: ...
-    def publish(self, db: sqlite3.Connection, row: sqlite3.Row) -> int: ...

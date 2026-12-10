@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { message, post, request } from '../api/client';
+import { checkedResponse, message, post, request } from '../api/client';
 import type { Material, Turn } from '../api/client';
 import type { components } from '../api/generated';
 import type { StudySelection } from './LearningPaths';
+import {currentStudy, StudyReceipt} from './StudyReceipt';
 import { QuestionHint } from './QuestionHint';
 import { sessionFor } from './activitySession';
 import { formatQuizAnswer } from './quizAnswer';
@@ -67,6 +68,8 @@ export function AnswerCard({
     return Array<string>(size).fill('');
   });
   const [turn, setTurn] = useState<Turn | null>(null);
+  const [runId, setRunId] = useState<string | null>(null);
+  const [fresh, setFresh] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [ready, setReady] = useState(false);
@@ -77,6 +80,14 @@ export function AnswerCard({
     const prepare = async () => {
       setError('');
       setReady(false);
+      const stored = readAnswer().draft;
+      if (!fresh || stored.pending) {
+        const original = await currentStudy(endpoint, {objective_id: card.objective_id,
+          question_id: card.question_id, path_id: linkPath, session_id: session,
+          in_reply_to: null, submission_id: stored.pending?.submission_id});
+        if (!live) return;
+        if (original) { setRunId(original.run_id); return; }
+      }
       const history = await request<{ turns: Turn[] }>(
         endpoint + '?objective_id=' + encodeURIComponent(card.objective_id),
       );
@@ -88,7 +99,6 @@ export function AnswerCard({
             t.purpose === 'practice' && (!confirmed || (t.learning_path_id === linkPath && t.session_id === session)),
         )
         .at(-1);
-      const stored = readAnswer().draft;
       let id = sessionStorage.getItem(opened);
       if (previous && ((!alreadyIssued && !id) || previous.submission_id === stored.pending?.submission_id)) {
         if (live) {
@@ -130,7 +140,7 @@ export function AnswerCard({
     opened,
     session,
     storageKey, readAnswer,
-    generation,
+    generation, fresh,
     confirmed,
     alreadyIssued,
   ]);
@@ -160,18 +170,42 @@ export function AnswerCard({
     };
     saveDraft(storageKey, { ...draft, answer, pending });
     try {
-      const result = await post<Turn>(endpoint + '/turns', pending);
-      if (result.state !== 'completed') throw new Error(result.error || '请重试原答。');
+      const response = await checkedResponse(endpoint + '/turns', {method: 'POST',
+        headers: {'Content-Type': 'application/json'}, body: JSON.stringify(pending)});
+      const result: Turn = await response.json();
+      if (response.status === 202) {
+        if (response.headers.get('Location') !== endpoint + '/runs/study/' + encodeURIComponent(result.id)) {
+          throw new Error('教学回执与查询地址不一致。');
+        }
+        setRunId(result.id);
+        return;
+      }
+      if (result.state !== 'completed') {
+        const original = await currentStudy(endpoint, {objective_id: card.objective_id,
+          question_id: card.question_id, path_id: linkPath, session_id: session, in_reply_to: null,
+          submission_id: pending.submission_id});
+        if (original) { setRunId(original.run_id); return; }
+        throw new Error(result.error || '请重试原答。');
+      }
       sessionStorage.removeItem(opened);
       saveDraft(storageKey, emptyDraft);
       setTurn(result);
       onSettled();
     } catch (e) {
-      setError(message(e));
+      const original = await currentStudy(endpoint, {objective_id: card.objective_id,
+        question_id: card.question_id, path_id: linkPath, session_id: session,
+        submission_id: pending.submission_id}).catch(() => null);
+      if (original) setRunId(original.run_id);
+      else setError(message(e));
     } finally {
       setBusy(false);
     }
   }
+  if (runId) return <StudyReceipt endpoint={endpoint} id={runId} onAgain={() => {
+    saveDraft(storageKey, emptyDraft); sessionStorage.setItem(opened, crypto.randomUUID());
+    setFields(Array<string>(size).fill('')); setFresh(true); setRunId(null); setTurn(null);
+    retry(g => g + 1);
+  }} />;
   const options =
     card.question_type === 'choice'
       ? Object.entries(card.options)
@@ -197,6 +231,7 @@ export function AnswerCard({
               sessionStorage.setItem(opened, crypto.randomUUID());
               setReady(false);
               setTurn(null);
+              setFresh(true);
               retry((g) => g + 1);
             }}
           >

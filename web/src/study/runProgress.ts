@@ -18,6 +18,8 @@ export const runReasons: Record<string, string> = {
   material_changed: '材料版本已改变', interrupted: '执行者租约已到期', failed: '执行未能完成',
   clarification_required: '请补充说明后继续本次问答',
   conditions_unresolved: '题设条件未解决',
+  external_result_unknown: '结果待核对', suggestion_invalid: '教学判读未通过核对',
+  dispatch_not_started: '教学调用尚未发出', egress_denied: '教学模型外发未获准',
   worker_lost: '执行者租约已到期',
   execution_failed: '处理未能完成', confirm_proposal: '请确认成书提案', confirm_outline: '请确认目录',
 };

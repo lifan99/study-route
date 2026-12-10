@@ -9,7 +9,9 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .model import ModelUnavailable, check_endpoint
+from zhibu.runtime.contracts import ReasoningEffort
+
+from .model import ModelUnavailable, check_endpoint, provider_reasoning_efforts
 from .runtime import OpenAICompatibleModel
 
 Name = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
@@ -34,6 +36,7 @@ class Provider(BaseModel):
     model_config = ConfigDict(extra="forbid")
     url: str
     model: str = Field(min_length=1, max_length=128)
+    reasoning_effort: ReasoningEffort | None = None
     key_env: Annotated[str, Field(pattern=r"^ZHIBU_PROVIDER_[A-Z0-9_]+_KEY$")] | None = None
 
 
@@ -56,6 +59,10 @@ def validate(data) -> Manifest:
             check_endpoint(p.url)
         except ModelUnavailable as exc:
             raise ValueError("供应商地址无效") from exc
+        if p.reasoning_effort is not None and p.reasoning_effort not in provider_reasoning_efforts(
+            p.url, p.model
+        ):
+            raise ValueError("This provider route does not support the configured reasoning effort")
     return config
 
 
@@ -89,6 +96,7 @@ class RoutedModel:
                 model=p.model,
                 api_key=os.environ.get(p.key_env, "") if p.key_env else "",
                 transport=transport,
+                reasoning_effort=p.reasoning_effort,
             )
             for k, p in config.providers.items()
         }

@@ -5,21 +5,20 @@ import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import closing
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from zhibu.activities import lessons, paths
 from zhibu.agent.model import before_model_call
 from zhibu.agent.runtime import INVALID_ANSWER_EXCERPT, ModelUnavailable, TutorReply
-from zhibu.evidence.adjudication import TRANSFER_PROMPT, adjudicate_reply
 from zhibu.materials import library
-from zhibu.materials.quotes import source_reference
 
 from . import questions, runs, store
 from .context import prepare_context
+from .evaluation import evaluate
 from .practice import grade_practice
 from .questions import SubmissionConflict
-from .readability import review_reply
 from .store import acknowledge, create_project, get_project, init_db, list_projects, snapshot
 
 if TYPE_CHECKING:
@@ -88,10 +87,7 @@ def record_review(
         or json.loads(previous["result"])["next_action"] == "complete_goal"
     ):
         raise SubmissionConflict("这道问题已结束，请刷新记录")
-    if conn.execute(
-        "SELECT 1 FROM study_turns WHERE project_id=? AND state='running' AND lease_until>?",
-        (project_id, time.time()),
-    ).fetchone():
+    if runs.project_busy(conn, project_id, time.time()):
         raise TurnBusy("这份作答已开始处理，请等待下一道问题")
     _, _, situation_id = store.current_question(project, previous)
     if delivery == "uncertain":
@@ -143,6 +139,7 @@ def _reserve(
     practice,
     session_id,
     observe_existing,
+    native=False,
 ):
     project_id = project["id"]
     existing = conn.execute(
@@ -150,6 +147,8 @@ def _reserve(
         (project_id, submission_id),
     ).fetchone()
     if existing is not None:
+        if existing["engine_version"] != 1:
+            raise SubmissionConflict("请从原教学运行读取回执")
         if (
             existing["objective_id"] or (objective["id"] if objective["is_default"] else None)
         ) != objective["id"]:
@@ -172,11 +171,7 @@ def _reserve(
             return existing
 
     now = time.time()
-    active = conn.execute(
-        "SELECT id FROM study_turns WHERE project_id=? AND state='running' AND lease_until>?",
-        (project_id, now),
-    ).fetchone()
-    if active:
+    if runs.project_busy(conn, project_id, now):
         raise TurnBusy("这个项目正在生成回复，请稍后重试")
 
     runs.interrupt_expired(conn, project_id, now)
@@ -284,15 +279,16 @@ def _reserve(
                 store.encode(hints),
                 previous_id,
                 situation_delivered,
-                owner,
-                now + LEASE_SECONDS,
+                None if native else owner,
+                0 if native else now + LEASE_SECONDS,
                 card_id,
                 now,
                 objective["id"],
                 store.encode({mid: visible[mid] for mid in selected}) if observe_existing else None,
             ),
         )
-    runs.event(conn, turn_id, "running", attempt)
+    if not native:
+        runs.event(conn, turn_id, "running", attempt)
     return conn.execute("SELECT * FROM study_turns WHERE id=?", (turn_id,)).fetchone()
 
 
@@ -310,6 +306,7 @@ def reserve(
     path_id: str | None = None,
     editions: dict[str, str] | None = None,
     replay: bool = False,
+    native: bool = False,
 ) -> tuple[str, str | None]:
     if not submission_id.strip() or not answer.strip():
         raise ValueError("请填写本次作答，并提供提交编号")
@@ -363,8 +360,26 @@ def reserve(
         replay
         or editions is not None
         or (existing is not None and existing["run_editions"] is not None),
+        native,
     )
     if not existing:
+        blocked = conn.execute(
+            """SELECT 1 FROM study_turns t JOIN study_turns current ON current.id=?
+               WHERE t.project_id=current.project_id AND t.objective_id IS current.objective_id
+               AND t.question_id IS current.question_id AND t.in_reply_to IS current.in_reply_to
+               AND t.situation_id=current.situation_id AND t.engine_version=2
+               AND json_extract(t.result,'$.error_code')='external_result_unknown'
+               AND ((SELECT session_id FROM turn_sessions WHERE turn_id=t.id) IS ?
+                    OR NOT EXISTS (
+                        SELECT 1 FROM study_issue_requests i JOIN issue_context c
+                        ON (c.project_id,c.request_id)=(i.project_id,i.request_id)
+                        WHERE i.project_id=current.project_id AND i.objective_id=current.objective_id
+                        AND i.question_id IS current.question_id AND i.in_reply_to IS current.in_reply_to
+                        AND c.session_id IS ? AND c.path_id IS ?))""",
+            (turn["id"], session_id, session_id, path_id),
+        ).fetchone()
+        if blocked:
+            raise SubmissionConflict("这道题的原作答结果待核对")
         if path_id:
             conn.execute("INSERT INTO attempt_paths VALUES(?,?)", (turn["id"], path_id))
         elif requested_path:
@@ -376,6 +391,8 @@ def reserve(
 
 def retry(conn: sqlite3.Connection, project_id: str, run_id: str, after: int) -> str | None:
     # The caller holds the write lock through the cursor check and new claim.
+    if runs.load(conn, project_id, run_id)["engine_version"] != 1:
+        raise SubmissionConflict("请使用原教学执行器的重试入口")
     current = runs.page(conn, project_id, run_id)
     if after != current.last_seq or current.state not in {"failed", "interrupted"}:
         raise SubmissionConflict("教学运行的状态或事件序号已改变，请刷新")
@@ -450,14 +467,17 @@ def execute(
 ) -> dict:
     with closing(connect()) as conn:
         turn = runs.load(conn, project_id, turn_id)
-        if turn["owner"] != owner or turn["lease_until"] <= time.time():
+        if (
+            turn["engine_version"] != 1
+            or turn["owner"] != owner
+            or turn["lease_until"] <= time.time()
+        ):
             raise TurnBusy("这次执行已停止，请刷新查看结果")
         objective = questions.objective_for(
             conn, get_project(conn, project_id), turn["objective_id"]
         )
         practice = questions.practice_card(conn, objective["id"], turn["question_id"])
         selected = json.loads(turn["material_ids"])
-        answer = turn["answer"]
         provenance = {"retrieved": [], "model_context": None}
         try:
             if practice is not None:
@@ -472,69 +492,8 @@ def execute(
                     conn.execute("BEGIN")
                     runs.require_editions(conn, turn)
                     context = prepare_context(conn, turn, objective["goal"], selected, provenance)
-                passages = context.passages
-                issues = context.reading_issues
-                awaiting_review = bool(context.question_in_scope and issues and not passages)
-                if awaiting_review:
-                    reply = review_reply(issues, {})
-                elif context.question_in_scope:
-                    if model is None:
-                        raise ModelUnavailable("尚未配置模型，请配置后重试。")
-                    reply = _tutor_reply(
-                        conn,
-                        model,
-                        turn,
-                        owner,
-                        goal=objective["goal"],
-                        stage=turn["stage"],
-                        answer=answer,
-                        history=context.history,
-                        passages=passages,
-                        **({"reading_issues": issues} if issues else {}),
-                    )
-                    if issues and getattr(reply, "readable_basis", False) is not True:
-                        awaiting_review = True
-                        reply = review_reply(issues, reply.usage)
-                else:
-                    # The learner answered a real question, but its conditions belong to a
-                    # previous scope. Preserve the attempt and offer a fresh, assessable one.
-                    if issues and not passages:
-                        reply = review_reply(issues, {})
-                    else:
-                        reply = TutorReply(
-                            sufficiency="unknown",
-                            evidence_quote="",
-                            help_kind="clarification",
-                            text=(
-                                "已保留你的作答。刚才的题目缺少可核对的出题依据，请用当前材料换一个情境解释。"
-                                if passages
-                                else "已保留你的作答。当前材料里没找到这个目标的依据，请先补充或选择相关材料，再用新情境解释。"
-                            ),
-                            citations=[],
-                            transfer_prompt=TRANSFER_PROMPT,
-                        )
-                result = adjudicate_reply(
-                    turn,
-                    reply,
-                    passages,
-                    goal=objective["goal"],
-                    question_in_scope=context.question_in_scope,
-                    awaiting_review=awaiting_review,
-                )
-                if result["next_action"] == "verify_in_new_situation":
-                    # For recovery these are candidate passages only. The new question still
-                    # needs its own full-coverage check when the learner answers.
-                    sources = (
-                        result["support"]
-                        if context.question_in_scope
-                        else [source_reference(p) | {"quote": p["text"]} for p in passages]
-                    )
-                    if sources:
-                        result["issued_question"] = {
-                            "goal": objective["goal"],
-                            "prompt": result["transfer_prompt"],
-                            "sources": sources,
-                        }
+                ask = partial(_tutor_reply, conn, model, turn, owner) if model else None
+                result = evaluate(turn, objective["goal"], context, ask)
             state = "completed"
         except ModelUnavailable as exc:
             # Custom models can put request content in an exception. Only known

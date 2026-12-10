@@ -55,6 +55,11 @@ export class ApiError extends Error {
 }
 
 export async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const response = await checkedResponse(url, options);
+  return response.status === 204 ? undefined as T : await response.json() as T;
+}
+
+export async function checkedResponse(url: string, options?: RequestInit) {
   let response: Response;
   try { response = await fetch(url, options); }
   catch { throw new Error('连接中断。请确认知步正在运行后重试。'); }
@@ -63,7 +68,7 @@ export async function request<T>(url: string, options?: RequestInit): Promise<T>
     const detail = typeof body.detail === 'string' ? body.detail : '请求未完成，请重试。';
     throw new ApiError(response.status, detail);
   }
-  return response.status === 204 ? undefined as T : await response.json() as T;
+  return response;
 }
 
 export function post<T>(url: string, body: unknown): Promise<T> {

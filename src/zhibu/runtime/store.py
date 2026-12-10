@@ -5,7 +5,7 @@ import sqlite3
 import time
 
 from . import ledger
-from .contracts import Action, Conflict, EventPage, EventRecord, Phase, Projection, Snapshot
+from .contracts import Action, Conflict, EventPage, EventRecord, Phase, Publisher, Snapshot
 
 MAX_CLAIMS = 64
 
@@ -34,6 +34,8 @@ def migrate(db: sqlite3.Connection) -> None:
     for column in ("sources", "external_sources"):
         if column not in columns:
             db.execute(f"ALTER TABLE runtime_turns ADD COLUMN {column} TEXT NOT NULL DEFAULT '[]'")
+    if "native_route" not in columns:
+        db.execute("ALTER TABLE runtime_turns ADD COLUMN native_route TEXT")
     ledger.migrate(db)
 
 
@@ -62,7 +64,8 @@ def actions(row: sqlite3.Row) -> list[Action]:
     if phase == "failed":
         return (
             ["retry", "cancel"]
-            if row["reason"] == "execution_failed" and row["generation"] < MAX_CLAIMS
+            if row["reason"] in {"execution_failed", "suggestion_invalid", "dispatch_not_started"}
+            and row["generation"] < MAX_CLAIMS
             else []
         )
     if phase in {"queued", "running", "interrupted", "reconciliation_required"}:
@@ -88,7 +91,7 @@ def snapshot(row: sqlite3.Row) -> Snapshot:
 
 def transition(
     db: sqlite3.Connection,
-    projection: Projection,
+    projection: Publisher,
     row: sqlite3.Row,
     phase: Phase,
     *,

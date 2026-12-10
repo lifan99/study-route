@@ -55,21 +55,19 @@ def examples() -> list[dict]:
 
 def coverage_messages(
     goal: str,
-    answer: str,
     texts: list[str] | list[dict],
     question: str = "",
     *,
     reading_context: dict | None = None,
     has_table: bool = False,
 ) -> list[dict]:
-    system = """只检查材料是否足够，不给学生打分。按学习目标 goal 和题面 question 确定必须核对的点。学生作答只用于理解问题，不是证据。
+    system = """只检查选文是否覆盖学习目标 goal 与当前题面 question，不给学生打分。题面为空时只检查学习目标。
 选文直接支持，或用题面给定的条件和选文明示的关系直接推出，都算覆盖。可以合看多段，不要求逐字相同。只有同名词、数字或结论，不能证明题目要求的理由；不要用常识填补缺项。
-全覆盖填 full，部分覆盖填 partial，没有覆盖填 missing。full 的 missing_basis 留空；否则抄出目标、题面或学生作答中确实缺依据的一小段。不要提供答案。"""
+全覆盖填 full，部分覆盖填 partial，没有覆盖填 missing。full 的 missing_basis 留空；否则抄出目标或题面中确实缺依据的一小段。不要提供答案。"""
     examples = [
         (
             {
                 "goal": "从生长记录核对两盆植物土壤湿度是否相同",
-                "answer": "两株都长高两厘米。",
                 "passages": ["两盆植物本周都长高了两厘米。"],
             },
             {"status": "missing", "missing_basis": "土壤湿度"},
@@ -77,7 +75,6 @@ def coverage_messages(
         (
             {
                 "goal": "解释正方体的边长加倍后表面积会怎样",
-                "answer": "我猜面积没变，我不会，请给我提示。",
                 "passages": [
                     "正方体由六个相同的正方形面组成；边长为 a 时，每个面的面积是 a×a。",
                     "样品的质量为二十克。",
@@ -89,7 +86,6 @@ def coverage_messages(
         (
             {
                 "goal": "根据记录说明展览开幕日期，并解释延期的原因",
-                "answer": "公告说周六开幕。",
                 "passages": ["原定周三开幕的展览改为周六开幕。"],
             },
             {"status": "partial", "missing_basis": "延期的原因"},
@@ -113,7 +109,6 @@ def coverage_messages(
     current = {
         "goal": goal,
         "question": question,
-        "answer": answer,
         "passages": texts,
     }
     if reading_context:

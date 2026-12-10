@@ -1,14 +1,12 @@
 """Stage-specific ordinary chat prompts using the same one-shot, fenced transport as the gateway."""
 
 from collections.abc import Callable
-from typing import ClassVar, get_args
+from typing import ClassVar
 
 from zhibu.runtime.contracts import ReasoningEffort
 
-from .turn_gateway import ModelFailure, ModelGateway, _endpoint_identity
-
-_DEEPSEEK_REASONING_EFFORTS: tuple[ReasoningEffort, ...] = get_args(ReasoningEffort)
-_DEEPSEEK_REASONING_MODELS = frozenset({"deepseek-flash", "deepseek-v4-pro"})
+from .model import provider_reasoning_efforts
+from .turn_gateway import ModelFailure, ModelGateway
 
 _COMMON = (
     "只返回一个 JSON 对象。prompt 是用户原问题；clarification 是追问和用户实际答复，接着完成原请求。"
@@ -125,16 +123,9 @@ class ChatModelGateway(ModelGateway):
 
     @property
     def reasoning_efforts(self) -> tuple[ReasoningEffort, ...]:
-        endpoint = _endpoint_identity(self.base_url)
-        if (
-            self.enabled
-            and endpoint is not None
-            and endpoint[1] == "api.deepseek.com"
-            and self.model in _DEEPSEEK_REASONING_MODELS
-            and self.api_key
-        ):
-            return _DEEPSEEK_REASONING_EFFORTS
-        return ()
+        if not self.enabled or not self.api_key:
+            return ()
+        return provider_reasoning_efforts(self.base_url, self.model)
 
     def stage(
         self,

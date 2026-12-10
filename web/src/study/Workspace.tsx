@@ -1,3 +1,4 @@
+import {currentStudy, StudyReceipt} from './StudyReceipt';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiError, message, post, projectUrl, request } from '../api/client';
@@ -74,6 +75,8 @@ export function SelectedWorkspace({
   const [working, setWorking] = useState(false);
   const alive = useRef(true);
   const requestNumber = useRef(0);
+  const openedScope = useRef('');
+  const [originalRun, setOriginalRun] = useState<string | null>(null);
   const content = useRef<HTMLElement>(null);
   const onDelivered = useCallback(
     (id: string) =>
@@ -94,8 +97,13 @@ export function SelectedWorkspace({
   const {page: runPage, events, error: progressError, reconnect} =
     useRunProgress(endpoint, 'study', view === 'study' ? runId : null);
   const busyRun = runPage?.state === 'running' || runPage?.state === 'queued';
-  const locked = working || busyRun;
+  const unresolved = runPage?.reason === 'external_result_unknown';
+  const nativeRun = runPage?.engine_version === 2;
+  const canCancel = nativeRun ? runPage.allowed_actions?.includes('cancel') === true : busyRun;
+  const locked = working || busyRun || unresolved;
   const needsNewRun = runPage?.state === 'canceled' || runPage?.reason === 'budget_exhausted' || runPage?.reason === 'material_changed';
+  const canRetry = nativeRun ? runPage.allowed_actions?.includes('retry') === true :
+    ((runPage?.state === 'failed' || runPage?.state === 'interrupted') && !needsNewRun);
   const updateDraft = useCallback(
     (change: (old: Draft) => Draft) => {
       setDraft((old) => {
@@ -115,15 +123,38 @@ export function SelectedWorkspace({
       request<Material[]>(endpoint + '/materials'),
     ]);
     if (!alive.current || number !== requestNumber.current) return;
-    setSnapshot(data);
-    setMaterials(docs);
     const question = bound?.id ?? data.question?.question_id;
     const exact = selection && question && view === 'study'
       ? questionDraft(project.id, {...selection, sessionId: studySession}, question, legacyKey) : null;
     const key = exact?.key ?? legacyKey;
     const scoped = exact ? {...data, turns: data.turns.filter(t => t.question_id === question &&
       t.learning_path_id === selection?.pathId && t.session_id === studySession)} : data;
-    const next = reconcileDraft(exact?.draft ?? loadDraft(key), scoped);
+    const saved = exact?.draft ?? loadDraft(key);
+    const scope = JSON.stringify([endpoint, view, selection?.pathId, data.objective.id, studySession, bound?.id]);
+    if (openedScope.current !== scope) {
+      let recovered: string | null = null;
+      if (view === 'study') {
+        const pending = saved.pending;
+        const matches = pending && (pending.path_id ?? null) === (selection?.pathId ?? null) &&
+          (!selection?.sessionId || pending.session_id === studySession) &&
+          (!pending.objective_id || pending.objective_id === data.objective.id) &&
+          (!bound || pending.question_id === bound.id);
+        const target = matches ? pending.question_id ?? question : question;
+        if (target) {
+          const original = await currentStudy(endpoint, {objective_id: data.objective.id,
+            question_id: target, path_id: selection?.pathId, session_id: matches ? pending.session_id : studySession,
+            in_reply_to: matches ? pending.in_reply_to : bound ? bound.parent : data.in_reply_to,
+            submission_id: matches ? pending.submission_id : null});
+          recovered = original?.run_id ?? null;
+        }
+      }
+      if (!alive.current || number !== requestNumber.current) return;
+      openedScope.current = scope;
+      setOriginalRun(recovered);
+    }
+    setSnapshot(data);
+    setMaterials(docs);
+    const next = reconcileDraft(saved, scoped);
     if (exact && next.pending && !next.pending.question_id) {
       next.pending = {...next.pending, question_id: question, objective_id: data.objective.id,
         path_id: selection?.pathId, session_id: studySession};
@@ -193,7 +224,7 @@ export function SelectedWorkspace({
   }, [completedRevision, project.id]);
 
   async function commandRun(action: 'cancel' | 'retry') {
-    if (!runPage || working || runPage.has_more) return;
+    if (!runPage || working || runPage.has_more || (action === 'retry' ? !canRetry : !canCancel)) return;
     setWorking(true);
     setError('');
     const base = runUrl(endpoint, 'study', runPage.run_id);
@@ -221,7 +252,7 @@ export function SelectedWorkspace({
     );
     if (prepared === draft.pending && pendingTurn?.id === runPage?.run_id &&
         (runPage?.state === 'failed' || runPage?.state === 'interrupted')) {
-      await commandRun('retry');
+      if (canRetry) await commandRun('retry');
       return;
     }
     const pending =
@@ -261,7 +292,7 @@ export function SelectedWorkspace({
   const [issued, setIssued] = useState(bound?.issued || false);
   const [issueAttempt, setIssueAttempt] = useState(0);
   useEffect(() => {
-    if (!selection || !card || view !== 'study' || !sameQuestion || bound?.issued) return;
+    if (originalRun || !selection || !card || view !== 'study' || !sameQuestion || bound?.issued) return;
     const key = [
       'zhibu.study.issue',
       selection.pathId,
@@ -272,21 +303,32 @@ export function SelectedWorkspace({
     const id = sessionStorage.getItem(key) || crypto.randomUUID();
     sessionStorage.setItem(key, id);
     let live = true;
-    post(endpoint + '/questions', {
+    async function ensureIssue() {
+      const existing = await currentStudy(endpoint, {objective_id: card!.objective_id, question_id: card!.question_id,
+        session_id: studySession, path_id: selection!.pathId, in_reply_to: parent});
+      if (!live) return;
+      if (existing) {
+        setChosenRun(existing.run_id);
+        setIssued(true);
+        return;
+      }
+      await post(endpoint + '/questions', {
       ...(bound?.handoff && {handoff: bound.handoff}),
-      path_id: selection.pathId,
+      path_id: selection!.pathId,
       session_id: studySession,
-      objective_id: card.objective_id,
-      question_id: card.question_id,
+      objective_id: card!.objective_id,
+      question_id: card!.question_id,
       request_id: id,
       in_reply_to: parent ?? null,
-    }).then(() => { if (live) setIssued(true); }).catch((e) => {
+      });
+    }
+    ensureIssue().then(() => { if (live) setIssued(true); }).catch((e) => {
       if (live) setError(message(e));
     });
     return () => {
       live = false;
     };
-  }, [view, selection, card, parent, endpoint, studySession, sameQuestion, bound, issueAttempt]);
+  }, [view, selection, card, parent, endpoint, studySession, sameQuestion, bound, issueAttempt, originalRun]);
   const latest = snapshot?.turns.find((t) => t.id === snapshot.in_reply_to);
   const priorHint = bound && snapshot?.turns.findLast(t =>
     t.purpose === 'study' && t.state === 'completed' && t.learning_path_id === selection?.pathId
@@ -297,6 +339,12 @@ export function SelectedWorkspace({
     snapshot?.stage === 'transfer' && latest && latest.delivery !== 'delivered';
   const stale =
     draft.pending && (draft.pending.in_reply_to ?? null) !== (snapshot?.in_reply_to ?? null);
+  if (originalRun && view === 'study') return <StudyReceipt endpoint={endpoint} id={originalRun}
+    continueLabel="继续学习" onAgain={() => {
+      setOriginalRun(null); setChosenRun(null);
+      sessionStorage.removeItem(runKey);
+      updateDraft(old => ({...old, pending: null, answer: ''}));
+    }} />;
   return (
     <>
       <header className="project-heading">
@@ -427,8 +475,8 @@ export function SelectedWorkspace({
                 </div>
                 <RunStatus page={runPage} events={events} error={progressError}/>
                 {runPage && !busyRun && <button type="button" onClick={reconnect}>刷新运行记录</button>}
-                {busyRun && <button type="button" disabled={working} onClick={()=>void commandRun('cancel')}>停止本轮</button>}
-                {(runPage?.state==='failed'||runPage?.state==='interrupted') && !needsNewRun &&
+                {canCancel && <button type="button" disabled={working} onClick={()=>void commandRun('cancel')}>停止本轮</button>}
+                {canRetry &&
                   <button type="button" disabled={working} onClick={()=>void commandRun('retry')}>恢复原回合</button>}
                 {bound && !issued && sameQuestion && <button onClick={() => setIssueAttempt(n => n + 1)}>重新签领原题</button>}
                 {bound && issued && sameQuestion && selection && (priorHint && snapshot.in_reply_to
@@ -502,7 +550,7 @@ export function SelectedWorkspace({
                       <button
                         className="primary"
                         disabled={
-                          locked || materialMismatch || !draft.answer.trim() || Boolean(waitingReceipt || stale) || (!!bound && !issued)
+                          locked || (runPage?.engine_version === 2 && pendingTurn?.id === runPage.run_id && runPage.state === 'failed' && !canRetry && !needsNewRun) || materialMismatch || !draft.answer.trim() || Boolean(waitingReceipt || stale) || (!!bound && !issued)
                         }
                       >
                         <Icon name="send" size={16} />
