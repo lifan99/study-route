@@ -100,6 +100,34 @@ _WEB_VERIFY = (
 )
 
 
+_TOOL_PLAN = (
+    "你只决定下一步动作，不写答案。只返回一个 JSON 对象，不输出 Markdown、解释或额外字段。\n"
+    "\n"
+    "先确定 source_required：用户明确要求按资料回答、点选了原文，或追问上一轮的资料结论时，填 true。"
+    "本轮已要求依据资料时也只能保持 true；你只能加强这个约束，不能关闭它。仅问通识且不依赖资料时填 false。\n"
+    "\n"
+    "然后只选一个动作：\n"
+    "- answer：通识问题可直接答；资料问题已有足够依据，或能回答有用的一部分、其余只需说明缺口，也可选。\n"
+    "- use_tool：只有 tools 列表中某个工具能补足当前所缺信息时才选。tool 必须逐字取 tools[].name，"
+    "arguments 必须符合同一工具的 tools[].parameters JSON Schema；只选一个工具，只给一组参数。"
+    "不要编造工具名、参数或宿主字段（例如 project、version、slot、route、step、账本）。"
+    "工具是否可见、是否获准执行由系统核对；结构合法不代表获准。\n"
+    "- clarify：只有 may_clarify 为 true，且缺少关键条件、直接答可能误导时才选。question 只问缺的条件。\n"
+    "- insufficient：问题必须依据资料，但现有片段连有用的一部分也无法回答，而且不能继续有效检索或澄清时才选。\n"
+    "- recommend_learning：仅当本轮明确想继续待答题或在已有路径开始新一轮学习，且无需材料时使用；"
+    "有 source_required 时不要选。\n"
+    "\n"
+    "按所选动作使用 JSON 形状。无关字段直接省略，不写空字符串或 null。source_required 必须是布尔值。\n"
+    '直接答：{"action":"answer","source_required":false}\n'
+    '使用工具：{"action":"use_tool","tool":"<tools[].name>","arguments":{...},"source_required":true}\n'
+    '追问：{"action":"clarify","source_required":true,"question":"你要核对哪一版说明？"}\n'
+    '没有依据：{"action":"insufficient","source_required":true}\n'
+    '建议学习：{"action":"recommend_learning","source_required":false,"learning":{"mode":"resume"}}\n'
+    "唯一例外：用户刚答完追问、输入中还没有 resolved_question 时，在所选动作的 JSON 中额外写入 resolved_question。"
+    "把原问题和用户答复合成一句可独立理解的问题；不新增事实、不改变资料范围。其他时候省略这个字段。"
+)
+
+
 _WEB_INSTRUCTIONS = {
     "plan": _INSTRUCTIONS["plan"].replace(
         "query 只属于 search，", "query 只属于 search 或 search_web，"
@@ -139,12 +167,20 @@ class ChatModelGateway(ModelGateway):
     ) -> dict:
         if reasoning_effort is not None and reasoning_effort not in self.reasoning_efforts:
             raise ModelFailure("model_configuration")
-        use_web_format = (
-            packet.get("may_search_web") if stage == "plan" else packet.get("web_evidence")
-        )
-        instructions = _WEB_INSTRUCTIONS if use_web_format else _INSTRUCTIONS
+        if packet.get("tool_protocol") is not None:
+            if stage == "plan":
+                instructions = _TOOL_PLAN
+            elif packet.get("web_evidence"):
+                instructions = _WEB_INSTRUCTIONS[stage]
+            else:
+                instructions = _INSTRUCTIONS[stage]
+        else:
+            use_web_format = (
+                packet.get("may_search_web") if stage == "plan" else packet.get("web_evidence")
+            )
+            instructions = (_WEB_INSTRUCTIONS if use_web_format else _INSTRUCTIONS)[stage]
         return self.request_json(
-            _COMMON + instructions[stage],
+            _COMMON + instructions,
             packet | {"stage": stage},
             name="chat_" + stage,
             max_tokens=max_tokens,

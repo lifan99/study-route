@@ -32,6 +32,7 @@ from zhibu.activities import (
     chat_context,
     chat_settings,
     chat_visibility,
+    chat_web,
     jobs,
     learning_handoff,
     lessons,
@@ -62,11 +63,101 @@ from zhibu.materials import library, ocr
 from zhibu.runtime import bridge, contracts, gateway, worker
 from zhibu.runtime import store as runtime_store
 from zhibu.runtime.service import TurnService
+from zhibu.tools import ToolCatalog, ToolDefinition, ToolRejected, ToolResult, TurnView
 from zhibu.turns import native as study_native
 from zhibu.turns import projection as study_projection
 from zhibu.turns import questions, service
 
 MAX_MATERIAL_BYTES = 24 * 1024 * 1024
+SEARCH_MATERIALS = ("search_materials", "1.0.0")
+SEARCH_WEB_SUMMARIES = ("search_web_summaries", "1.0.0")
+
+
+class ChatToolQuery(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    query: str = Field(min_length=1, max_length=240)
+
+
+class ChatWebQuery(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    query: str = Field(min_length=3, max_length=96)
+
+
+def _chat_tool_catalog(
+    gateway: "ChatGateway",
+    web_provider,
+    extra: tuple[ToolDefinition, ...] = (),
+) -> ToolCatalog:
+    """Compose the fixed production definitions with trusted domain readers."""
+    from zhibu.tools import ToolDefinition as Definition
+
+    def visible_materials(view: TurnView) -> bool:
+        return view.may_search_local
+
+    def visible_web(view: TurnView) -> bool:
+        return view.may_search_web and view.web_authorized
+
+    def normalize_materials(arguments, context) -> dict:
+        return {"query": arguments.query}
+
+    def restore_materials(arguments: dict, context) -> dict:
+        return {"query": arguments["query"]}
+
+    def normalize_web(arguments, context) -> dict:
+        span = chat_web.phrase_span(context.prompt, arguments.query)
+        if span is None:
+            raise ToolRejected("web_search_not_allowed")
+        return {"web_span": span}
+
+    def restore_web(arguments: dict, context) -> dict:
+        query = chat_web.from_span(context.prompt, arguments.get("web_span"))
+        if query is None:
+            raise ToolRejected("web_search_not_allowed")
+        return {"query": query}
+
+    def execute_materials(bound, execution) -> ToolResult:
+        passages = execution.local(
+            bound.slot,
+            lambda db, pid, editions: gateway.search(db, pid, editions, bound.arguments["query"]),
+        )
+        return ToolResult("local", tuple(passages))
+
+    def execute_web(bound, execution) -> ToolResult:
+        if web_provider is None or bound.authorized is None:
+            return ToolResult("external", receipt={"status": "revoked", "hits": []})
+        receipt = execution.external(
+            chat_web.STEP,
+            authorized=bound.authorized,
+            invoke=partial(chat_web.lookup, web_provider, bound.arguments["query"]),
+        )
+        return ToolResult("external", receipt=receipt)
+
+    definitions = (
+        Definition(
+            name=SEARCH_MATERIALS[0],
+            version=SEARCH_MATERIALS[1],
+            description="按本轮获准的项目资料检索原文片段，只读、不访问网络。",
+            parameters=ChatToolQuery,
+            channel="local",
+            visible=visible_materials,
+            normalize=normalize_materials,
+            restore=restore_materials,
+            execute=execute_materials,
+        ),
+        Definition(
+            name=SEARCH_WEB_SUMMARIES[0],
+            version=SEARCH_WEB_SUMMARIES[1],
+            description="检索公开网页摘要；只发送当前问题中的合规连续公开短语。",
+            parameters=ChatWebQuery,
+            channel="external",
+            visible=visible_web,
+            normalize=normalize_web,
+            restore=restore_web,
+            execute=execute_web,
+        ),
+        *extra,
+    )
+    return ToolCatalog(definitions)
 
 
 class ProjectRequest(BaseModel):
@@ -126,6 +217,8 @@ def create_app(
     activity_permits=None,
     turn_gateway: TurnGateway | None = None,
     chat_gateway: "ChatGateway | None" = None,
+    chat_tool_protocol: int | None = None,
+    chat_tool_definitions: tuple[ToolDefinition, ...] = (),
 ) -> FastAPI:
     root = (data_dir or default_data_dir()).resolve()
     root.mkdir(exist_ok=True, parents=True)
@@ -179,12 +272,27 @@ def create_app(
     if enabled - jobs.TOOLS.keys():
         raise ValueError("工作区配置了未知的活动名称")
     chat_version = None
+    if chat_tool_protocol is not None and chat_gateway is None:
+        raise ValueError("工具规划协议必须与聊天网关一起装配")
     if chat_gateway is not None:
         from zhibu.activities.chat_turn import workflow
 
         chat_gateway = replace(
             chat_gateway, web_provider=web_provider, web_accepting=runtime_v2 and "chat" in enabled
         )
+        if chat_tool_definitions and chat_tool_protocol is None:
+            raise ValueError("测试工具定义需要显式工具协议版本")
+        if chat_tool_protocol is not None:
+            if chat_gateway.tool_protocol_version is not None:
+                raise ValueError("工具规划协议已经装配，不能二次派生")
+            catalog = _chat_tool_catalog(chat_gateway, web_provider, tuple(chat_tool_definitions))
+            chat_gateway = replace(
+                chat_gateway,
+                tool_protocol_version=chat_tool_protocol,
+                tool_catalog=catalog,
+            )
+        elif chat_gateway.tool_protocol_version is not None and chat_gateway.tool_catalog is None:
+            raise ValueError("工具规划协议缺少定义目录")
         chat = gateway.GatewayCapability(
             chat_gateway,
             version=1,

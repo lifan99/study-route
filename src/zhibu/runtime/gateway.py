@@ -70,6 +70,17 @@ class Outcome:
 
 
 @dataclass(frozen=True)
+class PlanState:
+    """A read-only snapshot for composing the next plan under the current fence."""
+
+    editions: dict[str, str]
+    remaining_searches: int
+    evidence_count: int
+    model_calls: int
+    reserved_tokens: int
+
+
+@dataclass(frozen=True)
 class GatewayCapability:
     ports: Ports
     version: int = 1
@@ -131,10 +142,79 @@ class Execution:
             self._owned(db)
             return self._passages(db, for_model=False)
 
-    def search(self, step: str, query: str) -> list[dict]:
-        """A stable slot reopens its checkpoint. Only a new local start consumes search budget."""
+    def plan_state(self) -> PlanState:
+        """Read the current limits and saved evidence without opening a write transaction."""
+        with closing(self.open_db()) as db:
+            db.execute("BEGIN")
+            self._owned(db)
+            editions, limits, _ = self._scope(db)
+            starts, calls, reserved = ledger.spent(db, self.tid)
+            evidence = ledger.evidence(db, self.tid)
+            return PlanState(
+                editions=dict(editions),
+                remaining_searches=max(0, limits.max_searches - starts),
+                evidence_count=len(evidence),
+                model_calls=calls,
+                reserved_tokens=reserved,
+            )
+
+    def checkpoint(self, step: str) -> dict | None:
+        """A completed plan is a receipt, never a reason to ask the model again."""
+        with closing(self.open_db()) as db:
+            db.execute("BEGIN")
+            self._owned(db)
+            row = ledger.call(db, self.tid, step)
+            if row is None or row["state"] != "completed" or row["checkpoint"] is None:
+                return None
+            return json.loads(row["checkpoint"])
+
+    def call_state(self, step: str) -> dict | None:
+        """Distinguish an existing receipt from permission to start a new operation."""
+        with closing(self.open_db()) as db:
+            db.execute("BEGIN")
+            self._owned(db)
+            row = ledger.call(db, self.tid, step)
+            return dict(state=row["state"], attempts=row["attempts"]) if row else None
+
+    def plan_checkpoints(self) -> list[dict]:
+        """Return completed plan receipts in their original order for a binding audit."""
+        with closing(self.open_db()) as db:
+            db.execute("BEGIN")
+            self._owned(db)
+            rows = db.execute(
+                """SELECT checkpoint FROM runtime_calls WHERE turn_id=? AND step GLOB 'plan.*'
+                   AND state='completed' AND checkpoint IS NOT NULL ORDER BY rowid""",
+                (self.tid,),
+            ).fetchall()
+            return [json.loads(row["checkpoint"]) for row in rows]
+
+    def local_slots(self) -> list[dict]:
+        """Return non-seed local and external receipts; a slot without a plan is invalid."""
+        with closing(self.open_db()) as db:
+            db.execute("BEGIN")
+            self._owned(db)
+            rows = db.execute(
+                """SELECT step,state,attempts FROM runtime_calls WHERE turn_id=?
+                   AND (step='search' OR step GLOB 'search.*' OR step='external.1')
+                   AND step<>'search.seed' ORDER BY rowid""",
+                (self.tid,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def local(
+        self,
+        step: str,
+        start: Callable[[sqlite3.Connection, str, dict], list[dict]],
+    ) -> list[dict]:
+        """Run one trusted local read in the shared receipt/budget/fence transaction.
+
+        `start` receives a query-only connection plus the host-pinned project and editions.
+        The returned references are re-read through the existing authorized reader before
+        anything is checkpointed, so a foreign or altered fingerprint cannot enter evidence.
+        A completed slot is a receipt read, not a new budget start.
+        """
         if step != "search" and not step.startswith("search."):
-            raise ValueError("invalid search step")
+            raise ValueError("invalid local step")
         with self.write() as db:
             self._owned(db)
             editions, limits, _ = self._scope(db)
@@ -144,6 +224,8 @@ class Execution:
             saved = ledger.call(db, self.tid, step)
             if not editions or (saved and saved["state"] == "completed"):
                 return current
+            if saved and saved["state"] in {"sent", "unknown"}:
+                raise Failure("external_result_unknown")
             starts, _, _ = ledger.spent(db, self.tid)
             if starts >= limits.max_searches:
                 raise Failure("budget_exhausted")
@@ -155,11 +237,15 @@ class Execution:
                 (self.tid, step, self.generation),
             )
         with closing(self.open_db()) as reader:
+            reader.execute("PRAGMA query_only=ON")
             reader.execute("BEGIN")
-            refs = self.ports.search(reader, self.pid, editions, query)
+            refs = start(reader, self.pid, editions)
         with self.write() as db:
             self._owned(db)
             self._scope(db)
+            if not isinstance(refs, list) or len(refs) > 5:
+                raise Failure("model_output_invalid")
+            # This is the host's trusted read, independent of the tool's start callback.
             self.ports.read(db, self.pid, editions, refs, for_model=False)
             db.execute(
                 """UPDATE runtime_calls SET state='completed',checkpoint=?
@@ -171,6 +257,13 @@ class Execution:
             )
             self._owned(db)
             return aggregated
+
+    def search(self, step: str, query: str) -> list[dict]:
+        """A stable slot reopens its checkpoint. Only a new local start consumes search budget."""
+        return self.local(
+            step,
+            lambda db, pid, editions: self.ports.search(db, pid, editions, query),
+        )
 
     def external(
         self,

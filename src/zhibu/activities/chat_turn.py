@@ -1,11 +1,12 @@
 """Ordinary chat chooses bounded actions. The runtime owns every dispatch, receipt and publication."""
 
+import hashlib
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -13,6 +14,15 @@ from zhibu.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from zhibu.agent.turn_gateway import ModelFailure
 from zhibu.runtime.contracts import Denied, ReasoningEffort, StepInput, Submission
 from zhibu.runtime.gateway import STAGE_SCOPE_CHANGED, Execution, Failure, Outcome
+from zhibu.tools import (
+    BindContext,
+    BoundTool,
+    ToolCatalog,
+    ToolConfigurationError,
+    ToolInputInvalid,
+    ToolRejected,
+    TurnView,
+)
 
 from . import chat_context, chat_web
 from .chat_support import SupportReview, answer_claims, supported_claims
@@ -20,6 +30,27 @@ from .research import Provider
 from .turn_tools import TurnGateway
 
 CHAT_STAGE_OUTPUT_TOKENS = 8_000
+TOOL_PLAN_NAMESPACE = "zhibu.chat.tool-plan"
+TOOL_PLAN_ROUTE_PREFIX = "toolplan-"
+
+
+def tool_execution_route(model_route: object, protocol: int) -> str:
+    """Derive a namespaced route only from the operator model route and fixed revision.
+
+    Credentials, consent, budgets, visible-tool lists and registration order are
+    intentionally absent. A missing or disabled model route cannot gain eligibility.
+    """
+    if (
+        type(protocol) is not int
+        or not 1 <= protocol <= 1_000_000
+        or not isinstance(model_route, str)
+        or not model_route.strip()
+        or model_route == "disabled"
+    ):
+        raise ToolConfigurationError("工具规划协议缺少可验证的模型执行路由")
+    identity = f"{TOOL_PLAN_NAMESPACE}:{protocol}:{model_route}"
+    return TOOL_PLAN_ROUTE_PREFIX + hashlib.sha256(identity.encode()).hexdigest()
+
 
 _MISSING = "当前可核对的依据不足，无法确认所问内容。可以补充原文或缩小问题范围。"
 _UNSUPPORTED = "这份回答的引句或结论未能通过原文核对，暂时无法确认。"
@@ -83,6 +114,103 @@ class _Plan(_StageData):
         return self
 
 
+class _ToolPlan(_StageData):
+    """A tool-planning reply. Tool names and parameters stay data, never a Literal."""
+
+    learning: _LearningIntent | None = None
+    action: Literal["answer", "use_tool", "clarify", "insufficient", "recommend_learning"]
+    source_required: bool
+    tool: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    arguments: dict[str, Any] | None = None
+    question: str | None = Field(default=None, min_length=1, max_length=1000)
+    resolved_question: str | None = Field(default=None, min_length=1, max_length=480)
+
+    @model_validator(mode="after")
+    def check_action(self):
+        if (self.action == "recommend_learning") != (self.learning is not None) or (
+            self.learning and self.source_required
+        ):
+            raise ValueError("learning intent does not match action")
+        if (self.action == "use_tool") != (self.tool is not None) or (
+            self.action == "use_tool"
+        ) != (self.arguments is not None):
+            raise ValueError("tool fields do not match action")
+        if (self.action == "clarify") != (self.question is not None):
+            raise ValueError("clarify fields do not match action")
+        if self.action != "use_tool" and (self.tool is not None or self.arguments is not None):
+            raise ValueError("non-tool action carries tool fields")
+        if self.action not in {"clarify", "use_tool"} and self.question is not None:
+            raise ValueError("non-clarify action carries a question")
+        if self.action == "use_tool" and self.question is not None:
+            raise ValueError("tool action cannot carry a question")
+        return self
+
+
+class _NormalizedToolPlan(_StageData):
+    action: Literal[
+        "answer", "use_tool", "clarify", "insufficient", "recommend_learning", "blocked"
+    ]
+    source_required: bool
+    tool_protocol: int
+    tool: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    tool_version: str | None = Field(default=None, pattern=r"^[1-9][0-9]*\.[0-9]+\.[0-9]+$")
+    channel: Literal["local", "external"] | None = None
+    slot: str | None = Field(default=None, pattern=r"^(?:search\.[1-9][0-9]*|external\.1)$")
+    arguments: dict[str, Any] | None = None
+    web_span: list[int] | None = None
+    question: str | None = Field(default=None, min_length=1, max_length=1000)
+    resolved_question: str | None = Field(default=None, min_length=1, max_length=480)
+    learning: _LearningIntent | None = None
+    reason: (
+        Literal[
+            "budget_exhausted",
+            "local_search_not_allowed",
+            "tool_not_visible",
+            "web_search_not_allowed",
+        ]
+        | None
+    ) = None
+
+    @model_validator(mode="after")
+    def check_shape(self):
+        tool_fields = (self.tool, self.tool_version, self.channel, self.slot)
+        if self.action == "use_tool":
+            if any(value is None for value in tool_fields) or self.reason is not None:
+                raise ValueError("tool action is incomplete")
+            if self.channel == "local":
+                if not self.source_required or not isinstance(self.arguments, dict):
+                    raise ValueError("local tool needs a source obligation")
+                if self.web_span is not None:
+                    raise ValueError("local tool cannot carry a web span")
+            elif not isinstance(self.web_span, list) or self.arguments is not None:
+                raise ValueError("external tool needs only a web span")
+            elif self.source_required:
+                raise ValueError("external tool cannot claim a local source obligation")
+            if self.question is not None or self.learning is not None:
+                raise ValueError("tool action cannot carry other actions")
+        elif self.action == "blocked":
+            if self.reason is None or any(value is not None for value in tool_fields):
+                raise ValueError("blocked action shape is invalid")
+            if self.arguments is not None or self.web_span is not None:
+                raise ValueError("blocked action cannot carry tool data")
+        else:
+            if any(value is not None for value in (*tool_fields, self.arguments, self.web_span)):
+                raise ValueError("non-tool action carries tool data")
+            if self.reason is not None:
+                raise ValueError("non-tool action carries a block reason")
+        if (self.action == "recommend_learning") != (self.learning is not None):
+            raise ValueError("learning intent does not match action")
+        if self.learning is not None and self.source_required:
+            raise ValueError("learning intent cannot require sources")
+        if (self.action == "clarify") != (self.question is not None):
+            raise ValueError("clarify fields do not match action")
+        if self.action != "clarify" and self.action != "use_tool" and self.question is not None:
+            raise ValueError("non-clarify action carries a question")
+        if self.action == "use_tool" and self.question is not None:
+            raise ValueError("tool action carries a question")
+        return self
+
+
 class _Citation(_StageData):
     passage_id: str = Field(min_length=1, max_length=256)
     quote: str = Field(min_length=1, max_length=1600)
@@ -110,8 +238,9 @@ class _WebDraft(_StageData):
 def _validated(stage: str, raw: dict, packet: dict) -> dict:
     if stage == "answer" and raw == {"kind": "insufficient"}:
         return raw
+    plan_schema = _ToolPlan if packet.get("tool_protocol") is not None else _Plan
     schema = {
-        "plan": _Plan,
+        "plan": plan_schema,
         "answer": _WebDraft if packet.get("web_evidence") else _Draft,
         "verify": SupportReview,
     }[stage]
@@ -119,9 +248,9 @@ def _validated(stage: str, raw: dict, packet: dict) -> dict:
         result = schema.model_validate(raw).model_dump()
     except ValidationError:
         raise Failure("model_output_invalid") from None
-    if stage == "plan" and result["learning"] is None:
-        del result["learning"]
-    if stage == "plan" and result["action"] == "search_web":
+    if stage == "plan" and result.get("learning") is None:
+        result.pop("learning", None)
+    if stage == "plan" and plan_schema is _Plan and result["action"] == "search_web":
         query = result.pop("query")
         result["web_span"] = (
             chat_web.phrase_span(packet["prompt"], query)
@@ -143,6 +272,20 @@ class ChatGateway(TurnGateway):
     turn_output_tokens: int = 6 * CHAT_STAGE_OUTPUT_TOKENS
     max_model_calls: int = 8
     max_searches: int = 2
+    tool_protocol_version: int | None = None
+    tool_catalog: ToolCatalog | None = field(default=None, repr=False)
+
+    def __post_init__(self):
+        super().__post_init__()
+        if (self.tool_protocol_version is None) != (self.tool_catalog is None):
+            raise ToolConfigurationError("工具规划协议与目录必须同时注入")
+        if self.tool_protocol_version is not None:
+            if self.model is None or not getattr(self.model, "enabled", False):
+                raise ToolConfigurationError("工具规划协议需要已启用的模型路由")
+            route = tool_execution_route(
+                getattr(self.model, "route_id", None), self.tool_protocol_version
+            )
+            object.__setattr__(self, "route_id", route)
 
     def available_reasoning(self, project_id: str) -> tuple[ReasoningEffort, ...]:
         if project_id not in self.allowed_projects:
@@ -235,6 +378,246 @@ def _model_passage(passage: dict) -> dict:
     return visible
 
 
+@dataclass(frozen=True)
+class _ToolHost:
+    catalog: ToolCatalog
+    view: TurnView
+    prompt: str
+    required: bool
+    prior: tuple[BoundTool, ...]
+    max_local_starts: int
+    web_authorized: bool
+    protocol: int
+    authorized: Callable[[sqlite3.Connection], bool] | None
+
+    def bind_context(self) -> BindContext:
+        return BindContext(
+            view=self.view,
+            prompt=self.prompt,
+            prior=self.prior,
+            max_local_starts=self.max_local_starts,
+            authorized=self.authorized,
+        )
+
+
+def _web_authorized_now(execution: Execution) -> bool:
+    authorizer = getattr(execution.ports, "web_authorized", None)
+    if authorizer is None:
+        return False
+    try:
+        with closing(execution.open_db()) as db:
+            db.execute("BEGIN")
+            return bool(authorizer(db, execution.pid, execution.tid))
+    except Failure:
+        return False
+
+
+def _tool_view(
+    frozen: dict,
+    state,
+    searches: list[str],
+    prior: tuple[BoundTool, ...],
+    required: bool,
+    clarification: dict | None,
+    round_number: int,
+    web_authorized: bool,
+) -> TurnView:
+    remaining = max(0, state.remaining_searches)
+    has_web = any(item.channel == "external" for item in prior)
+    return TurnView(
+        round=round_number,
+        source_required=required,
+        has_fixed_source=bool(frozen.get("source")),
+        material_count=len(state.editions),
+        history_count=len(frozen.get("history", [])),
+        previous_quote_count=len(frozen.get("previous_quotes", [])),
+        searches=tuple(searches),
+        remaining_searches=remaining,
+        # The host view keeps a slot count separate from the raw plan count; duplicate
+        # equivalent plans reuse a slot and must not consume a second start.
+        may_search_local=(bool(state.editions) and not frozen.get("source") and remaining > 0),
+        may_search_web=(
+            bool(frozen.get("web"))
+            and not frozen.get("editions")
+            and not frozen.get("source")
+            and not required
+            and not searches
+            and clarification is None
+            and round_number == 0
+            and not has_web
+            and web_authorized
+        ),
+        web_authorized=web_authorized,
+        clarification=clarification is not None,
+        has_prior_web=has_web,
+    )
+
+
+def _blocked_plan(reason: str, required: bool, protocol: int) -> dict:
+    return _NormalizedToolPlan(
+        action="blocked",
+        source_required=required,
+        tool_protocol=protocol,
+        reason=reason,
+    ).model_dump(exclude_none=True)
+
+
+def _normalize_tool_plan(raw: dict, host: _ToolHost) -> dict:
+    """Validate and bind a fresh plan before its checkpoint is written."""
+    action = raw["action"]
+    required = host.required or raw["source_required"]
+    if action == "use_tool":
+        definition = host.catalog.get(raw["tool"])
+        if definition is None:
+            return _blocked_plan("tool_not_visible", host.required, host.protocol)
+        if not definition.visible(host.view):
+            reason = (
+                "web_search_not_allowed"
+                if definition.channel == "external"
+                else "local_search_not_allowed"
+            )
+            return _blocked_plan(
+                reason, host.required or definition.channel == "local", host.protocol
+            )
+        if definition.channel == "local":
+            if not host.view.may_search_local:
+                return _blocked_plan("local_search_not_allowed", True, host.protocol)
+        elif required or not host.view.may_search_web:
+            return _blocked_plan("web_search_not_allowed", host.required, host.protocol)
+        try:
+            bound = host.catalog.bind(definition, raw["arguments"], host.bind_context())
+        except ToolRejected as exc:
+            return _blocked_plan(
+                exc.reason, host.required or definition.channel == "local", host.protocol
+            )
+        except ToolInputInvalid:
+            raise Failure("model_output_invalid") from None
+        final_required = True if definition.channel == "local" else False
+        plan = {
+            "action": "use_tool",
+            "source_required": final_required,
+            "tool_protocol": host.protocol,
+            **bound.plan_fields(),
+        }
+        if raw.get("resolved_question") is not None:
+            plan["resolved_question"] = raw["resolved_question"]
+        return _NormalizedToolPlan.model_validate(plan).model_dump(exclude_none=True)
+    final_required = required
+    if action == "recommend_learning":
+        # A plan that proposes learning never acquires a local source obligation; the
+        # decision path still refuses it when the host already has one.
+        final_required = False
+    plan = {
+        "action": action,
+        "source_required": final_required,
+        "tool_protocol": host.protocol,
+    }
+    for key in ("question", "resolved_question", "learning"):
+        if raw.get(key) is not None:
+            plan[key] = raw[key]
+    return _NormalizedToolPlan.model_validate(plan).model_dump(exclude_none=True)
+
+
+def _validate_saved_tool_plan(saved: dict, host: _ToolHost, execution: Execution) -> dict:
+    """Re-check format, protocol, binding and current permission for a loaded plan."""
+    try:
+        plan = _NormalizedToolPlan.model_validate(saved).model_dump(exclude_none=True)
+    except ValidationError:
+        raise Failure("model_output_invalid") from None
+    if plan["tool_protocol"] != host.protocol:
+        raise Failure("model_output_invalid")
+    if plan["action"] != "use_tool":
+        return plan
+    definition = host.catalog.get(plan["tool"])
+    if definition is None:
+        raise Failure("model_output_invalid")
+    if plan["channel"] == "local":
+        if host.view.has_fixed_source:
+            raise Failure("model_output_invalid")
+        slot = execution.call_state(plan["slot"])
+        if (slot is None or slot["state"] != "completed") and not definition.visible(host.view):
+            # A prepared local read may only continue inside the current physical budget.
+            raise Failure(
+                "budget_exhausted"
+                if slot is not None and slot["attempts"] >= 1
+                else "model_output_invalid"
+            )
+    elif host.view.has_fixed_source or host.required:
+        raise Failure("model_output_invalid")
+    try:
+        host.catalog.restore(plan, host.bind_context())
+    except (ToolInputInvalid, ToolRejected):
+        raise Failure("model_output_invalid") from None
+    return plan
+
+
+def _audit_tool_slots(
+    execution: Execution, catalog: ToolCatalog, protocol: int, prompt: str
+) -> None:
+    """Reject an orphan slot, a borrowed slot or an unexplained protocol before execution."""
+    prior: list[BoundTool] = []
+    bound_slots: set[str] = set()
+    for saved in execution.plan_checkpoints():
+        try:
+            plan = _NormalizedToolPlan.model_validate(saved).model_dump(exclude_none=True)
+        except ValidationError:
+            raise Failure("model_output_invalid") from None
+        if plan["tool_protocol"] != protocol:
+            raise Failure("model_output_invalid")
+        if plan["action"] != "use_tool":
+            continue
+        context = BindContext(
+            view=TurnView(),
+            prompt=prompt,
+            prior=tuple(prior),
+            max_local_starts=2,
+        )
+        try:
+            bound = catalog.restore(plan, context)
+        except (ToolInputInvalid, ToolRejected):
+            raise Failure("model_output_invalid") from None
+        if bound.slot in bound_slots and not any(
+            bound.same_binding(item) for item in prior if item.slot == bound.slot
+        ):
+            raise Failure("model_output_invalid")
+        bound_slots.add(bound.slot)
+        prior.append(bound)
+    actual = {row["step"] for row in execution.local_slots()}
+    if actual - bound_slots:
+        raise Failure("model_output_invalid")
+
+
+def _tool_plan_stage(
+    execution: Execution,
+    step: str,
+    stage: str,
+    context: dict,
+    host: _ToolHost,
+    *,
+    max_tokens: int,
+    reasoning_effort: ReasoningEffort | None,
+) -> tuple[dict, bool]:
+    saved = execution.checkpoint(step)
+    if saved is not None:
+        return _validate_saved_tool_plan(saved, host, execution), True
+
+    def validator(inner_stage: str, raw: dict, packet: dict) -> dict:
+        return _normalize_tool_plan(_validated(inner_stage, raw, packet), host)
+
+    return (
+        _stage(
+            execution,
+            step,
+            stage,
+            context,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+            validator=validator,
+        ),
+        False,
+    )
+
+
 def _stage(
     execution: Execution,
     step: str,
@@ -243,6 +626,7 @@ def _stage(
     *,
     max_tokens: int,
     reasoning_effort: ReasoningEffort | None,
+    validator: Callable[[str, dict, dict], dict] | None = None,
 ) -> dict:
     def invoke(
         passages: list[dict],
@@ -281,7 +665,7 @@ def _stage(
                 "external_result_unknown" if exc.reason == "model_result_unknown" else exc.reason
             ) from None
         # A sent call's complete checkpoint contains only the bounded, validated domain response.
-        return _validated(stage, reply, packet)
+        return (validator or _validated)(stage, reply, packet)
 
     if context.get("web_evidence"):
         authorized = partial(execution.ports.web_authorized, pid=execution.pid, tid=execution.tid)
@@ -504,10 +888,193 @@ def decide(execution: Execution, request: StepInput, frozen: dict) -> Outcome:
         )
 
 
+def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outcome:
+    """The new route interprets only its own `use_tool` plans and fixed definitions."""
+    ports = execution.ports
+    catalog = ports.tool_catalog
+    protocol = ports.tool_protocol_version
+    if catalog is None or protocol is None:
+        raise Failure("model_configuration")
+    _audit_tool_slots(execution, catalog, protocol, request.prompt)
+    plan_cap = frozen.get("stage_output_cap", 384)
+    response_cap = frozen.get("stage_output_cap", 768)
+    reasoning_effort = frozen.get("reasoning_effort")
+    answer_policy = frozen.get("answer_policy", "legacy")
+    searches: list[str] = []
+    prior: list[BoundTool] = []
+    clarification = None
+    resolved_question = None
+    required = frozen["source_required"] or bool(frozen["source"])
+    round_number = 0
+    while True:
+        state = execution.plan_state()
+        web_authorized = _web_authorized_now(execution)
+        view = _tool_view(
+            frozen,
+            state,
+            searches,
+            tuple(prior),
+            required,
+            clarification,
+            round_number,
+            web_authorized,
+        )
+        packet = {
+            k: frozen[k]
+            for k in ("history", "previous_quotes", "memories", "goal", "question", "style")
+            if k in frozen
+        } | {
+            "prompt": request.prompt,
+            "clarification": clarification,
+            "source_required": required,
+            "selected_passage": frozen["source"]["passage_id"] if frozen["source"] else None,
+            "selected_materials": len(state.editions),
+            "searches": list(searches),
+            "may_clarify": clarification is None,
+            "tool_protocol": protocol,
+            "tools": [
+                {
+                    "name": spec.name,
+                    "version": spec.version,
+                    "description": spec.description,
+                    "parameters": spec.parameters,
+                }
+                for spec in catalog.describe(view)
+            ],
+        }
+        if resolved_question is not None:
+            packet["resolved_question"] = resolved_question
+        local_slots = len({item.slot for item in prior if item.channel == "local"})
+        host = _ToolHost(
+            catalog=catalog,
+            view=view,
+            prompt=request.prompt,
+            required=required,
+            prior=tuple(prior),
+            max_local_starts=local_slots + state.remaining_searches,
+            web_authorized=web_authorized,
+            protocol=protocol,
+            authorized=lambda db: execution.ports.web_authorized(db, execution.pid, execution.tid),
+        )
+        plan, loaded = _tool_plan_stage(
+            execution,
+            f"plan.{round_number}",
+            "plan",
+            packet,
+            host,
+            max_tokens=plan_cap,
+            reasoning_effort=reasoning_effort,
+        )
+        round_number += 1
+        if clarification is not None:
+            updated = resolved_question or plan.get("resolved_question")
+            if updated is not None:
+                resolved_question = updated
+                packet["resolved_question"] = updated
+        required = required or plan["source_required"]
+        packet["source_required"] = required
+        if plan["action"] == "recommend_learning":
+            if searches or required or frozen.get("question"):
+                return _gap()
+            return Outcome(
+                reply={"kind": "general", "text": "请确认本次学习的目标。", "citations": []},
+                completion_reason="learning_proposal",
+            )
+        if plan["action"] == "blocked":
+            if plan["reason"] == "web_search_not_allowed":
+                return _web_gap("web_search_not_allowed")
+            if plan["reason"] == "tool_not_visible":
+                return _gap()
+            # A refused local continuation can still answer from earlier verified hits.
+            packet["source_required"] = True
+            return _finish(
+                execution,
+                packet,
+                output_cap=response_cap,
+                reasoning_effort=reasoning_effort,
+                answer_policy=answer_policy,
+            )
+        if plan["action"] == "use_tool":
+            try:
+                bound = catalog.restore(plan, host.bind_context())
+            except (ToolInputInvalid, ToolRejected):
+                raise Failure("model_output_invalid") from None
+            definition = catalog.get(plan["tool"])
+            if definition is None:
+                raise Failure("model_output_invalid")
+            if bound.channel == "local" and not loaded and bound.reused:
+                # A fresh equivalent plan is not a second intention or a second slot.
+                packet["source_required"] = True
+                return _finish(
+                    execution,
+                    packet,
+                    output_cap=response_cap,
+                    reasoning_effort=reasoning_effort,
+                    answer_policy=answer_policy,
+                )
+            result = catalog.execute(bound, execution)
+            prior.append(bound)
+            if bound.channel == "local":
+                query = bound.arguments["query"]
+                if query.casefold() not in {old.casefold() for old in searches}:
+                    searches.append(query)
+                required = True
+                packet["source_required"] = True
+                continue
+            receipt = result.receipt or {}
+            status = receipt.get("status")
+            if status != "found":
+                return _web_gap(f"web_search_{status}")
+            hits = receipt["hits"]
+            try:
+                return _finish(
+                    execution,
+                    packet
+                    | {
+                        "source_required": True,
+                        "web_evidence": [chat_web.model_hit(hit) for hit in hits],
+                    },
+                    output_cap=response_cap,
+                    reasoning_effort=reasoning_effort,
+                    answer_policy=answer_policy,
+                    web_hits=hits,
+                )
+            except Failure as exc:
+                if exc.reason == STAGE_SCOPE_CHANGED:
+                    return _web_gap("web_search_revoked")
+                raise
+        if plan["action"] == "clarify":
+            if clarification is not None:
+                return _gap()
+            question = plan["question"]
+            if frozen.get("question") is not None:
+                from .jobs import request_clarification
+
+                _, neutral = request_clarification()
+                question = neutral["text"]
+            if request.answer is None:
+                return Outcome(question=question)
+            clarification = {"question": question, "answer": request.answer}
+            continue
+        if plan["action"] == "insufficient" and not (
+            answer_policy == "review" and required and searches
+        ):
+            return _gap()
+        return _finish(
+            execution,
+            packet,
+            output_cap=response_cap,
+            reasoning_effort=reasoning_effort,
+            answer_policy=answer_policy,
+        )
+
+
 def workflow(execution: Execution, request: StepInput) -> Outcome:
     """Only server-frozen chat context is combined with the kernel's acknowledged user reply."""
     from . import chat_context
 
     with closing(execution.open_db()) as db:
         frozen = chat_context.load(db, execution.pid, execution.tid)
+    if getattr(execution.ports, "tool_protocol_version", None) is not None:
+        return decide_tools(execution, request, frozen)
     return decide(execution, request, frozen)
