@@ -304,11 +304,17 @@ def activity_routes(
         run_id: str,
         action: Literal["retry", "confirm-proposal", "confirm"],
         after: int = Query(..., ge=0),
+        artifact_revision: int | None = Query(None, ge=1),
         command_id: str | None = Query(None, min_length=1, max_length=128),
     ) -> RunPage:
         if pinned(project_id, run_id):
             turn = runtime.legacy_command(
-                project_id, run_id, action, after=after, command_id=command_id
+                project_id,
+                run_id,
+                action,
+                after=after,
+                command_id=command_id,
+                displayed_revision=artifact_revision,
             )
             return receipt_view(project_id, turn, "progress", after)
         with closing(open_db()) as db, db:
@@ -420,13 +426,13 @@ def activity_routes(
     def apply(project_id: str, run_id: str, body: editions.Proposal):
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            return editions.apply(db, project_id, run_id, proposal=body)
+            return editions.apply(db, project_id, run_id, proposal=body, publisher=runtime)
 
     @r.post("/activities/{run_id}/edits/undo")
     def undo(project_id: str, run_id: str, revision: int):
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            return editions.apply(db, project_id, run_id, undo_revision=revision)
+            return editions.apply(db, project_id, run_id, undo_revision=revision, publisher=runtime)
 
     @r.get("/activities/{run_id}/events")
     def events(project_id: str, run_id: str, after: int = Query(0, ge=0)):
@@ -569,11 +575,21 @@ def activity_routes(
             return visible_activity(db, project_id, result, 1)
 
     def confirm_book(
-        project_id: str, run_id: str, action: str, after: int | None, command_id: str | None
+        project_id: str,
+        run_id: str,
+        action: str,
+        after: int | None,
+        command_id: str | None,
+        artifact_revision: int | None,
     ) -> dict:
         if pinned(project_id, run_id):
             turn = runtime.legacy_command(
-                project_id, run_id, action, after=after, command_id=command_id
+                project_id,
+                run_id,
+                action,
+                after=after,
+                command_id=command_id,
+                displayed_revision=artifact_revision,
             )
             return receipt_view(project_id, turn, "activity")
         with closing(open_db()) as db, db:
@@ -590,18 +606,22 @@ def activity_routes(
         project_id: str,
         run_id: str,
         after: int | None = Query(None, ge=0),
+        artifact_revision: int | None = Query(None, ge=1),
         command_id: str | None = Query(None, min_length=1, max_length=128),
     ):
-        return confirm_book(project_id, run_id, "confirm-proposal", after, command_id)
+        return confirm_book(
+            project_id, run_id, "confirm-proposal", after, command_id, artifact_revision
+        )
 
     @r.post("/activities/{run_id}/confirm")
     def confirm(
         project_id: str,
         run_id: str,
         after: int | None = Query(None, ge=0),
+        artifact_revision: int | None = Query(None, ge=1),
         command_id: str | None = Query(None, min_length=1, max_length=128),
     ):
-        return confirm_book(project_id, run_id, "confirm", after, command_id)
+        return confirm_book(project_id, run_id, "confirm", after, command_id, artifact_revision)
 
     r.include_router(
         history_routes(open_db, gateway if runtime.accepting else None, enabled, tutor, runtime)

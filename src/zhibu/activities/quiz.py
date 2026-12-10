@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from zhibu.agent.model import ModelUnavailable
+from zhibu.agent.model import ModelUnavailable, before_model_call
 from zhibu.api.schemas import QuestionCard
 from zhibu.materials import library
 from zhibu.materials.quotes import original_quote, source_reference
@@ -166,6 +166,7 @@ def create_set(
     *,
     origin: dict | None = None,
     basis: list[dict] | None = None,
+    authorize: Callable[[sqlite3.Connection], None] | None = None,
 ) -> dict:
     selected = sorted(set(request.material_ids))
     spec = store.encode(request.model_dump() | {"material_ids": selected, "origin": origin})
@@ -176,6 +177,8 @@ def create_set(
             objective = questions.objective_for(conn, project, request.objective_id)
             if existing := _replay(conn, project_id, request.request_id, spec):
                 return existing
+            if authorize:
+                authorize(conn)
             allowed = {m["id"]: m["version"] for m in library.list_materials(conn, project_id)}
             required = set(selected)
             if request.template_material_id:
@@ -195,6 +198,10 @@ def create_set(
                 template = library.eligible_excerpt(conn, project_id, request.template_material_id)
                 if not template:
                     raise ValueError("模板缺少可读取的题目")
+                if basis is not None and not {p["id"] for p in template} <= {
+                    p["id"] for p in passages
+                }:
+                    raise ValueError("模板超出此次练习的原文范围")
         inputs = {
             "goal": objective["goal"],
             "difficulty": request.difficulty,
@@ -205,23 +212,38 @@ def create_set(
             request.question_types[i % len(request.question_types)] for i in range(request.count)
         ]
         generated = []
-        for position, kind in enumerate(plan):
-            prompt, fields, rules = _generate(
-                model,
-                kind,
-                inputs
-                | {
-                    "position": position + 1,
-                    "total": len(plan),
-                    "previous_questions": [q[1] for q in generated],
-                },
-                passages,
-            )
-            generated.append((kind, prompt, fields, rules))
+
+        def guard():
+            with closing(connect()) as reader:
+                reader.execute("BEGIN")
+                authorize(reader)
+                if not read_frozen_sources(reader, project_id, selected, basis):
+                    raise ValueError("练习原据已改变")
+
+        token = before_model_call.set(guard) if authorize else None
+        try:
+            for position, kind in enumerate(plan):
+                prompt, fields, rules = _generate(
+                    model,
+                    kind,
+                    inputs
+                    | {
+                        "position": position + 1,
+                        "total": len(plan),
+                        "previous_questions": [q[1] for q in generated],
+                    },
+                    passages,
+                )
+                generated.append((kind, prompt, fields, rules))
+        finally:
+            if token is not None:
+                before_model_call.reset(token)
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             if existing := _replay(conn, project_id, request.request_id, spec):
                 return existing
+            if authorize:
+                authorize(conn)
             current = {m["id"]: m["version"] for m in library.list_materials(conn, project_id)}
             if any(current.get(mid) != version for mid, version in editions.items()):
                 raise questions.SubmissionConflict("组卷过程中材料版本已改变，请重新生成")

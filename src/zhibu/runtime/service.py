@@ -244,6 +244,7 @@ class TurnService:
         answer: str | None = None,
         terminal_ok: bool = False,
         command_id: str | None = None,
+        displayed_revision: int | None = None,
     ) -> Snapshot:
         """Translate the observed legacy event to its exact revision and wait slot."""
         with self._write() as db:
@@ -263,6 +264,8 @@ class TurnService:
                 if observed is None:
                     raise Conflict("找不到所观察的活动阶段")
                 revision, wait_id, artifact_revision, observed_phase = observed
+                if displayed_revision is not None and displayed_revision != artifact_revision:
+                    raise Conflict("所查看的产物版本与命令阶段不符")
                 if (
                     action == "retry"
                     and row["artifact"] is not None

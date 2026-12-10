@@ -3636,6 +3636,7 @@ export interface operations {
         parameters: {
             query: {
                 after: number;
+                artifact_revision?: number | null;
                 command_id?: string | null;
             };
             header?: never;
@@ -4120,6 +4121,7 @@ export interface operations {
         parameters: {
             query?: {
                 after?: number | null;
+                artifact_revision?: number | null;
                 command_id?: string | null;
             };
             header?: never;
@@ -4164,6 +4166,7 @@ export interface operations {
         parameters: {
             query?: {
                 after?: number | null;
+                artifact_revision?: number | null;
                 command_id?: string | null;
             };
             header?: never;
@@ -5539,7 +5542,9 @@ export interface operations {
     };
     check_api_projects__project_id__activities__book_id__chapters__chapter__quizzes_post: {
         parameters: {
-            query?: never;
+            query?: {
+                revision?: number | null;
+            };
             header?: never;
             path: {
                 project_id: string;

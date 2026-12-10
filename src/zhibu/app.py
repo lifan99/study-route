@@ -122,6 +122,7 @@ def create_app(
     paused_activities: frozenset[str] = frozenset(),
     solve_v2: bool = False,
     research_v2: bool = False,
+    book_v2: bool = False,
     activity_permits=None,
     turn_gateway: TurnGateway | None = None,
     chat_gateway: "ChatGateway | None" = None,
@@ -194,10 +195,15 @@ def create_app(
         capabilities["chat"] = chat
         chat_version = chat.version
     tutor = model if model is not None else configured_model()
+    from zhibu.activities.book_native import BookActivity
     from zhibu.activities.durable import SolveActivity
     from zhibu.activities.research_native import ResearchActivity
 
-    for factory, accepting in ((SolveActivity, solve_v2), (ResearchActivity, research_v2)):
+    for factory, accepting in (
+        (SolveActivity, solve_v2),
+        (ResearchActivity, research_v2),
+        (BookActivity, book_v2),
+    ):
         name = factory.name
         if name not in activities:
             capabilities[name] = factory(
@@ -272,7 +278,7 @@ def create_app(
         )
     )
     app.include_router(organizer_routes(open_db))
-    app.include_router(reading_routes(open_db, tutor, enabled, root))
+    app.include_router(reading_routes(open_db, tutor, enabled, root, runtime))
     app.include_router(learning_routes(open_db, tutor))
 
     @app.middleware("http")
@@ -679,6 +685,7 @@ def main() -> None:
         metavar="PROJECT_ID:MATERIAL_ID",
         help="允许教学模型使用此项目的指定材料，可重复",
     )
+    parser.add_argument("--book-v2", action="store_true", help="为新教材启用共享执行")
     parser.add_argument("--research-v2", action="store_true", help="为新研究启用共享执行")
     parser.add_argument("--solve-v2", action="store_true", help="为新解题启用共享执行")
     parser.add_argument(
@@ -755,6 +762,7 @@ def main() -> None:
             study_v2=args.study_v2,
             solve_v2=args.solve_v2,
             research_v2=args.research_v2,
+            book_v2=args.book_v2,
             activity_permits=activity_permits,
             study_permits=lambda pid, editions: (
                 pid in study_grants and editions.keys() <= study_grants[pid]

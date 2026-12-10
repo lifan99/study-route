@@ -90,6 +90,10 @@ def init_db(db: sqlite3.Connection) -> None:
     db.execute("""CREATE TABLE IF NOT EXISTS activity_edition_states(
         run_id TEXT NOT NULL REFERENCES activity_runs(id), revision INTEGER NOT NULL,
         state TEXT NOT NULL, public_state TEXT NOT NULL, PRIMARY KEY(run_id,revision))""")
+    if "user_edit" not in {r[1] for r in db.execute("PRAGMA table_info(activity_edition_states)")}:
+        db.execute(
+            "ALTER TABLE activity_edition_states ADD COLUMN user_edit INTEGER NOT NULL DEFAULT 0"
+        )
     progress.init_db(db)
 
 
