@@ -117,6 +117,13 @@ def create_app(
     study_permits=None,
     runtime_capabilities: dict[str, contracts.Capability] | None = None,
     runtime_lease_seconds: float = 180,
+    activity_capabilities=None,
+    activity_admissions: frozenset[str] = frozenset(),
+    paused_activities: frozenset[str] = frozenset(),
+    solve_v2: bool = False,
+    research_v2: bool = False,
+    book_v2: bool = False,
+    activity_permits=None,
     turn_gateway: TurnGateway | None = None,
     chat_gateway: "ChatGateway | None" = None,
 ) -> FastAPI:
@@ -149,6 +156,18 @@ def create_app(
         capabilities["gateway_acceptance"] = gateway.GatewayCapability(turn_gateway)
     if capabilities.keys() & jobs.TOOLS.keys():
         raise ValueError("本批只能显式注册独立能力，已有活动仍由原引擎执行")
+    from zhibu.runtime.native import ActivityCapability
+
+    activities = dict(activity_capabilities or {})
+    if any(not isinstance(cap, ActivityCapability) for cap in activities.values()):
+        raise ValueError("活动执行实现须声明产物与兼容接入")
+    if activities.keys() & (capabilities.keys() | {"chat", "study"}):
+        raise ValueError("同一能力不能安装两个执行实现")
+    if paused_activities & activity_admissions:
+        raise ValueError("同一活动不能同时接单和排空")
+    if activity_admissions - activities.keys():
+        raise ValueError("开放的活动缺少兼容实现")
+    capabilities.update(activities)
     configured = os.environ.get("ZHIBU_ACTIVITIES")
     enabled = enabled_activities
     if enabled is None:
@@ -176,6 +195,24 @@ def create_app(
         capabilities["chat"] = chat
         chat_version = chat.version
     tutor = model if model is not None else configured_model()
+    from zhibu.activities.book_native import BookActivity
+    from zhibu.activities.durable import SolveActivity
+    from zhibu.activities.research_native import ResearchActivity
+
+    for factory, accepting in (
+        (SolveActivity, solve_v2),
+        (ResearchActivity, research_v2),
+        (BookActivity, book_v2),
+    ):
+        name = factory.name
+        if name not in activities:
+            capabilities[name] = factory(
+                tutor, enabled, sources, activity_permits or (lambda *_: False)
+            )
+        if accepting:
+            if name in paused_activities:
+                raise ValueError("同一活动不能同时接单和排空")
+            activity_admissions = activity_admissions | {name}
     study = study_native.StudyCapability(tutor, study_permits or (lambda pid, editions: False))
     if "study" in capabilities:
         raise ValueError("正式学习只允许通过教学执行入口注册")
@@ -186,6 +223,8 @@ def create_app(
         ActivityProjection(web_route=chat_gateway.web_route if chat_gateway else None),
         capabilities,
         accepting=runtime_v2,
+        activity_admissions=frozenset(activity_admissions - (jobs.TOOLS.keys() - enabled)),
+        paused_activities=paused_activities,
         native_publishers={"study": study_projection.publish},
         lease_seconds=runtime_lease_seconds,
         public_readers={
@@ -210,7 +249,7 @@ def create_app(
         responses={status: {"model": schemas.ApiError} for status in (403, 422)},
     )
 
-    exposed = runtime_v2 or has_v2
+    exposed = runtime_v2 or has_v2 or bool(runtime.activity_admissions)
     app.include_router(turn_routes(open_db, runtime), include_in_schema=exposed)
     app.include_router(material_routes(open_db, root))
     app.include_router(quiz_routes(open_db, tutor))
@@ -239,7 +278,7 @@ def create_app(
         )
     )
     app.include_router(organizer_routes(open_db))
-    app.include_router(reading_routes(open_db, tutor, enabled, root))
+    app.include_router(reading_routes(open_db, tutor, enabled, root, runtime))
     app.include_router(learning_routes(open_db, tutor))
 
     @app.middleware("http")
@@ -646,7 +685,43 @@ def main() -> None:
         metavar="PROJECT_ID:MATERIAL_ID",
         help="允许教学模型使用此项目的指定材料，可重复",
     )
+    parser.add_argument("--book-v2", action="store_true", help="为新教材启用共享执行")
+    parser.add_argument("--research-v2", action="store_true", help="为新研究启用共享执行")
+    parser.add_argument("--solve-v2", action="store_true", help="为新解题启用共享执行")
+    parser.add_argument(
+        "--activity-model-project", action="append", default=[], metavar="ACTIVITY:PROJECT_ID"
+    )
+    parser.add_argument(
+        "--activity-model-material",
+        action="append",
+        default=[],
+        metavar="ACTIVITY:PROJECT_ID:MATERIAL_ID",
+    )
+    parser.add_argument(
+        "--activity-model-attachment",
+        action="append",
+        default=[],
+        metavar="ACTIVITY:PROJECT_ID:ATTACHMENT_ID",
+    )
     args = parser.parse_args()
+
+    def parse_grants(entries, size):
+        tuples = [tuple(entry.split(":")) for entry in entries]
+        if any(len(item) != size or not all(item) for item in tuples):
+            parser.error("活动外发授权的能力、项目或来源编号不完整")
+        return set(tuples)
+
+    activity_projects = parse_grants(args.activity_model_project, 2)
+    materials = parse_grants(args.activity_model_material, 3)
+    attachments = parse_grants(args.activity_model_attachment, 3)
+
+    def activity_permits(name, pid, req, editions):
+        return (
+            (name, pid) in activity_projects
+            and all((name, pid, mid) in materials for mid in editions)
+            and all((name, pid, aid) in attachments for aid in req.attachment_ids)
+        )
+
     study_grants = {}
     for grant in args.study_model_material:
         project, sep, material = grant.partition(":")
@@ -685,6 +760,10 @@ def main() -> None:
             runtime_v2=chat_gateway is not None,
             chat_gateway=chat_gateway,
             study_v2=args.study_v2,
+            solve_v2=args.solve_v2,
+            research_v2=args.research_v2,
+            book_v2=args.book_v2,
+            activity_permits=activity_permits,
             study_permits=lambda pid, editions: (
                 pid in study_grants and editions.keys() <= study_grants[pid]
             ),

@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from zhibu.activities import jobs, progress
 from zhibu.runtime import ledger, store
-from zhibu.runtime.contracts import EventPage, Snapshot, Submission, TurnCommand
+from zhibu.runtime.contracts import ActivitySubmission, EventPage, Snapshot, Submission, TurnCommand
 from zhibu.runtime.service import TurnService
 from zhibu.turns import runs
 from zhibu.workflows import RunKind, RunPage
@@ -23,7 +23,7 @@ class BridgedRun(BaseModel):
 def turn_routes(open_db: Callable[[], sqlite3.Connection], service: TurnService) -> APIRouter:
     def available(project_id: str) -> None:
         # A different process may admit work after this standby has started.
-        if service.accepting:
+        if service.accepting or service.activity_admissions:
             return
         with closing(open_db()) as db:
             if (
@@ -37,7 +37,7 @@ def turn_routes(open_db: Callable[[], sqlite3.Connection], service: TurnService)
     router = APIRouter(prefix="/api/v2/projects/{project_id}", dependencies=[Depends(available)])
 
     @router.post("/turns", status_code=202)
-    def submit(project_id: str, body: Submission) -> Snapshot:
+    def submit(project_id: str, body: Submission | ActivitySubmission) -> Snapshot:
         return service.admit(project_id, body)
 
     @router.get("/turns/{turn_id}")

@@ -15,6 +15,8 @@ from zhibu.workflows import ChatRuntimeStatus, RunPage, make_page
 
 def init_db(db: sqlite3.Connection) -> None:
     columns = {r[1] for r in db.execute("PRAGMA table_info(activity_runs)")}
+    if "projected_state" not in columns:
+        db.execute("ALTER TABLE activity_runs ADD COLUMN projected_state TEXT")
     if "automatic" not in columns:
         db.execute("ALTER TABLE activity_runs ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0")
     if "reason" not in columns:
@@ -38,7 +40,11 @@ def state(row: sqlite3.Row, output: dict) -> tuple[str, str | None]:
     stored = row["state"]
     reason = row["reason"]
     if "engine_version" in row.keys() and row["engine_version"] == 2:
-        return ("waiting" if stored == "awaiting_answer" else stored), reason
+        if stored in {"awaiting_answer", "awaiting_confirmation"}:
+            return "waiting", reason
+        if row["projected_state"] is not None:
+            return row["projected_state"], reason
+        return stored, reason
     leased = stored == "running" or (stored == "queued" and row["automatic"])
     if leased and (row["lease_until"] or 0) <= time.time():
         return "interrupted", "worker_lost"
@@ -80,6 +86,7 @@ def page(db: sqlite3.Connection, row: sqlite3.Row, after: int) -> RunPage:
         counts.update(json.loads(reported))
     checkpoint = has_checkpoint(output)
     chat_runtime = None
+    artifact_actions = None
     if "engine_version" in row.keys() and row["engine_version"] == 2:
         checkpoint = (
             checkpoint
@@ -91,9 +98,10 @@ def page(db: sqlite3.Connection, row: sqlite3.Row, after: int) -> RunPage:
         )
         for (reported,) in db.execute("SELECT usage FROM runtime_calls WHERE turn_id=?", (run_id,)):
             counts.update(json.loads(reported))
+        turn = runtime_store.load(db, row["project_id"], run_id)
+        if turn["artifact"] is not None:
+            artifact_actions = runtime_store.actions(turn)
         if row["activity"] == "chat":
-            # Use the caller's progress snapshot, not a second connection that may see a newer turn.
-            turn = runtime_store.load(db, row["project_id"], run_id)
             chat_runtime = ChatRuntimeStatus(
                 phase=turn["phase"], allowed_actions=runtime_store.actions(turn)
             )
@@ -107,7 +115,7 @@ def page(db: sqlite3.Connection, row: sqlite3.Row, after: int) -> RunPage:
            ELSE state END) FROM activity_events WHERE run_id=? AND seq>? ORDER BY seq LIMIT 100""",
         (end, current, run_id, after),
     )
-    return make_page(
+    page = make_page(
         kind="activity",
         run_id=run_id,
         state=current,
@@ -119,6 +127,10 @@ def page(db: sqlite3.Connection, row: sqlite3.Row, after: int) -> RunPage:
         events=events,
         chat_runtime=chat_runtime,
     )
+    if artifact_actions is not None:
+        page.engine_version = 2
+        page.allowed_actions = artifact_actions
+    return page
 
 
 @contextmanager

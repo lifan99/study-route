@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from zhibu.activities import editions, jobs, lessons, progress
 from zhibu.activities.runtime_bridge import from_legacy, local_chat
 from zhibu.runtime.contracts import ReasoningEffort
+from zhibu.runtime.native import ActivityCapability
 from zhibu.runtime.service import TurnService
 from zhibu.turns import questions, store
 from zhibu.workflows import RunPage
@@ -97,10 +98,14 @@ def activity_routes(
     def start(project_id: str, body: jobs.Request):
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            job = start_legacy(db, project_id, body)
-            return visible_activity(
-                db, project_id, job, jobs.load(db, project_id, job["id"])["engine_version"]
-            )
+            if route(db, project_id, body, manual=True) == "artifact":
+                turn = runtime.admit_locked(db, project_id, from_legacy(body, structured=True))
+            else:
+                job = start_legacy(db, project_id, body)
+                return visible_activity(
+                    db, project_id, job, jobs.load(db, project_id, job["id"])["engine_version"]
+                )
+        return receipt_view(project_id, turn, "activity")
 
     def dispatch(project_id: str, page: RunPage) -> None:
         Thread(
@@ -122,55 +127,112 @@ def activity_routes(
         with closing(open_db()) as db:
             return jobs.load(db, project_id, run_id)["engine_version"] == 2
 
-    def uses_runtime(project_id: str, body: jobs.Request) -> bool:
-        if body.activity != "chat" and body.activity in jobs.TOOLS:
-            return False
-        with closing(open_db()) as db:
-            prior = runtime.projection.prior(db, project_id, body.request_id)
-            if prior:
-                return prior["engine_version"] == 2
-            cap = runtime.capabilities.get(body.activity)
-            if cap is None:
-                return False
-            if body.activity != "chat":
-                return True
-            if not runtime.accepting or "chat" not in enabled or not local_chat(body):
-                return False
-            # A project not opted into the new gateway keeps ordinary legacy chat.
+    def route(db, project_id, body, *, manual=False):
+        prior = runtime.projection.prior(db, project_id, body.request_id)
+        if prior:
+            if prior["engine_version"] == 1:
+                return "legacy"
+            row = db.execute(
+                "SELECT artifact FROM runtime_turns WHERE id=?", (prior["turn_id"],)
+            ).fetchone()
+            if row and row["artifact"] is not None:
+                return "artifact"
+            return "legacy" if manual else "runtime"
+
+        # Once this project has adopted a structured activity, pausing admission or
+        # removing its handler must never let a new operation run in the old executor.
+        owned = (
+            body.activity in runtime.activity_admissions
+            or body.activity in runtime.paused_activities
+            or db.execute(
+                """SELECT 1 FROM runtime_turns WHERE project_id=? AND capability=?
+               AND artifact IS NOT NULL LIMIT 1""",
+                (project_id, body.activity),
+            ).fetchone()
+        )
+        if owned:
+            return "artifact"
+        cap = runtime.capabilities.get(body.activity)
+        if manual or cap is None or isinstance(cap, ActivityCapability):
+            return "legacy"
+        if body.activity != "chat":
+            return "runtime"
+        if not runtime.accepting or "chat" not in enabled or not local_chat(body):
+            return "legacy"
+        # A project not opted into the new gateway keeps ordinary legacy chat.
+        if (
+            isinstance(cap, GatewayCapability)
+            and isinstance(cap.ports, ChatGateway)
+            and project_id not in cap.ports.allowed_projects
+        ):
             if (
-                isinstance(cap, GatewayCapability)
-                and isinstance(cap.ports, ChatGateway)
-                and project_id not in cap.ports.allowed_projects
+                body.parent_run_id
+                and jobs.load(db, project_id, body.parent_run_id)["engine_version"] == 2
             ):
-                if (
-                    body.parent_run_id
-                    and jobs.load(db, project_id, body.parent_run_id)["engine_version"] == 2
-                ):
-                    raise jobs.Denied("该项目不再开放此对话入口")
-                return False
-            if body.parent_run_id:
-                parent = jobs.load(db, project_id, body.parent_run_id)
-                # A V1 web conversation can turn off the web tool on its next message.
-                # Keep that lineage in the implementation which understands its original grant.
-                if parent["engine_version"] == 1:
-                    return local_chat(jobs.Request.model_validate_json(parent["spec"]))
-            return True
+                raise jobs.Denied("该项目不再开放此对话入口")
+            return "legacy"
+        if body.parent_run_id:
+            parent = jobs.load(db, project_id, body.parent_run_id)
+            # A V1 web conversation can turn off the web tool on its next message.
+            # Keep that lineage in the implementation which understands its original grant.
+            if parent["engine_version"] == 1:
+                return (
+                    "runtime"
+                    if local_chat(jobs.Request.model_validate_json(parent["spec"]))
+                    else "legacy"
+                )
+        return "runtime"
+
+    def receipt_view(project_id, turn, shape, after=0):
+        with closing(open_db()) as db:
+            db.execute("BEGIN")
+            saved = db.execute(
+                """SELECT v.* FROM activity_operation_views v JOIN runtime_events e
+                ON e.turn_id=v.run_id AND e.legacy_seq=v.seq
+                WHERE e.turn_id=? AND e.seq=?""",
+                (turn.turn_id, turn.last_seq),
+            ).fetchone()
+            if saved is None:
+                return progress.page(db, jobs.load(db, project_id, turn.turn_id), after)
+            if shape == "activity":
+                job = json.loads(saved["activity"])
+                return visible_activity(db, project_id, job, 2)
+            page = RunPage.model_validate_json(saved["progress"])
+            # The event tail belongs to the receipt cursor, even if work advanced.
+            if after:
+                events = db.execute(
+                    """SELECT seq,public_state AS state FROM activity_events WHERE run_id=?
+                       AND seq>? AND seq<=? ORDER BY seq LIMIT 100""",
+                    (turn.turn_id, after, page.last_seq),
+                ).fetchall()
+                from zhibu.workflows import RunEvent
+
+                page.events = [RunEvent(**dict(event)) for event in events]
+                page.cursor = page.events[-1].seq if page.events else after
+                page.has_more = page.cursor < page.last_seq
+            return page
 
     @r.post("/runs/activity", status_code=202)
     def submit_run(project_id: str, body: jobs.Request) -> RunPage:
-        if uses_runtime(project_id, body):
-            turn = runtime.admit(project_id, from_legacy(body))
-            return read_run(project_id, turn.turn_id, 0)
+        turn = None
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            existing = db.execute(
-                "SELECT 1 FROM activity_runs WHERE project_id=? AND request_id=?",
-                (project_id, body.request_id),
-            ).fetchone()
-            job = start_legacy(db, project_id, body)
-            if existing is None:
-                jobs.enroll(db, job["id"])
-            page = progress.page(db, jobs.load(db, project_id, job["id"]), 0)
+            target = route(db, project_id, body)
+            if target != "legacy":
+                turn = runtime.admit_locked(
+                    db, project_id, from_legacy(body, structured=target == "artifact")
+                )
+            else:
+                existing = db.execute(
+                    "SELECT 1 FROM activity_runs WHERE project_id=? AND request_id=?",
+                    (project_id, body.request_id),
+                ).fetchone()
+                job = start_legacy(db, project_id, body)
+                if existing is None:
+                    jobs.enroll(db, job["id"])
+                page = progress.page(db, jobs.load(db, project_id, job["id"]), 0)
+        if turn is not None:
+            return receipt_view(project_id, turn, "progress")
         if existing is None:
             dispatch(project_id, page)
         return page
@@ -201,10 +263,17 @@ def activity_routes(
             return progress.page(db, jobs.load(db, project_id, run_id), after)
 
     @r.post("/runs/activity/{run_id}/cancel")
-    def cancel_run(project_id: str, run_id: str) -> RunPage:
+    def cancel_run(
+        project_id: str,
+        run_id: str,
+        command_id: str | None = Query(None, min_length=1, max_length=128),
+        after: int | None = Query(None, ge=0),
+    ) -> RunPage:
         if pinned(project_id, run_id):
-            runtime.legacy_command(project_id, run_id, "cancel", terminal_ok=True)
-            return read_run(project_id, run_id, 0)
+            turn = runtime.legacy_command(
+                project_id, run_id, "cancel", terminal_ok=True, after=after, command_id=command_id
+            )
+            return receipt_view(project_id, turn, "progress")
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = jobs.load(db, project_id, run_id)
@@ -235,10 +304,19 @@ def activity_routes(
         run_id: str,
         action: Literal["retry", "confirm-proposal", "confirm"],
         after: int = Query(..., ge=0),
+        artifact_revision: int | None = Query(None, ge=1),
+        command_id: str | None = Query(None, min_length=1, max_length=128),
     ) -> RunPage:
         if pinned(project_id, run_id):
-            runtime.legacy_command(project_id, run_id, action, after=after)
-            return read_run(project_id, run_id, after)
+            turn = runtime.legacy_command(
+                project_id,
+                run_id,
+                action,
+                after=after,
+                command_id=command_id,
+                displayed_revision=artifact_revision,
+            )
+            return receipt_view(project_id, turn, "progress", after)
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = jobs.load(db, project_id, run_id)
@@ -348,13 +426,13 @@ def activity_routes(
     def apply(project_id: str, run_id: str, body: editions.Proposal):
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            return editions.apply(db, project_id, run_id, proposal=body)
+            return editions.apply(db, project_id, run_id, proposal=body, publisher=runtime)
 
     @r.post("/activities/{run_id}/edits/undo")
     def undo(project_id: str, run_id: str, revision: int):
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            return editions.apply(db, project_id, run_id, undo_revision=revision)
+            return editions.apply(db, project_id, run_id, undo_revision=revision, publisher=runtime)
 
     @r.get("/activities/{run_id}/events")
     def events(project_id: str, run_id: str, after: int = Query(0, ge=0)):
@@ -370,6 +448,17 @@ def activity_routes(
 
     @r.post("/activities/{run_id}/advance")
     def advance(project_id: str, run_id: str, after: int | None = Query(None, ge=0)):
+        with closing(open_db()) as db:
+            db.execute("BEGIN")
+            job = jobs.load(db, project_id, run_id)
+            if (
+                job["engine_version"] == 2
+                and db.execute(
+                    "SELECT 1 FROM activity_input_pins WHERE run_id=?", (run_id,)
+                ).fetchone()
+            ):
+                # A manual V1 client polling its next step observes the owned worker.
+                return visible_activity(db, project_id, editions.read(db, project_id, run_id), 2)
         result = jobs.advance(
             open_db, tutor, enabled, project_id, run_id, after, providers, renderer
         )
@@ -464,9 +553,18 @@ def activity_routes(
             return Response(content=item["content"], media_type=item["mime"])
 
     @r.post("/activities/{run_id}/cancel")
-    def cancel(project_id: str, run_id: str):
+    def cancel(
+        project_id: str,
+        run_id: str,
+        command_id: str | None = Query(None, min_length=1, max_length=128),
+        after: int | None = Query(None, ge=0),
+    ):
         if pinned(project_id, run_id):
-            runtime.legacy_command(project_id, run_id, "cancel")
+            turn = runtime.legacy_command(
+                project_id, run_id, "cancel", after=after, command_id=command_id
+            )
+            if turn.artifact is not None:
+                return receipt_view(project_id, turn, "activity")
             with closing(open_db()) as db:
                 db.execute("BEGIN")
                 row = jobs.load(db, project_id, run_id)
@@ -476,7 +574,24 @@ def activity_routes(
             result = jobs.transition(db, project_id, run_id, "cancel")
             return visible_activity(db, project_id, result, 1)
 
-    def confirm_book(project_id: str, run_id: str, action: str, after: int | None) -> dict:
+    def confirm_book(
+        project_id: str,
+        run_id: str,
+        action: str,
+        after: int | None,
+        command_id: str | None,
+        artifact_revision: int | None,
+    ) -> dict:
+        if pinned(project_id, run_id):
+            turn = runtime.legacy_command(
+                project_id,
+                run_id,
+                action,
+                after=after,
+                command_id=command_id,
+                displayed_revision=artifact_revision,
+            )
+            return receipt_view(project_id, turn, "activity")
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             result = jobs.transition(db, project_id, run_id, action, expected=after)
@@ -487,12 +602,26 @@ def activity_routes(
         return result
 
     @r.post("/activities/{run_id}/confirm-proposal")
-    def confirm_proposal(project_id: str, run_id: str, after: int | None = Query(None, ge=0)):
-        return confirm_book(project_id, run_id, "confirm-proposal", after)
+    def confirm_proposal(
+        project_id: str,
+        run_id: str,
+        after: int | None = Query(None, ge=0),
+        artifact_revision: int | None = Query(None, ge=1),
+        command_id: str | None = Query(None, min_length=1, max_length=128),
+    ):
+        return confirm_book(
+            project_id, run_id, "confirm-proposal", after, command_id, artifact_revision
+        )
 
     @r.post("/activities/{run_id}/confirm")
-    def confirm(project_id: str, run_id: str, after: int | None = Query(None, ge=0)):
-        return confirm_book(project_id, run_id, "confirm", after)
+    def confirm(
+        project_id: str,
+        run_id: str,
+        after: int | None = Query(None, ge=0),
+        artifact_revision: int | None = Query(None, ge=1),
+        command_id: str | None = Query(None, min_length=1, max_length=128),
+    ):
+        return confirm_book(project_id, run_id, "confirm", after, command_id, artifact_revision)
 
     r.include_router(
         history_routes(open_db, gateway if runtime.accepting else None, enabled, tutor, runtime)

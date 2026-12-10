@@ -1704,7 +1704,7 @@ export interface components {
              */
             phase: "queued" | "running" | "waiting_input" | "completed" | "failed" | "canceled" | "interrupted" | "reconciliation_required";
             /** Allowed Actions */
-            allowed_actions: ("answer" | "cancel" | "retry")[];
+            allowed_actions: ("answer" | "cancel" | "retry" | "confirm-proposal" | "confirm" | "retry-partial")[];
         };
         /** ChatWebSettings */
         ChatWebSettings: {
@@ -2232,7 +2232,7 @@ export interface components {
             /** Engine Version */
             engine_version?: 2 | null;
             /** Allowed Actions */
-            allowed_actions?: ("answer" | "cancel" | "retry")[] | null;
+            allowed_actions?: ("answer" | "cancel" | "retry" | "confirm-proposal" | "confirm" | "retry-partial")[] | null;
         };
         /** Settings */
         Settings: {
@@ -3545,7 +3545,10 @@ export interface operations {
     };
     cancel_run_api_projects__project_id__runs_activity__run_id__cancel_post: {
         parameters: {
-            query?: never;
+            query?: {
+                command_id?: string | null;
+                after?: number | null;
+            };
             header?: never;
             path: {
                 project_id: string;
@@ -3633,6 +3636,8 @@ export interface operations {
         parameters: {
             query: {
                 after: number;
+                artifact_revision?: number | null;
+                command_id?: string | null;
             };
             header?: never;
             path: {
@@ -4070,7 +4075,10 @@ export interface operations {
     };
     cancel_api_projects__project_id__activities__run_id__cancel_post: {
         parameters: {
-            query?: never;
+            query?: {
+                command_id?: string | null;
+                after?: number | null;
+            };
             header?: never;
             path: {
                 project_id: string;
@@ -4113,6 +4121,8 @@ export interface operations {
         parameters: {
             query?: {
                 after?: number | null;
+                artifact_revision?: number | null;
+                command_id?: string | null;
             };
             header?: never;
             path: {
@@ -4156,6 +4166,8 @@ export interface operations {
         parameters: {
             query?: {
                 after?: number | null;
+                artifact_revision?: number | null;
+                command_id?: string | null;
             };
             header?: never;
             path: {
@@ -5530,7 +5542,9 @@ export interface operations {
     };
     check_api_projects__project_id__activities__book_id__chapters__chapter__quizzes_post: {
         parameters: {
-            query?: never;
+            query?: {
+                revision?: number | null;
+            };
             header?: never;
             path: {
                 project_id: string;

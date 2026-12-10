@@ -4,15 +4,15 @@ import json
 from contextlib import closing
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, Query, Response
 
-from zhibu.activities import authoring, jobs, lessons, margins, quiz, reading
+from zhibu.activities import authoring, editions, jobs, lessons, margins, quiz, reading
 from zhibu.materials import library
 from zhibu.materials.quotes import source_reference
 from zhibu.turns import questions, store
 
 
-def reading_routes(open_db, tutor, enabled, root) -> APIRouter:
+def reading_routes(open_db, tutor, enabled, root, runtime) -> APIRouter:
     r = APIRouter(prefix="/api/projects/{project_id}")
 
     @r.put("/reading")
@@ -230,24 +230,45 @@ def reading_routes(open_db, tutor, enabled, root) -> APIRouter:
         status_code=201,
         response_model=quiz.QuizSet,
     )
-    def check(project_id: str, book_id: str, chapter: int, body: quiz.QuizRequest):
+    def check(
+        project_id: str,
+        book_id: str,
+        chapter: int,
+        body: quiz.QuizRequest,
+        revision: int | None = Query(None, ge=1),
+    ):
+        from zhibu.activities.book_native import BookActivity
+        from zhibu.runtime.gateway import Failure
+
         if "book" not in enabled:
             raise jobs.Denied("教材功能未启用")
         with closing(open_db()) as db:
             row = jobs.load(db, project_id, book_id)
-            chapters = json.loads(row["output"]).get("chapters", [])
+            view = editions.read(db, project_id, book_id, revision)
+            chapters = view["output"].get("chapters", [])
             if row["activity"] != "book" or not 0 <= chapter < len(chapters):
                 raise KeyError("找不到这一章")
             refs = chapters[chapter]["sources"]
             if not refs:
                 raise ValueError("本章尚未生成，不能创建检查题")
+        origin = {"book_id": book_id, "chapter": chapter}
+        authorize = None
+        if row["engine_version"] == 2:
+            origin["revision"] = view["revision"]
+            cap = runtime.capabilities.get("book")
+            req = jobs.Request.model_validate_json(row["spec"])
+            pinned = json.loads(row["editions"])
+
+            def authorize(conn):
+                if not isinstance(cap, BookActivity):
+                    raise jobs.Denied("原教材执行实现未安装")
+                try:
+                    cap.authorize(conn, project_id, req, pinned)
+                except Failure as exc:
+                    raise jobs.Denied("教材来源或外发授权已改变") from exc
+
         return quiz.create_set(
-            open_db,
-            tutor,
-            project_id,
-            body,
-            origin={"book_id": book_id, "chapter": chapter},
-            basis=refs,
+            open_db, tutor, project_id, body, origin=origin, basis=refs, authorize=authorize
         )
 
     @r.post("/reading/quizzes", status_code=201, response_model=quiz.QuizSet)

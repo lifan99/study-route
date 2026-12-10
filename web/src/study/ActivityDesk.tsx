@@ -68,6 +68,7 @@ type Output = {
   kind?: 'answer' | 'clarification' | 'insufficient_evidence';
 };
 type Job = {
+  can_undo?: boolean;
   revision?: number;
   id: string;
   prompt: string;
@@ -125,7 +126,7 @@ function EditArtifact({job,base,update,run,chapter}:{job:Job;base:string;chapter
     {preview && <><p>预览 · {preview.edit.text}</p><button onClick={()=>void run(async()=>{
       await post(base+'/edits/apply',preview); await update();
     })}>应用此预览</button></>}
-    {(job.revision || 1)>1 && <button onClick={()=>void run(async()=>{
+    {(job.can_undo ?? ((job.revision || 1)>1)) && <button onClick={()=>void run(async()=>{
       await post(base+'/edits/undo?revision='+job.revision,{}); await update();
     })}>撤销上次修改</button>}
   </fieldset>;
@@ -328,7 +329,7 @@ function JobOutput({
                         void run(() =>
                           chapterQuiz(
                             projectId,
-                            endpoint + '/chapters/' + i + '/quizzes',
+                            endpoint + '/chapters/' + i + '/quizzes' + (job.revision ? '?revision='+job.revision : ''),
                             job.objective_id || objective,
                             job.material_ids,
                           ),
@@ -607,7 +608,12 @@ export function ActivityDesk({
     if (!job || !progress || progress.has_more) return;
     const base=runUrl(endpoint,'activity',job.id);
     try{
-      await post(base+'/'+action+(action==='cancel'?'':'?after='+progress.last_seq),{});
+      const query = new URLSearchParams();
+      if (action !== 'cancel' || progress.engine_version === 2) query.set('after', String(progress.last_seq));
+      if (progress.engine_version === 2 && job.revision && action !== 'cancel') {
+        query.set('artifact_revision', String(job.revision));
+      }
+      await post(base+'/'+action+(query.size ? '?'+query : ''),{});
       await reload();
       if(selectionRef.current?.id===job.id) await open(job.id,selectionRef.current.revision);
     } catch (error) {
@@ -632,16 +638,17 @@ export function ActivityDesk({
   const allowed = caps.find((c) => c.name === kind);
   const isChat = job?.activity === 'chat';
   const controls = isChat ? progress?.chat_runtime : null;
+  const actions = controls?.allowed_actions ?? progress?.allowed_actions;
   const actionsReady = progress && !progress.has_more && !(isChat && progressError);
-  const needsReconciliation = isChat && (controls?.phase === 'reconciliation_required'
+  const needsReconciliation = (isChat || !!actions) && (controls?.phase === 'reconciliation_required'
     || progress?.reason === 'external_result_unknown' || progress?.reason === 'capability_changed');
-  const canRetry = actionsReady && (controls
-    ? controls.allowed_actions.includes('retry')
+  const canRetry = actionsReady && (actions
+    ? actions.includes('retry')
     : !needsReconciliation && ['queued','failed','interrupted'].includes(progress.state)
       && !['budget_exhausted','missing_evidence','conditions_unresolved','chapter_gap'].includes(progress.reason ?? ''));
   const oldCanCancel = progress && ['queued','running','waiting','interrupted'].includes(progress.state);
-  const canCancel = isChat
-    ? actionsReady && (controls ? controls.allowed_actions.includes('cancel') : oldCanCancel)
+  const canCancel = isChat || actions
+    ? actionsReady && (actions ? actions.includes('cancel') : oldCanCancel)
     : oldCanCancel;
   const canAnswer = actionsReady && (!controls || controls.allowed_actions.includes('answer'));
   return (
@@ -797,11 +804,11 @@ export function ActivityDesk({
               <button onClick={() => void run(() => command('retry'))}>从已存步骤恢复</button>
             )}
             {job.activity === 'book' && job.state === 'completed' && progress
-              && !progress.has_more && progress.reason === 'chapter_gap' && (
+              && !progress.has_more && (!actions || actions.includes('retry-partial')) && progress.reason === 'chapter_gap' && (
                 <button onClick={() => void run(() => command('retry'))}>仅重试失败章节</button>
             )}
             {job.activity === 'research' && job.state === 'completed' && progress
-              && !progress.has_more && ['partial','failed'].includes(progress.state)
+              && !progress.has_more && (!actions || actions.includes('retry-partial')) && ['partial','failed'].includes(progress.state)
               && job.output.sections?.some((part) => part.unavailable?.length) && (
                 <button onClick={() => void run(() => command('retry'))}>仅重试失败子题</button>
             )}

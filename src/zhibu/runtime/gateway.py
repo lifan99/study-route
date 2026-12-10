@@ -80,6 +80,7 @@ class GatewayCapability:
     publish_external: (
         Callable[[sqlite3.Connection, str, str, str, dict], tuple[str, list[dict]]] | None
     ) = None
+    external_steps: frozenset[str] = frozenset({"external.1"})
 
 
 class Execution:
@@ -179,7 +180,7 @@ class Execution:
         invoke: Callable[[], dict],
     ) -> dict:
         """An external non-model slot has one fenced send and no token reservation."""
-        if step != "external.1":
+        if step not in self.capability.external_steps:
             raise ValueError("invalid external step")
         revoked = {"status": "revoked", "hits": []}
         with self.write() as db:

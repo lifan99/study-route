@@ -20,7 +20,7 @@ Phase = Literal[
     "interrupted",
     "reconciliation_required",
 ]
-Action = Literal["answer", "cancel", "retry"]
+Action = Literal["answer", "cancel", "retry", "confirm-proposal", "confirm", "retry-partial"]
 ReadScope = Literal["visible", "unavailable", "version_changed"]
 
 
@@ -57,12 +57,15 @@ class SourceSelection(WireModel):
     parser: Identifier | None = None
 
 
-class Submission(WireModel):
+class ActivityIdentity(WireModel):
     capability: Annotated[str, Field(min_length=1, max_length=32)]
     submission_id: Identifier
     prompt: Text
     material_ids: list[Identifier] = Field(default_factory=list, max_length=32)
     editions: dict[Identifier, Identifier] | None = Field(default=None, max_length=32)
+
+
+class Submission(ActivityIdentity):
     session_id: Identifier | None = None
     parent_run_id: Identifier | None = None
     objective_id: Identifier | None = None
@@ -89,6 +92,14 @@ class Submission(WireModel):
         return self
 
 
+class ActivitySubmission(ActivityIdentity):
+    tools: list[Identifier] = Field(default_factory=lambda: ["materials"], max_length=6)
+    attachment_ids: list[Identifier] = Field(default_factory=list, max_length=5)
+    session_id: Identifier | None = None
+    objective_id: Identifier | None = None
+    question_id: Identifier | None = None
+
+
 class Command(WireModel):
     command_id: Identifier
     expected_revision: int = Field(ge=1, strict=True)
@@ -104,7 +115,13 @@ class Stop(Command):
     action: Literal["retry", "cancel"]
 
 
-TurnCommand = Annotated[Answer | Stop, Field(discriminator="action")]
+class ArtifactCommand(Command):
+    action: Literal["confirm-proposal", "confirm", "retry-partial"]
+    artifact_revision: int = Field(ge=1, strict=True)
+    wait_id: Identifier | None = None
+
+
+TurnCommand = Annotated[Answer | Stop | ArtifactCommand, Field(discriminator="action")]
 
 
 class Snapshot(BaseModel):
@@ -118,6 +135,8 @@ class Snapshot(BaseModel):
     text: str | None
     sources: list[dict] = Field(default_factory=list)
     external_sources: list[dict] = Field(default_factory=list)
+    artifact: dict | None = None
+    artifact_revision: int | None = None
     allowed_actions: list[Action]
 
 
@@ -162,6 +181,8 @@ class Publisher(Protocol):
 
 
 class Projection(Publisher, Protocol):
+    def record_operation(self, db: sqlite3.Connection, row: sqlite3.Row) -> None: ...
+
     def prior(
         self, db: sqlite3.Connection, project_id: str, submission_id: str
     ) -> sqlite3.Row | None: ...
