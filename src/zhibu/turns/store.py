@@ -93,6 +93,14 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE study_turns ADD COLUMN run_editions TEXT")
     questions.migrate(conn)
     paths.init_db(conn)
+    if "engine_version" not in {r[1] for r in conn.execute("PRAGMA table_info(study_turns)")}:
+        conn.execute("ALTER TABLE study_turns ADD COLUMN engine_version INTEGER NOT NULL DEFAULT 1")
+    conn.execute("""CREATE TABLE IF NOT EXISTS study_execution(
+        turn_id TEXT PRIMARY KEY REFERENCES study_turns(id), identity TEXT NOT NULL,
+        frozen TEXT NOT NULL, route_id TEXT NOT NULL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS study_stage_receipts(
+        turn_id TEXT NOT NULL REFERENCES study_execution(turn_id), step TEXT NOT NULL,
+        input_digest TEXT NOT NULL, content TEXT, PRIMARY KEY(turn_id,step))""")
 
 
 def get_project(conn: sqlite3.Connection, project_id: str) -> dict:
@@ -140,7 +148,7 @@ def turn_view(row: sqlite3.Row) -> dict:
     result.pop("cell_check", None)  # Private measurement and target address.
     result.pop("issued_question", None)  # Private support may contain the answer.
     state = row["state"]
-    if state == "running" and row["lease_until"] <= time.time():
+    if state == "running" and row["engine_version"] == 1 and row["lease_until"] <= time.time():
         state = "failed"
         result.update(error_code="interrupted", error="上次执行已中断，可重试这份原话。")
     return {

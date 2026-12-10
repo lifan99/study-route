@@ -86,7 +86,7 @@ def test_a_grounded_judgment_can_use_a_source_without_showing_the_clue():
         assert request.url.path == "/v1/chat/completions"
         assert request.headers["Authorization"] == "Bearer private-synthetic-key"
         payload = json.loads(request.content)
-        assert payload["max_tokens"] <= 1000
+        assert payload["max_tokens"] == 8192
         assert "tools" not in payload
         context = payload["messages"][-1]["content"]
         assert "我没想法" in context and PAGE["text"] in context and "uncertain" in context
@@ -478,6 +478,54 @@ def test_both_requests_receive_the_entire_current_transfer_question_but_only_sec
         .coverage
         == "full"
     )
+
+
+def test_wrong_answer_does_not_change_material_coverage_or_hide_it_from_the_grader():
+    wrong = "方向变了，但表针没变，所以速度没有变。"
+    coverage_inputs = []
+    teaching_answers = []
+
+    def coverage(request):
+        messages = json.loads(request.content)["messages"]
+        coverage_inputs.append(messages)
+        return httpx.Response(200, json=envelope({"status": "full", "missing_basis": ""}))
+
+    def judge(request):
+        current = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        given = current["answer"]["a1"]
+        teaching_answers.append(given)
+        if given == wrong:
+            result = output(
+                sufficiency="insufficient",
+                help_kind="key_hint",
+                citations=[QUOTE],
+                text="再想想只看表针会漏掉速度的哪一部分。",
+            )
+        else:
+            result = output()
+        return httpx.Response(200, json=envelope(result))
+
+    tutor = model(judge, coverage=coverage)
+    correct_reply = tutor.reply(**arguments())
+    wrong_reply = tutor.reply(**arguments(answer=wrong))
+
+    assert len(coverage_inputs) == 2 and coverage_inputs[0] == coverage_inputs[1]
+    cover_input = json.loads(coverage_inputs[0][-1]["content"])
+    assert set(cover_input) == {"goal", "question", "passages"}
+    assert teaching_answers == [ANSWER, wrong]
+    assert (correct_reply.coverage, correct_reply.sufficiency) == ("full", "sufficient")
+    assert (wrong_reply.coverage, wrong_reply.sufficiency) == ("full", "insufficient")
+    assert wrong_reply.evidence_quote == wrong and wrong_reply.citations == [QUOTE]
+
+
+def test_material_gap_does_not_reuse_a_phrase_only_found_in_the_student_answer():
+    wrong = "因为表针没有动。"
+    reply = model(
+        lambda _: pytest.fail("材料不足时应在材料检查后停止"),
+        coverage={"status": "missing", "missing_basis": "表针没有动"},
+    ).reply(**arguments(answer=wrong))
+    assert reply.coverage == "missing" and reply.sufficiency == "unknown"
+    assert "表针没有动" not in reply.text and arguments()["goal"] in reply.text
 
 
 def test_missing_material_returns_without_requesting_a_teaching_suggestion():

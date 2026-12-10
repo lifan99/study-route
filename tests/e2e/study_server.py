@@ -1,7 +1,9 @@
 """Start an isolated, loopback-only app for the full browser acceptance check."""
 
 import argparse
+import json
 import socket
+from contextlib import ExitStack
 from pathlib import Path
 
 import uvicorn
@@ -65,6 +67,7 @@ if __name__ == "__main__":
     parser.add_argument("data_dir", type=Path)
     parser.add_argument("--real-model", action="store_true")
     parser.add_argument("--multi-materials", action="store_true")
+    parser.add_argument("--study-v2", action="store_true")
     parser.add_argument("--migration", action="store_true")
     parser.add_argument("--transcript-only", action="store_true")
     args = parser.parse_args()
@@ -80,13 +83,64 @@ if __name__ == "__main__":
         if args.real_model or args.multi_materials:
             parser.error("迁移工单只使用固定模型和临时资料")
         model = MigrationTutor()
+    stack = ExitStack()
+    if args.study_v2:
+        from study_provider import provider
+        from test_agent import envelope, output
+
+        from zhibu.agent.runtime import OpenAICompatibleModel
+
+        if args.real_model:
+            parser.error("正式学习回归只使用本机固定响应")
+        import sys
+        from threading import Event, Thread
+
+        release = Event()
+
+        def release_occupied_workers():
+            if sys.stdin.readline().strip() == "release":
+                release.set()
+
+        Thread(target=release_occupied_workers, daemon=True).start()
+
+        def respond(name, data):
+            if "并发观察固定题" in str(data["messages"]):
+                if not release.wait(60):
+                    raise TimeoutError("fixed model barrier")
+                return 200, envelope({"status": "missing", "missing_basis": ""})
+            if name == "material_coverage":
+                return 200, envelope({"status": "full", "missing_basis": ""})
+            context = json.loads(data["messages"][-1]["content"])
+            definition = "速度既有大小，也有方向。"
+            passage = next(p for p in context["passages"] if definition in p["text"])
+            citation = {"passage_id": passage["id"], "quote": definition}
+            incorrect = "速度没变" in str(context["answer"])
+            return 200, envelope(
+                output(
+                    sufficiency="insufficient" if incorrect else "sufficient",
+                    help_kind="key_hint" if incorrect else "clarification",
+                    support=[citation],
+                    citations=[citation] if incorrect else [],
+                )
+            )
+
+        teaching, _ = stack.enter_context(provider(respond))
+
+        class BrowserModel(OpenAICompatibleModel):
+            def compose(self, **kwargs):
+                return activity_model.compose(**kwargs)
+
+        activity_model = model
+        model = BrowserModel(base_url=teaching._base_url, model="fixed")
     app = create_app(
         args.data_dir,
         None if args.real_model else model,
-        research_sources={} if args.migration else None,
+        study_v2=args.study_v2,
+        study_permits=lambda pid, editions: args.study_v2,
+        research_sources={} if args.migration or args.study_v2 else None,
         voice_renderer=unavailable_voice if args.transcript_only else synthesize,
     )
-    with socket.socket() as sock:
+    with stack, socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         sock.listen()
         print(f"http://127.0.0.1:{sock.getsockname()[1]}", flush=True)

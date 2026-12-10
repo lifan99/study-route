@@ -8,6 +8,7 @@ from threading import Event, Thread
 
 from .contracts import Finish, Wait
 from .gateway import Outcome
+from .native import NativeResult
 from .service import Claim, TurnService
 
 
@@ -24,7 +25,10 @@ def _wait_for_database(stop: Event, error: sqlite3.Error, turn_id: str | None) -
 
 
 def _publish(
-    service: TurnService, claim: Claim, decision: Finish | Wait | Outcome | None, stop: Event
+    service: TurnService,
+    claim: Claim,
+    decision: Finish | Wait | Outcome | NativeResult | None,
+    stop: Event,
 ) -> None:
     """A database retry reuses the in-memory result only while the original fence holds."""
     while True:

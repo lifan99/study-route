@@ -30,6 +30,7 @@ const real = process.argv.includes("--real-model");
 const review = process.argv.includes("--review-old-hint");
 const missing = process.argv.includes("--missing-source");
 const lostResponse = process.argv.includes("--lost-submit-response");
+const studyV2 = process.argv.includes("--learning-study-v2");
 const learningAttemptReview = process.argv.includes("--learning-attempt-review");
 const learningSubmitRetry = process.argv.includes("--learning-submit-retry");
 assert.ok(
@@ -50,10 +51,11 @@ const server = spawn(
     data,
     ...(real ? ["--real-model"] : []),
     ...(multi ? ["--multi-materials"] : []),
-    ...(migration || learningSubmitRetry ? ["--migration"] : []),
+    ...(studyV2 ? ["--study-v2"] : []),
+    ...(migration || learningSubmitRetry || studyV2 ? ["--migration"] : []),
     ...(migrationDev ? ["--transcript-only"] : []),
   ],
-  { cwd: repo, env: { ...process.env, ZHIBU_WEB_DIR: join(repo, "web/dist"), PYTHONPATH: [join(repo, "src"), join(repo, "tests"), process.env.PYTHONPATH].filter(Boolean).join(delimiter) }, stdio: ["ignore", "pipe", "inherit"] },
+  { cwd: repo, env: { ...process.env, ZHIBU_WEB_DIR: join(repo, "web/dist"), PYTHONPATH: [join(repo, "src"), join(repo, "tests"), process.env.PYTHONPATH].filter(Boolean).join(delimiter) }, stdio: [studyV2 ? "pipe" : "ignore", "pipe", "inherit"] },
 );
 const serverClosed = once(server, "exit");
 const serverOutput = createInterface({ input: server.stdout })[
@@ -88,6 +90,11 @@ try {
 }
 
 async function runAcceptance(page, url) {
+  if (studyV2) {
+    await verifyLearningQuizRetry(page, url, expect, 2, () => server.stdin.write("release\n"));
+    await verifyLearningAttemptReview(page, url, expect, 2);
+    return;
+  }
   if (learningAttemptReview) return verifyLearningAttemptReview(page, url, expect);
   if (learningSubmitRetry) {
     await verifyLearningQuizRetry(page, url, expect);

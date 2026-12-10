@@ -157,7 +157,12 @@ def abandon(db: sqlite3.Connection, tid: str) -> bool:
            WHERE turn_id=? AND state='sent'""",
         (tid,),
     ).rowcount
-    return bool(dispatched)
+    return bool(
+        dispatched
+        or db.execute(
+            "SELECT 1 FROM runtime_calls WHERE turn_id=? AND state='unknown' LIMIT 1", (tid,)
+        ).fetchone()
+    )
 
 
 def history(db: sqlite3.Connection, tid: str, visible: list[dict]) -> History:

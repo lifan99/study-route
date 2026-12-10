@@ -65,6 +65,31 @@ def attempts(conn: sqlite3.Connection, run_id: str) -> int:
 
 def page(conn: sqlite3.Connection, project_id: str, run_id: str, after: int = 0) -> RunPage:
     row = load(conn, project_id, run_id)
+    if row["engine_version"] == 2:
+        from zhibu.runtime import store as runtime_store
+
+        from .projection import usage
+
+        native = runtime_store.load(conn, project_id, run_id)
+
+        def public(phase):
+            return "interrupted" if phase == "reconciliation_required" else phase
+
+        events = runtime_store.page(conn, native, after)
+        page = make_page(
+            kind="study",
+            run_id=run_id,
+            state=public(native["phase"]),
+            reason=native["reason"],
+            has_checkpoint=True,
+            usage=usage(conn, run_id),
+            after=after,
+            last_seq=native["last_seq"],
+            events=[(e.seq, public(e.phase)) for e in events.events],
+        )
+        return page.model_copy(
+            update={"engine_version": 2, "allowed_actions": runtime_store.actions(native)}
+        )
     state = row["state"]
     result = json.loads(row["result"])
     reason = result.get("error_code")
@@ -100,11 +125,22 @@ def page(conn: sqlite3.Connection, project_id: str, run_id: str, after: int = 0)
     )
 
 
+def project_busy(conn, project_id, now):
+    return (
+        conn.execute(
+            """SELECT 1 FROM study_turns WHERE project_id=? AND state='running'
+           AND (engine_version=2 OR lease_until>?) LIMIT 1""",
+            (project_id, now),
+        ).fetchone()
+        is not None
+    )
+
+
 def interrupt_expired(conn: sqlite3.Connection, project_id: str, now: float) -> None:
     rows = conn.execute(
         """UPDATE study_turns SET state='failed',owner=NULL,
            result=json_patch(result,'{"error_code":"interrupted","error":"上次执行已中断，可重试原话。"}')
-           WHERE project_id=? AND state='running' AND lease_until<=? RETURNING id""",
+           WHERE project_id=? AND engine_version=1 AND state='running' AND lease_until<=? RETURNING id""",
         (project_id, now),
     ).fetchall()
     for row in rows:
@@ -113,6 +149,8 @@ def interrupt_expired(conn: sqlite3.Connection, project_id: str, now: float) -> 
 
 def cancel(conn: sqlite3.Connection, project_id: str, run_id: str) -> RunPage:
     row = load(conn, project_id, run_id)
+    if row["engine_version"] != 1:
+        raise SubmissionConflict("请使用原教学执行器的取消入口")
     if row["state"] == "running":
         conn.execute(
             """UPDATE study_turns SET state='failed',owner=NULL,lease_until=0,

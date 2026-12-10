@@ -9,7 +9,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from . import ledger, store
-from .contracts import Conflict, Projection, StepInput, Submission
+from .contracts import Conflict, Publisher, StepInput, Submission
 from .ledger import Limits
 
 StageAuthorization = Callable[[sqlite3.Connection], bool]
@@ -353,7 +353,7 @@ class Execution:
             return Outcome(reason=exc.reason)
 
     def publish(
-        self, db: sqlite3.Connection, projection: Projection, row: sqlite3.Row, result: Outcome
+        self, db: sqlite3.Connection, projection: Publisher, row: sqlite3.Row, result: Outcome
     ) -> bool:
         """Publish only after current scope, original quotes and the lease have been rechecked."""
         reason = result.reason

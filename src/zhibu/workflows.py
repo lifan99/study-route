@@ -3,7 +3,7 @@
 from collections.abc import Iterable, Mapping
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_serializer
 
 from zhibu.runtime.contracts import Action, Phase
 from zhibu.turns.questions import SubmissionConflict
@@ -36,6 +36,8 @@ PUBLIC_REASONS = {
     "invalid_model_reply",
     "model_disabled",
     "model_configuration",
+    "suggestion_invalid",
+    "dispatch_not_started",
     "model_output_truncated",
     "model_output_invalid",
     "model_refused",
@@ -72,6 +74,16 @@ class RunPage(BaseModel):
     last_seq: int
     has_more: bool
     chat_runtime: ChatRuntimeStatus | None = None
+    engine_version: Literal[2] | None = None
+    allowed_actions: list[Action] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        data = handler(self)
+        if self.engine_version is None:
+            data.pop("engine_version", None)
+            data.pop("allowed_actions", None)
+        return data
 
 
 def make_page(

@@ -121,7 +121,7 @@ def check_model_materials(root, *, new_file=None):
     (_, coverage), (_, teaching) = requests
     assert coverage["goal"] == teaching["goal"] == GOAL
     assert coverage["question"] == teaching["question"] == ""
-    assert coverage["answer"] == ANSWER and "history" not in coverage
+    assert "answer" not in coverage and "history" not in coverage
     assert teaching["answer"] == {"a1": ANSWER} and teaching["stage"] == "initial"
     assert teaching["history"] == [
         {"stage": "initial", "prompt": f"围绕「{GOAL}」，先用自己的话说说你目前的理解。"}

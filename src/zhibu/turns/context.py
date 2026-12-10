@@ -1,5 +1,6 @@
 """Prepare the history and material evidence for a reserved turn in one read snapshot."""
 
+import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -9,6 +10,42 @@ from zhibu.materials.quotes import source_reference
 
 from .basis import issued_passages
 from .readability import reading_limits
+
+
+def digest(value):
+    raw = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def input_digest(db, turn):
+    """Verify the stored business answer and its slot without copying the answer into runtime."""
+    fields = {
+        k: turn[k]
+        for k in (
+            "id",
+            "project_id",
+            "submission_id",
+            "objective_id",
+            "question_id",
+            "in_reply_to",
+            "answer",
+            "stage",
+            "prompt",
+            "situation_id",
+            "situation_delivered",
+            "prior_help",
+            "material_ids",
+            "run_editions",
+        )
+    }
+    association = db.execute(
+        """SELECT s.session_id,a.path_id,u.requested_path_id
+        FROM study_turns t LEFT JOIN turn_sessions s ON s.turn_id=t.id
+        LEFT JOIN attempt_paths a ON a.turn_id=t.id LEFT JOIN unlinked_paths u ON u.turn_id=t.id
+        WHERE t.id=?""",
+        (turn["id"],),
+    ).fetchone()
+    return digest([fields, tuple(association)])
 
 
 @dataclass(frozen=True)

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { completedStudyTurn } from './study-run.mjs';
 
-export async function verifyLearningAttemptReview(page, url, expect) {
+export async function verifyLearningAttemptReview(page, url, expect, engine) {
   for (const protectedHint of [false, true]) {
     const goal = '解释转弯时速度是否变化';
     const answer = protectedHint ? '表针没动，我认为速度没变。' : '汽车转弯时速率不变，但速度方向改变。';
@@ -52,6 +52,7 @@ export async function verifyLearningAttemptReview(page, url, expect) {
     }, { times: 1 });
     await page.getByRole('button', { name: '提交解释', exact: true }).click();
     await expect.poll(() => accepted?.status).toBe(202);
+    if (engine) assert.equal(accepted.engine_version, engine);
     const saved = await completedStudyTurn(page, expect, api, accepted.run_id);
     assert.equal(saved.answer, answer);
     assert.equal(saved.learning_path_id, path.id);

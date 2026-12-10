@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-export async function verifyLearningQuizRetry(page, url, expect) {
+export async function verifyLearningQuizRetry(page, url, expect, engine, releaseWorkers) {
   const definition = '索引把标签映射到地址。';
   const notes = '初版复习笔记。';
   const button = name => page.getByRole('button', { name, exact: true });
@@ -107,6 +107,44 @@ export async function verifyLearningQuizRetry(page, url, expect) {
     }
     await resume.click();
     await expect(choice).toBeChecked();
+    if (engine && !changed) {
+      await occupyWorkers(page, url, expect);
+      let receipt;
+      await page.route(submitUrl, async route => {
+        const response = await route.fetch();
+        receipt = {status: response.status(), location: response.headers().location, turn: await response.json()};
+        await route.abort('failed');
+      }, {times: 1});
+      try {
+        await submit.click();
+        await expect.poll(() => receipt?.status).toBe(202);
+        assert.equal(receipt.turn.state, 'running');
+        assert.equal(receipt.location, '/api/projects/' + id + '/runs/study/' + receipt.turn.id);
+        const writes = [];
+        const track = req => {if (req.method() === 'POST' && req.url().startsWith(api)) writes.push(req.url());};
+        page.on('request', track);
+        await page.reload();
+        await resume.click();
+        const original = page.getByRole('region', {name:'原作答和反馈'});
+        await expect(original.getByText(first.answer, {exact:true})).toBeVisible();
+        await expect(original.getByText('已排队', {exact:false}).first()).toBeVisible();
+        assert.deepEqual(writes, []);
+        releaseWorkers();
+        await expect(original.getByText('本题答对。', {exact:true})).toBeVisible();
+        assert.deepEqual(writes, []);
+        const review = await json(page.request.get(api + '/runs/study/' + receipt.turn.id + '/attempt'), 200);
+        assert.equal(review.answer, first.answer);
+        assert.ok(Object.keys(review.options).length > 1);
+        for (const [key, value] of Object.entries(review.options)) {
+          await expect(original.getByText(key + ' · ' + value, {exact:true})).toBeVisible();
+        }
+        assert.equal((await read()).turns.length, 1);
+        assert.equal((await json(page.request.get(api + '/runs/study/' + receipt.turn.id), 200)).engine_version, engine);
+        page.off('request', track);
+        console.log('练习 202 与 Location 丢失后冷开：原题原选项、原答和原回执可读，恢复 POST=0。');
+      } finally { releaseWorkers(); }
+      continue;
+    }
     const response = page.waitForResponse(r => r.request().method() === 'POST' && r.url() === submitUrl);
     await submit.click();
     const received = await response;
@@ -121,6 +159,11 @@ export async function verifyLearningQuizRetry(page, url, expect) {
       assert.deepEqual(sent, first);
     }
     const grade = await json(received, 200);
+    if (engine) {
+      const run = await json(page.request.get(api + '/runs/study/' + grade.id), 200);
+      assert.equal(run.engine_version, engine);
+      assert.deepEqual(run.usage, {});
+    }
     assert.equal(grade.score, changed === '出题讲义.txt' ? 'unconfirmed' : 'correct');
     await expect(page.getByText(grade.text, { exact: true })).toBeVisible();
     const saved = (await read()).turns;
@@ -139,5 +182,28 @@ export async function verifyLearningQuizRetry(page, url, expect) {
     }
     console.log(changed === '出题讲义.txt' ? '出题讲义换版：只保留作答，评分待确认。' :
       changed ? '练习重选新版后用新编号，原题依据仍有效。' : '练习刷新后恢复原答和原选材，原编号重试只保存一次。');
+  }
+}
+
+
+async function occupyWorkers(page, url, expect) {
+  for (let n = 0; n < 2; n++) {
+    const goal = '并发观察固定题：解释索引如何按标签查找地址。';
+    const created = await page.request.post(url + '/api/projects', {data: {title: goal, goal}});
+    const {id} = await created.json();
+    const api = url + '/api/projects/' + id;
+    const {question} = await (await page.request.get(api)).json();
+    const material = await page.request.post(api + '/materials', {multipart: {file: {
+      name:'固定资料.txt', mimeType:'text/plain', buffer: Buffer.from(goal),
+    }}});
+    const run = await page.request.post(api + '/runs/study', {data: {
+      question_id: question.question_id, objective_id: question.objective_id,
+      submission_id:'fill-worker', answer:goal, material_ids:[(await material.json()).id],
+    }});
+    const {run_id} = await run.json();
+    await expect.poll(async () => {
+      const history = await page.request.get(url + '/api/v2/projects/' + id + '/turns/' + run_id + '/calls');
+      return (await history.json()).calls?.[0]?.state;
+    }).toBe('sent');
   }
 }

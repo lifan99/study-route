@@ -142,7 +142,10 @@ class ModelHistoryScopeTest(unittest.TestCase):
         self.turn([self.b], A)
         for phase, body in self.payloads:
             data = json.loads(body["messages"][-1]["content"])
-            self.assertIn(A, json.dumps(data.pop("answer"), ensure_ascii=False), phase)
+            if phase == "teaching_suggestion":
+                self.assertIn(A, json.dumps(data.pop("answer"), ensure_ascii=False), phase)
+            else:
+                self.assertNotIn("answer", data)
             self.assertNotIn(A, json.dumps(data, ensure_ascii=False), phase)
         self.assert_private(OLD_ANSWER)
 

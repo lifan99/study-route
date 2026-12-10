@@ -25,6 +25,7 @@ from .contracts import (
     TurnCommand,
     Wait,
 )
+from .native import Execution, NativeCapability, NativeResult, Ownership
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,7 @@ class Claim:
     project_id: str
     turn_id: str
     generation: int
-    capability: Capability | gateway.GatewayCapability
+    capability: Capability | gateway.GatewayCapability | NativeCapability
     context: StepInput
 
 
@@ -41,10 +42,12 @@ class TurnService:
         self,
         open_db: Callable[[], sqlite3.Connection],
         projection: Projection,
-        capabilities: Mapping[str, Capability | gateway.GatewayCapability],
+        capabilities: Mapping[str, Capability | gateway.GatewayCapability | NativeCapability],
         *,
         accepting: bool,
         lease_seconds: float,
+        native_publishers: Mapping[str, Callable[[sqlite3.Connection, sqlite3.Row], int]]
+        | None = None,
         public_readers: Mapping[str, PublicReader] | None = None,
     ):
         if not 0 < lease_seconds <= 3600:
@@ -52,6 +55,7 @@ class TurnService:
         self.open_db = open_db
         self.projection = projection
         self.capabilities = dict(capabilities)
+        self.native_publishers = dict(native_publishers or {})
         self.public_readers = dict(public_readers or {})
         self.closed_capabilities: frozenset[str] = frozenset()
         self.accepting = accepting
@@ -63,6 +67,21 @@ class TurnService:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
+    def publish(self, db, row):
+        publisher = self.native_publishers.get(row["capability"], self.projection.publish)
+        return publisher(db, row)
+
+    def enqueue_native(self, db, pid, tid, name, route):
+        cap = self.capabilities.get(name)
+        if not isinstance(cap, NativeCapability) or not cap.supports_route(route):
+            raise Denied("教学执行实现尚未注册")
+        row = db.execute(
+            """INSERT INTO runtime_turns(id,project_id,capability,capability_version,replay_safe,
+               prompt,phase,native_route) VALUES(?,?,?,?,1,'','queued',?) RETURNING *""",
+            (tid, pid, name, cap.version, route),
+        ).fetchone()
+        store.transition(db, self, row, "queued")
+
     def admit(self, project_id: str, req: Submission) -> Snapshot:
         """Resolve the authorized native receipt before the new-admission switch.
 
@@ -70,6 +89,8 @@ class TurnService:
         receipt stays with V1. The native projection and queued work appear together.
         """
         with self._write() as db:
+            if req.capability in self.native_publishers:
+                raise Denied("请使用此能力的专用入口")
             prior = self.projection.prior(db, project_id, req.submission_id)
             if prior is not None:
                 if prior["engine_version"] != 2:
@@ -113,7 +134,7 @@ class TurnService:
                     cap.ports.route_id,
                     cap.ports.dispatch_blocker(project_id, editions),
                 )
-            return store.snapshot(store.transition(db, self.projection, row, "queued"))
+            return store.snapshot(store.transition(db, self, row, "queued"))
 
     def _public_visibility(self, db, row, sources: list[dict]) -> PublicVisibility:
         policy = self.public_readers.get(row["capability"])
@@ -143,6 +164,8 @@ class TurnService:
     def command(self, project_id: str, tid: str, cmd: TurnCommand) -> Snapshot:
         with self._write() as db:
             row = store.load(db, project_id, tid)
+            if row["capability"] in self.native_publishers:
+                raise Denied("请使用此能力的专用入口")
             return self.public_snapshot(db, row, self._apply(db, row, cmd, "v2"))
 
     def legacy_command(
@@ -158,6 +181,8 @@ class TurnService:
         """Translate the observed legacy event to its exact revision and wait slot."""
         with self._write() as db:
             row = store.load(db, project_id, tid)
+            if row["capability"] in self.native_publishers:
+                raise Conflict("请使用此能力的专用命令入口")
             revision = row["revision"]
             wait_id = None
             if after is not None:
@@ -192,6 +217,9 @@ class TurnService:
             else:
                 raise Conflict("当前活动没有这个命令或等待问题")
             return self._apply(db, row, cmd, "legacy")
+
+    def apply_native_command(self, db, row, cmd):
+        return self._apply(db, row, cmd, "native")
 
     def _apply(
         self, db: sqlite3.Connection, row: sqlite3.Row, cmd: TurnCommand, origin: str
@@ -231,7 +259,7 @@ class TurnService:
             )
         updated = store.transition(
             db,
-            self.projection,
+            self,
             row,
             "canceled" if cmd.action == "cancel" else "queued",
             reason="canceled" if cmd.action == "cancel" else None,
@@ -278,11 +306,11 @@ class TurnService:
             for row in expired:
                 dispatched = ledger.abandon(db, row["id"])
                 if row["replay_safe"] and not dispatched:
-                    store.transition(db, self.projection, row, "interrupted", reason="worker_lost")
+                    store.transition(db, self, row, "interrupted", reason="worker_lost")
                 else:
                     store.transition(
                         db,
-                        self.projection,
+                        self,
                         row,
                         "reconciliation_required",
                         reason="external_result_unknown",
@@ -299,11 +327,13 @@ class TurnService:
             cap = self.capabilities.get(row["capability"])
             if cap is None or cap.version != row["capability_version"]:
                 return False
+            if row["native_route"] is not None or isinstance(cap, NativeCapability):
+                return isinstance(cap, NativeCapability) and cap.supports_route(row["native_route"])
             route = cap.ports.route_id if isinstance(cap, gateway.GatewayCapability) else None
             return route == row["route_id"]
 
         with closing(self.open_db()) as reader:
-            candidates = reader.execute("""SELECT t.id,t.project_id,t.capability,t.capability_version,s.route_id
+            candidates = reader.execute("""SELECT t.id,t.project_id,t.capability,t.capability_version,t.native_route,s.route_id
                 FROM runtime_turns t LEFT JOIN runtime_gateway_scopes s ON s.turn_id=t.id
                 WHERE t.phase IN ('queued','interrupted') ORDER BY t.rowid""")
             selected = next(
@@ -322,19 +352,19 @@ class TurnService:
                 return None
             if cap.replay_safe != bool(row["replay_safe"]):
                 store.transition(
-                    db, self.projection, row, "reconciliation_required", reason="capability_changed"
+                    db, self, row, "reconciliation_required", reason="capability_changed"
                 )
                 return None
             if row["generation"] >= store.MAX_CLAIMS:
-                store.transition(db, self.projection, row, "failed", reason="budget_exhausted")
+                store.transition(db, self, row, "failed", reason="budget_exhausted")
                 return None
             if row["phase"] == "interrupted":
-                row = store.transition(db, self.projection, row, "queued")
+                row = store.transition(db, self, row, "queued")
             db.execute(
                 "UPDATE runtime_turns SET generation=generation+1,lease_until=? WHERE id=?",
                 (time.time() + self.lease_seconds, row["id"]),
             )
-            owned = store.transition(db, self.projection, row, "running")
+            owned = store.transition(db, self, row, "running")
             return Claim(
                 owned["project_id"],
                 owned["id"],
@@ -354,7 +384,14 @@ class TurnService:
             claim.generation,
         )
 
-    def execute(self, claim: Claim) -> Finish | Wait | gateway.Outcome:
+    def _native(self, claim):
+        return Execution(
+            claim.project_id, claim.turn_id, claim.generation, self.open_db, self._write
+        )
+
+    def execute(self, claim: Claim) -> Finish | Wait | gateway.Outcome | NativeResult:
+        if isinstance(claim.capability, NativeCapability):
+            return claim.capability.execute(self._native(claim))
         if isinstance(claim.capability, gateway.GatewayCapability):
             return self._gateway(claim).run(claim.context)
         return claim.capability.step(claim.context)
@@ -384,7 +421,9 @@ class TurnService:
                     refs = []
             return ledger.history(db, tid, refs)
 
-    def finish(self, claim: Claim, decision: Finish | Wait | gateway.Outcome | None) -> bool:
+    def finish(
+        self, claim: Claim, decision: Finish | Wait | gateway.Outcome | NativeResult | None
+    ) -> bool:
         """A late or canceled executor has no publication rights, even without a replacement.
 
         Check time only after taking the write lock. Publication, old projection, domain
@@ -394,16 +433,26 @@ class TurnService:
             row = store.load(db, claim.project_id, claim.turn_id)
             if not store.owns(row, claim.generation):
                 return False
+            if isinstance(claim.capability, NativeCapability):
+                if ledger.abandon(db, row["id"]):
+                    phase, reason = "reconciliation_required", "external_result_unknown"
+                elif isinstance(decision, claim.capability.result_type):
+                    owner = Ownership(claim.project_id, claim.turn_id, claim.generation)
+                    phase, reason = claim.capability.commit(db, owner, decision)
+                else:
+                    phase, reason = "failed", "processing_failed"
+                store.transition(db, self, row, phase, reason=reason)
+                return True
             if isinstance(claim.capability, gateway.GatewayCapability):
                 result = decision if isinstance(decision, gateway.Outcome) else gateway.Outcome()
-                return self._gateway(claim).publish(db, self.projection, row, result)
+                return self._gateway(claim).publish(db, self, row, result)
             if (
                 isinstance(decision, Wait)
                 and isinstance(decision.question, str)
                 and 0 < len(decision.question.strip()) <= 2000
             ):
                 if row["generation"] >= store.MAX_CLAIMS:
-                    store.transition(db, self.projection, row, "failed", reason="budget_exhausted")
+                    store.transition(db, self, row, "failed", reason="budget_exhausted")
                     return True
                 store.transition(
                     db,
@@ -419,9 +468,9 @@ class TurnService:
                 and isinstance(decision.text, str)
                 and 0 < len(decision.text.strip()) <= 16000
             ):
-                store.transition(db, self.projection, row, "completed", text=decision.text)
+                store.transition(db, self, row, "completed", text=decision.text)
             elif row["replay_safe"]:
-                store.transition(db, self.projection, row, "failed", reason="execution_failed")
+                store.transition(db, self, row, "failed", reason="execution_failed")
             else:
                 store.transition(
                     db,

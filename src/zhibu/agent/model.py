@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, closing
 from contextvars import ContextVar
 from ipaddress import ip_address
+from typing import get_args
 from urllib.parse import urlsplit
 
 import httpx
@@ -67,6 +68,37 @@ def check_endpoint(base_url: str) -> None:
         valid = False
     if not valid:
         raise ModelUnavailable("模型地址无效。请配置 HTTPS 服务或本机 HTTP 回环地址。")
+
+
+def endpoint_identity(base_url: str) -> tuple[str, str, int, str] | None:
+    try:
+        check_endpoint(base_url)
+    except ModelUnavailable:
+        return None
+    address = urlsplit(base_url)
+    host = address.hostname or ""
+    port = address.port if address.port is not None else (443 if address.scheme == "https" else 80)
+    path = address.path.rstrip("/")
+    official = address.scheme == "https" and host == "api.deepseek.com" and port == 443
+    if path not in {"", "/v1"} or not (is_loopback(host) or official):
+        return None
+    return address.scheme, host, port, path
+
+
+_DEEPSEEK_REASONING_MODELS = frozenset({"deepseek-flash", "deepseek-v4-pro"})
+_DEEPSEEK_REASONING_EFFORTS: tuple[ReasoningEffort, ...] = get_args(ReasoningEffort)
+
+
+def provider_reasoning_efforts(base_url: str, model: str) -> tuple[ReasoningEffort, ...]:
+    """Only send provider-specific thinking controls to an exact supported route."""
+    endpoint = endpoint_identity(base_url)
+    if (
+        endpoint is not None
+        and endpoint[1] == "api.deepseek.com"
+        and model in _DEEPSEEK_REASONING_MODELS
+    ):
+        return _DEEPSEEK_REASONING_EFFORTS
+    return ()
 
 
 def _read_once(
@@ -144,6 +176,7 @@ def complete(
     max_tokens: int,
     deadline: float,
     transport: httpx.BaseTransport | None,
+    require_final_200: bool = False,
     trust_env: bool | None = None,
     reasoning_effort: ReasoningEffort | None = None,
 ) -> tuple[str, dict[str, int]]:
@@ -162,8 +195,7 @@ def complete(
         },
         "stream": False,
     }
-    if reasoning_effort is not None:
-        # These controls are sent only by the validated DeepSeek chat route.
+    if reasoning_effort in provider_reasoning_efforts(base_url, model):
         payload.pop("temperature")
         payload["thinking"] = {"type": "disabled" if reasoning_effort == "off" else "enabled"}
         if reasoning_effort != "off":
@@ -198,13 +230,14 @@ def complete(
     # The synchronous JSON-object API specifies HTTP 200 for a completed response.
     # A 202 receipt can report cost before the result exists; only reconciliation
     # can resolve that dispatch. Legacy schema clients retain their 2xx handling.
-    pending = schema is None and status != 200
+    strict = require_final_200 or schema is None
+    pending = strict and status != 200
     invalid_reason = "model_result_unknown" if pending else "model_output_invalid"
     if raw is None:
         raise ModelUnavailable("模型返回内容超过预算，请重试。", reason=invalid_reason)
     invalid = "模型未返回完整的判读，请重试。"
     try:
-        body, duplicate = _parse_envelope(raw, strict=schema is None)
+        body, duplicate = _parse_envelope(raw, strict=strict)
         usage = body.get("usage") or {}
         counts = {
             name: usage[name]
@@ -223,7 +256,7 @@ def complete(
         raise ModelUnavailable(invalid, reason="model_output_invalid", usage=counts)
     try:
         choices = body["choices"]
-        if schema is None and len(choices) != 1:
+        if strict and len(choices) != 1:
             raise ValueError
         choice = choices[0]
         if choice["finish_reason"] == "length":
@@ -231,7 +264,7 @@ def complete(
         message = choice["message"]
         if choice["finish_reason"] == "content_filter" or message.get("refusal"):
             raise ModelUnavailable(invalid, reason="model_refused", usage=counts)
-        if schema is None and (message.get("tool_calls") or message.get("server_tool_calls")):
+        if strict and (message.get("tool_calls") or message.get("server_tool_calls")):
             raise ValueError
         content = message["content"]
         if choice["finish_reason"] != "stop" or not isinstance(content, str):

@@ -14,7 +14,7 @@ const exportSchema = [
   'from pathlib import Path',
   'from zhibu.app import create_app',
   'with tempfile.TemporaryDirectory() as data:',
-  '    print(json.dumps(create_app(Path(data)).openapi()))',
+  '    print(json.dumps(create_app(Path(data), study_v2=True).openapi()))',
 ].join('\n');
 const schema = JSON.parse(execFileSync(python, ['-c', exportSchema], { cwd: root, encoding: 'utf8' }));
 const prefix = '// Generated from the FastAPI OpenAPI schema; update with node scripts/check-api.mjs --write.\n';

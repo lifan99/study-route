@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from zhibu.agent.model import ModelUnavailable
 from zhibu.evidence.adjudication import checked_quotes
 from zhibu.materials import library
-from zhibu.turns import questions, store
+from zhibu.turns import questions, runs, store
 from zhibu.turns.basis import read_frozen_sources
 
 from . import organizer, paths
@@ -234,6 +234,8 @@ def prior_exposures(
 
 def open_question_hint(conn: sqlite3.Connection, project_id: str, req: QuestionHint) -> dict:
     """Expose a published learning-path lesson after the learner opens this exact question."""
+    if runs.project_busy(conn, project_id, time.time()):
+        raise questions.SubmissionConflict("这份作答已开始处理，请等待下一道问题")
     issued = conn.execute(
         """SELECT 1 FROM study_issue_requests r JOIN issue_context c
         ON c.project_id=r.project_id AND c.request_id=r.request_id

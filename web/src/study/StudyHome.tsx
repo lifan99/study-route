@@ -1,3 +1,4 @@
+import {currentStudy, StudyReceipt} from './StudyReceipt';
 import { useEffect, useState } from 'react';
 import { ApiError, message, projectUrl, request } from '../api/client';
 import type { Material, ModelStatus, Project, Snapshot } from '../api/client';
@@ -13,7 +14,7 @@ type Card = Paper['questions'][number];
 type Next = {parent_id: string | null; objective_id: string; goal: string; reason: string; card: Card | null; paper_id: string | null; session_id: string | null};
 type Home = {paths: {id: string; name: string}[]; path_id: string | null; next: Next | null;
   last: {id: string; prompt: string; answer: string; status: string | null; score: string | null;
-    feedback: string | null; feedback_protected: boolean} | null};
+    options?: Record<string, string>; feedback: string | null; feedback_protected: boolean} | null};
 type Activity = {selection: StudySelection; bound: BoundQuestion; card: Card; paper: Paper | null};
 
 const reasons: Record<string, string> = {new_round: '开始新一轮', answer_pending: '续做待答原题', review: '复习当前知识点',
@@ -51,6 +52,7 @@ export function StudyHome({project, modelStatus, origin, path, handoff}: {projec
   const base = projectUrl(project.id);
   const [home, setHome] = useState<Home | null>(null);
   const [materials, setMaterials] = useState<Material[]>([]);
+  const [receipt, setReceipt] = useState<string | null>(null);
   const [activity, setActivity] = useState<Activity | null>(null);
   const [error, setError] = useState('');
   const [generation, setGeneration] = useState(0);
@@ -97,6 +99,13 @@ export function StudyHome({project, modelStatus, origin, path, handoff}: {projec
         setHome(fresh);
         throw new Error('路径或原题已变化，请重新选择。');
       }
+      if (next.session_id) {
+        const original = await currentStudy(base, {objective_id: next.objective_id,
+          question_id: next.card.question_id, path_id: fresh.path_id, session_id: next.session_id,
+          in_reply_to: next.parent_id, submission_id: homeDraft(project.id, fresh)?.draft.pending?.submission_id});
+        if (window.location.hash !== address) return;
+        if (original) { setReceipt(original.run_id); return; }
+      }
       const confirmed = docs.filter(m => selectedEditions[m.id] === m.version);
       if (confirmed.length !== Object.keys(selectedEditions).length) {
         setMaterials(docs);
@@ -130,8 +139,9 @@ export function StudyHome({project, modelStatus, origin, path, handoff}: {projec
     finally { setBusy(false); }
   }
   function homeAgain() {
-    setActivity(null); setHome(null); setGeneration(n => n + 1);
+    setReceipt(null); setActivity(null); setHome(null); setGeneration(n => n + 1);
   }
+  if (receipt) return <section><button onClick={homeAgain}>回学习首页</button><StudyReceipt endpoint={base} id={receipt} /></section>;
   if (activity) return <section>
     <button onClick={homeAgain}>回学习首页</button>
     {activity.paper ? <AnswerCard endpoint={base} paper={activity.paper} card={activity.card}
@@ -156,6 +166,7 @@ export function StudyHome({project, modelStatus, origin, path, handoff}: {projec
           <section aria-label="原作答和反馈" className="record-detail">
             <h3>当时的问题</h3>
             <p>{home.last.prompt}</p>
+            {Object.entries(home.last.options ?? {}).map(([key, value]) => <p key={key}>{key} · {value}</p>)}
             <h3>我的原话</h3>
             <p className="verbatim">{home.last.answer}</p>
             {home.last.feedback && <>
