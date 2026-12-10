@@ -51,7 +51,7 @@ export function Workspace(props: WorkspaceProps) {
   );
 }
 
-export type BoundQuestion = {id: string; parent: string | null; issued: boolean; materials: Material[]};
+export type BoundQuestion = {handoff?: {chat: string; message: string}; id: string; parent: string | null; issued: boolean; materials: Material[]};
 
 export function SelectedWorkspace({
   project,
@@ -273,6 +273,7 @@ export function SelectedWorkspace({
     sessionStorage.setItem(key, id);
     let live = true;
     post(endpoint + '/questions', {
+      ...(bound?.handoff && {handoff: bound.handoff}),
       path_id: selection.pathId,
       session_id: studySession,
       objective_id: card.objective_id,

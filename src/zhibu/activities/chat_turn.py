@@ -53,8 +53,18 @@ class _StageData(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
 
 
+class _LearningIntent(_StageData):
+    mode: Literal["resume", "new"]
+    topic: str | None = Field(None, min_length=1, max_length=128)
+    session: str | None = Field(None, min_length=1, max_length=128)
+    path: str | None = Field(None, min_length=1, max_length=128)
+
+
 class _Plan(_StageData):
-    action: Literal["answer", "search", "search_web", "clarify", "insufficient"]
+    learning: _LearningIntent | None = None
+    action: Literal[
+        "answer", "search", "search_web", "clarify", "insufficient", "recommend_learning"
+    ]
     source_required: bool
     query: str | None = Field(default=None, min_length=1, max_length=240)
     question: str | None = Field(default=None, min_length=1, max_length=1000)
@@ -62,6 +72,10 @@ class _Plan(_StageData):
 
     @model_validator(mode="after")
     def check_action(self):
+        if (self.action == "recommend_learning") != (self.learning is not None) or (
+            self.learning and self.source_required
+        ):
+            raise ValueError("learning intent does not match action")
         if (self.action in {"search", "search_web"}) != (self.query is not None) or (
             (self.action == "clarify") != (self.question is not None)
         ):
@@ -105,6 +119,8 @@ def _validated(stage: str, raw: dict, packet: dict) -> dict:
         result = schema.model_validate(raw).model_dump()
     except ValidationError:
         raise Failure("model_output_invalid") from None
+    if stage == "plan" and result["learning"] is None:
+        del result["learning"]
     if stage == "plan" and result["action"] == "search_web":
         query = result.pop("query")
         result["web_span"] = (
@@ -409,6 +425,13 @@ def decide(execution: Execution, request: StepInput, frozen: dict) -> Outcome:
             resolved_question = resolved_question or plan.get("resolved_question")
             if resolved_question is not None:
                 packet["resolved_question"] = resolved_question
+        if plan["action"] == "recommend_learning":
+            if searches or required or frozen.get("question"):
+                return _gap()
+            return Outcome(
+                reply={"kind": "general", "text": "请确认本次学习的目标。", "citations": []},
+                completion_reason="learning_proposal",
+            )
         if plan["action"] == "search_web":
             query = chat_web.from_span(request.prompt, plan.get("web_span"))
             if not packet.get("may_search_web") or not query:

@@ -13,11 +13,12 @@ export type SavedChat = {
   sources: Citation[]; web_sources: ChatWebSource[]; notice: string;
   clarifications: {question: string; answer: string}[];
   editions: Record<string, string>; engine: number; can_link: boolean;
+  learning_handoff?: {mode: 'resume' | 'new'; goal: string; path_name: string; path_id: string};
   retrieval?: RetrievalTrace; reason?: string | null;
 };
 
-export function ChatMessage({project, item, refresh, learnHref, isOrigin}: {
-  isOrigin: boolean; learnHref: string; project: string; item: SavedChat; refresh: (id: string) => Promise<void>;
+export function ChatMessage({project, item, refresh, learnHref, handoffHref, isOrigin}: {
+  handoffHref?: string; isOrigin: boolean; learnHref: string; project: string; item: SavedChat; refresh: (id: string) => Promise<void>;
 }) {
   const base = projectUrl(project);
   const terminal = ['completed', 'canceled', 'partial'].includes(item.state);
@@ -66,6 +67,11 @@ export function ChatMessage({project, item, refresh, learnHref, isOrigin}: {
     </div>)}
     {item.notice && <p>{item.notice}</p>}
     {item.text && <p className="verbatim">{item.text}</p>}
+    {item.learning_handoff && handoffHref && <aside aria-label="学习建议">
+      <strong>{item.learning_handoff.mode === 'resume' ? '继续待答会话' : '在已有路径开始新一轮'}</strong>
+      <p>{item.learning_handoff.path_name} · {item.learning_handoff.goal}</p>
+      <a href={handoffHref}>查看学习建议</a>
+    </aside>}
     <Sources projectId={project} sources={item.sources} />
     <ChatWebSources sources={item.web_sources} />
     <ChatRetrieval project={project} trace={item.retrieval} state={item.state} reason={item.reason}

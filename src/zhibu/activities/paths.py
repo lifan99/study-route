@@ -111,8 +111,15 @@ def validate_spec(conn, project_id, spec):
 
 
 def pending_questions(conn: sqlite3.Connection, project_id: str, path_id: str) -> Iterator[dict]:
+    for row in pending_issues(conn, project_id, path_id):
+        yield {key: row[key] for key in ("question_id", "objective_id", "session_id")}
+
+
+def pending_issues(
+    conn: sqlite3.Connection, project_id: str, path_id: str
+) -> Iterator[sqlite3.Row]:
     rows = conn.execute(
-        """SELECT r.question_id,r.objective_id,c.session_id,q.purpose FROM study_issue_requests r
+        """SELECT r.request_id,r.in_reply_to,r.question_id,r.objective_id,c.session_id,q.purpose FROM study_issue_requests r
         JOIN study_questions q ON q.id=r.question_id JOIN issue_context c
         ON c.project_id=r.project_id AND c.request_id=r.request_id WHERE r.project_id=? AND c.path_id=?
         AND NOT EXISTS (SELECT 1 FROM study_turns t JOIN attempt_paths a ON a.turn_id=t.id WHERE t.question_id=r.question_id
@@ -129,7 +136,7 @@ def pending_questions(conn: sqlite3.Connection, project_id: str, path_id: str) -
             current = questions.active_study_card(conn, project, row["objective_id"])
             if not current or current["question_id"] != row["question_id"]:
                 continue
-        yield {key: row[key] for key in ("question_id", "objective_id", "session_id")}
+        yield row
 
 
 def write_path(conn, project_id, spec, path_id):

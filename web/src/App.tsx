@@ -262,7 +262,7 @@ export function App() {
               ) : route.view === 'home' ? (
                 <Overview projects={projects} />
               ) : route.view === 'learn' && project && status ? (
-                <StudyHome key={JSON.stringify([project.id, route.pathId])} path={route.pathId} project={project} modelStatus={status} origin={origin} />
+                <StudyHome key={route.handoff ? route.href : JSON.stringify([project.id, route.pathId])} handoff={route.handoff} path={route.pathId} project={project} modelStatus={status} origin={origin} />
               ) : route.view === 'chat' && project ? (
                 <ChatHome key={project.id} project={project} session={route.params.get('session') || ''}
                   anchor={route.params.get('message') || ''} onPosition={setChatPosition} />

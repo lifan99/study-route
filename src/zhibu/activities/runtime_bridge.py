@@ -4,9 +4,10 @@ import json
 import sqlite3
 import time
 
+from zhibu.runtime import ledger
 from zhibu.runtime.contracts import Denied, Submission
 
-from . import chat_context
+from . import chat_context, learning_handoff
 from .jobs import Request
 
 
@@ -149,6 +150,21 @@ class ActivityProjection:
             output = {"kind": kind, "text": text, "sources": json.loads(row["sources"])}
             if external := json.loads(row["external_sources"]):
                 output["external_sources"] = external
+            if phase == "completed" and reason == "learning_proposal":
+                # A learning plan can follow one clarification, but never a source search.
+                step = "plan.1" if row["answer"] is not None else "plan.0"
+                plan = json.loads(ledger.call(db, row["id"], step)["checkpoint"])
+                card = learning_handoff.propose(
+                    db, row["project_id"], (row["prompt"], row["answer"] or ""), plan["learning"]
+                )
+                if card:
+                    output["learning_handoff"] = card
+                else:
+                    output["text"] = (
+                        "请指定已有路径中一个尚未签题的知识点，开始新一轮学习。"
+                        if plan["learning"]["mode"] == "new"
+                        else "请指定要继续的已有路径、知识点或待答会话，再试一次。"
+                    )
         elif question is not None:
             output = {"kind": "clarification", "text": question}
         if row["capability"] == "chat" and phase == "queued" and row["answer"] is not None:

@@ -34,6 +34,7 @@ from zhibu.activities import (
     chat_settings,
     chat_visibility,
     jobs,
+    learning_handoff,
     lessons,
     margins,
     media,
@@ -85,7 +86,14 @@ class ReviewDisclosure(BaseModel):
     delivery: Literal["uncertain", "delivered"]
 
 
+class ChatHandoffRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    chat: str = Field(min_length=1, max_length=128)
+    message: str = Field(min_length=1, max_length=128)
+
+
 class QuestionRequest(BaseModel):
+    handoff: ChatHandoffRef | None = None
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
     path_id: str | None = Field(default=None, min_length=1, max_length=128)
     question_id: str | None = Field(default=None, min_length=1, max_length=128)
@@ -416,6 +424,20 @@ def create_app(
                 "SELECT * FROM study_issue_requests WHERE project_id=? AND request_id=?",
                 (project_id, body.request_id),
             ).fetchone()
+            if body.handoff and not prior:
+                ref = body.handoff
+                target = learning_handoff.resolve(
+                    db, project_id, ref.chat, ref.message, body.path_id
+                )
+                if (
+                    target["mode"] != "new"
+                    or target["session_id"] != body.session_id
+                    or target["objective_id"] != body.objective_id
+                    or target["question_id"] != body.question_id
+                    or target["parent_id"] != body.in_reply_to
+                    or not runtime.saved_visibility(db, project_id, ref.message, []).answer_visible
+                ):
+                    raise questions.SubmissionConflict("学习目标已变化，请重新选择。")
             card = questions.issue(
                 db,
                 service.get_project(db, project_id),

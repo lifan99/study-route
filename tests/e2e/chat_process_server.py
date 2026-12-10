@@ -31,6 +31,18 @@ def respond(req):
             action = "clarify"
         elif "补查" in prompt and len(packet["searches"]) == 1:
             action = "search:无对应术语"
+    if packet["stage"] == "plan" and prompt in {
+        "请继续会话 session-a 的待答题",
+        "我想在演练路径开始新一轮",
+    }:
+        intent = (
+            {"mode": "resume", "session": "session-a"}
+            if "session-a" in prompt
+            else {"mode": "new", "topic": "演练路径"}
+        )
+        return fixed_response(
+            {"action": "recommend_learning", "source_required": False, "learning": intent}
+        )
     body = fixed_body(packet, action)
     if packet["stage"] == "plan" and "沿用" in prompt:
         body["source_required"] = True

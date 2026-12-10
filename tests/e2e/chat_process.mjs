@@ -1,5 +1,6 @@
 // Built UI, real local API, saved SQLite, and in-memory model responses only.
 import assert from 'node:assert/strict';
+import {verifyHandoff} from './learning-handoff.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -91,6 +92,9 @@ try {
   assert.deepEqual(initialCalls.calls.map(c => [c.step, c.attempts]), [['plan.0', 1], ['answer', 1]]);
   console.log('Verified: lost browser receipt recovers the same reply after reload, with no second POST.');
 
+  await expect(article(directPrompt).getByRole('link', {name:'查看学习建议'})).toHaveCount(0);
+  await verifyHandoff({tab, url, pid, send, article, expect});
+  await tab.goto(url + path);
   await tab.getByRole('checkbox', {name: '规程.txt', exact: true}).check();
   await send('零命中');
   await expect(await process('零命中')).toContainText('首查 · 没有找到资料');

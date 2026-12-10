@@ -5,22 +5,22 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Query
 
-from zhibu.activities import chat_trace, chat_visibility, jobs
+from zhibu.activities import chat_trace, chat_visibility, jobs, learning_handoff
 from zhibu.runtime.contracts import PublicVisibility
 from zhibu.turns import questions, store
 
 
 def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
-    router = APIRouter(prefix="/chats")
+    router = APIRouter()
 
-    @router.post("")
+    @router.post("/chats")
     def new_session(project_id: str):
         with closing(open_db()) as db:
             store.get_project(db, project_id)
         # Empty sessions need an address but no saved transcript or receipt.
         return {"session_id": uuid4().hex}
 
-    @router.get("")
+    @router.get("/chats")
     def sessions(project_id: str, before: int | None = Query(None, gt=0)):
         with closing(open_db()) as db:
             store.get_project(db, project_id)
@@ -38,7 +38,16 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
             "before": rows[39]["position"] if len(rows) > 40 else None,
         }
 
-    @router.get("/{session_id:path}")
+    @router.get("/learning-handoffs/{message_id}")
+    def learning_target(project_id: str, session_id: str, message_id: str, path_id: str):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            item = learning_handoff.resolve(db, project_id, session_id, message_id, path_id)
+            if not runtime.saved_visibility(db, project_id, message_id, []).answer_visible:
+                raise questions.SubmissionConflict("学习目标已变化，请重新选择。")
+            return learning_handoff.home(db, item)
+
+    @router.get("/chats/{session_id:path}")
     def messages(
         project_id: str,
         session_id: str,
@@ -93,6 +102,11 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                 history.append(
                     {
                         "id": row["id"],
+                        **(
+                            {"learning_handoff": output["learning_handoff"]}
+                            if visible and output.get("learning_handoff")
+                            else {}
+                        ),
                         "request_id": row["request_id"],
                         "prompt": job["prompt"],
                         "state": job["workflow_state"],

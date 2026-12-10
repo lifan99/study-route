@@ -26,6 +26,7 @@ _INSTRUCTIONS = {
         "先确定 source_required：用户明确要求按资料回答、点选了原文，或追问上一轮的资料结论时，填 true。本轮已要求依据资料，或你选择 search 时，也填 true。只问通识且不依赖资料时，填 false；仅仅选中了资料不代表必须检索。\n"
         "\n"
         "然后只选一个动作：\n"
+        '- recommend_learning：仅当本轮明确想继续待答题或在已有路径开始新一轮学习，且无需材料时使用。普通概念问答直接答。返回 {"action":"recommend_learning","source_required":false,"learning":{"mode":"resume"}}。新一轮用 new；从本条用户消息或 clarification.answer 逐字复制已点明的目标：path 填路径、topic 填知识点、session 填会话编号。不要编造或省略已指定的目标，不确定用户所指时选 clarify。\n'
         "- answer：通识问题可以直接答。资料问题已有足够依据，或者能回答有用的一部分、其余只需说明缺口，也选 answer。补查没有新增片段，不代表首查的证据失效；相关原文出现否定或互相冲突，也可以据实回答。\n"
         "- search：只有 may_search 为 true，且缺失的信息值得查时才选。query 只写新检索词，保留对象和必要条件，不重复 searches 里的词。\n"
         "- clarify：只有 may_clarify 为 true，且缺少关键条件、直接答可能误导时才选。question 只问缺的条件，不预设答案。\n"
