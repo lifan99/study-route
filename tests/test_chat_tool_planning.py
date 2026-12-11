@@ -2050,8 +2050,9 @@ def prior_chat_database(tmp_path):
     shutil.copyfile(fixture / "legacy.db", tmp_path / "zhibu.sqlite3")
     # Adapt only the synthetic test copy; product startup must not migrate a legacy data directory.
     with closing(connect(tmp_path)) as db, db:
-        db.execute("ALTER TABLE materials ADD COLUMN library_id TEXT")
-        db.execute("ALTER TABLE materials ADD COLUMN relative_directory TEXT NOT NULL DEFAULT ''")
+        from library_fixture import mark_project_materials
+
+        mark_project_materials(db)
     return manifest
 
 

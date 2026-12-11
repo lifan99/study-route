@@ -35,7 +35,7 @@ test('编辑、断线、刷新、重试、展示回执与原页引用', async ({
     if (path.endsWith('/materials')) return json([material]);
     if (path.endsWith('/p'))
       return json({
-        project, in_reply_to:completed?turn.id:null,study_state:'awaiting_answer',
+        project, objective: {id: 'goal', goal: project.goal}, in_reply_to:completed?turn.id:null,study_state:'awaiting_answer',
         stage: 'initial',
         prompt: '为什么速度有变化？',
         turns: completed ? [turn] : [],
@@ -61,7 +61,7 @@ test('编辑、断线、刷新、重试、展示回执与原页引用', async ({
   await page.goto('/#/projects/p/study');
   await page.getByRole('textbox', { name: '我的解释' }).fill('方向变了');
   await page.getByRole('button', { name: '提交解释' }).click();
-  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(page.getByRole('alert').filter({hasText:'连接中断'})).toBeVisible();
   await page.reload();
   await expect(page.getByRole('textbox', { name: '我的解释' })).toHaveValue('方向变了');
   await page.getByRole('button', { name: '重试提交' }).click();
@@ -125,6 +125,8 @@ test('窄屏能创建项目并从工作台切换', async ({ page }) => {
   await page.getByLabel('项目名称').fill('生物复习');
   await page.getByLabel('学习目标').fill('区分遗传和变异');
   await page.getByRole('button', { name: '创建项目', exact: true }).click();
+  await page.getByRole('link', {name:'学习活动与作品', exact:true}).click();
+  await page.getByRole('button', {name:'学习路径与复习', exact:true}).click();
   await expect(page.getByRole('heading', { name: '生物复习' })).toBeVisible();
   await page.getByRole('link', { name: '开始学习', exact: true }).click();
   await expect(page.getByLabel('我的解释')).toBeVisible();
@@ -167,7 +169,7 @@ test('最后一段关键引文进入视口之后才回执', async ({ page }) => 
     if (path.endsWith('/materials')) return route.fulfill({ json: [] });
     return route.fulfill({
       json: {
-        project: p,
+        project: p, objective: {id: 'goal', goal: p.goal},
         stage: 'initial',
         in_reply_to: turn.id,
         prompt: '再解释一次',
@@ -227,7 +229,7 @@ test('失败的作答保留在记录中，原请求和依据不会伪装为判�
     }
     return route.fulfill({
       json: {
-        project: p,
+        project: p, objective: {id: 'goal', goal: p.goal},
         turns: [failed],
         stage: 'initial',
         prompt: failed.prompt,

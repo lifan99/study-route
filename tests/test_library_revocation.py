@@ -2,7 +2,7 @@ import json
 from contextlib import closing
 
 from test_chat_tool_planning import ModelScript, answer_plan, counting_gateway, loopback
-from test_knowledge_workflow import finish, submit
+from test_source_library_workflow import finish, submit
 
 from study_route.app import create_app
 from study_route.db import connect

@@ -18,6 +18,17 @@ URL = "/api/projects/" + PID
 BASE = "http://127.0.0.1:8787"
 
 
+def restore_legacy_fixture(tmp_path):
+    restore_backup(FIXTURE, tmp_path)
+    with closing(connect(tmp_path)) as db, db:
+        from library_fixture import mark_project_materials
+
+        mark_project_materials(db)
+        from study_route.source_library import catalog
+
+        catalog.bootstrap(db)
+
+
 def legacy_data(db, columns):
     return {
         table: sorted(
@@ -30,7 +41,7 @@ def legacy_data(db, columns):
 def test_new_admission_cannot_take_a_legacy_send_key(tmp_path):
     from test_runtime_kernel import REQUEST, app, finish
 
-    restore_backup(FIXTURE, tmp_path)
+    restore_legacy_fixture(tmp_path)
     with TestClient(app(tmp_path, finish), base_url=BASE) as c:
         new = "/api/v2/projects/" + PID
         before = c.get(URL + "/runs/activity/" + ACTIVITY).raise_for_status().json()
@@ -44,7 +55,7 @@ def test_new_admission_cannot_take_a_legacy_send_key(tmp_path):
 
 @pytest.mark.parametrize("with_conversation", [False, True])
 def test_old_library_receipts_and_history_survive_repeat_upgrade(tmp_path, with_conversation):
-    restore_backup(FIXTURE, tmp_path)
+    restore_legacy_fixture(tmp_path)
     with closing(connect(tmp_path)) as db, db:
         if with_conversation:
             # Candidate's extra foreign key exercises upgrading a DB with an existing consumer.

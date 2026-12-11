@@ -83,9 +83,10 @@ def test_unconfigured_model_preserves_the_submission(tmp_path, monkeypatch):
 )
 def test_other_websites_cannot_write_to_local_workspace(tmp_path, headers):
     with api(tmp_path) as client:
+        before = client.get("/api/projects").json()
         response = client.post("/api/projects", headers=headers, json={"title": "X", "goal": "Y"})
         assert response.status_code in (400, 403)
-        assert client.get("/api/projects").json() == []
+        assert client.get("/api/projects").json() == before
 
 
 def test_submission_keeps_the_students_exact_original_before_model_failure(tmp_path, monkeypatch):

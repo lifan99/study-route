@@ -46,7 +46,13 @@ def read_page(bound, execution):
         if passage_id:
             return {"refs": [], "information": {"status": "unavailable"}}
         args = bound.arguments
-        return pages.read_page(db, editions, args["material_id"], args["page"], args["view"])
+        fallback = args["view"] == "image" and not (editions.pin and editions.pin.vision)
+        result = pages.read_page(
+            db, editions, args["material_id"], args["page"], "text" if fallback else args["view"]
+        )
+        if fallback and result["information"].get("page_ref"):
+            result["information"]["status"] = "vision_unavailable"
+        return result
 
     result = execution.read_tool(bound.slot, read)
     return ToolResult("read", information=result["information"])

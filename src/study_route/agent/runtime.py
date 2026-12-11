@@ -13,7 +13,12 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from study_route.activities.transfer import transfer_question
-from study_route.agent.model import ModelUnavailable, check_endpoint, complete, provider_reasoning_efforts
+from study_route.agent.model import (
+    ModelUnavailable,
+    check_endpoint,
+    complete,
+    provider_reasoning_efforts,
+)
 from study_route.agent.prompt import (
     INSTRUCTIONS,
     READING_INSTRUCTIONS,

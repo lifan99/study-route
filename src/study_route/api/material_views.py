@@ -10,9 +10,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, HTMLResponse
 
+from study_route.agent import vision
 from study_route.api import schemas
 from study_route.api.unit_view import render_unit
-from study_route.materials import formats, library, ocr
+from study_route.materials import formats, library, ocr, pages
 from study_route.source_library.scope import view_owner
 
 EDITION = "/api/projects/{project_id}/materials/{material_id}/versions/{version}"
@@ -101,6 +102,24 @@ def material_routes(open_db, root: Path) -> APIRouter:
             info = library.edition_info(db, project_id, material_id, version)
         return FileResponse(path, media_type="application/octet-stream", filename=info["name"])
 
+    @router.get(EDITION + "/pages/{page}/image", response_class=Response)
+    def cited_image(
+        project_id: str,
+        material_id: str,
+        version: str,
+        turn_id: str,
+        page: Annotated[int, PathParam(ge=1)],
+    ):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            owner = view_owner(db, project_id, material_id, version, turn_id)
+            ref = {"material_id": material_id, "version": version, "page": page, "view": "image"}
+            if not isinstance(owner, library.LibraryEditions) or ref not in vision.sources(
+                db, turn_id
+            ):
+                raise FileNotFoundError
+            return Response(pages.render_page(db, root, owner, ref), media_type="image/png")
+
     def unit_data(
         project_id: str,
         material_id: str,
@@ -117,6 +136,7 @@ def material_routes(open_db, root: Path) -> APIRouter:
             if passage_id and parser is None:
                 parser = library.historical_parser(db, *keys, unit, passage_id)
             info = library.edition_info(db, *keys, parser=parser)
+            info["turn_id"] = turn_id
             blocks = library.unit_contents(db, *keys, unit, parser=parser)
             issues = [
                 link_issue(g)

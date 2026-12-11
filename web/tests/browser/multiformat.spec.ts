@@ -27,7 +27,7 @@ test('根据后端能力导入，按版本返回 Word 段落，照片识别只�
     if (path.endsWith('/image/ocr')) { ocr = url.search; return json({text:'试读结果'}); }
     if (path.endsWith('/image')) return route.fulfill({contentType:'image/png', body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/atEAAAAASUVORK5CYII=','base64')});
     if (path === '/api/projects/p') return json({
-      project, study_state: 'awaiting_answer', in_reply_to: turn.id,
+      project, objective: {id: 'goal', goal: project.goal}, study_state: 'awaiting_answer', in_reply_to: turn.id,
       stage: 'initial', prompt: project.goal, turns: [turn],
     });
     return route.fulfill({ status: 404 });

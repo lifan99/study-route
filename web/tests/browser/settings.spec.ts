@@ -177,7 +177,7 @@ test('无有效项目时仅显示全局信息，拒绝外部或不存在的返�
   await page.goto('/' + settings('#/projects/missing/chat?session=unknown'));
   await expect(connection.getByText('未选择项目')).toBeVisible();
   await expect(page.getByRole('link', { name: '返回原项目' })).toHaveCount(0);
-  expect(calls.every(call => ['/api/status', '/api/projects', '/api/chat-settings'].includes(call.path))).toBe(true);
+  expect(calls.every(call => ['/api/status', '/api/projects', '/api/chat-settings', '/api/settings/vision'].includes(call.path))).toBe(true);
 });
 
 test('真实可读字段区分未确认、旧聊天和不可发送；移动端可访问且无横向溢出', async ({ page }) => {

@@ -76,7 +76,7 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
     </aside>}
     <Sources projectId={project} turnId={item.id} sources={item.sources} />
     {item.visual_sources?.map((ref, i) => <SourceLink key={i} title={'图像解读 · 第 ' + ref.page + ' 页'}
-      href={editionUrl(project, ref) + '/units/' + ref.page + '/view?turn_id=' + encodeURIComponent(item.id)}>
+      href={editionUrl(project, ref) + '/pages/' + ref.page + '/image?turn_id=' + encodeURIComponent(item.id)}>
       图像解读 · 第 {ref.page} 页
     </SourceLink>)}
     <ChatWebSources sources={item.web_sources} />

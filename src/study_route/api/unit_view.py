@@ -72,8 +72,12 @@ def render_unit(
 ) -> HTMLResponse:
     current = unit["unit"]
     params = {"parser": parser} if parser else {}
-    suffix = "?" + urlencode(params) if params else ""
-    nav = ['<a href="../../original" download>下载同版原件</a>']
+    original = "../../original"
+    if info.get("turn_id"):
+        params["turn_id"] = info["turn_id"]
+        original += "?" + urlencode({"turn_id": info["turn_id"]})
+    suffix = "?" + escape(urlencode(params)) if params else ""
+    nav = [f'<a href="{original}" download>下载同版原件</a>']
     if current > 1:
         nav.append(f'<a href="../{current - 1}/view{suffix}">上一处</a>')
     if current < info["pages"]:
@@ -105,6 +109,8 @@ def render_unit(
         for n, item in enumerate(items[start : start + _PAGE_SIZE], start)
     ]
     title = escape(info["name"])
+    if info.get("historical"):
+        title += " · 旧版 " + escape(info["version"][:8])
     body = "".join(entries) or "<p>此处没有可展示的正文。</p>"
     html = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} · 材料位置</title>

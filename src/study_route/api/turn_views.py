@@ -9,7 +9,13 @@ from pydantic import BaseModel
 
 from study_route.activities import jobs, progress
 from study_route.runtime import ledger, store
-from study_route.runtime.contracts import ActivitySubmission, EventPage, Snapshot, Submission, TurnCommand
+from study_route.runtime.contracts import (
+    ActivitySubmission,
+    EventPage,
+    Snapshot,
+    Submission,
+    TurnCommand,
+)
 from study_route.runtime.service import TurnService
 from study_route.turns import runs
 from study_route.workflows import RunKind, RunPage

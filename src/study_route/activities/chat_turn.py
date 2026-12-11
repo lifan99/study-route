@@ -745,8 +745,11 @@ def _finish(
 ) -> Outcome:
     passages = _eligible_passages(execution.passages(), packet)
     observations = [o["data"] for o in packet.get("tool_results", [])]
-    if any(o.get("status") == "vision_unavailable" for o in observations) and not passages:
-        return _gap(page_vision.UNAVAILABLE)
+    text_only = [o for o in observations if o.get("status") == "vision_unavailable"]
+    if text_only:
+        if not passages or not any(o.get("passage_count") for o in text_only):
+            return _gap(page_vision.UNAVAILABLE)
+        packet = packet | {"source_required": True}
     if any(o.get("interpretation") and o.get("page_ref") for o in observations) and not passages:
         packet = packet | {"source_required": False}
     if packet["source_required"] and not passages and not web_hits:
@@ -815,7 +818,9 @@ def _finish(
         partial = True
     return Outcome(
         reply={
-            "text": text + ("\n" + (_WEB_PARTIAL if web_hits else _PARTIAL) if partial else ""),
+            "text": ("当前无法看图，以下仅根据可读文字作答。\n" if text_only else "")
+            + text
+            + ("\n" + (_WEB_PARTIAL if web_hits else _PARTIAL) if partial else ""),
             "citations": [citation for i, citation in enumerate(citations) if i in used],
         },
         external_step=chat_web.STEP if web_hits else None,
@@ -952,6 +957,8 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
                 data = page_vision.observation(
                     execution, result.information, bound.slot, request.prompt
                 )
+                if data.get("status") == "vision_unavailable" and data.get("passage_count"):
+                    required = True
                 observations.append({"tool": bound.tool, "data": data})
             if result.receipt is None:
                 continue

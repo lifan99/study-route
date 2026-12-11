@@ -1,5 +1,7 @@
 import sqlite3
+
 import pytest
+
 from study_route.app import create_app
 from study_route.db import connect
 from study_route.turns.store import create_project
@@ -9,7 +11,8 @@ def test_default_workspace_and_selection_survive_reopen(tmp_path):
     create_app(tmp_path)
     db = connect(tmp_path)
     assert db.execute("select count(*) from projects").fetchone()[0] == 1
-    from study_route.source_library import catalog as c, selection as s
+    from study_route.source_library import catalog as c
+    from study_route.source_library import selection as s
 
     home = c.bootstrap(db)
     a, b = [create_project(db, n, "study")["id"] for n in ("a", "b")]

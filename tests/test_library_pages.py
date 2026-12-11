@@ -4,9 +4,9 @@ from contextlib import closing
 import pytest
 from pydantic import ValidationError
 from test_chat_tool_planning import ModelScript, counting_gateway, loopback
-from test_knowledge_workflow import finish, submit
 from test_library_revocation import setup_library
 from test_materials import pdf_bytes
+from test_source_library_workflow import finish, submit
 
 from study_route.db import connect
 from study_route.materials import editions

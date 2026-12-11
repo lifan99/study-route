@@ -73,7 +73,7 @@ test('迁移回看先登记，看到引文才确认；完成目标后可以完�
     reads++;
     return route.fulfill({
       json: {
-        project, study_state:complete?'completed':'awaiting_answer',
+        project, objective: {id: 'goal', goal: project.goal}, study_state:complete?'completed':'awaiting_answer',
         stage: 'transfer',
         prompt: '新情境',
         in_reply_to: 'new',
@@ -162,7 +162,7 @@ test('另一个标签页推进后保留旧题草稿，新情境输入为空', as
     }
     return route.fulfill({
       json: {
-        project: p, study_state:complete?'completed':'awaiting_answer',
+        project: p, objective: {id: 'goal', goal: p.goal}, study_state:complete?'completed':'awaiting_answer',
         stage,
         prompt: stage === 'initial' ? '旧题' : '迁移新题',
         in_reply_to: stage === 'initial' ? null : 't',

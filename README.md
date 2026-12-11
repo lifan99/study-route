@@ -14,10 +14,10 @@
 python3 -m venv .venv
 .venv/bin/python -m pip install -c requirements-dev.lock -e '.[dev]'
 (cd web && npm ci && npm run build)
-.venv/bin/zhibu-study --port 8787
+ZHIBU_DATA_DIR="$HOME/.local/share/study-route-v3" .venv/bin/zhibu-study --port 8787
 ```
 
-打开 <http://127.0.0.1:8787/>，新建学习项目。可以先导入 `examples/materials/` 里的示例讲义，试着解释「汽车转弯时速度是否变化」。
+打开 <http://127.0.0.1:8787/>，进入默认工作区。点击「新建学习活动」可以建立独立工作区。可以先导入 `examples/materials/` 里的示例讲义，试着解释「汽车转弯时速度是否变化」。
 
 不配置模型也能管理项目和材料。要启用 AI 辅导，在服务端设置 `ZHIBU_MODEL_BASE_URL`（含 `/v1`）、`ZHIBU_MODEL`，按需设置 `ZHIBU_MODEL_API_KEY` 后重启。使用外部服务前，确认允许发送所选讲义片段和作答。资料和学习记录默认存在本机，不要把密钥写入仓库。
 
@@ -31,7 +31,36 @@ python3 -m venv .venv
 
 ## 资料库与普通聊天
 
-进入项目的「资料库」可以创建库、加入已有讲义或上传文件。每份讲义可以加入多个库。移出时保留原件、版次和索引。库内同名文件内容改变时，可选择加入已有文件、替换版次或换名新建。每个会话可以继承项目默认、指定一个或多个库，或明确不用库。空会话也会保存选择。从聊天中的资料引文可打开对应版次的原页。
+打开首页会进入个人默认工作区。点击「资料库」新建库，上传一份文件、多份文件或文件夹。默认工作区能选择全部个人库。独立工作区要在管理页勾选「可用」，再按需设置默认库并保存。每个会话可以沿用工作区默认、指定多个库或不用资料库。取消最后一个库后保存，刷新仍会关闭。
+
+- 多个工作区使用同一个库，只存一套原件、段落和索引。想独立换版或删除，就上传到不同的库。
+- 同库同目录同名且内容一致会跳过。内容变化会自动尝试替换，新版可用才切换。异名、不同目录或跨库的上传各自保留。旧引用只打开有权读取的原版。
+- 解除关联只影响所在工作区。确认删除文件或库会永久清除对应库内的受管版本和索引。电脑上的外部源文件和其他库的副本会保留。
+- 选中资料库或明确设置默认库，就允许已获准使用模型的工作区按需提供文件名、相关片段和指定页。模型可用 `kb_files` 查看目录，用 `search_materials` 直接查原文，用 `read_material_page` 核对单页。临时附件与阅读选段不会自动入库。
+
+### 从旧版切换
+
+第一次运行新版请指定新的空数据目录。旧资料和聊天记录不会自动迁移。服务发现旧表结构会提示更换目录。保留原代码、原目录和环境配置即可回退。不要把新目录交给旧版程序。
+
+```bash
+export ZHIBU_DATA_DIR="$HOME/.local/share/study-route-v3"
+.venv/bin/zhibu-study --port 8787
+```
+
+### 本机同步与展示环境
+
+浏览器选择文件夹会上传相对目录和文件，不要求服务器访问本机路径。若服务和文件都在本机，启动服务前可显式配置允许读取的目录。多个根目录按当前系统的路径分隔符分隔。
+
+```bash
+export ZHIBU_LOCAL_FOLDERS=1
+export ZHIBU_LOCAL_FOLDER_ROOTS="$HOME/StudyMaterials"
+```
+
+关联后在资料库点「手动同步」。源文件消失时保留已导入副本。外部文件仍在时，下次同步可能重新导入已删文件。展示部署请保持 `ZHIBU_LOCAL_FOLDERS=0`，不配置根目录、不挂载私人文件夹。服务端、命令行和轮询都会拒绝读取本机目录。
+
+### 看图与模型配置
+
+主聊天模型确实支持图片输入时，设置 `ZHIBU_CHAT_MODEL_VISION=1`。只收文字的主模型可配独立视觉服务，使用 `ZHIBU_VISION_MODEL_BASE_URL`、`ZHIBU_VISION_MODEL` 和按需提供的 `ZHIBU_VISION_MODEL_API_KEY`，沿用现有模型服务地址限制。配置后到「设置 → 单页看图」核对接收方并开启。按页解读会消耗一次模型调用，可能产生额外费用。未开启时优先使用可读取的文字。不要把密钥写进前端或版本库。
 
 首页聊天、活动附件、导入续聊和阅读器选段共用同一聊天处理器。请安装本地检索依赖，并在服务端配置聊天模型。专用路由使用 `ZHIBU_CHAT_MODEL_BASE_URL`、`ZHIBU_CHAT_MODEL` 和 `ZHIBU_CHAT_MODEL_API_KEY`。也可沿用已配置的 `ZHIBU_MODEL_BASE_URL` 等通用模型设置。
 
@@ -40,7 +69,7 @@ python3 -m venv .venv
 .venv/bin/zhibu-study --chat-v2-project PROJECT_ID --chat-v2-material PROJECT_ID:MATERIAL_ID
 ```
 
-`--chat-v2-project` 允许指定项目向聊天模型发送问题。若个人工作区希望启动后新建的项目也能发送问题，可以显式使用 `--chat-model-all-projects`。讲义内容另用可重复的 `--chat-v2-material 项目编号:资料编号` 授权。临时附件和组织器导入另用 `--chat-private-input-project 项目编号` 授权，只在该项目明确选用这些输入时发送。选择资料库决定查找范围，模型按需发起查询。
+`--chat-v2-project` 允许指定项目向聊天模型发送问题。若个人工作区希望启动后新建的项目也能发送问题，可以显式使用 `--chat-model-all-projects`。项目直接导入的学习材料另用可重复的 `--chat-v2-material 项目编号:资料编号` 授权。资料库文件按会话选库生效，无需逐份列出。临时附件和组织器导入另用 `--chat-private-input-project 项目编号` 授权，只在该项目明确选用这些输入时发送。选择资料库决定查找范围，模型按需发起查询。
 
 ### 新版普通聊天的网页检索
 

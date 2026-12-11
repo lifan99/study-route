@@ -28,7 +28,7 @@ test('材料问题按需展开，按版本打开整页、旧引文和标出的�
     if (url.pathname.endsWith('/projects')) return json([project]);
     if (url.pathname.endsWith('/materials')) return json([material]);
     if (url.pathname.endsWith('/p')) return json({
-      project, study_state: 'awaiting_answer', in_reply_to: 't',
+      project, objective: {id: 'goal', goal: project.goal}, study_state: 'awaiting_answer', in_reply_to: 't',
       stage: 'initial', prompt: project.goal, turns: [{
         id: 't', submission_id: 's', state: 'completed', delivery: 'delivered', text: '请回看材料。',
         citations: [{ name: '物理.pdf', material_id: 'm', version: 'old', page: 5,
@@ -89,7 +89,7 @@ test('表格引文保留行列标题，滚动看到最右列才确认提示', as
     if (path.endsWith('/projects')) return route.fulfill({ json: [project] });
     if (path.endsWith('/materials')) return route.fulfill({ json: [] });
     if (path === '/api/material-formats') return route.fulfill({ json: { extensions: ['.pdf'], previews: { pdf: 'pdf' } } });
-    if (path === '/api/projects/table') return route.fulfill({ json: { project, study_state:'awaiting_answer',in_reply_to:turn.id,stage: 'initial', prompt: project.goal, turns: [turn] } });
+    if (path === '/api/projects/table') return route.fulfill({ json: { project, objective: {id: 'goal', goal: project.goal}, study_state:'awaiting_answer',in_reply_to:turn.id,stage: 'initial', prompt: project.goal, turns: [turn] } });
     return route.fulfill({ status: 404 });
   });
   await page.setViewportSize({ width: 470, height: 840 });
@@ -142,7 +142,7 @@ test('原件不变的旧材料重新导入后可就地看到新版解析报告',
     if (path.endsWith('/quality')) return json(uploads === 0
       ? { total: 1, issues: [{ page: 1, kind: 'legacy', box: null }] }
       : { total: 1, issues: [{ page: 2, kind: 'encoding', box: null }] });
-    return json({ project, stage: 'initial', prompt: project.goal, turns: [] });
+    return json({ project, objective: {id: 'goal', goal: project.goal}, stage: 'initial', prompt: project.goal, turns: [] });
   });
   await page.goto('/#/projects/p/study');
   const pane = page.locator('aside.materials');

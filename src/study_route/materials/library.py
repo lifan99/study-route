@@ -385,7 +385,7 @@ def _edition_layout(
 ) -> sqlite3.Row:
     predicate, owner_arg = _owner(project_id)
     row = conn.execute(
-        f"""SELECT m.id, m.name, v.version, v.format, COALESCE(l.units, v.pages) AS pages,
+        f"""SELECT m.id, m.name, m.version AS current_version, v.version, v.format, COALESCE(l.units, v.pages) AS pages,
                   l.parser_version, l.issues
            FROM material_versions v JOIN materials m ON m.id=v.material_id
            LEFT JOIN material_layouts l ON l.material_id=v.material_id AND l.version=v.version
@@ -407,7 +407,10 @@ def edition_info(
     parser: str | None = None,
 ) -> dict:
     row = _edition_layout(conn, project_id, material_id, version, parser)
-    return {k: row[k] for k in ("id", "name", "version", "format", "pages")}
+    info = {k: row[k] for k in ("id", "name", "version", "format", "pages")}
+    if isinstance(project_id, LibraryEditions) and row["current_version"] != version:
+        info["historical"] = True
+    return info
 
 
 def page_issues(

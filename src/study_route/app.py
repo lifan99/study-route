@@ -51,7 +51,6 @@ from study_route.agent.runtime import ModelUnavailable, TutorModel, configured_m
 from study_route.api import schemas
 from study_route.api.activity_views import activity_routes
 from study_route.api.chat_settings import chat_settings_routes, vision_routes
-from study_route.api.knowledge_views import knowledge_routes
 from study_route.api.material_views import link_issue, material_routes
 from study_route.api.organizer_views import organizer_routes
 from study_route.api.path_views import learning_routes
@@ -62,7 +61,7 @@ from study_route.api.source_library_views import source_library_routes
 from study_route.api.study_runs import public_turn, study_routes
 from study_route.api.turn_views import turn_routes
 from study_route.db import connect, default_data_dir
-from study_route.materials import knowledge, library, ocr
+from study_route.materials import library, ocr
 from study_route.runtime import bridge, contracts, gateway, worker
 from study_route.runtime import store as runtime_store
 from study_route.runtime.service import TurnService
@@ -151,7 +150,6 @@ def create_app(
         service.init_db(db)
         library_catalog.bootstrap(db)
         management.retry_cleanup(db, root)
-        knowledge.init_db(db)
         quiz.init_db(db)
         jobs.init_db(db)
         reading.init_db(db)
@@ -355,6 +353,10 @@ def create_app(
     @app.exception_handler(KeyError)
     @app.exception_handler(FileNotFoundError)
     async def not_found(request, exc):
+        if "/versions/" in request.url.path and "text/html" in request.headers.get("accept", ""):
+            return HTMLResponse(
+                '<!doctype html><meta charset="utf-8"><h1>原版本已不可用</h1>', status_code=404
+            )
         return JSONResponse({"detail": "当前项目中找不到这份记录或材料"}, status_code=404)
 
     @app.exception_handler(contracts.Conflict)
@@ -548,7 +550,7 @@ def create_app(
             service.get_project(db, project_id)
             return library.list_materials(db, project_id)
 
-    def upload_material(db, pid, name, raw, protect_name, replace_version, *, library_id=None):
+    def upload_material(db, pid, name, raw, protect_name, replace_version):
         service.get_project(db, pid)
 
         def check_version(conn, version):
@@ -564,8 +566,6 @@ def create_app(
 
         def published(conn, project, mid, version):
             margins.update_edition(conn, project, mid, version)
-            if library_id is not None:
-                knowledge.member(conn, project, library_id, mid, add=True)
 
         return library.ingest(
             db, root, pid, name, raw, before_publish=check_version, after_publish=published
@@ -573,7 +573,6 @@ def create_app(
 
     app.include_router(vision_routes(open_db, chat_gateway.vision))
     app.include_router(source_library_routes(open_db, root, MAX_MATERIAL_BYTES))
-    app.include_router(knowledge_routes(open_db, upload_material, MAX_MATERIAL_BYTES))
 
     @app.post(
         "/api/projects/{project_id}/materials",
@@ -582,11 +581,14 @@ def create_app(
         responses={404: {"model": schemas.ApiError}, 413: {"model": schemas.ApiError}},
     )
     def upload(
+        request: Request,
         project_id: str,
         file: Annotated[UploadFile, File()],
         protect_name: bool = False,
         replace_version: str | None = None,
     ):
+        if "library_id" in request.query_params:
+            raise HTTPException(422, "请从资料库上传文件")
         raw = file.file.read(MAX_MATERIAL_BYTES + 1)
         if len(raw) > MAX_MATERIAL_BYTES:
             raise HTTPException(413, "每份材料最大为 24 MiB")

@@ -1,5 +1,7 @@
 from contextlib import closing
+
 import pytest
+
 from study_route.app import create_app
 from study_route.db import connect
 from study_route.materials import editions, sync

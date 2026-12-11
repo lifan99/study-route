@@ -1,9 +1,10 @@
 """Publish a complete document under one library-relative path."""
 
-from dataclasses import dataclass
 import hashlib
+from dataclasses import dataclass
 from pathlib import PureWindowsPath
-from . import library, images, ocr
+
+from . import images, library, ocr
 from .formats import material_format
 
 

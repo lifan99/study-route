@@ -16,6 +16,7 @@ check-web:
 e2e: check-web
 	cd web && $(NPM) run test:browser
 	node tests/e2e/run_browser.mjs
+	node tests/e2e/run_browser.mjs --source-library
 	node tests/e2e/run_browser.mjs --review-old-hint
 	node tests/e2e/run_browser.mjs --multi-materials
 	node tests/e2e/run_browser.mjs --learning-submit-retry

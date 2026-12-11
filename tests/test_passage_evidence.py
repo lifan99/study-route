@@ -146,8 +146,9 @@ def test_5420cb9_excel_before_reimport(tmp_path):
         db.executescript(
             (Path(__file__).parent / "fixtures/xlsx_5420cb9.sql").read_text(encoding="utf-8")
         )
-        db.execute("ALTER TABLE materials ADD COLUMN library_id TEXT")
-        db.execute("ALTER TABLE materials ADD COLUMN relative_directory TEXT NOT NULL DEFAULT ''")
+        from library_fixture import mark_project_materials
+
+        mark_project_materials(db)
         ids = db.execute(
             """SELECT p.id FROM material_passages p JOIN material_passage_locations l USING(passage_rowid)
                WHERE (p.page=1 AND json_extract(l.locator,'$.range')='C2')

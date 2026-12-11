@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from study_route.api.unit_view import render_unit
@@ -77,17 +77,32 @@ def source_library_routes(open_db, root: Path, max_bytes: int) -> APIRouter:
                 raise KeyError(lid)
             return editions.list_files(db, lid)
 
+    def owned_edition(db, lid, mid, version):
+        if not db.execute(
+            "SELECT 1 FROM materials WHERE library_id=? AND id=?", (lid, mid)
+        ).fetchone():
+            raise KeyError(mid)
+        return library.LibraryEditions({mid: version}), mid, version
+
+    @router.get(item + "/files/{mid}/versions/{version}/original", response_class=FileResponse)
+    def owner_original(lid: str, mid: str, version: str):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            keys = owned_edition(db, lid, mid, version)
+            path = library.resolve_original(db, root, *keys)
+            return FileResponse(
+                path,
+                filename=library.edition_info(db, *keys)["name"],
+                media_type="application/octet-stream",
+            )
+
     @router.get(
         item + "/files/{mid}/versions/{version}/units/{page}/view", response_class=HTMLResponse
     )
     def owner_view(lid: str, mid: str, version: str, page: int):
         with closing(open_db()) as db:
             db.execute("BEGIN")
-            if not db.execute(
-                "SELECT 1 FROM materials WHERE library_id=? AND id=?", (lid, mid)
-            ).fetchone():
-                raise KeyError(mid)
-            keys = (library.LibraryEditions({mid: version}), mid, version)
+            keys = owned_edition(db, lid, mid, version)
             info = library.edition_info(db, *keys)
             blocks = library.unit_contents(db, *keys, page)
             issues = [i for i in library.page_issues(db, *keys) if i["page"] == page]

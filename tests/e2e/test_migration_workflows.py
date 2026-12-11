@@ -102,7 +102,8 @@ def test_learn_practice_create_and_reopen_backup(tmp_path, monkeypatch, goal, te
     monkeypatch.setattr(time, "time", lambda: moment)
     live, restored, archive = (tmp_path / name for name in ("live", "restored", "backup.zip"))
     with open_app(live) as client:
-        assert get(client, "/api/projects") == []
+        home = get(client, "/api/workspace-default")["project_id"]
+        assert [p["id"] for p in get(client, "/api/projects")] == [home]
         pid = post(client, "/api/projects", title=goal, goal=goal)["id"]
         url = "/api/projects/" + pid
         a = get(client, url)["objective"]["id"]

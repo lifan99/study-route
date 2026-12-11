@@ -95,7 +95,13 @@ def test_separate_issue_and_answer_replays_across_restart(tmp_path):
             == 409
         )
     with closing(connect(tmp_path)) as db:
-        assert db.execute("select count(*) from study_questions").fetchone()[0] == 2
+        assert (
+            db.execute(
+                "select count(*) from study_questions where objective_id=?",
+                (initial["objective_id"],),
+            ).fetchone()[0]
+            == 2
+        )
         assert (
             db.execute(
                 "select count(*) from study_turns where state='completed' and question_id is not null"
@@ -203,7 +209,13 @@ def test_publication_failure_cannot_leave_an_answer_or_an_extra_card(tmp_path):
         assert settled["state"] == "completed" and settled["attempt_id"] == reserved["attempt_id"]
         assert settled["submitted_at"] == reserved["submitted_at"]
         with closing(connect(tmp_path)) as db:
-            assert db.execute("select count(*) from study_questions").fetchone()[0] == 2
+            assert (
+                db.execute(
+                    "select count(*) from study_questions where objective_id=?",
+                    (initial["objective_id"],),
+                ).fetchone()[0]
+                == 2
+            )
 
 
 def test_goal_cannot_silently_change_under_a_frozen_question(tmp_path):
@@ -319,7 +331,13 @@ def test_two_tabs_retrying_one_issue_receive_one_card_and_receipt(tmp_path):
             assert [f.result() for f in pending] == [card, card]
         with closing(connect(tmp_path)) as db:
             assert db.execute("SELECT count(*) FROM study_issue_requests").fetchone()[0] == 1
-            assert db.execute("SELECT count(*) FROM study_questions").fetchone()[0] == 1
+            assert (
+                db.execute(
+                    "SELECT count(*) FROM study_questions WHERE objective_id=?",
+                    (card["objective_id"],),
+                ).fetchone()[0]
+                == 1
+            )
 
 
 @pytest.mark.parametrize("stage", ["initial", "transfer"])

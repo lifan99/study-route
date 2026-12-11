@@ -1,14 +1,17 @@
-from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
-from contextlib import closing
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from threading import Barrier
+
 import pytest
+from test_image_materials import photo
+from test_materials import pdf_bytes
+
 from study_route.app import create_app
 from study_route.db import connect
+from study_route.materials import editions as e
+from study_route.materials import library
 from study_route.source_library import catalog
-from study_route.materials import editions as e, library
-from test_materials import pdf_bytes
-from test_image_materials import photo
 
 
 def test_path_controls_identity_and_failed_swap_preserves_original(tmp_path, monkeypatch):
@@ -20,8 +23,8 @@ def test_path_controls_identity_and_failed_swap_preserves_original(tmp_path, mon
         first = e.put(db, tmp_path, x, path, raw)
         assert e.put(db, tmp_path, x, path, raw).status == "skipped"
         ids = {
-            e.put(db, tmp_path, l, p, raw).material_id
-            for l, p in [(x, path), (x, "第一册/别名.pdf"), (x, "二/练习.pdf"), (y, path)]
+            e.put(db, tmp_path, lid, p, raw).material_id
+            for lid, p in [(x, path), (x, "第一册/别名.pdf"), (x, "二/练习.pdf"), (y, path)]
         }
         assert len(ids) == 4
         db.commit()
@@ -90,6 +93,7 @@ def test_scan_only_requires_renderable_pages(tmp_path):
         e.put(db, tmp_path, lid, "scan.png", photo("PNG"))
         assert not e.list_files(db, lid)[0]["full_text_available"]
         from io import BytesIO
+
         from PIL import Image
 
         buf = BytesIO()

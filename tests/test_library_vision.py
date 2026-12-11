@@ -3,14 +3,16 @@ import json
 from contextlib import closing
 from dataclasses import replace
 from io import BytesIO
+from threading import Event
 
 import httpx
 import pytest
 from PIL import Image
 from reportlab.pdfgen.canvas import Canvas
 from test_chat_tool_planning import ModelScript, counting_gateway, loopback
-from test_knowledge_workflow import finish, submit
 from test_library_revocation import setup_library
+from test_materials import pdf_bytes
+from test_source_library_workflow import finish, submit
 
 from study_route.db import connect
 from study_route.materials import editions
@@ -29,14 +31,22 @@ def picture():
     return stream.getvalue()
 
 
-@pytest.mark.parametrize("mode", ["main", "separate", "unavailable", "revoke", "unknown", "budget"])
+@pytest.mark.parametrize(
+    "mode", ["main", "separate", "unavailable", "fallback", "revoke", "unknown", "budget", "cancel"]
+)
 def test_exactly_one_visual_recipient_and_safe_resume(tmp_path, mode):
     from study_route.agent import vision
     from study_route.agent.turn_gateway import ModelGateway
 
     pid, lid, _ = setup_library(tmp_path)
     with closing(connect(tmp_path)) as db, db:
-        doc = editions.put(db, tmp_path, lid, "figure.pdf", picture())
+        doc = editions.put(
+            db,
+            tmp_path,
+            lid,
+            "figure.pdf",
+            pdf_bytes("other-page", "labels on this page.") if mode == "fallback" else picture(),
+        )
 
     def plan(packet, script):
         if not packet["tool_results"]:
@@ -48,8 +58,13 @@ def test_exactly_one_visual_recipient_and_safe_resume(tmp_path, mode):
             }
         return {"action": "answer", "source_required": False}
 
-    script = ModelScript(plan, answer=lambda p: {"text": "blue from chart", "citations": []})
+    script = (
+        ModelScript(plan)
+        if mode == "fallback"
+        else ModelScript(plan, answer=lambda p: {"text": "blue from chart", "citations": []})
+    )
     images = []
+    started, release = Event(), Event()
 
     def handle(request):
         data = json.loads(request.content)
@@ -61,6 +76,9 @@ def test_exactly_one_visual_recipient_and_safe_resume(tmp_path, mode):
         with Image.open(BytesIO(base64.b64decode(png))) as image:
             assert image.convert("RGB").getpixel((50, 50)) == (0, 0, 255)
         images.append((data["model"], png))
+        if mode == "cancel":
+            started.set()
+            assert release.wait(10)
         if mode == "revoke":
             with closing(connect(tmp_path)) as db, db:
                 vision.set_enabled(db, config, False)
@@ -98,27 +116,55 @@ def test_exactly_one_visual_recipient_and_safe_resume(tmp_path, mode):
     with loopback(tmp_path, gate) as c:
         settings = "/api/settings/vision"
         assert "fake-key" not in c.get(settings).text
-        if mode != "unavailable":
+        if mode not in ("unavailable", "fallback"):
             c.put(settings, json={"enabled": True}).raise_for_status()
         base = f"/api/projects/{pid}"
         tid = submit(c, base, "figure", prompt="read chart")
         phase = {"revoke": "failed", "unknown": "reconciliation_required", "budget": "failed"}.get(
             mode, "completed"
         )
+        if mode == "cancel":
+            try:
+                assert started.wait(8)
+                url = f"/api/v2/projects/{pid}/turns/{tid}"
+                c.post(
+                    url + "/commands",
+                    json={
+                        "action": "cancel",
+                        "command_id": "stop",
+                        "expected_revision": c.get(url).json()["revision"],
+                    },
+                ).raise_for_status()
+            finally:
+                release.set()
+            phase = "canceled"
         view = finish(c, base, tid, phase)
-        assert len(images) == (0 if mode in ("unavailable", "budget") else 1)
+        assert len(images) == (0 if mode in ("unavailable", "fallback", "budget") else 1)
         if mode in ("main", "separate"):
             assert images[0][0] == ("eyes" if mode == "separate" else "fixed-chat")
             assert "blue figure" in json.dumps(script.packets)
             history = c.get(base + "/chats/figure").json()
-            assert history["messages"][0]["visual_sources"][0]["page"] == 2
+            source = history["messages"][0]["visual_sources"][0]
+            assert source["page"] == 2
+            page_url = base + f"/materials/{doc.material_id}/versions/{doc.version}/pages/2/image"
+            opened = c.get(page_url, params={"turn_id": tid}).raise_for_status()
+            with Image.open(BytesIO(opened.content)) as image:
+                assert image.convert("RGB").getpixel((50, 50)) == (0, 0, 255)
+            assert c.get(page_url.replace("/2/", "/1/"), params={"turn_id": tid}).status_code == 404
         if mode == "unavailable":
-            assert "看图" in str(view)
+            assert "看图" in view["text"] and not view["sources"]
+        if mode == "fallback":
+            assert "other-page" not in str(script.packets) and "labels" in str(script.packets)
+            assert (
+                "看图" in view["text"]
+                and "labels" in view["text"]
+                and view["sources"][0]["page"] == 2
+            )
         with closing(connect(tmp_path)) as db:
             saved = " ".join(db.iterdump())
             assert "fake-key" not in saved and "data:image/" not in saved
             if images:
                 assert images[0][1] not in saved
                 assert ledger.spent(db, tid)[1] == len(script.packets) + 1
-        if mode in ("revoke", "unknown"):
+        if mode in ("revoke", "unknown", "cancel"):
             assert "blue figure" not in str(script.packets) and "blue figure" not in saved

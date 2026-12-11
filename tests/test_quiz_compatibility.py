@@ -36,8 +36,9 @@ def legacy_root(tmp_path):
     restored = tmp_path / "restored"
     restore_backup(archive, restored)
     with closing(connect(restored)) as db, db:
-        db.execute("ALTER TABLE materials ADD COLUMN library_id TEXT")
-        db.execute("ALTER TABLE materials ADD COLUMN relative_directory TEXT NOT NULL DEFAULT ''")
+        from library_fixture import mark_project_materials
+
+        mark_project_materials(db)
     return restored
 
 

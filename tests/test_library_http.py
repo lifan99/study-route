@@ -37,6 +37,13 @@ def test_real_upload_selection_and_exact_edition_view(tmp_path):
         suffix = f"/{mid}/versions/{ver}/units/2/view"
         assert c.get(base + "/materials" + suffix).status_code == 404
         assert c.get(owned + "/files" + suffix).status_code == 200
+        original = c.get(owned + "/files" + suffix.replace("/units/2/view", "/original"))
+        assert original.content.startswith(b"%PDF")
+        missing = c.get(
+            f"/api/projects/{home}/materials" + suffix + "?turn_id=stale",
+            headers={"accept": "text/html"},
+        )
+        assert missing.status_code == 404 and "原版本已不可用" in missing.text
         assert c.get(f"/api/projects/{home}/materials" + suffix).status_code == 200
         access = base + "/library-access"
         c.put(access, json={"library_ids": [lid], "default_library_ids": [lid]}).raise_for_status()
@@ -47,6 +54,7 @@ def test_real_upload_selection_and_exact_edition_view(tmp_path):
         old = c.get(owned + "/impact").json()
         assert upload(pdf_bytes("One", "NEW-PAGE-2"), "sub/book.pdf")[0]["status"] == "replaced"
         view = c.get(base + "/materials" + suffix).raise_for_status()
+        assert "旧版" in view.text
         assert "OLD-PAGE-2" in view.text and "NEW-PAGE-2" not in view.text
         assert c.get(base + "/materials" + suffix + "?turn_id=fake").status_code == 404
         assert c.request("DELETE", owned, json={"confirmed": old["revision"]}).status_code == 409

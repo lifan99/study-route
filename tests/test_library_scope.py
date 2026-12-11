@@ -1,9 +1,14 @@
 from contextlib import closing
+
 import pytest
+
 from study_route.app import create_app
 from study_route.db import connect
 from study_route.materials import editions
-from study_route.source_library import catalog as c, selection as s, scope as g, management
+from study_route.source_library import catalog as c
+from study_route.source_library import management
+from study_route.source_library import scope as g
+from study_route.source_library import selection as s
 from study_route.turns.store import create_project
 
 
