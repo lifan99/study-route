@@ -1,8 +1,10 @@
 """Registered library operations; the execution host supplies the verified edition set."""
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
-from study_route.materials import library
+from study_route.materials import library, pages
 from study_route.tools import ToolDefinition, ToolResult, TurnView
 
 SEARCH_MATERIALS = ("search_materials", "1.0.0")
@@ -27,6 +29,24 @@ def file_catalog(bound, execution):
                 db, editions, bound.arguments["name"], bound.arguments["offset"]
             ),
         }
+
+    result = execution.read_tool(bound.slot, read)
+    return ToolResult("read", information=result["information"])
+
+
+class Page(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    material_id: str = Field(min_length=1, max_length=128)
+    page: int = Field(ge=1)
+    view: Literal["text", "image"] = "text"
+
+
+def read_page(bound, execution):
+    def read(db, pid, editions, passage_id):
+        if passage_id:
+            return {"refs": [], "information": {"status": "unavailable"}}
+        args = bound.arguments
+        return pages.read_page(db, editions, args["material_id"], args["page"], args["view"])
 
     result = execution.read_tool(bound.slot, read)
     return ToolResult("read", information=result["information"])
@@ -60,6 +80,19 @@ def definitions(gateway):
             normalize=normalize_materials,
             restore=restore_materials,
             execute=execute_materials,
+        ),
+        ToolDefinition(
+            name="read_material_page",
+            version="1.0.0",
+            description="核对获准资料指定页。页码从1起，默认文字。仅在需要图表、照片或扫描页时用 image。不能引用邻页。",
+            parameters=Page,
+            channel="read",
+            visible=lambda view: (
+                view.has_library and not view.has_fixed_source and view.material_count > 0
+            ),
+            normalize=lambda args, ctx: args.model_dump(),
+            restore=lambda args, ctx: args,
+            execute=read_page,
         ),
         ToolDefinition(
             name="kb_files",
