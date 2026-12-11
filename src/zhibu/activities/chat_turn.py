@@ -154,10 +154,11 @@ class _NormalizedToolPlan(_StageData):
     tool_protocol: int
     tool: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_]{0,63}$")
     tool_version: str | None = Field(default=None, pattern=r"^[1-9][0-9]*\.[0-9]+\.[0-9]+$")
-    channel: Literal["local", "external"] | None = None
-    slot: str | None = Field(default=None, pattern=r"^(?:search\.[1-9][0-9]*|external\.1)$")
+    channel: Literal["local", "read", "external"] | None = None
+    slot: str | None = Field(
+        default=None, pattern=r"^(?:(?:read|search)\.[1-9][0-9]*|external\.1)$"
+    )
     arguments: dict[str, Any] | None = None
-    web_span: list[int] | None = None
     question: str | None = Field(default=None, min_length=1, max_length=1000)
     resolved_question: str | None = Field(default=None, min_length=1, max_length=480)
     learning: _LearningIntent | None = None
@@ -177,24 +178,21 @@ class _NormalizedToolPlan(_StageData):
         if self.action == "use_tool":
             if any(value is None for value in tool_fields) or self.reason is not None:
                 raise ValueError("tool action is incomplete")
-            if self.channel == "local":
-                if not self.source_required or not isinstance(self.arguments, dict):
-                    raise ValueError("local tool needs a source obligation")
-                if self.web_span is not None:
-                    raise ValueError("local tool cannot carry a web span")
-            elif not isinstance(self.web_span, list) or self.arguments is not None:
-                raise ValueError("external tool needs only a web span")
-            elif self.source_required:
+            if not isinstance(self.arguments, dict):
+                raise ValueError("tool action needs arguments")
+            if self.channel == "local" and not self.source_required:
+                raise ValueError("material search needs a source obligation")
+            if self.channel == "external" and self.source_required:
                 raise ValueError("external tool cannot claim a local source obligation")
             if self.question is not None or self.learning is not None:
                 raise ValueError("tool action cannot carry other actions")
         elif self.action == "blocked":
             if self.reason is None or any(value is not None for value in tool_fields):
                 raise ValueError("blocked action shape is invalid")
-            if self.arguments is not None or self.web_span is not None:
+            if self.arguments is not None:
                 raise ValueError("blocked action cannot carry tool data")
         else:
-            if any(value is not None for value in (*tool_fields, self.arguments, self.web_span)):
+            if any(value is not None for value in (*tool_fields, self.arguments)):
                 raise ValueError("non-tool action carries tool data")
             if self.reason is not None:
                 raise ValueError("non-tool action carries a block reason")
@@ -300,6 +298,13 @@ class ChatGateway(TurnGateway):
             raise Denied("当前对话模型不支持所选思考档位")
         return super().pin(db, pid, req)
 
+    def read_scope(self, db, pid, tid, editions):
+        source = chat_context.load(db, pid, tid)["source"]
+        if source is None:
+            return editions, None
+        mid = source["material_id"]
+        return {mid: editions[mid]}, source["passage_id"]
+
     @property
     def web_route(self) -> str | None:
         return chat_web.route(self.web_provider) if self.web_accepting else None
@@ -358,9 +363,11 @@ def _web_gap(reason: str) -> Outcome:
     )
 
 
-def _eligible_passages(passages: list[dict], context: dict) -> list[dict]:
+def _eligible_passages(
+    passages: list[dict], context: dict, *, planning: bool = False
+) -> list[dict]:
     """A click binds to one original paragraph even when other saved references share its edition."""
-    if not context["source_required"]:
+    if not planning and not context["source_required"]:
         return []
     selected = context["selected_passage"]
     if selected is None:
@@ -433,8 +440,6 @@ def _tool_view(
         previous_quote_count=len(frozen.get("previous_quotes", [])),
         searches=tuple(searches),
         remaining_searches=remaining,
-        # The host view keeps a slot count separate from the raw plan count; duplicate
-        # equivalent plans reuse a slot and must not consume a second start.
         may_search_local=(bool(state.editions) and not frozen.get("source") and remaining > 0),
         may_search_web=(
             bool(frozen.get("web"))
@@ -466,7 +471,7 @@ def _normalize_tool_plan(raw: dict, host: _ToolHost) -> dict:
     """Validate and bind a fresh plan before its checkpoint is written.
 
     `source_required` is the local-material obligation, not a demand that every fact
-    carry a citation. A local tool establishes it on the host side; an external web
+    carry a citation. A material search establishes it on the host side; an external web
     tool is admissible only while the host has no such obligation.
     """
     action = raw["action"]
@@ -476,6 +481,8 @@ def _normalize_tool_plan(raw: dict, host: _ToolHost) -> dict:
         if definition is None:
             return _blocked_plan("tool_not_visible", host.required, host.protocol)
         if not definition.visible(host.view):
+            if definition.channel == "read":
+                return _blocked_plan("tool_not_visible", required, host.protocol)
             reason = (
                 "web_search_not_allowed"
                 if definition.channel == "external"
@@ -487,7 +494,7 @@ def _normalize_tool_plan(raw: dict, host: _ToolHost) -> dict:
         if definition.channel == "local":
             if not host.view.may_search_local:
                 return _blocked_plan("local_search_not_allowed", True, host.protocol)
-        elif required or not host.view.may_search_web:
+        elif definition.channel == "external" and (required or not host.view.may_search_web):
             return _blocked_plan("web_search_not_allowed", host.required, host.protocol)
         try:
             bound = host.catalog.bind(definition, raw["arguments"], host.bind_context())
@@ -497,7 +504,7 @@ def _normalize_tool_plan(raw: dict, host: _ToolHost) -> dict:
             )
         except ToolInputInvalid:
             raise Failure("model_output_invalid") from None
-        final_required = True if definition.channel == "local" else False
+        final_required = required or definition.channel == "local"
         plan = {
             "action": "use_tool",
             "source_required": final_required,
@@ -547,6 +554,9 @@ def _validate_saved_tool_plan(saved: dict, host: _ToolHost, execution: Execution
                 if slot is not None and slot["attempts"] >= 1
                 else "model_output_invalid"
             )
+    elif plan["channel"] == "read":
+        if not definition.visible(host.view):
+            raise Failure("scope_changed")
     elif host.view.has_fixed_source or host.required:
         raise Failure("model_output_invalid")
     try:
@@ -581,9 +591,7 @@ def _audit_tool_slots(
             bound = catalog.restore(plan, context)
         except (ToolInputInvalid, ToolRejected):
             raise Failure("model_output_invalid") from None
-        if bound.slot in bound_slots and not any(
-            bound.same_binding(item) for item in prior if item.slot == bound.slot
-        ):
+        if bound.slot in bound_slots:
             raise Failure("model_output_invalid")
         bound_slots.add(bound.slot)
         prior.append(bound)
@@ -642,7 +650,9 @@ def _stage(
             raise Failure("model_disabled")
         # Send bounded original text, its identity and, for a table, the sheet name.
         # Review sees the same authorized window as the writer, in first-hit order.
-        shown = _eligible_passages(passages, context)
+        shown = _eligible_passages(
+            passages, context, planning=stage == "plan" and "tool_protocol" in context
+        )
         packet = context | {"passages": [_model_passage(p) for p in shown]}
         # A live paragraph can contain several valid sentences. Identify the one originally
         # published only if that exact slice is in the current authorized model window.
@@ -904,6 +914,7 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
     answer_policy = frozen.get("answer_policy", "legacy")
     searches: list[str] = []
     prior: list[BoundTool] = []
+    observations: list[dict] = []
     clarification = None
     resolved_question = None
     required = frozen["source_required"] or bool(frozen["source"])
@@ -934,6 +945,7 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
             "searches": list(searches),
             "may_clarify": clarification is None,
             "tool_protocol": protocol,
+            "tool_results": list(observations),
             "tools": [
                 {
                     "name": spec.name,
@@ -1001,29 +1013,13 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
                 bound = catalog.restore(plan, host.bind_context())
             except (ToolInputInvalid, ToolRejected):
                 raise Failure("model_output_invalid") from None
-            definition = catalog.get(plan["tool"])
-            if definition is None:
-                raise Failure("model_output_invalid")
-            if bound.channel == "local" and bound.reused:
-                # An equivalent repeat is one intention and one slot, whether this
-                # plan was just written or restored from its completed checkpoint.
-                # Both paths answer from the evidence already verified for that slot.
-                packet["source_required"] = True
-                return _finish(
-                    execution,
-                    packet,
-                    output_cap=response_cap,
-                    reasoning_effort=reasoning_effort,
-                    answer_policy=answer_policy,
-                )
             result = catalog.execute(bound, execution)
             prior.append(bound)
-            if bound.channel == "local":
-                query = bound.arguments["query"]
-                if query.casefold() not in {old.casefold() for old in searches}:
-                    searches.append(query)
-                required = True
-                packet["source_required"] = True
+            if result.search_query is not None:
+                searches.append(result.search_query)
+            if result.information is not None:
+                observations.append({"tool": bound.tool, "data": result.information})
+            if result.receipt is None:
                 continue
             receipt = result.receipt or {}
             status = receipt.get("status")

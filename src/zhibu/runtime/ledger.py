@@ -119,10 +119,15 @@ def search_rows(db: sqlite3.Connection, tid: str) -> list[sqlite3.Row]:
 def evidence(db: sqlite3.Connection, tid: str) -> list[dict]:
     """Keep the first position of each verified hit, including a pinned source or follow-up."""
     ordered = {}
-    for row in search_rows(db, tid):
-        if row["state"] != "completed":
-            continue
-        for ref in json.loads(row["checkpoint"]):
+    rows = db.execute(
+        """SELECT step,checkpoint FROM runtime_calls WHERE turn_id=? AND state='completed'
+           AND (step='search' OR step GLOB 'search.*' OR step GLOB 'read.*') ORDER BY rowid""",
+        (tid,),
+    )
+    for row in rows:
+        result = json.loads(row["checkpoint"])
+        refs = result["refs"] if row["step"].startswith("read.") else result
+        for ref in refs:
             key = (ref["material_id"], ref["version"], ref["passage_id"])
             ordered.setdefault(key, ref)
     return list(ordered.values())
@@ -133,7 +138,7 @@ def spent(db: sqlite3.Connection, tid: str) -> tuple[int, int, int]:
     row = db.execute(
         """SELECT COALESCE(SUM(CASE WHEN step='search' OR step GLOB 'search.*'
                     THEN attempts ELSE 0 END),0),
-                  COALESCE(SUM(CASE WHEN step!='search' AND step NOT GLOB 'search.*' AND step NOT GLOB 'external.*'
+                  COALESCE(SUM(CASE WHEN step!='search' AND step NOT GLOB 'search.*' AND step NOT GLOB 'external.*' AND step NOT GLOB 'read.*'
                     THEN attempts ELSE 0 END),0), COALESCE(SUM(max_tokens),0)
            FROM runtime_calls WHERE turn_id=?""",
         (tid,),

@@ -195,7 +195,7 @@ class Execution:
             self._owned(db)
             rows = db.execute(
                 """SELECT step,state,attempts FROM runtime_calls WHERE turn_id=?
-                   AND (step='search' OR step GLOB 'search.*' OR step='external.1')
+                   AND (step='search' OR step GLOB 'search.*' OR step='external.1' OR step GLOB 'read.*')
                    AND step<>'search.seed' ORDER BY rowid""",
                 (self.tid,),
             ).fetchall()
@@ -257,6 +257,52 @@ class Execution:
             )
             self._owned(db)
             return aggregated
+
+    def read_tool(self, step: str, start: Callable) -> dict:
+        """Read a bounded observation and verified references under one ownership fence."""
+        if not step.startswith("read."):
+            raise ValueError("invalid read step")
+        with self.write() as db:
+            self._owned(db)
+            editions, _, _ = self._scope(db)
+            self._passages(db, for_model=True)
+            selected, passage_id = self.ports.read_scope(db, self.pid, self.tid, editions)
+            saved = ledger.call(db, self.tid, step)
+            if saved:
+                if saved["state"] != "completed":
+                    raise Failure("external_result_unknown")
+                return json.loads(saved["checkpoint"])
+            db.execute("PRAGMA query_only=ON")
+            try:
+                result = start(db, self.pid, selected, passage_id)
+            finally:
+                db.execute("PRAGMA query_only=OFF")
+            if not isinstance(result, dict) or result.keys() - {"refs", "information"}:
+                raise Failure("model_output_invalid")
+            if "information" in result and not isinstance(result["information"], dict):
+                raise Failure("model_output_invalid")
+            refs = result.get("refs")
+            if (
+                not isinstance(refs, list)
+                or len(refs) > 5
+                or any(
+                    not isinstance(ref, dict)
+                    or (passage_id is not None and ref.get("passage_id") != passage_id)
+                    for ref in refs
+                )
+            ):
+                raise Failure("model_output_invalid")
+            self.ports.read(db, self.pid, selected, refs, for_model=True)
+            payload = json.dumps(result, ensure_ascii=False, allow_nan=False)
+            if len(payload) > 16000:
+                raise Failure("model_input_budget_exhausted")
+            self._owned(db)
+            db.execute(
+                """INSERT INTO runtime_calls(turn_id,step,state,generation,attempts,checkpoint)
+                   VALUES(?,?,'completed',?,1,?)""",
+                (self.tid, step, self.generation, payload),
+            )
+            return result
 
     def search(self, step: str, query: str) -> list[dict]:
         """A stable slot reopens its checkpoint. Only a new local start consumes search budget."""
@@ -377,7 +423,7 @@ class Execution:
         checkpoint: bool,
         authorized: StageAuthorization | None = None,
     ) -> dict:
-        if step == "search" or step.startswith(("search.", "external.")):
+        if step == "search" or step.startswith(("search.", "external.", "read.")):
             raise ValueError("invalid model step")
         with self.write() as db:
             self._owned(db)

@@ -422,7 +422,7 @@ def test_invalid_or_hidden_plans_never_execute_tools(tmp_path, body, raw, phase,
     [
         (["answer"], 0, 2),
         (["search:月标", "answer"], 1, 4),
-        (["search:月标", "search:月标", "answer"], 1, 4),
+        (["search:月标", "search:月标", "answer"], 2, 5),
         (["search:月标", "search:量子绒舟", "answer"], 2, 5),
         (["search:月标", "search:纸轮", "answer"], 2, 5),
     ],
@@ -960,28 +960,21 @@ class OrdinalArguments(BaseModel):
     ordinal: int = Field(ge=0, le=1)
 
 
-def fixture_tool(state: dict, *, query: str | None = None) -> ToolDefinition:
+def fixture_tool(state: dict) -> ToolDefinition:
     def visible(view: TurnView) -> bool:
         return view.material_count > 0 and view.history_count == 0 and not view.has_fixed_source
 
     def normalize(arguments: OrdinalArguments, context) -> dict:
-        # Store the selected ordinal in the same normalized plan argument format used
-        # by the production definitions. Execution reads it back from `bound`, never
-        # from a preset value held by the test fixture.
-        label = query or "default"
-        return {"query": f"fixture:{arguments.ordinal}:{label}"}
+        return arguments.model_dump()
 
     def restore(arguments: dict, context) -> dict:
-        return {"query": arguments["query"]}
+        return arguments
 
     def execute(bound: BoundTool, execution) -> ToolResult:
         state["calls"] += 1
-        ordinal = int(bound.arguments["query"].split(":", 2)[1])
+        ordinal = bound.arguments["ordinal"]
 
-        def start(db, pid, editions):
-            if state.get("failures", 0) > 0:
-                state["failures"] -= 1
-                raise Failure("execution_failed")
+        def start(db, pid, editions, selected):
             mid, version = next(iter(editions.items()))
             rows = db.execute(
                 """SELECT p.id,p.material_id,p.version FROM material_passages p
@@ -1007,16 +1000,17 @@ def fixture_tool(state: dict, *, query: str | None = None) -> ToolDefinition:
                 ref = ref | {"text_sha256": "0" * 64}
             if state.get("mode") == "foreign":
                 ref = ref | {"material_id": "foreign"}
-            return [ref]
+            return {"refs": [ref]}
 
-        return ToolResult("local", tuple(execution.local(bound.slot, start)))
+        execution.read_tool(bound.slot, start)
+        return ToolResult("read")
 
     return ToolDefinition(
         name="fixture_locator",
         version="1.0.0",
         description="测试专用受限选段定位，不访问网络。",
         parameters=OrdinalArguments,
-        channel="local",
+        channel="read",
         visible=visible,
         normalize=normalize,
         restore=restore,
@@ -1054,7 +1048,7 @@ def test_third_tool_is_a_real_registered_implementation(tmp_path):
         assert state["calls"] == 1 and counts["local"] == 0 and sent == []
         assert view["sources"][0]["quote"] == "乙段：红箱编号为朱二。"
         journal = calls(client, url)
-        (search,) = [row for row in journal["calls"] if row["step"] == "search.1"]
+        (search,) = [row for row in journal["calls"] if row["step"] == "read.1"]
         assert (search["state"], search["attempts"]) == ("completed", 1)
         assert journal["evidence"][0]["passage_id"] == view["sources"][0]["passage_id"]
         assert "fixture_locator" not in Path("src/zhibu/activities/chat_turn.py").read_text()
@@ -1089,6 +1083,8 @@ def test_third_tool_uses_bound_ordinal_to_select_each_paragraph(tmp_path):
 
     def plan_with(ordinal):
         def plan(packet, _script):
+            if packet["passages"]:
+                return {"action": "answer", "source_required": True}
             return {
                 "action": "use_tool",
                 "tool": "fixture_locator",
@@ -1119,7 +1115,7 @@ def test_third_tool_uses_bound_ordinal_to_select_each_paragraph(tmp_path):
             (source,) = view["sources"]
             assert source["quote"] == expected
             journal = calls(client, url)
-            (search,) = [row for row in journal["calls"] if row["step"] == "search.1"]
+            (search,) = [row for row in journal["calls"] if row["step"] == "read.1"]
             assert (search["state"], search["attempts"]) == ("completed", 1)
             assert len(journal["evidence"]) == 1
             assert journal["evidence"][0]["passage_id"] == source["passage_id"]
@@ -1152,11 +1148,10 @@ def test_third_tool_forged_or_foreign_evidence_is_blocked_before_ledger(tmp_path
         assert "answer" not in script.stages and "verify" not in script.stages
         journal = calls(client, url)
         assert journal["evidence"] == []
-        (search,) = [row for row in journal["calls"] if row["step"] == "search.1"]
-        assert search["state"] == "failed"
+        assert not any(row["step"].startswith("read.") for row in journal["calls"])
 
 
-def test_same_arguments_in_two_local_tools_use_distinct_slots(tmp_path):
+def test_search_and_read_use_distinct_slots(tmp_path):
     pid, doc, _ = setup(tmp_path, "甲段：蓝箱编号为青一。\n\n乙段：红箱编号为朱二。")
     counts = {"local": 0}
     state = {"calls": 0}
@@ -1184,36 +1179,51 @@ def test_same_arguments_in_two_local_tools_use_distinct_slots(tmp_path):
     with loopback(
         tmp_path,
         counting_gateway(pid, [doc["id"]], script, counts),
-        extra=(fixture_tool(state, query="月标"),),
+        extra=(fixture_tool(state),),
     ) as client:
         _, url = submit(client, pid, doc, prompt="请说明月标和乙段。")
         view = observed(client, url, "completed")
         assert counts["local"] == 1 and state["calls"] == 1
         journal = calls(client, url)
-        rows = [row for row in journal["calls"] if row["step"].startswith("search.")]
+        rows = [row for row in journal["calls"] if row["step"].startswith(("search.", "read."))]
         assert [(row["step"], row["attempts"]) for row in rows] == [
             ("search.1", 1),
-            ("search.2", 1),
+            ("read.1", 1),
         ]
         assert len(view["sources"]) >= 1
 
 
 @pytest.mark.parametrize(("budget", "expected"), [(2, "completed"), (1, "failed")])
-def test_local_retry_after_failure_respects_remaining_physical_budget(tmp_path, budget, expected):
+def test_local_retry_after_failure_respects_remaining_physical_budget(
+    tmp_path, budget, expected, monkeypatch
+):
     pid, doc, _ = setup(tmp_path, "甲段：蓝箱编号为青一。\n\n乙段：红箱编号为朱二。")
     counts = {"local": 0}
-    state = {"calls": 0, "failures": 1}
+    search = ChatGateway.search
+    attempts = []
+
+    def fails_once(self, *args):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise Failure("execution_failed")
+        return search(self, *args)
+
+    monkeypatch.setattr(ChatGateway, "search", fails_once)
     script = ModelScript(
-        lambda packet, _s: {
-            "action": "use_tool",
-            "tool": "fixture_locator",
-            "arguments": {"ordinal": 1},
-            "source_required": False,
-        }
+        lambda packet, _s: (
+            {"action": "answer", "source_required": True}
+            if packet["searches"]
+            else {
+                "action": "use_tool",
+                "tool": "search_materials",
+                "arguments": {"query": "朱二"},
+                "source_required": False,
+            }
+        )
     )
     gate = counting_gateway(pid, [doc["id"]], script, counts)
     gate = replace(gate, max_searches=budget)
-    with loopback(tmp_path, gate, extra=(fixture_tool(state),)) as client:
+    with loopback(tmp_path, gate) as client:
         _, url = submit(client, pid, doc)
         first = observed(client, url, "failed")
         assert first["reason"] == "execution_failed"
@@ -1436,6 +1446,8 @@ def test_two_process_wait_resumes_without_rerunning_search(tmp_path, change):
 
 
 def _duplicate_plan(packet, _script):
+    if len(packet["searches"]) == 2:
+        return {"action": "answer", "source_required": True}
     return {
         "action": "use_tool",
         "tool": "search_materials",
@@ -1489,7 +1501,7 @@ def _duplicate_child(root, pid, mids, sock, pause, entered, release, lease, stag
         model_materials={pid: frozenset(mids)},
     )
     if pause:
-        # Hold at the answer path after plan.1 is checkpointed but before the answer
+        # Hold at the answer path after plan.2 is checkpointed but before the answer
         # stage starts. The parent kills this process here, so no answer dispatch is
         # ever recorded.
         from zhibu.activities import chat_turn as chat_turn_module
@@ -1502,7 +1514,7 @@ def _duplicate_child(root, pid, mids, sock, pause, entered, release, lease, stag
                 armed["value"] = False
                 entered.set()
                 release.wait(30)
-                # Die at the fault point: plan.1 is durable, no answer was dispatched.
+                # Die at the fault point: plan.2 is durable, no answer was dispatched.
                 os._exit(17)
             return original(*args, **kwargs)
 
@@ -1576,11 +1588,13 @@ def test_repeated_plan_after_process_restart_uses_the_same_answer_path(tmp_path)
         _, control_url = submit(client, pid, doc, key="control", session_id="control")
         control_view = observed(client, control_url, "completed")
         control_calls = calls(client, control_url)
-        assert control_counts["local"] == 1
+        assert control_counts["local"] == 2
         assert [row["step"] for row in control_calls["calls"]] == [
             "plan.0",
             "search.1",
             "plan.1",
+            "search.2",
+            "plan.2",
             "answer",
             "verify",
         ]
@@ -1595,7 +1609,7 @@ def test_repeated_plan_after_process_restart_uses_the_same_answer_path(tmp_path)
     ):
         tid, url = submit(first, pid, doc, key="interrupted", session_id="interrupted")
         assert entered.wait(10)
-        # The fault point is after plan.1 committed and before any answer dispatch.
+        # The fault point is after plan.2 committed and before any answer dispatch.
         with closing(connect(tmp_path)) as db:
             assert (
                 db.execute("SELECT phase FROM runtime_turns WHERE id=?", (tid,)).fetchone()[0]
@@ -1615,8 +1629,8 @@ def test_repeated_plan_after_process_restart_uses_the_same_answer_path(tmp_path)
             "completed",
             1,
         )
-        assert "answer" not in by_step and "plan.2" not in by_step
-        assert stages[0] == 2 and local_count.value == 1
+        assert "answer" not in by_step and by_step["plan.2"]["state"] == "completed"
+        assert stages[0] == 3 and local_count.value == 2
         release.set()
         proc.join(10)
         assert proc.exitcode == 17
@@ -1648,11 +1662,12 @@ def test_repeated_plan_after_process_restart_uses_the_same_answer_path(tmp_path)
             "plan.0",
             "search.1",
             "plan.1",
+            "search.2",
+            "plan.2",
             "answer",
             "verify",
         ]
         assert all(row["attempts"] == 1 for row in journal["calls"])
-        assert not any(row["step"] in {"plan.2", "search.2"} for row in journal["calls"])
         assert view["sources"] == control_view["sources"]
         assert [row["step"] for row in journal["calls"]] == [
             row["step"] for row in control_calls["calls"]
@@ -2088,7 +2103,7 @@ def test_local_all_empty_results_stay_a_known_gap(tmp_path):
         journal = calls(client, url)
         (search,) = [row for row in journal["calls"] if row["step"] == "search.1"]
         assert (search["state"], search["attempts"]) == ("completed", 1)
-        assert journal["evidence"] == [] and counts["local"] == 1
+        assert journal["evidence"] == [] and counts["local"] == 2
 
 
 @pytest.mark.parametrize("mode", ["bad_id", "bad_quote", "link"])
