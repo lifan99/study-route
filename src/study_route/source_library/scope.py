@@ -1,0 +1,115 @@
+"""One frozen edition set for the chat and every read-only adapter."""
+
+from dataclasses import dataclass, asdict
+import json
+
+from study_route.materials.turn_evidence import ScopeChanged
+from . import catalog, selection
+
+
+@dataclass(frozen=True)
+class Policy:
+    enabled: bool
+    route: str
+
+
+@dataclass(frozen=True)
+class Pin:
+    pid: str
+    sid: str
+    route: str
+    grants: dict[str, int]
+    owners: dict[str, str]
+    editions: dict[str, str]
+
+    def dump(self):
+        return asdict(self)
+
+
+def _grants(db, pid, sid, ids):
+    changes = dict(
+        db.execute(
+            """SELECT library_id, sum(generation) FROM library_revocations
+        WHERE project_id=? AND session_id IN ('',?) GROUP BY library_id""",
+            (pid, sid),
+        )
+    )
+    return {k: changes.get(k, 0) for k in sorted(ids)}
+
+
+def pin(db, pid, sid, policy):
+    ids = selection.effective(db, pid, sid) if policy.enabled else set()
+    rows = db.execute(
+        """SELECT id,library_id,version FROM current_materials
+    WHERE library_id IN (SELECT value FROM json_each(?)) ORDER BY id""",
+        (json.dumps(sorted(ids)),),
+    ).fetchall()
+    return Pin(
+        pid,
+        sid,
+        policy.route,
+        _grants(db, pid, sid, ids),
+        {mid: lid for mid, lid, _ in rows},
+        {mid: v for mid, _, v in rows},
+    )
+
+
+def check(db, frozen, policy, purpose):
+    if purpose not in {"read", "send", "resume", "publish"}:
+        raise ValueError("未知操作")
+    if (
+        not policy.enabled
+        or frozen.route != policy.route
+        or not frozen.grants.keys() <= catalog.allowed(db, frozen.pid)
+        or _grants(db, frozen.pid, frozen.sid, frozen.grants) != frozen.grants
+    ):
+        raise ScopeChanged("资料库权限已更改")
+    owners = dict(
+        db.execute(
+            """SELECT m.id,m.library_id FROM materials m
+        JOIN json_each(?) j ON j.key=m.id JOIN material_versions v ON v.material_id=m.id AND v.version=j.value""",
+            (json.dumps(frozen.editions),),
+        )
+    )
+    if owners != frozen.owners or not set(owners.values()) <= frozen.grants.keys():
+        raise ScopeChanged("原始资料版本已不可用")
+    return dict(frozen.editions)
+
+
+def local_editions(db, pid, editions):
+    """Only authority for using local library material from a workspace."""
+    if not editions:
+        return False
+    owners = dict(
+        db.execute(
+            """SELECT m.id,m.library_id FROM materials m JOIN json_each(?) j ON j.key=m.id
+        JOIN material_versions v ON v.material_id=m.id AND v.version=j.value WHERE m.library_id IS NOT NULL""",
+            (json.dumps(editions),),
+        )
+    )
+    return owners.keys() == editions.keys() and set(owners.values()) <= catalog.allowed(db, pid)
+
+
+def authorize_open(db, pid, mid, version, tid=None):
+    if not local_editions(db, pid, {mid: version}):
+        raise KeyError("资料不可用")
+    if tid:
+        frozen = load_pin(db, pid, tid)
+        if not frozen or frozen.editions.get(mid) != version:
+            raise KeyError("资料不可用")
+        try:
+            check(db, frozen, Policy(True, frozen.route), "read")
+        except ScopeChanged:
+            raise KeyError("资料不可用") from None
+
+
+def load_pin(db, pid, tid):
+    row = db.execute(
+        """SELECT c.context FROM runtime_chat_context c JOIN activity_runs r
+        ON r.id=c.turn_id WHERE c.turn_id=? AND r.project_id=?""",
+        (tid, pid),
+    ).fetchone()
+    saved = json.loads(row[0]).get("library_pin") if row else None
+    if saved and saved["pid"] == pid:
+        return Pin(**saved)
+    return None

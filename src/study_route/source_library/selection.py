@@ -49,6 +49,10 @@ def set_selection(db, pid, sid, mode, ids):
     if mode not in ("selected", "none", "inherit") or (mode == "selected") != bool(ids):
         raise ValueError("指定资料库时请选择至少一个库")
     require_libraries(db, pid, ids)
+    # Removal is durable even when the very same selection is granted again.
+    if mode != "inherit":
+        for lid in allowed(db, pid) - set(ids):
+            _invalidate(db, pid, sid, lid)
     db.execute(
         """INSERT INTO session_libraries VALUES(?,?,?,?,?) ON CONFLICT(project_id,session_id)
         DO UPDATE SET mode=excluded.mode,library_ids=excluded.library_ids""",
@@ -65,7 +69,16 @@ def touch_session(db, pid, sid):
         )
 
 
+def _invalidate(db, pid, sid, lid):
+    db.execute(
+        """INSERT INTO library_revocations VALUES(?,?,?,1)
+       ON CONFLICT(project_id,session_id,library_id) DO UPDATE SET generation=generation+1""",
+        (pid, sid, lid),
+    )
+
+
 def revoke(db, pid, lid):
+    _invalidate(db, pid, "", lid)
     db.execute("DELETE FROM library_defaults WHERE project_id=? AND library_id=?", (pid, lid))
     rows = db.execute(
         "SELECT session_id,library_ids FROM session_libraries WHERE project_id=? AND mode='selected'",
