@@ -234,6 +234,10 @@ def test_generic_request_and_runtime_import_boundary():
         "source_required",
         "memory",
         "reasoning_effort",
+        "web_requested",
+        "attachment_ids",
+        "materials_requested",
+        "import_id",
     }
     forbidden = (
         "fastapi",

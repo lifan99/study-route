@@ -1,192 +1,133 @@
-"""核对真实引句能否支持整份回答，失败时从实际活动结果读取缺口。"""
+"""Exercise the writer and reviewer via the public activity submission and receipt."""
 
 import pytest
-from test_app import api
-from test_chat_retrieval import run_chat
-from test_quiz_workflow import TEXT, setup_quiz
+from chat_activity_client import chat_client, prepare_chat, search_index
+from test_activity_runs import observed, submit
+from test_chat_tool_planning import ModelScript
+from test_chat_web_sources import spec
+from test_quiz_workflow import TEXT
 
 
 @pytest.mark.parametrize(
-    ("draft", "verdicts", "accepted"),
+    "draft,verdicts,expected",
     [
-        ("Wooden chairs orbit Mars.", ["unrelated"], False),
-        ("The index cannot connect labels to locations.", ["contradicted"], False),
-        ("Labels lead to locations. An index grows on trees.", ["supported", "unknown"], False),
-        ("Labels lead to locations.", ["supported"], True),
-        ("Labels lead to locations.", [], False),
-        ("Labels lead to locations.", ["bad_source"], False),
+        ("Wooden chairs orbit Mars.", ["unrelated"], "gap"),
+        ("The index cannot connect labels to locations.", ["contradicted"], "gap"),
+        ("Labels lead to locations. An index grows on trees.", ["supported", "unknown"], "partial"),
+        ("Labels lead to locations.", ["supported"], "answer"),
+        ("Labels lead to locations.", [], "invalid"),
+        ("Labels lead to locations.", ["bad_source"], "invalid"),
     ],
 )
-def test_verified_quote_must_support_each_claim(tmp_path, draft, verdicts, accepted):
-    class Author:
-        def compose(self, *, name, context, **kwargs):
-            assert name == "activity_chat"
-            if context["phase"] == "verify_support":
-                assert set(context) == {
-                    "phase",
-                    "prompt",
-                    "history",
-                    "clarifications",
-                    "claims",
-                    "sources",
+def test_verified_quote_must_support_each_claim(tmp_path, draft, verdicts, expected):
+    url, quiz = prepare_chat(tmp_path)
+
+    def verify(packet):
+        assert packet["citations"][0]["quote"] == TEXT
+        return {
+            "answers_question": True,
+            "checks": [
+                {
+                    "claim": i,
+                    "verdict": "supported" if v == "bad_source" else v,
+                    "sources": [42] if v == "bad_source" else [0],
                 }
-                assert context["sources"][0]["quote"] == TEXT
-                return {
-                    "answers_question": True,
-                    "checks": [
-                        {
-                            "claim": i,
-                            "verdict": "supported" if v == "bad_source" else v,
-                            "sources": [42] if v == "bad_source" else [0],
-                        }
-                        for i, v in enumerate(verdicts)
-                    ],
-                }
-            ref = {"passage_id": context["passages"][0]["id"], "quote": TEXT}
-            return {"text": draft, "sources": [ref]}
+                for i, v in enumerate(verdicts)
+            ],
+        }
 
-    with api(tmp_path, Author()) as c:
-        url, quiz = setup_quiz(c)
-        job = run_chat(
-            c,
-            url,
-            {"prompt": "index", "material_ids": quiz["material_ids"], "request_id": "answer"},
-        )
-        if accepted:
-            assert job["output"]["kind"] == "answer" and job["output"]["text"] == draft
-        else:
-            assert job["output"]["kind"] == "insufficient_evidence"
-            assert draft not in job["output"]["text"]
-            assert (
-                c.post(
-                    url + "/activities/" + job["id"] + "/display", json={"delivery": "delivered"}
-                ).status_code
-                == 422
-            )
-        assert c.get(url).json()["turns"] == []
-
-
-def test_wire_schema_is_closed_and_all_used_calls_are_counted(tmp_path):
-    import json
-
-    import httpx
-    from test_activity_runs import OpenAICompatibleModel, observed, submit
-
-    formats = []
-
-    def respond(request):
-        data = json.loads(request.content)
-        format = data["response_format"]["json_schema"]
-        formats.append(format)
-        ctx = json.loads(data["messages"][1]["content"])
-        if ctx["phase"] == "reformulate":
-            reply = {"kind": "search", "query": "index", "text": None, "sources": None}
-        elif ctx["phase"] == "verify_support":
-            reply = {
-                "answers_question": True,
-                "checks": [{"claim": 0, "verdict": "supported", "sources": [0]}],
-            }
-        else:
-            reply = {
-                "kind": "answer",
-                "query": None,
-                "text": "An index helps locate a label's address.",
-                "sources": [{"passage_id": ctx["passages"][0]["id"], "quote": TEXT}],
-            }
-        return httpx.Response(
-            200,
-            json={
-                "usage": {"total_tokens": 5},
-                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(reply)}}],
-            },
-        )
-
-    model = OpenAICompatibleModel(
-        base_url="http://localhost/v1", model="fixed", transport=httpx.MockTransport(respond)
+    script = ModelScript(
+        search_index,
+        answer=lambda p: {
+            "text": draft,
+            "citations": [{"passage_id": p["passages"][0]["id"], "quote": TEXT}],
+        },
+        verify=verify,
     )
-    with api(tmp_path, model) as c:
-        url, quiz = setup_quiz(c)
-        run = submit(
-            c,
-            url,
-            {
-                "activity": "chat",
-                "request_id": "wire",
-                "prompt": "怎么翻牌子呀",
-                "material_ids": quiz["material_ids"],
-            },
-        )
-        done = observed(c, run, "completed")
-        assert done["usage"] == {"total_tokens": 15}
-    assert len(formats) == 3
-    for format in formats:
-        assert format["strict"] is True
-        schema = format["schema"]
-        for obj in [schema, *schema.get("$defs", {}).values()]:
-            assert obj.get("additionalProperties") is False
-            assert set(obj["required"]) == set(obj["properties"])
-            assert all("default" not in value for value in obj["properties"].values())
+    with chat_client(tmp_path, url, quiz["material_ids"], script=script) as c:
+        run = submit(c, url, spec("claims", "index", material_ids=quiz["material_ids"]))
+        page = observed(c, run, "failed" if expected == "invalid" else "completed")
+        detail = c.get(run.replace("/runs/activity/", "/activities/")).json()
+        assert script.stages == ["plan", "plan", "answer", "verify"]
+        assert c.get(url).json()["turns"] == []
+        if expected == "invalid":
+            assert page["reason"] == "model_output_invalid" and not detail["output"]
+        elif expected == "gap":
+            assert detail["output"]["kind"] == "insufficient_evidence"
+            assert not detail["output"]["sources"] and draft not in detail["output"]["text"]
+        else:
+            assert [ref["quote"] for ref in detail["output"]["sources"]] == [TEXT]
+            if expected == "partial":
+                assert (
+                    "Labels lead to locations." in detail["output"]["text"]
+                    and "trees" not in detail["output"]["text"]
+                )
+            else:
+                assert detail["output"]["text"] == draft
 
 
 def test_unrelated_rewrite_cannot_use_a_verbatim_passage_as_the_answer(tmp_path):
-    class IrrelevantSearch:
-        def compose(self, *, context, **kwargs):
-            if context["phase"] == "reformulate":
-                return {"kind": "search", "query": "index"}
-            if context["phase"] == "verify_support":
-                assert context["prompt"] == "Tin melts at what temperature?"
-                assert context["claims"] == [TEXT]
-                return {
-                    "answers_question": False,
-                    "checks": [{"claim": 0, "verdict": "supported", "sources": [0]}],
-                }
-            return {
-                "text": TEXT,
-                "sources": [{"passage_id": context["passages"][0]["id"], "quote": TEXT}],
-            }
+    url, quiz = prepare_chat(tmp_path)
 
-    with api(tmp_path, IrrelevantSearch()) as c:
-        url, quiz = setup_quiz(c)
-        job = run_chat(
-            c,
-            url,
-            {
-                "prompt": "Tin melts at what temperature?",
-                "request_id": "tin",
-                "material_ids": quiz["material_ids"],
-            },
+    def review(packet):
+        assert packet["prompt"] == "Tin melts at what temperature?"
+        assert packet["citations"][0]["quote"] == TEXT
+        return {
+            "answers_question": False,
+            "checks": [{"claim": 0, "verdict": "supported", "sources": [0]}],
+        }
+
+    script = ModelScript(search_index, verify=review)
+    with chat_client(tmp_path, url, quiz["material_ids"], script=script) as c:
+        run = submit(
+            c, url, spec("tin", "Tin melts at what temperature?", material_ids=quiz["material_ids"])
         )
-        assert job["output"]["kind"] == "insufficient_evidence"
-        assert job["output"]["sources"] == []
+        observed(c, run, "completed")
+        out = c.get(run.replace("/runs/activity/", "/activities/")).json()["output"]
+        assert (
+            out["kind"] == "insufficient_evidence"
+            and not out["sources"]
+            and TEXT not in out["text"]
+        )
 
 
 def test_only_citations_used_by_supported_claims_reach_the_learner(tmp_path):
-    class TwoReferences:
-        def compose(self, *, context, **kwargs):
-            if context["phase"] == "verify_support":
-                return {
-                    "answers_question": True,
-                    "checks": [{"claim": 0, "verdict": "supported", "sources": [0]}],
-                }
-            passages = sorted(context["passages"], key=lambda p: p["text"] != TEXT)
-            assert len(passages) == 2
-            return {
-                "text": "An index helps find addresses.",
-                "sources": [{"passage_id": p["id"], "quote": p["text"]} for p in passages],
-            }
+    from test_app import api
 
-    with api(tmp_path, TwoReferences()) as client:
-        url, quiz = setup_quiz(client)
-        extra = client.post(
-            url + "/materials", files={"file": ("whale.txt", b"Index of whales.")}
-        ).json()
-        job = run_chat(
-            client,
-            url,
-            {
-                "prompt": "index",
-                "request_id": "citations",
-                "material_ids": [*quiz["material_ids"], extra["id"]],
-            },
+    url, quiz = prepare_chat(tmp_path)
+    with api(tmp_path) as c:
+        extra = (
+            c.post(url + "/materials", files={"file": ("whale.txt", b"Index of whales.")})
+            .raise_for_status()
+            .json()
         )
-        assert [ref["quote"] for ref in job["output"]["sources"]] == [TEXT]
+    mids = [*quiz["material_ids"], extra["id"]]
+
+    def answer(packet):
+        passages = sorted(packet["passages"], key=lambda p: p["text"] != TEXT)
+        assert len(passages) == 2
+        return {
+            "text": "An index helps find addresses.",
+            "citations": [{"passage_id": p["id"], "quote": p["text"]} for p in passages],
+        }
+
+    script = ModelScript(search_index, answer=answer)
+    with chat_client(tmp_path, url, mids, script=script) as c:
+        run = submit(c, url, spec("refs", "index", material_ids=mids))
+        observed(c, run, "completed")
+        out = c.get(run.replace("/runs/activity/", "/activities/")).json()["output"]
+        assert [ref["quote"] for ref in out["sources"]] == [TEXT]
+
+
+def test_extra_answer_field_is_rejected_and_all_physical_calls_are_counted(tmp_path):
+    url, quiz = prepare_chat(tmp_path)
+    script = ModelScript(
+        search_index, answer=lambda _: {"text": "PRIVATE", "citations": [], "unexpected": True}
+    )
+    with chat_client(tmp_path, url, quiz["material_ids"], script=script) as c:
+        run = submit(c, url, spec("wire", "index", material_ids=quiz["material_ids"]))
+        page = observed(c, run, "failed")
+        assert page["reason"] == "model_output_invalid"
+        assert script.stages == ["plan", "plan", "answer"] and page["usage"]["total_tokens"] == 54
+        detail = c.get(run.replace("/runs/activity/", "/activities/")).json()
+        assert not detail["output"] and "PRIVATE" not in str(page)

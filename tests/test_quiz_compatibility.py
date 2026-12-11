@@ -6,7 +6,8 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from test_activity_jobs import ActivityAuthor
+from chat_activity_client import chat_client
+from test_activity_runs import observed
 from test_app import project
 from test_quiz_workflow import TEXT
 from test_study_engine import client
@@ -124,7 +125,7 @@ def test_chat_about_an_old_question_keeps_original_study_records(legacy_root):
     with closing(connect(tmp_path)) as db:
         row = db.execute("SELECT * FROM study_turns ORDER BY seq LIMIT 1").fetchone()
     url = "/api/projects/" + row["project_id"]
-    with client(tmp_path, ActivityAuthor()) as c:
+    with chat_client(tmp_path, url, json.loads(row["material_ids"])) as c:
         before = c.get(url).raise_for_status().json()["turns"]
         job = (
             c.post(
@@ -142,6 +143,9 @@ def test_chat_about_an_old_question_keeps_original_study_records(legacy_root):
             .raise_for_status()
             .json()
         )
-        route = url + "/activities/" + job["id"]
-        assert c.post(route + "/advance").raise_for_status().json()["state"] == "completed"
+        run = url + "/runs/activity/" + job["id"]
+        observed(c, run, "completed")
+        detail = c.get(url + "/activities/" + job["id"]).raise_for_status().json()
+        assert detail["question_id"] == row["question_id"]
+        assert detail["output"]["sources"][0]["quote"] == TEXT
         assert c.get(url).raise_for_status().json()["turns"] == before

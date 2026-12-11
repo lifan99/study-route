@@ -1,0 +1,54 @@
+"""Synthetic project with the real chat worker and a scripted HTTP model transport."""
+
+from contextlib import closing, contextmanager
+from dataclasses import replace
+
+from fastapi.testclient import TestClient
+from test_chat_tool_planning import ModelScript, answer_plan, counting_gateway
+from test_quiz_workflow import setup_quiz
+from test_runtime_kernel import BASE
+
+from zhibu.agent.runtime import OpenAICompatibleModel
+from zhibu.app import create_app
+
+
+def prepare_chat(root):
+    with TestClient(
+        create_app(root, OpenAICompatibleModel(base_url="", model=""), research_sources={}),
+        base_url=BASE,
+    ) as client:
+        return setup_quiz(client)
+
+
+def search_index(packet, script):
+    if packet["searches"] or packet.get("selected_passage"):
+        return {"action": "answer", "source_required": True}
+    return {
+        "action": "use_tool",
+        "tool": "search_materials",
+        "arguments": {"query": "index"},
+        "source_required": True,
+    }
+
+
+@contextmanager
+def chat_client(
+    root, url, materials=(), *, script=None, web=None, private=False, start_worker=True, **options
+):
+    pid = url.rsplit("/", 1)[1]
+    if script is None:
+        script = ModelScript(search_index if materials else answer_plan)
+    gate = counting_gateway(pid, materials, script, {"local": 0})
+    if private:
+        gate = replace(gate, private_input_projects=frozenset({pid}))
+    app = create_app(
+        root,
+        OpenAICompatibleModel(base_url="", model=""),
+        runtime_v2=True,
+        chat_gateway=gate,
+        research_sources={"web": web} if web else {},
+        **options,
+    )
+    client = TestClient(app, base_url=BASE)
+    with client if start_worker else closing(client):
+        yield client

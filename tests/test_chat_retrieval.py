@@ -1,36 +1,14 @@
+import json
 from contextlib import closing
 
 import pytest
+from chat_activity_client import chat_client, prepare_chat, search_index
 from test_activity_runs import observed, submit
-from test_app import api
-from test_quiz_workflow import TEXT, setup_quiz
+from test_chat_tool_planning import ModelScript
+from test_quiz_workflow import TEXT
 
 from zhibu.db import connect
 from zhibu.materials import library, sync
-
-
-class ChatAuthor:
-    def __init__(self, rewrite, *, insufficient=False):
-        self.rewrite = rewrite
-        self.insufficient = insufficient
-        self.calls = []
-
-    def compose(self, *, name, context, **kwargs):
-        assert name == "activity_chat"
-        if context.get("phase") == "verify_support":
-            return {
-                "answers_question": True,
-                "checks": [{"claim": 0, "verdict": "supported", "sources": [0]}]
-                if context["claims"] == [TEXT]
-                else [],
-            }
-        self.calls.append(context)
-        if context.get("phase") == "reformulate" or (self.insufficient and len(self.calls) == 1):
-            return {"kind": "search", "query": self.rewrite}
-        if not context["passages"]:
-            return {"text": "Unsupported guess.", "sources": []}
-        p = context["passages"][0]
-        return {"text": p["text"], "sources": [{"passage_id": p["id"], "quote": p["text"]}]}
 
 
 def run_chat(c, url, spec):
@@ -40,271 +18,247 @@ def run_chat(c, url, spec):
 
 
 def test_rewrite_after_colloquial_miss_cites_only_the_selected_original(tmp_path):
-    model = ChatAuthor("index")
-    with api(tmp_path, model) as c:
-        url, q = setup_quiz(c)
-        c.post(url + "/materials", files={"file": ("elsewhere.txt", b"index unrelated")})
-        [mid] = q["material_ids"]
-        source = c.get(url + "/materials").json()
-        edition = next(m["version"] for m in source if m["id"] == mid)
-        saved = run_chat(
-            c, url, {"request_id": "ask", "prompt": "去哪儿翻牌子呀", "material_ids": [mid]}
-        )
-        ref = saved["output"]["sources"][0]
-        assert (ref["material_id"], ref["version"], ref["quote"]) == (mid, edition, TEXT)
-        assert [ctx["passages"] for ctx in model.calls] == [
-            [],
-            [{"id": ref["passage_id"], "text": TEXT}],
-        ]
-        assert "unrelated" not in str(model.calls)
-
-
-@pytest.mark.parametrize("prompt,rewrite", [("去哪儿翻牌子呀", "zircon"), ("index", "label")])
-def test_missing_or_repeated_evidence_stops_without_a_guessed_answer(tmp_path, prompt, rewrite):
-    model = ChatAuthor(rewrite, insufficient=True)
-    with api(tmp_path, model) as c:
-        url, q = setup_quiz(c)
-        c.post(url + "/materials", files={"file": ("outside.txt", b"zircon")})
-        imported = c.post(
-            url + "/organizer/imports", json={"source": "toy", "text": "zircon/import"}
-        )
+    url, q = prepare_chat(tmp_path)
+    script = ModelScript(search_index)
+    with chat_client(tmp_path, url, q["material_ids"], script=script) as c:
         c.post(
-            url + "/organizer/memories",
-            json={
-                "source": "toy",
-                "text": "zircon/memory",
-                "enabled": True,
-            },
+            url + "/materials", files={"file": ("elsewhere.txt", b"index unrelated")}
         ).raise_for_status()
+        (mid,) = q["material_ids"]
+        edition = next(m["version"] for m in c.get(url + "/materials").json() if m["id"] == mid)
+        saved = run_chat(
+            c, url, dict(request_id="ask", prompt="去哪儿翻牌子呀", material_ids=[mid])
+        )
+        (ref,) = saved["output"]["sources"]
+        assert (ref["material_id"], ref["version"], ref["quote"]) == (mid, edition, TEXT)
+        assert not script.packets[0]["passages"]
+        assert script.packets[1]["searches"] == ["index"]
+        assert all("unrelated" not in str(packet) for packet in script.packets)
+
+
+def test_missing_evidence_cannot_borrow_an_unselected_file(tmp_path):
+    url, q = prepare_chat(tmp_path)
+
+    def plan(packet, script):
+        if packet["searches"]:
+            return {"action": "answer", "source_required": True}
+        return {
+            "action": "use_tool",
+            "tool": "search_materials",
+            "arguments": {"query": "zircon"},
+            "source_required": True,
+        }
+
+    script = ModelScript(plan)
+    with chat_client(tmp_path, url, q["material_ids"], script=script) as c:
+        c.post(url + "/materials", files={"file": ("outside.txt", b"zircon")}).raise_for_status()
         job = run_chat(
             c,
             url,
-            {
-                "request_id": "gap",
-                "prompt": prompt,
-                "material_ids": q["material_ids"],
-                "import_id": imported.json()["id"],
-            },
+            {"prompt": "去哪儿翻牌子呀", "material_ids": q["material_ids"], "request_id": "gap"},
         )
-        assert job["output"]["kind"] == "insufficient_evidence"
-        assert job["output"]["sources"] == [] and "依据" in job["output"]["text"]
-        assert all(
-            marker not in str(job["output"]) + str(model.calls)
-            for marker in ("Unsupported guess.", "zircon/memory", "zircon/import")
-        )
-        assert len(model.calls) == 1
+        assert job["output"]["kind"] == "insufficient_evidence" and not job["output"]["sources"]
+        assert script.stages == ["plan", "plan"] and all(not p["passages"] for p in script.packets)
         assert (
             c.post(
                 url + "/activities/" + job["id"] + "/display", json={"delivery": "delivered"}
             ).status_code
             == 422
         )
-        assert c.get(url).json()["turns"] == []
 
 
 @pytest.mark.parametrize(
     "reply", ["uncited", "bad_quote", "outside", "another_search", "unsupported"]
 )
-def test_unverified_or_unfinished_reply_after_rewrite_returns_only_a_gap(tmp_path, reply):
-    class Unverified(ChatAuthor):
-        def compose(self, *, context, **kwargs):
-            if context["phase"] == "reformulate":
-                return super().compose(context=context, **kwargs)
-            self.calls.append(context)
-            pid = context["passages"][0]["id"]
+def test_unverified_or_unfinished_reply_after_rewrite_cannot_publish(tmp_path, reply):
+    url, q = prepare_chat(tmp_path)
+
+    def answer(packet):
+        ref = {"passage_id": packet["passages"][0]["id"], "quote": TEXT}
+        if reply == "another_search":
             return {
-                "uncited": {"text": "Unsupported guess.", "sources": []},
-                "bad_quote": {
-                    "text": "Unsupported guess.",
-                    "sources": [{"passage_id": pid, "quote": "invented citation"}],
-                },
-                "outside": {
-                    "text": "Unsupported guess.",
-                    "sources": [{"passage_id": "foreign", "quote": TEXT}],
-                },
-                "another_search": {"kind": "search", "query": "label"},
-                "unsupported": {
-                    "kind": "insufficient_evidence",
-                    "text": "Unsupported guess.",
-                    "sources": [],
-                },
-            }[reply]
+                "action": "use_tool",
+                "tool": "search_materials",
+                "arguments": {"query": "label"},
+            }
+        if reply == "unsupported":
+            return {"kind": "insufficient"}
+        refs = {
+            "uncited": [],
+            "bad_quote": [ref | {"quote": "invented citation"}],
+            "outside": [ref | {"passage_id": "foreign"}],
+        }
+        return {"text": "Unsupported guess.", "citations": refs[reply]}
 
-    model = Unverified("index")
-    with api(tmp_path, model) as c:
-        url, q = setup_quiz(c)
-        job = run_chat(
-            c,
-            url,
-            {
-                "request_id": "limited",
-                "prompt": "去哪儿翻牌子呀",
-                "material_ids": q["material_ids"],
-            },
-        )
-        assert job["output"]["kind"] == "insufficient_evidence" and not job["output"]["sources"]
-        assert "Unsupported guess." not in job["output"]["text"]
-        assert len(model.calls) == 2
-
-
-def test_answer_to_clarification_remains_searchable_after_a_long_initial_prompt(tmp_path):
-    class Clarify(ChatAuthor):
-        def compose(self, *, context, **kwargs):
-            if context["phase"] == "verify_support":
-                return super().compose(context=context, **kwargs)
-            if not context["clarifications"]:
-                return {"kind": "clarification"}
-            if not context["passages"]:
-                return {"kind": "insufficient_evidence"}
-            return super().compose(context=context, **kwargs)
-
-    with api(tmp_path, Clarify("unused")) as c:
-        url, q = setup_quiz(c)
-        # The FTS query admits 64 distinct terms. The newest answer supplies the term that matters.
-        prompt = " ".join(f"zzword{i}" for i in range(80))
+    script = ModelScript(search_index, answer=answer)
+    with chat_client(tmp_path, url, q["material_ids"], script=script) as c:
         endpoint = submit(
             c,
             url,
-            {
-                "activity": "chat",
-                "request_id": "long",
-                "prompt": prompt,
-                "material_ids": q["material_ids"],
-            },
+            dict(
+                activity="chat",
+                prompt="去哪儿翻牌子呀",
+                request_id="limited",
+                material_ids=q["material_ids"],
+            ),
         )
-        waiting = observed(c, endpoint, "waiting")
+        page = observed(c, endpoint, "failed" if reply == "another_search" else "completed")
+        out = c.get(endpoint.replace("/runs/activity/", "/activities/")).json()["output"]
+        if reply == "another_search":
+            assert page["reason"] == "model_output_invalid" and not out
+        else:
+            assert out["kind"] == "insufficient_evidence" and not out["sources"]
+        assert "Unsupported guess." not in str(out) and script.stages == ["plan", "plan", "answer"]
+
+
+def test_answer_to_clarification_remains_searchable_after_a_long_initial_prompt(tmp_path):
+    url, q = prepare_chat(tmp_path)
+
+    def plan(packet, script):
+        if not packet["clarification"]:
+            return {"action": "clarify", "source_required": True, "question": "Which term?"}
+        if not packet["searches"]:
+            return {
+                "action": "use_tool",
+                "tool": "search_materials",
+                "arguments": {"query": packet["clarification"]["answer"]},
+                "source_required": True,
+            }
+        return {"action": "answer", "source_required": True}
+
+    script = ModelScript(plan)
+    with chat_client(tmp_path, url, q["material_ids"], script=script) as c:
+        run = submit(
+            c,
+            url,
+            dict(
+                activity="chat",
+                request_id="long",
+                prompt=" ".join(f"zzword{i}" for i in range(80)),
+                material_ids=q["material_ids"],
+            ),
+        )
+        waiting = observed(c, run, "waiting")
         c.post(
-            endpoint + "/answer", json={"after": waiting["last_seq"], "answer": "index"}
+            run + "/answer", json={"after": waiting["last_seq"], "answer": "index"}
         ).raise_for_status()
-        observed(c, endpoint, "completed")
-        job = c.get(endpoint.replace("/runs/activity/", "/activities/")).json()
-        assert job["output"]["kind"] == "answer" and job["output"]["sources"][0]["quote"] == TEXT
+        observed(c, run, "completed")
+        out = c.get(run.replace("/runs/activity/", "/activities/")).json()["output"]
+        assert out["sources"][0]["quote"] == TEXT and script.packets[-1]["searches"] == ["index"]
 
 
 def test_rebuild_leaves_stale_postings_out_and_archive_blocks_a_queued_run(tmp_path):
-    model = ChatAuthor("index")
-    with api(tmp_path, model) as c:
-        url, q = setup_quiz(c)
-        other = c.post(
-            url + "/materials", files={"file": ("unused.txt", b"another historical edition")}
-        ).json()
-        spec = {"request_id": "original", "material_ids": q["material_ids"], "prompt": "index"}
-        first = run_chat(c, url, spec)["output"]["sources"][0]
-        c.post(url + "/materials", files={"file": ("index.txt", b"updated")}).raise_for_status()
-        c.post(url + "/materials", files={"file": ("unused.txt", b"updated")}).raise_for_status()
-        with closing(connect(tmp_path)) as db, db:
-            sync.rebuild(db, url.rsplit("/", 1)[1])
-    with api(tmp_path, model) as c:
-        follow = spec | {
-            "request_id": "follow",
-            "prompt": "去哪儿翻牌子呀",
-        }
-        with closing(connect(tmp_path)) as db:
-            assert not db.execute(
-                """SELECT 1 FROM material_fts f JOIN material_passages p
-                ON p.passage_rowid=f.rowid WHERE p.material_id=? AND p.version=?""",
-                (other["id"], other["version"]),
-            ).fetchone()
+    from test_app import api
 
-        # A current request admitted just before an archive cannot use the removed source.
-        pid = url.rsplit("/", 1)[1]
-        queued = (
+    url, q = prepare_chat(tmp_path)
+    pid = url.rsplit("/", 1)[1]
+    (mid,) = q["material_ids"]
+    with api(tmp_path) as c:
+        other = (
+            c.post(url + "/materials", files={"file": ("other.txt", b"ancient edition")})
+            .raise_for_status()
+            .json()
+        )
+        c.post(
+            url + "/materials", files={"file": ("other.txt", b"current edition")}
+        ).raise_for_status()
+    script = ModelScript(search_index)
+    with chat_client(tmp_path, url, [mid], script=script, start_worker=False) as c:
+        run = submit(
+            c, url, dict(activity="chat", prompt="index", material_ids=[mid], request_id="queued")
+        )
+        assert c.get(run).json()["state"] == "queued"
+    with closing(connect(tmp_path)) as db, db:
+        sync.rebuild(db, pid)
+        assert not db.execute(
+            """SELECT 1 FROM material_fts f JOIN material_passages p
+            ON p.passage_rowid=f.rowid WHERE p.material_id=? AND p.version=?""",
+            (other["id"], other["version"]),
+        ).fetchone()
+        sid = sync.register(db, pid, "folder", str(tmp_path), 3600)
+        db.execute("INSERT INTO source_members VALUES(?,?,?,1)", (mid, sid, "index.txt"))
+        sync.archive(db, sid)
+        assert not db.execute(
+            """SELECT 1 FROM material_fts f JOIN material_passages p
+            ON p.passage_rowid=f.rowid WHERE p.material_id=?""",
+            (mid,),
+        ).fetchone()
+    with chat_client(tmp_path, url, [mid], script=script) as c:
+        page = observed(c, run, "failed")
+        assert page["reason"] == "scope_changed" and not script.stages
+
+
+@pytest.mark.parametrize("resource", ["material", "attachment", "memory"])
+def test_revocation_after_lookup_prevents_the_next_model_send(tmp_path, monkeypatch, resource):
+    from zhibu.agent.chat_model import ChatModelGateway
+
+    url, q = prepare_chat(tmp_path)
+    pid = url.rsplit("/", 1)[1]
+    (mid,) = q["material_ids"]
+    script = ModelScript(search_index)
+    with chat_client(tmp_path, url, [mid], script=script, private=True) as c:
+        attachment = (
             c.post(
-                url + "/activities",
-                json={
-                    "activity": "chat",
-                    "session_id": "reader",
-                    **follow,
-                    "request_id": "before-archive",
-                },
+                url + "/attachments?session_id=reader",
+                files={"file": ("tmp.txt", b"attachment marker")},
+            )
+            .raise_for_status()
+            .json()
+        )
+        memory = (
+            c.post(
+                url + "/organizer/memories",
+                json={"source": "test", "text": "memory marker", "enabled": True},
             )
             .raise_for_status()
             .json()
         )
         with closing(connect(tmp_path)) as db, db:
             sid = sync.register(db, pid, "folder", str(tmp_path), 3600)
-            db.execute(
-                "INSERT INTO source_members VALUES(?,?,?,1)",
-                (first["material_id"], sid, "index.txt"),
-            )
-            sync.archive(db, sid)
-        count = len(model.calls)
-        failed = c.post(url + "/activities/" + queued["id"] + "/advance").raise_for_status().json()
-        assert failed["state"] == "failed" and not failed["output"] and len(model.calls) == count
-        with closing(connect(tmp_path)) as db:
-            assert not db.execute(
-                """SELECT 1 FROM material_fts f JOIN material_passages p
-                ON p.passage_rowid=f.rowid WHERE p.material_id=?""",
-                (first["material_id"],),
-            ).fetchone()
-
-
-@pytest.mark.parametrize("resource", ["material", "attachment", "memory"])
-def test_revocation_after_second_lookup_prevents_sending_context_to_the_model(
-    tmp_path, monkeypatch, resource
-):
-    from zhibu.activities import chat
-
-    model = ChatAuthor("index")
-    with api(tmp_path, model) as c:
-        url, q = setup_quiz(c)
-        pid = url.rsplit("/", 1)[1]
-        [mid] = q["material_ids"]
-        attachment = c.post(
-            url + "/attachments?session_id=reader",
-            files={"file": ("tmp.txt", b"attachment marker")},
-        ).json()
-        with closing(connect(tmp_path)) as db, db:
-            sid = sync.register(db, pid, "folder", str(tmp_path), 3600)
             db.execute("INSERT INTO source_members VALUES(?,?,?,1)", (mid, sid, "index.txt"))
-        memory = c.post(
-            url + "/organizer/memories",
-            json={"source": "test", "text": "memory marker", "enabled": True},
-        ).json()
-        encoded = chat.encode_context
-        revoked = []
+        stage = ChatModelGateway.stage
+        changed = []
 
-        def revoke_after_lookup(context):
-            if context.get("phase") == "answer" and context["passages"] and not revoked:
-                # At this boundary the new passage has been read and the read transaction closed.
-                revoked.append(True)
-                with closing(connect(tmp_path)) as db, db:
-                    if resource == "material":
-                        sync.archive(db, sid)
-                    elif resource == "attachment":
-                        db.execute(
-                            "UPDATE activity_attachments SET expires_at=0 WHERE id=?",
-                            (attachment["id"],),
-                        )
-                    else:
-                        c.patch(
-                            url + "/organizer/memories/" + memory["id"], json={"enabled": False}
-                        ).raise_for_status()
-            return encoded(context)
+        def revoke(gate, name, packet, **kwargs):
+            if packet["passages"] and not changed:
+                changed.append(resource)
+                if resource == "memory":
+                    c.patch(
+                        url + "/organizer/memories/" + memory["id"], json={"enabled": False}
+                    ).raise_for_status()
+                else:
+                    with closing(connect(tmp_path)) as db, db:
+                        if resource == "material":
+                            sync.archive(db, sid)
+                        else:
+                            db.execute(
+                                "UPDATE activity_attachments SET expires_at=0 WHERE id=?",
+                                (attachment["id"],),
+                            )
+            return stage(gate, name, packet, **kwargs)
 
-        monkeypatch.setattr(chat, "encode_context", revoke_after_lookup)
-        endpoint = submit(
+        monkeypatch.setattr(ChatModelGateway, "stage", revoke)
+        run = submit(
             c,
             url,
-            {
-                "request_id": "revoked",
-                "activity": "chat",
-                "prompt": "去哪儿翻牌子呀",
-                "session_id": "reader",
-                "material_ids": [mid],
-                "attachment_ids": [attachment["id"]],
-            },
+            dict(
+                activity="chat",
+                prompt="index",
+                session_id="reader",
+                request_id="revoked",
+                material_ids=[mid],
+                attachment_ids=[attachment["id"]],
+            ),
         )
-        failed = observed(c, endpoint, "failed")
-        assert revoked and failed["reason"] == "scope_changed"
-        assert c.get(endpoint.replace("/runs/activity/", "/activities/")).json()["output"] == {}
-        assert len(model.calls) == 1 and not model.calls[0]["passages"]
+        failed = observed(c, run, "failed")
+        assert changed == [resource] and failed["reason"] == "scope_changed"
+        assert not c.get(run.replace("/runs/activity/", "/activities/")).json()["output"]
+        assert script.stages == ["plan"] and not script.packets[0]["passages"]
 
 
 def test_same_name_replacement_retires_old_backlinks_without_erasing_the_answer(tmp_path):
-    model = ChatAuthor("index")
-    with api(tmp_path, model) as c:
-        url, q = setup_quiz(c)
+    url, q = prepare_chat(tmp_path)
+    with chat_client(tmp_path, url, q["material_ids"]) as c:
         mid = q["material_ids"][0]
         parent = run_chat(c, url, {"request_id": "old", "material_ids": [mid], "prompt": "index"})
         [source] = parent["output"]["sources"]
@@ -325,7 +279,13 @@ def test_same_name_replacement_retires_old_backlinks_without_erasing_the_answer(
             assert "来源已更新" in response.text
             assert contents not in response.content
         saved = c.get(url + "/activities/" + parent["id"]).raise_for_status().json()
-        assert saved["output"] == parent["output"]
+        assert saved["output"]["kind"] == "insufficient_evidence" and not saved["output"]["sources"]
+        assert TEXT not in saved["output"]["text"]
+        with closing(connect(tmp_path)) as db:
+            raw = db.execute(
+                "SELECT output FROM activity_runs WHERE id=?", (parent["id"],)
+            ).fetchone()
+            assert json.loads(raw[0]) == parent["output"]
         reply = c.post(
             url + "/runs/activity",
             json={

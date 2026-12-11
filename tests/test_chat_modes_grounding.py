@@ -1,28 +1,11 @@
-"""Exercise the normal chat route with a controlled writer and synthetic evidence."""
+"""Selection, attachment and web boundaries at the workbench chat endpoint."""
 
 import pytest
-from test_app import project
-from test_chat_web_sources import client_for, finish, spec
-
-CARD = "The north gallery opens at noon."
-PAGE = {"title": "Gallery visitor guide", "text": CARD, "url": "https://example.org/gallery"}
-
-
-class Recorder:
-    def __init__(self, write):
-        self.write = write
-        self.drafts = []
-        self.reviews = []
-
-    def compose(self, *, context, instructions, **kwargs):
-        if context["phase"] == "verify_support":
-            self.reviews.append(context)
-            return {
-                "answers_question": True,
-                "checks": [{"claim": 0, "verdict": "supported", "sources": [0]}],
-            }
-        self.drafts.append((context, instructions))
-        return self.write(context)
+from chat_activity_client import chat_client, prepare_chat, search_index
+from test_activity_runs import observed, submit
+from test_chat_tool_planning import ModelScript, answer_plan, set_web
+from test_chat_web_sources import PROMPT, QUOTE, ROW, plan_web, spec
+from test_quiz_workflow import TEXT
 
 
 @pytest.mark.parametrize(
@@ -32,103 +15,115 @@ class Recorder:
         ("什么是隐喻？", "隐喻借一种事物来理解另一种事物。"),
     ],
 )
-def test_ordinary_questions_reach_the_writer_in_general_mode_without_lookups(
-    tmp_path, prompt, answer
-):
+def test_general_answers_need_no_lookup(tmp_path, prompt, answer):
+    url, _ = prepare_chat(tmp_path)
+    script = ModelScript(answer_plan, answer=lambda p: {"text": answer, "citations": []})
     queries = []
-    author = Recorder(lambda ctx: {"text": answer, "sources": []})
-    with client_for(tmp_path, author, {"web": lambda q: queries.append(q) or [PAGE]}) as c:
-        url = "/api/projects/" + project(c)
-        _, run = finish(c, url, spec("general", prompt))
-        output = run["output"]
-        assert output["text"] == answer and output["sources"] == []
-        assert not queries and not output.get("external_sources") and not author.reviews
-        [(context, instructions)] = author.drafts
-        assert context.get("evidence_mode") == "general"
-        assert not context["may_search"] and not context["passages"] and not context.get("external")
-        assert "通识" in instructions and "未提供" in instructions
-
-
-def test_explicit_dependency_on_absent_text_can_still_end_in_a_truthful_gap(tmp_path):
-    author = Recorder(lambda ctx: {"kind": "insufficient_evidence"})
-    with client_for(tmp_path, author, {}) as c:
-        url = "/api/projects/" + project(c)
-        _, run = finish(
-            c, url, spec("missing", "According to my missing field notebook, who signed?")
+    with chat_client(tmp_path, url, script=script, web=queries.append) as c:
+        run = submit(c, url, spec("general", prompt))
+        observed(c, run, "completed")
+        detail = c.get(run.replace("/runs/activity/", "/activities/")).json()["output"]
+        assert (
+            detail["text"] == answer
+            and not detail["sources"]
+            and not detail.get("external_sources")
         )
-        output = run["output"]
-        assert output["kind"] == "insufficient_evidence" and output["sources"] == []
-        assert "所选资料" not in output["text"] and "依据" in output["text"]
-        [(context, _)] = author.drafts
-        assert context.get("evidence_mode") == "general" and not author.reviews
+        assert script.stages == ["plan", "answer"] and not queries
+        journal = c.get(
+            run.replace("/api/projects/", "/api/v2/projects/").replace("/runs/activity/", "/turns/")
+            + "/calls"
+        ).json()
+        assert not journal["evidence"] and all(
+            r["step"] in {"plan.0", "answer"} for r in journal["calls"]
+        )
+
+
+@pytest.mark.parametrize("invented", [False, True])
+def test_missing_source_cannot_publish_an_invented_reference(tmp_path, invented):
+    url, _ = prepare_chat(tmp_path)
+    script = ModelScript(
+        answer_plan,
+        answer=lambda _: (
+            {"text": "Invented.", "citations": [{"passage_id": "missing", "quote": "X"}]}
+            if invented
+            else {"kind": "insufficient"}
+        ),
+    )
+    with chat_client(tmp_path, url, script=script) as c:
+        run = submit(c, url, spec("absent", "According to my missing field notebook, who signed?"))
+        observed(c, run, "completed")
+        out = c.get(run.replace("/runs/activity/", "/activities/")).json()["output"]
+        assert (
+            out["kind"] == "insufficient_evidence"
+            and not out["sources"]
+            and "Invented" not in out["text"]
+        )
+        assert script.stages == ["plan", "answer"]
 
 
 @pytest.mark.parametrize(
-    "material, attachment, web, mode",
+    "material,attachment,web",
     [
-        (True, False, False, "materials"),
-        (False, True, False, "attachment"),
-        (False, False, True, "web"),
-        (True, False, True, "materials_and_web"),
-        (False, True, True, "attachment_and_web"),
-        (True, True, False, "materials_and_attachment"),
-        (True, True, True, "materials_and_attachment_and_web"),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+        (True, False, True),
+        (False, True, True),
+        (True, True, False),
+        (True, True, True),
     ],
 )
-def test_scoped_writer_sees_only_the_authorized_kinds_of_evidence(
-    tmp_path, material, attachment, web, mode
-):
-    def write(context):
-        if web:
-            return {
-                "text": CARD,
-                "sources": [{"passage_id": context["external"][0]["id"], "quote": CARD}],
-            }
-        if material:
-            passage = context["passages"][0]
-            return {"text": CARD, "sources": [{"passage_id": passage["id"], "quote": CARD}]}
-        return {"text": "Locker seven.", "sources": []}
+def test_chat_uses_only_authorized_input_kinds(tmp_path, material, attachment, web):
+    url, quiz = prepare_chat(tmp_path)
+    materials = quiz["material_ids"] if material else []
 
+    def plan(packet, model):
+        if web:
+            return plan_web(packet, model)
+        return search_index(packet, model) if material else answer_plan(packet, model)
+
+    def from_attachment(packet):
+        return {"text": packet["attachments"][0]["content"], "citations": []}
+
+    script = ModelScript(plan, answer=from_attachment if attachment and not material else None)
     queries = []
-    author = Recorder(write)
-    with client_for(tmp_path, author, {"web": lambda q: queries.append(q) or [PAGE]}) as c:
-        url = "/api/projects/" + project(c)
-        prompt = "gallery guide" if (material or web) else "What locker is in the note?"
-        request = spec("scoped", prompt, tools=["materials", "web"] if web else ["materials"])
-        if material:
-            item = c.post(url + "/materials", files={"file": ("gallery.txt", CARD.encode())})
-            request["material_ids"] = [item.raise_for_status().json()["id"]]
+    with chat_client(
+        tmp_path,
+        url,
+        materials,
+        script=script,
+        private=attachment,
+        web=lambda q: queries.append(q) or [ROW],
+    ) as c:
+        set_web(c, True)
+        body = spec(
+            "scope",
+            PROMPT,
+            tools=["materials", "web"] if web else ["materials"],
+            material_ids=materials,
+        )
         if attachment:
-            note = c.post(
-                url + "/attachments?session_id=private-chat",
-                files={"file": ("locker.txt", b"Locker seven.")},
-            )
-            request["attachment_ids"] = [note.raise_for_status().json()["id"]]
-        _, run = finish(c, url, request)
-        out = run["output"]
-        assert out["kind"] == "answer" and len(author.reviews) == int(material or web)
-        assert queries == ([prompt] if web else [])
-        assert bool(out["sources"]) == (material and not web)
-        assert bool(out.get("external_sources")) == web
-        if web:
-            assert out["external_sources"][0]["quote"] == CARD
-        [(context, instructions)] = author.drafts
-        assert context.get("evidence_mode") == mode
-        assert bool(context["passages"]) == material and bool(context.get("external")) == web
-        assert bool(context["attachments"]) == attachment
-        if attachment:
-            assert "临时" in instructions and "永久" in instructions
-        if web:
-            assert "逐字" in instructions and "导航" in instructions
-
-
-def test_invalid_source_in_an_unscoped_reply_is_a_gap_without_a_durable_reference(tmp_path):
-    author = Recorder(
-        lambda ctx: {"text": "Invented.", "sources": [{"passage_id": "missing", "quote": "X"}]}
-    )
-    with client_for(tmp_path, author, {}) as c:
-        url = "/api/projects/" + project(c)
-        _, run = finish(c, url, spec("bogus-ref", "What does the missing letter say?"))
-        out = run["output"]
-        assert out["kind"] == "insufficient_evidence" and not out["sources"]
-        assert "Invented" not in out["text"] and not author.reviews
+            body["attachment_ids"] = [
+                c.post(
+                    url + "/attachments?session_id=private-chat",
+                    files={"file": ("note.txt", b"Locker seven.")},
+                )
+                .raise_for_status()
+                .json()["id"]
+            ]
+        if web and (material or attachment):
+            response = c.post(url + "/runs/activity", json=body)
+            assert response.status_code == 403 and not queries and not script.packets
+            return
+        run = submit(c, url, body)
+        observed(c, run, "completed")
+        out = c.get(run.replace("/runs/activity/", "/activities/")).json()["output"]
+        assert out["kind"] == "answer"
+        if attachment and not material:
+            assert out["text"] == "Locker seven."
+        packet = script.packets[script.stages.index("answer")]
+        assert ("Locker seven." in str(packet)) == attachment
+        assert bool(packet["passages"]) == material
+        assert queries == (["North Quay"] if web else [])
+        assert [r["quote"] for r in out["sources"]] == ([TEXT] if material else [])
+        assert [r["quote"] for r in out.get("external_sources", [])] == ([QUOTE] if web else [])
