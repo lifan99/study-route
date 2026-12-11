@@ -51,6 +51,7 @@ from study_route.api import schemas
 from study_route.api.activity_views import activity_routes
 from study_route.api.chat_settings import chat_settings_routes
 from study_route.api.knowledge_views import knowledge_routes
+from study_route.source_library import catalog as library_catalog
 from study_route.api.material_views import link_issue, material_routes
 from study_route.api.organizer_views import organizer_routes
 from study_route.api.path_views import learning_routes
@@ -137,10 +138,14 @@ def create_app(
     root.mkdir(exist_ok=True, parents=True)
     open_db = partial(connect, root)
     with closing(open_db()) as db, db:
+        fields = {r[1] for r in db.execute("PRAGMA table_info(materials)")}
+        if fields and "library_id" not in fields:
+            raise ValueError("检测到旧版资料，请选择新数据目录，原目录未改动。")
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("BEGIN IMMEDIATE")
         library.init_db(db)
         service.init_db(db)
+        library_catalog.bootstrap(db)
         knowledge.init_db(db)
         quiz.init_db(db)
         jobs.init_db(db)

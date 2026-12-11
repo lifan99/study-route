@@ -46,15 +46,22 @@ def _backfill_evidence_use(conn: sqlite3.Connection) -> None:
 def init_db(conn: sqlite3.Connection) -> None:
     from . import sync
 
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS source_libraries(id TEXT PRIMARY KEY,name TEXT UNIQUE NOT NULL)"
+    )
     sync.init_db(conn)
     conn.execute("""CREATE VIEW IF NOT EXISTS current_materials AS SELECT m.* FROM materials m
         WHERE NOT EXISTS(SELECT 1 FROM source_members s WHERE s.material_id=m.id AND s.active=0)""")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS materials (
-            id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL,
-            version TEXT NOT NULL, UNIQUE(project_id, name)
+            id TEXT PRIMARY KEY, project_id TEXT, name TEXT NOT NULL,
+            library_id TEXT REFERENCES source_libraries(id), relative_directory TEXT NOT NULL DEFAULT '',
+            version TEXT NOT NULL, UNIQUE(project_id, name), CHECK ((project_id IS NULL) <> (library_id IS NULL))
         )
     """)
+    if "library_id" in {r[1] for r in conn.execute("PRAGMA table_info(materials)")}:
+        conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS library_path ON materials(library_id, relative_directory, name)
+        WHERE library_id IS NOT NULL""")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS material_versions (
             material_id TEXT NOT NULL REFERENCES materials(id), version TEXT NOT NULL,
