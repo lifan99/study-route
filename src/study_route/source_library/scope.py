@@ -13,6 +13,7 @@ from . import catalog, selection
 class Policy:
     enabled: bool
     route: str
+    vision: str = ""
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,7 @@ class Pin:
     grants: dict[str, int]
     owners: dict[str, str]
     editions: dict[str, str]
+    vision: str = ""
 
     def dump(self):
         return asdict(self)
@@ -53,6 +55,7 @@ def pin(db, pid, sid, policy):
         _grants(db, pid, sid, ids),
         {mid: lid for mid, lid, _ in rows},
         {mid: v for mid, _, v in rows},
+        policy.vision,
     )
 
 

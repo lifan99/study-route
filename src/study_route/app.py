@@ -46,10 +46,11 @@ from study_route.activities import (
 )
 from study_route.activities.runtime_bridge import ActivityProjection
 from study_route.activities.turn_tools import TurnGateway
+from study_route.agent import vision
 from study_route.agent.runtime import ModelUnavailable, TutorModel, configured_model
 from study_route.api import schemas
 from study_route.api.activity_views import activity_routes
-from study_route.api.chat_settings import chat_settings_routes
+from study_route.api.chat_settings import chat_settings_routes, vision_routes
 from study_route.api.knowledge_views import knowledge_routes
 from study_route.api.material_views import link_issue, material_routes
 from study_route.api.organizer_views import organizer_routes
@@ -205,7 +206,10 @@ def create_app(
     elif chat_gateway.model is None:
         chat_gateway = replace(chat_gateway, model=ChatModelGateway())
     chat_gateway = replace(
-        chat_gateway, web_provider=web_provider, web_accepting=chat_accepting and "chat" in enabled
+        chat_gateway,
+        vision=chat_gateway.vision or vision.configured(root),
+        web_provider=web_provider,
+        web_accepting=chat_accepting and "chat" in enabled,
     )
     if chat_gateway.tool_catalog is None:
         catalog = chat_tool_catalog(chat_gateway, web_provider, tuple(chat_tool_definitions))
@@ -562,6 +566,7 @@ def create_app(
             db, root, pid, name, raw, before_publish=check_version, after_publish=published
         )
 
+    app.include_router(vision_routes(open_db, chat_gateway.vision))
     app.include_router(source_library_routes(open_db, root, MAX_MATERIAL_BYTES))
     app.include_router(knowledge_routes(open_db, upload_material, MAX_MATERIAL_BYTES))
 

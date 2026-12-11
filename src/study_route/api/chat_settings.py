@@ -55,3 +55,28 @@ def chat_settings_routes(open_db, *, configured: bool, available: bool) -> APIRo
             return view(request.web_search_enabled, revision + 1)
 
     return router
+
+
+class VisionChoice(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    enabled: bool
+
+
+def vision_routes(open_db, config):
+    from study_route.agent import vision
+
+    router = APIRouter(prefix="/api/settings/vision")
+
+    @router.get("")
+    def get_vision():
+        with closing(open_db()) as db:
+            return vision.status(db, config)
+
+    @router.put("")
+    def enable_vision(body: VisionChoice):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            vision.set_enabled(db, config, body.enabled)
+            return vision.status(db, config)
+
+    return router

@@ -25,7 +25,7 @@ class OcrUnavailable(RuntimeError):
     """Local OCR cannot finish this preview."""
 
 
-def _render_png(path: Path, page: int, box: Box | None) -> bytes:
+def _render_png(path: Path, page: int, box: Box | None, *, color: bool = False) -> bytes:
     if type(page) is not int or page < 1:
         raise ValueError("PDF 页码无效。")
     left, top, right, bottom = box if box is not None else (0.0, 0.0, 1.0, 1.0)
@@ -45,7 +45,7 @@ def _render_png(path: Path, page: int, box: Box | None) -> bytes:
             scale = min(3, _MAX_EDGE / region_edge, 2**24 / max(width, height))
             crop = (left * width, (1 - bottom) * height, (1 - right) * width, top * height)
             with closing(
-                source.render(scale=scale, crop=crop, grayscale=True, limit_image_cache=True)
+                source.render(scale=scale, crop=crop, grayscale=not color, limit_image_cache=True)
             ) as bitmap:
                 result = BytesIO()
                 with bitmap.to_pil() as image:

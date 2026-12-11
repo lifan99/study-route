@@ -6,6 +6,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Query
 
 from study_route.activities import chat_trace, chat_visibility, jobs, learning_handoff
+from study_route.agent import vision
 from study_route.runtime.contracts import PublicVisibility
 from study_route.source_library import selection
 from study_route.turns import questions, store
@@ -114,6 +115,7 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                         "retrieval": retrieval,
                         "text": output.get("text") if visible else None,
                         "sources": output.get("sources", []) if visible else [],
+                        "visual_sources": vision.sources(db, row["id"]) if visible else [],
                         "web_sources": output.get("external_sources", []) if visible else [],
                         "clarifications": [
                             {

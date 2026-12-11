@@ -151,6 +151,7 @@ class ModelGateway:
         packet: dict,
         *,
         name: str,
+        image: bytes | None = None,
         max_tokens: int,
         before_send: Callable[[], None],
         on_usage: Callable[[dict[str, int]], None],
@@ -165,6 +166,19 @@ class ModelGateway:
             or not callable(on_usage)
         ):
             raise ModelFailure("model_configuration")
+        content = json.dumps(packet, ensure_ascii=False)
+        if image is not None:
+            from base64 import b64encode
+
+            content = [
+                {"type": "text", "text": content},
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "data:image/png;base64," + b64encode(image).decode("ascii")
+                    },
+                },
+            ]
         guard = before_model_call.set(before_send)
         receipt = model_usage.set(on_usage)
         try:
@@ -175,7 +189,7 @@ class ModelGateway:
                 transport=self.transport,
                 messages=[
                     {"role": "system", "content": instructions},
-                    {"role": "user", "content": json.dumps(packet, ensure_ascii=False)},
+                    {"role": "user", "content": content},
                 ],
                 schema=None,
                 name=name,

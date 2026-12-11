@@ -10,6 +10,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from study_route.agent import vision as page_vision
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.materials import library
@@ -236,6 +237,7 @@ class ChatGateway(TurnGateway):
     model: ChatStageModel | None = field(default=None, repr=False)
     web_provider: Provider | None = field(default=None, repr=False)
     web_accepting: bool = False
+    vision: page_vision.Vision | None = field(default=None, repr=False)
     stage_output_tokens: int = CHAT_STAGE_OUTPUT_TOKENS
     # Four plans (two searches and one clarification), one answer and one review.
     turn_output_tokens: int = 6 * CHAT_STAGE_OUTPUT_TOKENS
@@ -280,13 +282,22 @@ class ChatGateway(TurnGateway):
             raise Failure("egress_denied")
 
         if ctx.get("library_pin"):
+            if (
+                ctx["library_pin"].get("vision") != page_vision.identity(db, self.vision)
+                and db.execute(
+                    "SELECT 1 FROM runtime_calls WHERE turn_id=? AND step GLOB 'vision.*'", (tid,)
+                ).fetchone()
+            ):
+                raise Failure("scope_changed")
             return chat_context.checked_library_scope(
-                db, pid, tid, "resume", self.library_policy(pid), ctx
+                db, pid, tid, "resume", self.library_policy(db, pid), ctx
             )
 
-    def library_policy(self, pid):
+    def library_policy(self, db, pid):
         return scope.Policy(
-            bool(self.model_project(pid) and self.model and self.model.enabled), self.route_id
+            bool(self.model_project(pid) and self.model and self.model.enabled),
+            self.route_id,
+            page_vision.identity(db, self.vision),
         )
 
     def available_reasoning(self, project_id: str) -> tuple[ReasoningEffort, ...]:
@@ -321,7 +332,7 @@ class ChatGateway(TurnGateway):
             or not req.session_id
         ):
             return explicit
-        policy = self.library_policy(pid)
+        policy = self.library_policy(db, pid)
         frozen = scope.pin(db, pid, req.session_id, policy)
         if not frozen.grants:
             return explicit
@@ -369,6 +380,7 @@ class ChatGateway(TurnGateway):
             _MISSING,
             _UNSUPPORTED,
             *_WEB_LIMITS.values(),
+            page_vision.UNAVAILABLE,
         }:
             return reply["text"], []
         # An implicit history may carry a previous source. A general answer chosen for
@@ -732,6 +744,11 @@ def _finish(
     web_hits: list[dict] | None = None,
 ) -> Outcome:
     passages = _eligible_passages(execution.passages(), packet)
+    observations = [o["data"] for o in packet.get("tool_results", [])]
+    if any(o.get("status") == "vision_unavailable" for o in observations) and not passages:
+        return _gap(page_vision.UNAVAILABLE)
+    if any(o.get("interpretation") and o.get("page_ref") for o in observations) and not passages:
+        packet = packet | {"source_required": False}
     if packet["source_required"] and not passages and not web_hits:
         return _gap()
     draft = _stage(
@@ -932,7 +949,10 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
             if result.search_query is not None:
                 searches.append(result.search_query)
             if result.information is not None:
-                observations.append({"tool": bound.tool, "data": result.information})
+                data = page_vision.observation(
+                    execution, result.information, bound.slot, request.prompt
+                )
+                observations.append({"tool": bound.tool, "data": data})
             if result.receipt is None:
                 continue
             receipt = result.receipt or {}
