@@ -653,34 +653,63 @@ def test_stopped_diagram_does_not_start_a_local_render_after_model_returns(tmp_p
         assert not rendered.is_set() and c.get(legacy + "/file").status_code == 404
 
 
-def test_revoked_activity_does_not_publish_the_returning_chat_reply(tmp_path):
+def test_chat_disabled_at_startup_rejects_new_work(tmp_path, monkeypatch):
     from chat_activity_client import chat_client, prepare_chat
     from test_chat_tool_planning import ModelScript, answer_plan
 
     url, _ = prepare_chat(tmp_path)
-    entered, release = Event(), Event()
-    enabled = {"chat"}
+    script = ModelScript(answer_plan)
+    monkeypatch.setenv("ZHIBU_ACTIVITIES", "book")
+    with chat_client(tmp_path, url, script=script) as c:
+        capabilities = c.get(url + "/capabilities").raise_for_status().json()
+        assert next(cap["enabled"] for cap in capabilities if cap["name"] == "chat") is False
+        response = c.post(
+            url + "/runs/activity",
+            json=dict(activity="chat", request_id="disabled", prompt="Synthetic general question"),
+        )
+        assert response.status_code == 403, response.text
+        assert c.get(url + "/activities").raise_for_status().json() == []
+        assert script.stages == []
+
+
+def test_cancel_inflight_chat_does_not_publish_returning_answer(tmp_path, monkeypatch):
+    from chat_activity_client import chat_client, prepare_chat
+    from test_chat_tool_planning import ModelScript, answer_plan
+
+    from study_route.runtime.service import TurnService
+
+    url, _ = prepare_chat(tmp_path)
+    entered, release, settled = Event(), Event(), Event()
+    finish = TurnService.finish
+
+    def observe_finished(service, claim, result):
+        value = finish(service, claim, result)
+        settled.set()
+        return value
+
+    monkeypatch.setattr(TurnService, "finish", observe_finished)
 
     def answer(packet):
         entered.set()
         assert release.wait(8)
-        return {"text": "WITHDRAWN-ANSWER", "citations": []}
+        return {"text": "CANCELED-ANSWER", "citations": []}
 
     script = ModelScript(answer_plan, answer=answer)
-    with chat_client(tmp_path, url, script=script, enabled_activities=enabled) as c:
+    with chat_client(tmp_path, url, script=script) as c:
         run = submit(
             c,
             url,
-            dict(activity="chat", request_id="withdrawn", prompt="Synthetic general question"),
+            dict(activity="chat", request_id="canceled", prompt="Synthetic general question"),
         )
         try:
             assert entered.wait(5)
-            enabled.clear()
-            capabilities = c.get(url + "/capabilities").raise_for_status().json()
-            assert next(cap["enabled"] for cap in capabilities if cap["name"] == "chat") is False
+            stopped = c.post(run + "/cancel").raise_for_status().json()
+            assert stopped["state"] == "canceled"
         finally:
             release.set()
-        page = observed(c, run, "failed")
-        assert page["reason"] == "scope_changed"
+        assert settled.wait(5)
+        page = observed(c, run, "canceled")
+        assert page["last_seq"] == stopped["last_seq"]
         assert not c.get(run.replace("/runs/activity/", "/activities/")).json()["output"]
         assert c.get(url).json()["turns"] == []
+        assert script.stages == ["plan", "answer"]
