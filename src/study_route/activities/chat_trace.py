@@ -37,7 +37,7 @@ def process(
         gateway.read(
             db,
             pid,
-            json.loads(pinned["editions"]),
+            gateway.guard(db, pid, tid, check_memory=False) or json.loads(pinned["editions"]),
             [ref for _, refs in rows for ref in refs],
             for_model=False,
         )

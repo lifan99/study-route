@@ -6,8 +6,8 @@ from uuid import uuid4
 from fastapi import APIRouter, Query
 
 from study_route.activities import chat_trace, chat_visibility, jobs, learning_handoff
-from study_route.materials import knowledge
 from study_route.runtime.contracts import PublicVisibility
+from study_route.source_library import selection
 from study_route.turns import questions, store
 
 
@@ -18,7 +18,7 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
     def new_session(project_id: str):
         sid = uuid4().hex
         with closing(open_db()) as db, db:
-            knowledge.set_selection(db, project_id, sid, "inherit", [])
+            selection.set_selection(db, project_id, sid, "inherit", [])
         return {"session_id": sid}
 
     @router.get("/chats")
@@ -29,7 +29,7 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                 """SELECT s.session_id,NULL AS legacy_id,coalesce((SELECT substr(json_extract(a.spec,'$.prompt'),1,60)
                      FROM activity_runs a WHERE a.project_id=s.project_id AND a.activity='chat'
                      AND json_extract(a.spec,'$.session_id')=s.session_id ORDER BY a.rowid DESC LIMIT 1),'新聊天') AS title,
-                     s.position FROM chat_library_selections s WHERE s.project_id=? AND (? IS NULL OR s.position<?)
+                     s.position FROM session_libraries s WHERE s.project_id=? AND (? IS NULL OR s.position<?)
                      ORDER BY s.position DESC LIMIT 41""",
                 (project_id, before, before),
             ).fetchall()

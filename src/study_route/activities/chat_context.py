@@ -4,10 +4,11 @@ import json
 import sqlite3
 from collections.abc import Mapping
 
-from study_route.materials import knowledge, library, turn_evidence
+from study_route.materials import library, turn_evidence
 from study_route.materials.quotes import original_quote
 from study_route.runtime.contracts import Conflict, Submission
 from study_route.runtime.gateway import Failure
+from study_route.source_library import scope, selection
 from study_route.turns import questions, store
 
 from . import chat_settings, jobs, organizer
@@ -89,7 +90,7 @@ def checked_citations(db, pid, editions, sources):
             raise Conflict("原引用已超出所选版本")
         rows = library.read_passages(
             db,
-            pid,
+            editions if isinstance(editions, library.LibraryEditions) else pid,
             [mid],
             [{"material_id": mid, "id": source["passage_id"], "version": editions[mid]}],
         )
@@ -155,7 +156,8 @@ def freeze(
 ) -> None:
     from .chat_turn import CHAT_STAGE_OUTPUT_TOKENS
 
-    knowledge.touch_session(db, pid, spec.session_id)
+    selection.touch_session(db, pid, spec.session_id)
+    grant = getattr(editions, "pin", None)
     parent = _parent(db, pid, spec, editions)
     # A recent attachment/import is private even if its reply is ineligible for V2
     # history. A goal or ordinary memories alone do not make a query a private binding.
@@ -177,6 +179,9 @@ def freeze(
     budget = 6000
     while parent and len(history) < 4:
         private_history = private_history or _private_binding(parent)
+        prior_grant = scope.load_pin(db, pid, parent["id"])
+        if prior_grant and prior_grant != grant:
+            break
         saved = jobs.Request.model_validate_json(parent["spec"])
         if not _same_conversation(spec, saved):
             break
@@ -254,7 +259,8 @@ def freeze(
         source_required=required,
         editions=editions,
         session_id=req.session_id,
-        library_ids=knowledge.turn_ids(db, pid, req),
+        library_ids=list(grant.grants) if grant else [],
+        library_pin=grant.dump() if grant else None,
         source=spec.source.model_dump(exclude_none=True) if spec.source else None,
         goal=questions.objective_for(db, store.get_project(db, pid), spec.objective_id)["goal"],
         question=questions.public_card(db, spec.objective_id, spec.question_id)
@@ -311,10 +317,11 @@ def _checked(db: sqlite3.Connection, pid: str, tid: str, *, check_memory: bool =
         raise Failure("scope_changed")
     ctx = json.loads(row["context"])
     editions = json.loads(row["editions"])
-    if ctx.get("library_ids") and not knowledge.still_available(
-        db, pid, ctx["session_id"], ctx["library_ids"], editions
-    ):
-        raise Failure("scope_changed")
+    if ctx.get("library_pin"):
+        verified = checked_library_scope(db, pid, tid, "read", ctx=ctx)
+        if verified != editions:
+            raise Failure("scope_changed")
+        editions = verified
     if ctx.get("attachments") or ctx.get("external_conversation"):
         spec = jobs.Request.model_validate_json(row["spec"])
         try:
@@ -340,3 +347,13 @@ def guard(db: sqlite3.Connection, pid: str, tid: str) -> None:
 
 def load(db: sqlite3.Connection, pid: str, tid: str, *, check_memory: bool = True) -> dict:
     return json.loads(_checked(db, pid, tid, check_memory=check_memory)["context"])
+
+
+def checked_library_scope(db, pid, tid, purpose, policy=None, ctx=None):
+    frozen = scope.Pin(**ctx["library_pin"]) if ctx else scope.load_pin(db, pid, tid)
+    if not frozen or frozen.pid != pid:
+        raise Failure("scope_changed")
+    try:
+        return scope.check(db, frozen, policy or scope.Policy(True, frozen.route), purpose)
+    except scope.ScopeChanged:
+        raise Failure("scope_changed") from None

@@ -87,7 +87,7 @@ class GatewayCapability:
     # A durable sent intent overrides replay_safe for every external stage.
     replay_safe: bool = True
     workflow: Callable[["Execution", StepInput], Outcome] | None = None
-    guard: Callable[[sqlite3.Connection, str, str], None] | None = None
+    guard: Callable[[sqlite3.Connection, str, str], dict | None] | None = None
     publish_external: (
         Callable[[sqlite3.Connection, str, str, str, dict], tuple[str, list[dict]]] | None
     ) = None
@@ -113,13 +113,17 @@ class Execution:
             raise Conflict("回合执行权已失效")
 
     def _scope(self, db: sqlite3.Connection) -> tuple[dict, Limits, str | None]:
-        if self.capability.guard:
-            self.capability.guard(db, self.pid, self.tid)
+        verified = self.capability.guard(db, self.pid, self.tid) if self.capability.guard else None
         pinned = ledger.scope(db, self.tid)
         if pinned["route_id"] != self.ports.route_id:
             raise Failure("scope_changed")
         limits = Limits(**json.loads(pinned["limits_json"])).restricted_by(self.ports.limits)
-        return json.loads(pinned["editions"]), limits, pinned["dispatch_blocker"]
+        editions = json.loads(pinned["editions"])
+        if verified is not None:
+            if verified != editions:
+                raise Failure("scope_changed")
+            editions = verified
+        return editions, limits, pinned["dispatch_blocker"]
 
     def admitted_limits(self) -> Limits:
         """Use the admission-time limits to reconstruct decisions; each new send rechecks live limits."""

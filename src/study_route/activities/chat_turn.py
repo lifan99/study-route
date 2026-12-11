@@ -12,9 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.agent.turn_gateway import ModelFailure
-from study_route.materials import knowledge
+from study_route.materials import library
 from study_route.runtime.contracts import Denied, ReasoningEffort, StepInput, Submission
 from study_route.runtime.gateway import STAGE_SCOPE_CHANGED, Execution, Failure, Outcome
+from study_route.source_library import scope
 from study_route.tools import (
     BindContext,
     BoundTool,
@@ -267,7 +268,9 @@ class ChatGateway(TurnGateway):
     def dispatch_blocker(self, pid, editions):
         if not self.model_project(pid):
             return "egress_denied"
-        return super().dispatch_blocker(pid, editions)
+        return super().dispatch_blocker(
+            pid, {} if isinstance(editions, library.LibraryEditions) else editions
+        )
 
     def guard(self, db, pid, tid, *, check_memory=True):
         ctx = chat_context.load(db, pid, tid, check_memory=check_memory)
@@ -275,6 +278,16 @@ class ChatGateway(TurnGateway):
             ctx.get("attachments") or ctx.get("external_conversation")
         ) and pid not in self.private_input_projects:
             raise Failure("egress_denied")
+
+        if ctx.get("library_pin"):
+            return chat_context.checked_library_scope(
+                db, pid, tid, "resume", self.library_policy(pid), ctx
+            )
+
+    def library_policy(self, pid):
+        return scope.Policy(
+            bool(self.model_project(pid) and self.model and self.model.enabled), self.route_id
+        )
 
     def available_reasoning(self, project_id: str) -> tuple[ReasoningEffort, ...]:
         if not self.model_project(project_id):
@@ -299,15 +312,20 @@ class ChatGateway(TurnGateway):
         if req.attachment_ids or req.import_id:
             if pid not in self.private_input_projects:
                 raise Denied("该项目未授权将临时附件或导入对话发给聊天模型")
-        ids = knowledge.turn_ids(db, pid, req)
-        if not ids:
+        if (
+            not req.materials_requested
+            or req.material_ids
+            or req.source
+            or req.attachment_ids
+            or req.import_id
+            or not req.session_id
+        ):
             return explicit
-        members = knowledge.pinned_members(db, pid, ids)
-        permitted = self.model_materials.get(pid, frozenset())
-        selected = {mid: ver for mid, ver in members.items() if mid in permitted}
-        if members and not selected:
-            raise Denied("此资料库没有允许发给聊天模型的文件")
-        return selected
+        policy = self.library_policy(pid)
+        frozen = scope.pin(db, pid, req.session_id, policy)
+        if not frozen.grants:
+            return explicit
+        return scope.check(db, frozen, policy, "read")
 
     def read_scope(self, db, pid, tid, editions):
         source = chat_context.load(db, pid, tid)["source"]

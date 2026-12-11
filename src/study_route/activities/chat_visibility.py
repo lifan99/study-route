@@ -38,24 +38,29 @@ def runtime_visibility(
     if pinned is None:
         return PublicVisibility("unavailable")
     editions = json.loads(pinned["editions"])
-    # Installing or disabling the model must not hide a reply that never used materials.
-    # For a material-bound reply, preserve the existing revocable grant.
-    if editions and (
-        chat_gateway is None
-        or gateway_version != row["capability_version"]
-        or not chat_gateway.model_project(pid)
-        or not editions.keys() <= chat_gateway.model_materials.get(pid, frozenset())
-    ):
+    if chat_gateway is None or (editions and gateway_version != row["capability_version"]):
         return PublicVisibility("unavailable")
-    scope = editions_visibility(db, pid, editions)
-    if scope != "visible":
-        return PublicVisibility(scope)
     try:
-        if chat_gateway is None:
-            return PublicVisibility("unavailable")
-        chat_gateway.guard(db, pid, tid, check_memory=False)
+        verified = chat_gateway.guard(db, pid, tid, check_memory=False)
     except Failure:
+        if editions:
+            state = editions_visibility(db, pid, editions)
+            if state == "version_changed":
+                return PublicVisibility(state)
         return PublicVisibility("unavailable")
+    if verified is not None:
+        if verified != editions:
+            return PublicVisibility("unavailable")
+        editions = verified
+    else:
+        if editions and (
+            not chat_gateway.model_project(pid)
+            or not editions.keys() <= chat_gateway.model_materials.get(pid, frozenset())
+        ):
+            return PublicVisibility("unavailable")
+        state = editions_visibility(db, pid, editions)
+        if state != "visible":
+            return PublicVisibility(state)
     external = json.loads(row["external_sources"])
     if external:
         if sources or editions:
