@@ -35,6 +35,9 @@ def legacy_root(tmp_path):
     export_backup(seed, archive)
     restored = tmp_path / "restored"
     restore_backup(archive, restored)
+    with closing(connect(restored)) as db, db:
+        db.execute("ALTER TABLE materials ADD COLUMN library_id TEXT")
+        db.execute("ALTER TABLE materials ADD COLUMN relative_directory TEXT NOT NULL DEFAULT ''")
     return restored
 
 

@@ -2048,6 +2048,10 @@ def prior_chat_database(tmp_path):
     fixture = Path(__file__).parent / "fixtures/chat_tool_planning"
     manifest = json.loads((fixture / "legacy.json").read_text())
     shutil.copyfile(fixture / "legacy.db", tmp_path / "zhibu.sqlite3")
+    # Adapt only the synthetic test copy; product startup must not migrate a legacy data directory.
+    with closing(connect(tmp_path)) as db, db:
+        db.execute("ALTER TABLE materials ADD COLUMN library_id TEXT")
+        db.execute("ALTER TABLE materials ADD COLUMN relative_directory TEXT NOT NULL DEFAULT ''")
     return manifest
 
 
