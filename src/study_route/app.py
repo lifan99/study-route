@@ -67,7 +67,7 @@ from study_route.runtime import bridge, contracts, gateway, worker
 from study_route.runtime import store as runtime_store
 from study_route.runtime.service import TurnService
 from study_route.source_library import catalog as library_catalog
-from study_route.source_library import management
+from study_route.source_library import folders, management
 from study_route.source_library.scope import view_owner
 from study_route.tools import ToolDefinition
 from study_route.tools.searches import chat_tool_catalog
@@ -372,6 +372,10 @@ def create_app(
     async def disabled_activity(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=403)
 
+    @app.exception_handler(PermissionError)
+    async def denied_folder(request, exc):
+        return JSONResponse({"detail": "不允许访问该本机目录"}, status_code=403)
+
     @app.exception_handler(ValidationError)
     async def invalid_model_fields(request, exc):
         return JSONResponse({"detail": "生成内容的字段未通过核对，可重试。"}, status_code=422)
@@ -383,6 +387,7 @@ def create_app(
     @app.get("/api/status", response_model=schemas.ModelStatus)
     def status():
         return {
+            "local_folders_enabled": folders.enabled(),
             "model_configured": getattr(tutor, "configured", True),
             "chat_model_configured": bool(chat_gateway.model and chat_gateway.model.enabled),
             "model": os.environ.get("ZHIBU_MODEL", ""),

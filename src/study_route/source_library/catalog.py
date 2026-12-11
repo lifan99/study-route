@@ -1,10 +1,14 @@
 """Library identity and explicit workspace references. The caller owns the transaction."""
 
 from uuid import uuid4
+
 from study_route.turns import store
 
 
 def bootstrap(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS library_folders(
+        id TEXT PRIMARY KEY,library_id TEXT NOT NULL REFERENCES source_libraries(id) ON DELETE CASCADE,
+        path TEXT NOT NULL, UNIQUE(library_id,path))""")
     db.execute("""CREATE TABLE IF NOT EXISTS library_revocations(
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,session_id TEXT NOT NULL,
         library_id TEXT NOT NULL REFERENCES source_libraries(id) ON DELETE CASCADE,

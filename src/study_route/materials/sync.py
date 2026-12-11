@@ -17,6 +17,7 @@ import httpx
 from defusedxml.ElementTree import fromstring
 
 from study_route.db import connect
+from study_route.source_library import folders
 from study_route.turns.store import get_project
 
 from . import formats, library
@@ -42,7 +43,7 @@ def register(db: sqlite3.Connection, project_id: str, kind: str, location: str, 
     if period < 60 or kind not in {"folder", "github", "web"}:
         raise ValueError("来源类型或间隔无效")
     if kind == "folder":
-        location = str(Path(location).resolve(strict=True))
+        location = str(folders.checked(location))
         if not Path(location).is_dir():
             raise ValueError("需要本机材料目录")
     elif kind == "web":
@@ -83,17 +84,6 @@ def _get(client, url):
         return bytes(body)
 
 
-def _files(folder):
-    # Propagate directory enumeration failures so a partial inventory cannot retire files.
-    for item in sorted(folder.iterdir()):
-        if item.is_symlink():
-            continue
-        if item.is_dir():
-            yield from _files(item)
-        elif item.is_file() and item.suffix.lower() in formats.supported_extensions():
-            yield item
-
-
 class _PageText(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -118,8 +108,8 @@ def _snapshot(source, client) -> Iterator[tuple[str, str, bytes, bytes | None]]:
 
     location = source["location"]
     if source["kind"] == "folder":
-        root = Path(location)
-        for path in _files(root):
+        root = folders.checked(location)
+        for path in folders.files(root):
             with path.open("rb") as f:
                 yield path.relative_to(root).as_posix(), path.name, f.read(FILE_LIMIT + 1), None
     elif source["kind"] == "github":
@@ -193,6 +183,8 @@ def refresh(root: Path, source_id: str, *, client: httpx.Client) -> None:
             raise KeyError("找不到来源")
         if source["next_due"] < 0:
             raise ValueError("来源已归档")
+        if source["kind"] == "folder":
+            folders.require_local()
         generation = source["generation"]
         try:
             snapshot = {}
@@ -275,8 +267,8 @@ def poll(root: Path, client: httpx.Client) -> list[str]:
         ids = [
             r[0]
             for r in db.execute(
-                "SELECT id FROM material_sources WHERE next_due BETWEEN 0 AND ? ORDER BY id",
-                (time.time(),),
+                "SELECT id FROM material_sources WHERE next_due BETWEEN 0 AND ? AND (kind!='folder' OR ?) ORDER BY id",
+                (time.time(), folders.enabled()),
             )
         ]
     for sid in ids:

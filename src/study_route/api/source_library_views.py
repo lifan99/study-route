@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from study_route.api.unit_view import render_unit
 from study_route.materials import editions, library
 from study_route.runtime.contracts import Identifier
-from study_route.source_library import catalog, management, selection
+from study_route.source_library import catalog, folders, management, selection
 
 
 class Name(BaseModel):
@@ -32,6 +32,10 @@ class Access(Ids):
 
 class Choice(Ids):
     mode: Literal["none", "selected", "inherit"]
+
+
+class Folder(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
 
 
 class Confirm(BaseModel):
@@ -184,5 +188,37 @@ def source_library_routes(open_db, root: Path, max_bytes: int) -> APIRouter:
             db.execute("BEGIN IMMEDIATE")
             selection.set_selection(db, project_id, sid, body.mode, body.library_ids)
             return selection.selection(db, project_id, sid)
+
+    @router.get(item + "/folders")
+    def bindings(lid: str):
+        folders.require_local()
+        with closing(open_db()) as db:
+            return [
+                dict(r)
+                for r in db.execute(
+                    "SELECT id,path FROM library_folders WHERE library_id=?", (lid,)
+                )
+            ]
+
+    @router.post(item + "/folders")
+    def bind_folder(lid: str, body: Folder):
+        folders.require_local()
+        with closing(open_db()) as db, db:
+            if lid not in catalog.all_ids(db):
+                raise KeyError(lid)
+            return {"id": folders.bind(db, lid, Path(body.path))}
+
+    @router.delete(item + "/folders/{binding_id}")
+    def unbind(lid: str, binding_id: str):
+        folders.require_local()
+        with closing(open_db()) as db, db:
+            db.execute("DELETE FROM library_folders WHERE library_id=? AND id=?", (lid, binding_id))
+            return {"status": "unlinked"}
+
+    @router.post(item + "/folders/{binding_id}/sync")
+    def synchronize(lid: str, binding_id: str):
+        folders.require_local()
+        with closing(open_db()) as db:
+            return folders.sync_folder(db, root, lid, binding_id)
 
     return router

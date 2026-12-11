@@ -8,7 +8,9 @@ from study_route.db import connect
 from study_route.materials import sync
 
 
-def test_bad_sitemap_cannot_stop_other_due_sources(tmp_path):
+def test_bad_sitemap_cannot_stop_other_due_sources(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "1")
+    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", str(tmp_path))
     root = tmp_path / "app"
     folder = tmp_path / "files"
     folder.mkdir()
