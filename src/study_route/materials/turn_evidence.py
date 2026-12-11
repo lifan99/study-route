@@ -35,6 +35,17 @@ def pin_scope(
 
 def check_scope(db: sqlite3.Connection, project_id: str, editions: dict[str, str]) -> None:
     """Recheck visibility, active source membership and version through the library."""
+    if isinstance(editions, library.LibraryEditions):
+        matched = dict(
+            db.execute(
+                """SELECT m.id,v.version FROM materials m JOIN json_each(?) j ON j.key=m.id
+          JOIN material_versions v ON v.material_id=m.id AND v.version=j.value WHERE m.library_id IS NOT NULL""",
+                (json.dumps(editions),),
+            )
+        )
+        if matched != editions:
+            raise ScopeChanged("原始版本已不可用")
+        return
     if editions != library.current_versions(db, project_id, list(editions)):
         raise ScopeChanged("所选资料已不可用或版本已改变。")
 
@@ -69,6 +80,8 @@ def search(
     from rag_tool import EvidenceRetriever
 
     selected = list(editions)
+    if isinstance(editions, library.LibraryEditions):
+        project_id = editions
 
     def lookup(terms: str) -> list[Document]:
         hits = library.search_candidates(db, project_id, selected, terms, editions=editions)
@@ -95,7 +108,8 @@ def read_evidence(
         if material_id not in editions or editions[material_id] != version:
             raise ScopeChanged("引用不属于本回合获准的资料版本。")
         hits.append({"id": ref.get("passage_id"), "material_id": material_id, "version": version})
-    passages = _read_candidates(db, project_id, list(editions), hits)
+    owner = editions if isinstance(editions, library.LibraryEditions) else project_id
+    passages = _read_candidates(db, owner, list(editions), hits)
     verified = []
     for ref, passage in zip(refs, passages, strict=True):
         if reference(passage) != ref:

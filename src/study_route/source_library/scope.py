@@ -1,9 +1,11 @@
 """One frozen edition set for the chat and every read-only adapter."""
 
-from dataclasses import dataclass, asdict
 import json
+from dataclasses import asdict, dataclass
 
+from study_route.materials.library import LibraryEditions
 from study_route.materials.turn_evidence import ScopeChanged
+
 from . import catalog, selection
 
 
@@ -73,7 +75,7 @@ def check(db, frozen, policy, purpose):
     )
     if owners != frozen.owners or not set(owners.values()) <= frozen.grants.keys():
         raise ScopeChanged("原始资料版本已不可用")
-    return dict(frozen.editions)
+    return LibraryEditions(frozen.editions, pin=frozen)
 
 
 def local_editions(db, pid, editions):

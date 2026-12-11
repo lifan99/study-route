@@ -315,6 +315,44 @@ def ingest(
     return {"id": material_id, "name": name, "version": version, "pages": pages, "format": fmt}
 
 
+class LibraryEditions(dict[str, str]):
+    """Host-verified edition pairs. A plain client mapping is never a grant."""
+
+    def __init__(self, editions, *, pin=None):
+        super().__init__(editions)
+        self.pin = pin
+
+
+def _owner(owner):
+    if isinstance(owner, LibraryEditions):
+        return (
+            "m.library_id IS NOT NULL AND EXISTS(SELECT 1 FROM json_each(?) permitted WHERE permitted.key=m.id AND permitted.value=v.version)",
+            json.dumps(owner),
+        )
+    return "m.project_id=?", owner
+
+
+def file_page(db, editions, name, offset):
+    if not isinstance(editions, LibraryEditions):
+        raise ValueError("目录需要已获准的资料库范围")
+    source = """ FROM materials m JOIN json_each(?) j ON m.id=j.key
+        JOIN material_versions v ON v.material_id=m.id AND v.version=j.value
+        WHERE m.library_id IS NOT NULL AND instr(lower(m.name),lower(?))>0"""
+    args = (json.dumps(editions), name)
+    total = db.execute("SELECT count(*)" + source, args).fetchone()[0]
+    rows = db.execute(
+        "SELECT m.id,m.name,m.relative_directory,v.pages,v.version"
+        + source
+        + " ORDER BY m.name,m.relative_directory,m.id LIMIT 12 OFFSET ?",
+        (*args, min(offset, total)),
+    )
+    return {
+        "files": [dict(row) for row in rows],
+        "total": total,
+        "next_offset": offset + 12 if total > offset + 12 else None,
+    }
+
+
 def current_versions(
     conn: sqlite3.Connection, project_id: str, material_ids: list[str]
 ) -> dict[str, str]:
@@ -345,14 +383,15 @@ def list_materials(conn: sqlite3.Connection, project_id: str) -> list[dict]:
 def _edition_layout(
     conn: sqlite3.Connection, project_id: str, material_id: str, version: str, parser: str | None
 ) -> sqlite3.Row:
+    predicate, owner_arg = _owner(project_id)
     row = conn.execute(
-        """SELECT m.id, m.name, v.version, v.format, COALESCE(l.units, v.pages) AS pages,
+        f"""SELECT m.id, m.name, v.version, v.format, COALESCE(l.units, v.pages) AS pages,
                   l.parser_version, l.issues
            FROM material_versions v JOIN materials m ON m.id=v.material_id
            LEFT JOIN material_layouts l ON l.material_id=v.material_id AND l.version=v.version
                AND l.parser_version=COALESCE(?, json_extract(?, '$.' || v.format))
-           WHERE m.project_id=? AND v.material_id=? AND v.version=?""",
-        (parser, _active_parsers(), project_id, material_id, version),
+           WHERE {predicate} AND v.material_id=? AND v.version=?""",
+        (parser, _active_parsers(), owner_arg, material_id, version),
     ).fetchone()
     if row is None or (parser is not None and row["parser_version"] is None):
         raise FileNotFoundError("此材料版本或解析记录不可用。")
@@ -402,13 +441,14 @@ def historical_parser(
     passage_id: str,
 ) -> str | None:
     """An old pointer without a parser still identifies exactly one stored passage."""
+    predicate, owner_arg = _owner(project_id)
     row = conn.execute(
-        """SELECT l.parser_version,v.format FROM material_passages p
+        f"""SELECT l.parser_version,v.format FROM material_passages p
         JOIN material_passage_locations l ON l.passage_rowid=p.passage_rowid
         JOIN material_versions v ON v.material_id=p.material_id AND v.version=p.version
         JOIN materials m ON m.id=p.material_id
-        WHERE m.project_id=? AND p.material_id=? AND p.version=? AND p.page=? AND p.id=?""",
-        (project_id, material_id, version, unit, passage_id),
+        WHERE {predicate} AND p.material_id=? AND p.version=? AND p.page=? AND p.id=?""",
+        (owner_arg, material_id, version, unit, passage_id),
     ).fetchone()
     if row is None:
         raise KeyError("找不到此版材料的原选段")
@@ -473,18 +513,20 @@ def search_candidates(
     match = " OR ".join(f'"{word}"' for word in terms)
     placeholders = ",".join("?" for _ in material_ids)
     pinned = json.dumps(editions) if editions is not None else None
+    current = "" if isinstance(project_id, LibraryEditions) else "AND m.version=p.version"
+    predicate, owner_arg = _owner(project_id)
     rows = conn.execute(
         f"""SELECT p.id, p.material_id, p.version, p.page, m.name, l.parser_version, l.box, l.kind, l.locator
             FROM material_fts
             JOIN material_passages p ON p.passage_rowid=material_fts.rowid
             JOIN material_passage_locations l ON l.passage_rowid=p.passage_rowid
             JOIN material_versions v ON v.material_id=p.material_id AND v.version=p.version
-            JOIN current_materials m ON m.id=p.material_id AND m.version=p.version
+            JOIN current_materials m ON m.id=p.material_id {current}
             WHERE p.version=CASE WHEN ? IS NULL THEN m.version ELSE (SELECT value FROM json_each(?) WHERE key=m.id) END
                 AND material_fts MATCH ? AND l.parser_version=json_extract(?, '$.' || v.format)
-                AND p.evidence_use='eligible' AND m.project_id=? AND m.id IN ({placeholders})
+                AND p.evidence_use='eligible' AND {predicate} AND m.id IN ({placeholders})
             ORDER BY rank, p.passage_rowid LIMIT ?""",
-        (pinned, pinned, match, _active_parsers(), project_id, *material_ids, 2 * limit),
+        (pinned, pinned, match, _active_parsers(), owner_arg, *material_ids, 2 * limit),
     )
     ranked = [_located_passage(row) for row in rows]
     selected = ranked[:limit]
@@ -514,10 +556,11 @@ def read_passages(
     selected = ",".join("?" for _ in material_ids)
     current = (
         "AND m.version=p.version AND NOT EXISTS(SELECT 1 FROM source_members s WHERE s.material_id=m.id AND s.active=0)"
-        if current_editions
+        if current_editions and not isinstance(project_id, LibraryEditions)
         else ""
     )
     requested = ",".join("?" for _ in ids)
+    predicate, owner_arg = _owner(project_id)
     rows = conn.execute(
         f"""SELECT p.id, p.material_id, p.version, p.page, p.text, m.name, l.parser_version, l.box, l.kind, l.locator
             FROM material_passages p
@@ -525,8 +568,8 @@ def read_passages(
             JOIN material_versions v ON v.material_id=p.material_id AND v.version=p.version
             JOIN materials m ON m.id=p.material_id {current}
             WHERE l.parser_version=COALESCE(?,json_extract(?, '$.' || v.format))
-                AND p.evidence_use='eligible' AND m.project_id=? AND m.id IN ({selected}) AND p.id IN ({requested})""",
-        (parser, _active_parsers(), project_id, *material_ids, *ids),
+                AND p.evidence_use='eligible' AND {predicate} AND m.id IN ({selected}) AND p.id IN ({requested})""",
+        (parser, _active_parsers(), owner_arg, *material_ids, *ids),
     )
     sources = {(r["id"], r["material_id"], r["version"]): _located_passage(r) for r in rows}
     return [sources[key] for key in keys if key in sources]
@@ -568,10 +611,11 @@ def resolve_original(
     *,
     preview: Preview | None = None,
 ) -> Path:
+    predicate, owner_arg = _owner(project_id)
     row = conn.execute(
-        """SELECT v.format FROM material_versions v JOIN materials m ON m.id=v.material_id
-           WHERE m.project_id=? AND v.material_id=? AND v.version=?""",
-        (project_id, material_id, version),
+        f"""SELECT v.format FROM material_versions v JOIN materials m ON m.id=v.material_id
+           WHERE {predicate} AND v.material_id=? AND v.version=?""",
+        (owner_arg, material_id, version),
     ).fetchone()
     if row is None:
         raise FileNotFoundError("此材料版本不可用。")
