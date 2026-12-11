@@ -463,7 +463,12 @@ def _blocked_plan(reason: str, required: bool, protocol: int) -> dict:
 
 
 def _normalize_tool_plan(raw: dict, host: _ToolHost) -> dict:
-    """Validate and bind a fresh plan before its checkpoint is written."""
+    """Validate and bind a fresh plan before its checkpoint is written.
+
+    `source_required` is the local-material obligation, not a demand that every fact
+    carry a citation. A local tool establishes it on the host side; an external web
+    tool is admissible only while the host has no such obligation.
+    """
     action = raw["action"]
     required = host.required or raw["source_required"]
     if action == "use_tool":
@@ -596,25 +601,22 @@ def _tool_plan_stage(
     *,
     max_tokens: int,
     reasoning_effort: ReasoningEffort | None,
-) -> tuple[dict, bool]:
+) -> dict:
     saved = execution.checkpoint(step)
     if saved is not None:
-        return _validate_saved_tool_plan(saved, host, execution), True
+        return _validate_saved_tool_plan(saved, host, execution)
 
     def validator(inner_stage: str, raw: dict, packet: dict) -> dict:
         return _normalize_tool_plan(_validated(inner_stage, raw, packet), host)
 
-    return (
-        _stage(
-            execution,
-            step,
-            stage,
-            context,
-            max_tokens=max_tokens,
-            reasoning_effort=reasoning_effort,
-            validator=validator,
-        ),
-        False,
+    return _stage(
+        execution,
+        step,
+        stage,
+        context,
+        max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
+        validator=validator,
     )
 
 
@@ -956,7 +958,7 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
             protocol=protocol,
             authorized=lambda db: execution.ports.web_authorized(db, execution.pid, execution.tid),
         )
-        plan, loaded = _tool_plan_stage(
+        plan = _tool_plan_stage(
             execution,
             f"plan.{round_number}",
             "plan",
@@ -1002,8 +1004,10 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
             definition = catalog.get(plan["tool"])
             if definition is None:
                 raise Failure("model_output_invalid")
-            if bound.channel == "local" and not loaded and bound.reused:
-                # A fresh equivalent plan is not a second intention or a second slot.
+            if bound.channel == "local" and bound.reused:
+                # An equivalent repeat is one intention and one slot, whether this
+                # plan was just written or restored from its completed checkpoint.
+                # Both paths answer from the evidence already verified for that slot.
                 packet["source_required"] = True
                 return _finish(
                     execution,

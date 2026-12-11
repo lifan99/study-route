@@ -7,6 +7,7 @@ No live model, search provider or user database is used.
 
 import json
 import multiprocessing
+import os
 import shutil
 import socket
 from contextlib import closing, contextmanager
@@ -47,6 +48,8 @@ TEST_PROTOCOL = 9001
 CTX = multiprocessing.get_context("spawn")
 NOTE = "月标规程规定，积水时不得启动纸轮。"
 PROMPT = "请说明指定规程里纸轮的启动条件。"
+DRILL_WINDOW = "演练：请说明指定规程里纸轮的启动条件。"
+DRILL_AFTER = "演练：为什么会有影子？"
 WEB_PROMPT = "请帮我查：SQLite 最新稳定版。"
 WEB_QUERY = "SQLite 最新稳定版"
 QUOTE = "SQLite 9 is the latest stable release."
@@ -67,10 +70,14 @@ class ModelScript:
         self.raw_plan = raw_plan
         self.packets: list[dict] = []
         self.stages: list[str] = []
+        self.systems: list[str] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
-        packet = json.loads(payload["messages"][-1]["content"])
+        messages = payload["messages"]
+        assert [message["role"] for message in messages] == ["system", "user"]
+        packet = json.loads(messages[-1]["content"])
+        self.systems.append(messages[0]["content"])
         self.packets.append(packet)
         self.stages.append(packet["stage"])
         if packet["stage"] == "plan":
@@ -615,6 +622,87 @@ def test_web_tool_uses_exact_phrase_and_bounds_summaries(tmp_path):
         assert sent == [WEB_QUERY]
 
 
+def prompt_tool_examples(system: str) -> dict[str, dict]:
+    """Read the two use_tool examples from the exact system prompt the model received."""
+    examples = {}
+    for line in system.splitlines():
+        for label, key in (
+            ("本地资料工具：", "local"),
+            ("公开网页摘要工具：", "web"),
+        ):
+            if line.startswith(label):
+                examples[key] = json.loads(line[len(label) :])
+    return examples
+
+
+def test_web_plan_built_from_the_published_example_reaches_the_provider(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    sent = []
+
+    def lookup(query):
+        sent.append(query)
+        return [HIT]
+
+    def plan(packet, script):
+        system = script.systems[-1]
+        assert "source_required 表示「本轮必须依赖已授权的本地资料」" in system
+        assert "公开网页检索不是本地资料义务" in system
+        examples = prompt_tool_examples(system)
+        assert examples["local"]["source_required"] is True
+        assert examples["web"]["source_required"] is False
+        web = next(tool for tool in packet["tools"] if "网页" in tool["description"])
+        body = dict(examples["web"])
+        body["tool"] = web["name"]
+        body["arguments"] = {"query": WEB_QUERY}
+        return body
+
+    script = ModelScript(plan)
+    with loopback(tmp_path, counting_gateway(pid, [], script, {"local": 0}), web=lookup) as client:
+        set_web(client, True)
+        _, url = submit(client, pid, prompt=WEB_PROMPT)
+        view = observed(client, url, "completed")
+        assert sent == [WEB_QUERY]
+        (source,) = view["external_sources"]
+        assert source["quote"] == QUOTE and source["url"] == HIT["url"]
+        assert prompt_tool_examples(script.systems[0])["web"]["source_required"] is False
+        assert "search_web_summaries" in {tool["name"] for tool in script.packets[0]["tools"]}
+        journal = calls(client, url)
+        (external,) = [row for row in journal["calls"] if row["step"] == "external.1"]
+        assert (external["state"], external["attempts"]) == ("completed", 1)
+
+
+def test_false_web_plan_cannot_override_an_existing_local_obligation(tmp_path):
+    pid, doc, _ = setup(tmp_path)
+    sent = []
+
+    def lookup(query):
+        sent.append(query)
+        return [HIT]
+
+    def plan(packet, script):
+        examples = prompt_tool_examples(script.systems[-1])
+        assert examples["web"]["source_required"] is False
+        body = dict(examples["web"])
+        body["tool"] = "search_web_summaries"
+        body["arguments"] = {"query": WEB_QUERY}
+        return body
+
+    script = ModelScript(plan)
+    with loopback(
+        tmp_path, counting_gateway(pid, [doc["id"]], script, {"local": 0}), web=lookup
+    ) as client:
+        set_web(client, True)
+        _, url = submit(client, pid, doc, source_required=True)
+        view = observed(client, url, "completed")
+        assert view["reason"] == "web_search_not_allowed"
+        assert view["external_sources"] == []
+        assert sent == []
+        assert script.stages == ["plan"]
+        assert "search_web_summaries" not in {tool["name"] for tool in script.packets[0]["tools"]}
+        assert "一旦本轮已有本地资料义务" in script.systems[0]
+        assert not any(row["step"] == "external.1" for row in calls(client, url)["calls"])
+
+
 @pytest.mark.parametrize("mode", ["rewrite", "whole", "private", "required", "disabled"])
 def test_web_tool_denials_never_touch_the_provider(tmp_path, mode):
     pid, doc, _ = setup(tmp_path, NOTE if mode == "private" else None)
@@ -877,13 +965,18 @@ def fixture_tool(state: dict, *, query: str | None = None) -> ToolDefinition:
         return view.material_count > 0 and view.history_count == 0 and not view.has_fixed_source
 
     def normalize(arguments: OrdinalArguments, context) -> dict:
-        return {"query": query or f"fixture:{arguments.ordinal}"}
+        # Store the selected ordinal in the same normalized plan argument format used
+        # by the production definitions. Execution reads it back from `bound`, never
+        # from a preset value held by the test fixture.
+        label = query or "default"
+        return {"query": f"fixture:{arguments.ordinal}:{label}"}
 
     def restore(arguments: dict, context) -> dict:
         return {"query": arguments["query"]}
 
     def execute(bound: BoundTool, execution) -> ToolResult:
         state["calls"] += 1
+        ordinal = int(bound.arguments["query"].split(":", 2)[1])
 
         def start(db, pid, editions):
             if state.get("failures", 0) > 0:
@@ -896,7 +989,7 @@ def fixture_tool(state: dict, *, query: str | None = None) -> ToolDefinition:
                    ORDER BY p.rowid""",
                 (mid, version),
             ).fetchall()
-            row = rows[state.get("ordinal", 1)]
+            row = rows[ordinal]
             passages = library.read_passages(
                 db,
                 pid,
@@ -934,7 +1027,7 @@ def fixture_tool(state: dict, *, query: str | None = None) -> ToolDefinition:
 def test_third_tool_is_a_real_registered_implementation(tmp_path):
     pid, doc, _ = setup(tmp_path, "甲段：蓝箱编号为青一。\n\n乙段：红箱编号为朱二。")
     counts = {"local": 0}
-    state = {"calls": 0, "ordinal": 1}
+    state = {"calls": 0}
     plan = ["tool", "answer"]
 
     def decide(packet, _script):
@@ -987,11 +1080,58 @@ def test_third_tool_is_a_real_registered_implementation(tmp_path):
         ), journal
 
 
+def test_third_tool_uses_bound_ordinal_to_select_each_paragraph(tmp_path):
+    paragraphs = ["甲段：青箱编号为甲一。", "乙段：朱箱编号为乙二。"]
+    pid, doc, _ = setup(tmp_path, "\n\n".join(paragraphs))
+    counts = {"local": 0}
+    state = {"calls": 0}
+    sent = []
+
+    def plan_with(ordinal):
+        def plan(packet, _script):
+            return {
+                "action": "use_tool",
+                "tool": "fixture_locator",
+                "arguments": {"ordinal": ordinal},
+                "source_required": False,
+            }
+
+        return plan
+
+    for ordinal, expected in enumerate(paragraphs):
+        script = ModelScript(plan_with(ordinal))
+        with loopback(
+            tmp_path,
+            counting_gateway(pid, [doc["id"]], script, counts),
+            web=sent.append,
+            extra=(fixture_tool(state),),
+        ) as client:
+            _, url = submit(
+                client,
+                pid,
+                doc,
+                key=f"ordinal-{ordinal}",
+                session_id=f"ordinal-{ordinal}",
+            )
+            view = observed(client, url, "completed")
+            assert state["calls"] == ordinal + 1
+            assert counts["local"] == 0 and sent == []
+            (source,) = view["sources"]
+            assert source["quote"] == expected
+            journal = calls(client, url)
+            (search,) = [row for row in journal["calls"] if row["step"] == "search.1"]
+            assert (search["state"], search["attempts"]) == ("completed", 1)
+            assert len(journal["evidence"]) == 1
+            assert journal["evidence"][0]["passage_id"] == source["passage_id"]
+            assert journal["evidence"][0]["summary"] == expected
+            assert not any(row["step"] == "external.1" for row in journal["calls"])
+
+
 @pytest.mark.parametrize("mode", ["fake", "foreign"])
 def test_third_tool_forged_or_foreign_evidence_is_blocked_before_ledger(tmp_path, mode):
     pid, doc, _ = setup(tmp_path, "甲段：蓝箱编号为青一。\n\n乙段：红箱编号为朱二。")
     counts = {"local": 0}
-    state = {"calls": 0, "ordinal": 1, "mode": mode}
+    state = {"calls": 0, "mode": mode}
     script = ModelScript(
         lambda packet, _s: {
             "action": "use_tool",
@@ -1019,7 +1159,7 @@ def test_third_tool_forged_or_foreign_evidence_is_blocked_before_ledger(tmp_path
 def test_same_arguments_in_two_local_tools_use_distinct_slots(tmp_path):
     pid, doc, _ = setup(tmp_path, "甲段：蓝箱编号为青一。\n\n乙段：红箱编号为朱二。")
     counts = {"local": 0}
-    state = {"calls": 0, "ordinal": 1}
+    state = {"calls": 0}
     plan = ["production", "fixture", "answer"]
 
     def decide(packet, _script):
@@ -1062,7 +1202,7 @@ def test_same_arguments_in_two_local_tools_use_distinct_slots(tmp_path):
 def test_local_retry_after_failure_respects_remaining_physical_budget(tmp_path, budget, expected):
     pid, doc, _ = setup(tmp_path, "甲段：蓝箱编号为青一。\n\n乙段：红箱编号为朱二。")
     counts = {"local": 0}
-    state = {"calls": 0, "ordinal": 1, "failures": 1}
+    state = {"calls": 0, "failures": 1}
     script = ModelScript(
         lambda packet, _s: {
             "action": "use_tool",
@@ -1295,6 +1435,620 @@ def test_two_process_wait_resumes_without_rerunning_search(tmp_path, change):
         assert (search["state"], search["attempts"]) == ("completed", 1)
 
 
+def _duplicate_plan(packet, _script):
+    return {
+        "action": "use_tool",
+        "tool": "search_materials",
+        "arguments": {"query": "月标"},
+        "source_required": False,
+    }
+
+
+def _duplicate_child(root, pid, mids, sock, pause, entered, release, lease, stages, local_count):
+    class Counting(ChatGateway):
+        def search(self, db, project_id, editions, prompt):
+            with local_count.get_lock():
+                local_count.value += 1
+            return super().search(db, project_id, editions, prompt)
+
+    def respond(request):
+        packet = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if packet["stage"] == "plan":
+            with stages.get_lock():
+                stages[0] += 1
+            body = _duplicate_plan(packet, None)
+        elif packet["stage"] == "answer":
+            with stages.get_lock():
+                stages[1] += 1
+            body = _answer_body(packet)
+        else:
+            with stages.get_lock():
+                stages[2] += 1
+            body = _verify_body(packet)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps(body, ensure_ascii=False)},
+                    }
+                ],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
+            },
+        )
+
+    gate = Counting(
+        model=ChatModelGateway(
+            enabled=True,
+            base_url=OFFLINE,
+            model="fixed-chat",
+            transport=httpx.MockTransport(respond),
+        ),
+        allowed_projects=frozenset({pid}),
+        model_materials={pid: frozenset(mids)},
+    )
+    if pause:
+        # Hold at the answer path after plan.1 is checkpointed but before the answer
+        # stage starts. The parent kills this process here, so no answer dispatch is
+        # ever recorded.
+        from zhibu.activities import chat_turn as chat_turn_module
+
+        original = chat_turn_module._finish
+        armed = {"value": True}
+
+        def held(*args, **kwargs):
+            if armed["value"]:
+                armed["value"] = False
+                entered.set()
+                release.wait(30)
+                # Die at the fault point: plan.1 is durable, no answer was dispatched.
+                os._exit(17)
+            return original(*args, **kwargs)
+
+        chat_turn_module._finish = held
+    app = create_app(
+        root,
+        OpenAICompatibleModel(base_url="", model=""),
+        runtime_v2=True,
+        chat_gateway=gate,
+        enabled_activities={"chat"},
+        research_sources={},
+        chat_tool_protocol=TEST_PROTOCOL,
+        runtime_lease_seconds=lease,
+    )
+    uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error", ws="none")).run(
+        sockets=[sock]
+    )
+
+
+@contextmanager
+def duplicate_process(root, pid, mids, *, pause, lease=30):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        base = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        entered, release = CTX.Event(), CTX.Event()
+        stages, local_count = CTX.Array("i", 3), CTX.Value("i", 0)
+        proc = CTX.Process(
+            target=_duplicate_child,
+            args=(
+                root,
+                pid,
+                tuple(mids),
+                sock,
+                pause,
+                entered,
+                release,
+                lease,
+                stages,
+                local_count,
+            ),
+        )
+        proc.start()
+        try:
+            with httpx.Client(base_url=base, timeout=15, trust_env=False) as client:
+                deadline = monotonic() + 20
+                while proc.is_alive() and monotonic() < deadline:
+                    try:
+                        client.get("/api/projects").raise_for_status()
+                        break
+                    except httpx.ConnectError:
+                        sleep(0.03)
+                yield client, proc, entered, release, stages, local_count
+        finally:
+            release.set()
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5)
+            if proc.is_alive():
+                proc.kill()
+            proc.join(10)
+            proc.close()
+
+
+def test_repeated_plan_after_process_restart_uses_the_same_answer_path(tmp_path):
+    pid, doc, _ = setup(tmp_path)
+    control_counts = {"local": 0}
+    control = ModelScript(_duplicate_plan)
+    with loopback(
+        tmp_path, counting_gateway(pid, [doc["id"]], control, control_counts), lease=30
+    ) as client:
+        _, control_url = submit(client, pid, doc, key="control", session_id="control")
+        control_view = observed(client, control_url, "completed")
+        control_calls = calls(client, control_url)
+        assert control_counts["local"] == 1
+        assert [row["step"] for row in control_calls["calls"]] == [
+            "plan.0",
+            "search.1",
+            "plan.1",
+            "answer",
+            "verify",
+        ]
+
+    with duplicate_process(tmp_path, pid, [doc["id"]], pause=True) as (
+        first,
+        proc,
+        entered,
+        release,
+        stages,
+        local_count,
+    ):
+        tid, url = submit(first, pid, doc, key="interrupted", session_id="interrupted")
+        assert entered.wait(10)
+        # The fault point is after plan.1 committed and before any answer dispatch.
+        with closing(connect(tmp_path)) as db:
+            assert (
+                db.execute("SELECT phase FROM runtime_turns WHERE id=?", (tid,)).fetchone()[0]
+                == "running"
+            )
+            by_step = {
+                row["step"]: dict(row)
+                for row in db.execute(
+                    "SELECT step,state,attempts FROM runtime_calls WHERE turn_id=?", (tid,)
+                )
+            }
+        assert (by_step["search.1"]["state"], by_step["search.1"]["attempts"]) == (
+            "completed",
+            1,
+        )
+        assert (by_step["plan.1"]["state"], by_step["plan.1"]["attempts"]) == (
+            "completed",
+            1,
+        )
+        assert "answer" not in by_step and "plan.2" not in by_step
+        assert stages[0] == 2 and local_count.value == 1
+        release.set()
+        proc.join(10)
+        assert proc.exitcode == 17
+    with closing(connect(tmp_path)) as db, db:
+        db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (tid,))
+        route = db.execute(
+            "SELECT route_id FROM runtime_gateway_scopes WHERE turn_id=?", (tid,)
+        ).fetchone()[0]
+    assert route.startswith("toolplan-")
+
+    with duplicate_process(tmp_path, pid, [doc["id"]], pause=False) as (
+        second,
+        _proc,
+        _entered,
+        _release,
+        resumed_stages,
+        resumed_local,
+    ):
+        assert submit(second, pid, doc, key="interrupted", session_id="interrupted") == (
+            tid,
+            url,
+        )
+        view = observed(second, url, "completed")
+        assert resumed_stages[0] == 0
+        assert (resumed_stages[1], resumed_stages[2]) == (1, 1)
+        assert resumed_local.value == 0
+        journal = calls(second, url)
+        assert [row["step"] for row in journal["calls"]] == [
+            "plan.0",
+            "search.1",
+            "plan.1",
+            "answer",
+            "verify",
+        ]
+        assert all(row["attempts"] == 1 for row in journal["calls"])
+        assert not any(row["step"] in {"plan.2", "search.2"} for row in journal["calls"])
+        assert view["sources"] == control_view["sources"]
+        assert [row["step"] for row in journal["calls"]] == [
+            row["step"] for row in control_calls["calls"]
+        ]
+        with closing(connect(tmp_path)) as db:
+            assert (
+                db.execute(
+                    "SELECT route_id FROM runtime_gateway_scopes WHERE turn_id=?", (tid,)
+                ).fetchone()[0]
+                == route
+            )
+
+
+def _drill_child(root, pid, mids, sock, mode, block_prompt, started, release, counters):
+    """A real service process on either the old (no tools) or the new route.
+
+    counters: [plan, answer, verify, local search]. The blocking prompt parks one
+    old-route turn after admission so the switch window is observable without sleeps.
+    """
+
+    def respond(request):
+        packet = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if packet["stage"] == "plan":
+            with counters.get_lock():
+                counters[0] += 1
+            if block_prompt and packet["prompt"] == block_prompt and not packet["searches"]:
+                started.set()
+                assert release.wait(30)
+            if packet.get("tool_protocol") is not None:
+                body = {"action": "answer", "source_required": False}
+            elif not packet["searches"]:
+                body = {"action": "search", "source_required": True, "query": "月标"}
+            else:
+                body = {"action": "answer", "source_required": True}
+        elif packet["stage"] == "answer":
+            with counters.get_lock():
+                counters[1] += 1
+            body = _answer_body(packet)
+        else:
+            with counters.get_lock():
+                counters[2] += 1
+            body = _verify_body(packet)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps(body, ensure_ascii=False)},
+                    }
+                ],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
+            },
+        )
+
+    class Counting(ChatGateway):
+        def search(self, db, project_id, editions, prompt):
+            with counters.get_lock():
+                counters[3] += 1
+            return super().search(db, project_id, editions, prompt)
+
+    gate = Counting(
+        model=ChatModelGateway(
+            enabled=True,
+            base_url=OFFLINE,
+            model="fixed-chat",
+            transport=httpx.MockTransport(respond),
+        ),
+        allowed_projects=frozenset({pid}),
+        model_materials={pid: frozenset(mids)},
+    )
+    inert = OpenAICompatibleModel(base_url="", model="")
+    options = {
+        "chat_gateway": gate,
+        "enabled_activities": {"chat"},
+        "research_sources": {},
+        "runtime_lease_seconds": 60,
+    }
+    if mode == "old":
+        app = create_app(root, inert, runtime_v2=True, **options)
+    elif mode == "old_closed":
+        # The old implementation is still installed, but it no longer accepts new V2 turns.
+        app = create_app(root, inert, runtime_v2=False, **options)
+    else:
+        app = create_app(root, inert, runtime_v2=True, chat_tool_protocol=TEST_PROTOCOL, **options)
+    uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error", ws="none")).run(
+        sockets=[sock]
+    )
+
+
+@contextmanager
+def drill_process(root, pid, mids, mode, *, block_prompt=None):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        base = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        started, release = CTX.Event(), CTX.Event()
+        counters = CTX.Array("i", 4)
+        proc = CTX.Process(
+            target=_drill_child,
+            args=(root, pid, tuple(mids), sock, mode, block_prompt, started, release, counters),
+        )
+        proc.start()
+        try:
+            with httpx.Client(base_url=base, timeout=15, trust_env=False) as client:
+                deadline = monotonic() + 20
+                while proc.is_alive() and monotonic() < deadline:
+                    try:
+                        client.get("/api/projects").raise_for_status()
+                        break
+                    except httpx.ConnectError:
+                        sleep(0.03)
+                yield client, proc, started, release, counters
+        finally:
+            release.set()
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5)
+            if proc.is_alive():
+                proc.kill()
+            proc.join(10)
+            proc.close()
+
+
+def drill_body(doc, key, prompt):
+    return {
+        "activity": "chat",
+        "request_id": key,
+        "prompt": prompt,
+        "session_id": key,
+        "tools": ["materials"],
+        "material_ids": [doc["id"]],
+        "editions": {doc["id"]: doc["version"]},
+    }
+
+
+def inventory(client, pid):
+    """A real inventory pass: enumerate every activity and read its engine and state."""
+    rows = client.get(f"/api/projects/{pid}/activities").raise_for_status().json()
+    items = {}
+    for row in rows:
+        bridged = (
+            client.get(f"/api/v2/projects/{pid}/runs/activity/{row['id']}")
+            .raise_for_status()
+            .json()
+        )
+        items[row["id"]] = {
+            "engine": bridged["engine_version"],
+            "state": bridged["progress"]["state"],
+        }
+    return items
+
+
+def test_switch_window_request_is_found_by_reinventory_drained_once_and_never_claimed(
+    tmp_path,
+):
+    """An old-route request admitted after the first inventory is not lost or doubled.
+
+    The old worker finishes it; the new-route worker never sends for it; the same
+    submission still replays to the same receipt. New requests after cutover go to the
+    new route. This is the safe half of the switch drill.
+    """
+    pid, doc, _ = setup(tmp_path)
+    with drill_process(tmp_path, pid, [doc["id"]], "old") as (
+        old,
+        _proc,
+        _started,
+        _release,
+        baseline_counters,
+    ):
+        first = (
+            old.post(
+                f"/api/projects/{pid}/runs/activity",
+                json=drill_body(doc, "drill-one", PROMPT),
+            )
+            .raise_for_status()
+            .json()
+        )
+        first_id = first["run_id"]
+        observed(old, f"/api/v2/projects/{pid}/turns/{first_id}", "completed")
+        before = inventory(old, pid)
+        assert before[first_id] == {"engine": 2, "state": "completed"}
+        baseline = tuple(baseline_counters)
+
+    with drill_process(tmp_path, pid, [doc["id"]], "old", block_prompt=DRILL_WINDOW) as (
+        old,
+        _proc,
+        started,
+        release,
+        window_counters,
+    ):
+        window = (
+            old.post(
+                f"/api/projects/{pid}/runs/activity",
+                json=drill_body(doc, "drill-window", DRILL_WINDOW),
+            )
+            .raise_for_status()
+            .json()
+        )
+        window_id = window["run_id"]
+        assert started.wait(10)
+        after_admission = inventory(old, pid)
+        assert after_admission[window_id]["engine"] == 2
+        assert after_admission[window_id]["state"] == "running"
+        assert after_admission[first_id]["state"] == "completed"
+
+        with drill_process(tmp_path, pid, [doc["id"]], "new") as (
+            new,
+            _new_proc,
+            _new_started,
+            _new_release,
+            new_counters,
+        ):
+            # Re-inventory from the new deployment finds the in-flight old request.
+            seen = inventory(new, pid)
+            assert seen[window_id] == {"engine": 2, "state": "running"}
+            assert tuple(new_counters) == (0, 0, 0, 0)
+            release.set()
+            view = observed(new, f"/api/v2/projects/{pid}/turns/{window_id}", "completed")
+            assert view["text"] == NOTE
+            assert (view["sources"][0]["quote"]) == NOTE
+            assert tuple(new_counters) == (0, 0, 0, 0)
+            calls_before = calls(new, f"/api/v2/projects/{pid}/turns/{window_id}")
+            assert [row["step"] for row in calls_before["calls"]] == [
+                "plan.0",
+                "search.1",
+                "plan.1",
+                "answer",
+                "verify",
+            ]
+            assert all(row["attempts"] == 1 for row in calls_before["calls"])
+            # A repeated submission returns the same receipt without another send.
+            replay = (
+                new.post(
+                    f"/api/projects/{pid}/runs/activity",
+                    json=drill_body(doc, "drill-window", DRILL_WINDOW),
+                )
+                .raise_for_status()
+                .json()
+            )
+            assert replay["run_id"] == window_id
+            assert calls(new, f"/api/v2/projects/{pid}/turns/{window_id}") == calls_before
+            assert tuple(new_counters) == (0, 0, 0, 0)
+            # The new deployment admits its own new work on the new route.
+            after = (
+                new.post(
+                    f"/api/projects/{pid}/runs/activity",
+                    json=drill_body(doc, "drill-after", DRILL_AFTER),
+                )
+                .raise_for_status()
+                .json()
+            )
+            after_id = after["run_id"]
+            done = observed(new, f"/api/v2/projects/{pid}/turns/{after_id}", "completed")
+            assert done["text"] == "离线固定回答。"
+            assert (new_counters[0], new_counters[1], new_counters[2]) == (1, 1, 0)
+            with closing(connect(tmp_path)) as db:
+                pinned = {
+                    row[0]: row[1]
+                    for row in db.execute(
+                        "SELECT turn_id,route_id FROM runtime_gateway_scopes WHERE turn_id IN (?,?)",
+                        (window_id, after_id),
+                    )
+                }
+                attempts = {
+                    row[0]: (row[1], row[2])
+                    for row in db.execute(
+                        """SELECT step,state,attempts FROM runtime_calls
+                           WHERE turn_id=? ORDER BY rowid""",
+                        (window_id,),
+                    )
+                }
+            assert not pinned[window_id].startswith("toolplan-")
+            assert pinned[after_id].startswith("toolplan-")
+            assert all(state == "completed" and tries == 1 for state, tries in attempts.values())
+            final = inventory(new, pid)
+            assert final[window_id] == {"engine": 2, "state": "completed"}
+            assert final[after_id] == {"engine": 2, "state": "completed"}
+    # Each old turn ran exactly once on its old-route worker: one plan pair, one
+    # search, one answer and one review. No extra send appeared anywhere.
+    assert baseline == (2, 1, 1, 1)
+    assert tuple(window_counters) == (2, 1, 1, 1)
+
+
+def test_switch_closed_old_admission_refuses_v2_and_records_legacy_fallback(tmp_path):
+    """After the old worker stops accepting, a fresh old-route V2 turn is refused.
+
+    Recorded gap: the ordinary entry still falls back to the V1 engine while it is
+    enabled, so a safe cutover must isolate that write entry at deployment time. The
+    candidate stays closed; no production switching platform is added.
+    """
+    pid, doc, _ = setup(tmp_path)
+    with drill_process(tmp_path, pid, [doc["id"]], "old") as (
+        old,
+        _proc,
+        _started,
+        _release,
+        counters,
+    ):
+        seeded = (
+            old.post(
+                f"/api/projects/{pid}/runs/activity",
+                json=drill_body(doc, "drill-seed", PROMPT),
+            )
+            .raise_for_status()
+            .json()["run_id"]
+        )
+        observed(old, f"/api/v2/projects/{pid}/turns/{seeded}", "completed")
+    with drill_process(tmp_path, pid, [doc["id"]], "old_closed") as (
+        closed,
+        _closed_proc,
+        _closed_started,
+        _closed_release,
+        closed_counters,
+    ):
+        refused = closed.post(
+            f"/api/v2/projects/{pid}/turns",
+            json={
+                "capability": "chat",
+                "submission_id": "drill-direct",
+                "prompt": PROMPT,
+                "session_id": "drill-direct",
+            },
+        )
+        assert refused.status_code == 403
+        assert tuple(closed_counters) == (0, 0, 0, 0)
+        # The ordinary entry is not refused; it falls back to the V1 engine.
+        legacy = (
+            closed.post(
+                f"/api/projects/{pid}/runs/activity",
+                json=drill_body(doc, "drill-legacy", PROMPT),
+            )
+            .raise_for_status()
+            .json()
+        )
+        legacy_id = legacy["run_id"]
+        bridged = (
+            closed.get(f"/api/v2/projects/{pid}/runs/activity/{legacy_id}")
+            .raise_for_status()
+            .json()
+        )
+        assert bridged["engine_version"] == 1
+        deadline = monotonic() + 15
+        while monotonic() < deadline:
+            progress = (
+                closed.get(f"/api/v2/projects/{pid}/runs/activity/{legacy_id}")
+                .raise_for_status()
+                .json()["progress"]
+            )
+            if progress["state"] not in {"queued", "running"}:
+                break
+            sleep(0.05)
+        assert (progress["state"], progress["reason"]) == ("failed", "model_unavailable")
+        assert tuple(closed_counters) == (0, 0, 0, 0)
+        with drill_process(tmp_path, pid, [doc["id"]], "new") as (
+            new,
+            _new_proc,
+            _new_started,
+            _new_release,
+            new_counters,
+        ):
+            # The V1 row stays V1; the new worker neither claims nor rewrites it.
+            reread = (
+                new.get(f"/api/v2/projects/{pid}/runs/activity/{legacy_id}")
+                .raise_for_status()
+                .json()
+            )
+            assert reread["engine_version"] == 1
+            assert reread["progress"]["state"] == "failed"
+            assert tuple(new_counters) == (0, 0, 0, 0)
+            fresh = (
+                new.post(
+                    f"/api/projects/{pid}/runs/activity",
+                    json=drill_body(doc, "drill-post-cutover", DRILL_AFTER),
+                )
+                .raise_for_status()
+                .json()
+            )
+            observed(new, f"/api/v2/projects/{pid}/turns/{fresh['run_id']}", "completed")
+            with closing(connect(tmp_path)) as db:
+                assert (
+                    db.execute(
+                        "SELECT route_id FROM runtime_gateway_scopes WHERE turn_id=?",
+                        (fresh["run_id"],),
+                    )
+                    .fetchone()[0]
+                    .startswith("toolplan-")
+                )
+                assert (
+                    db.execute(
+                        "SELECT count(*) FROM runtime_turns WHERE id=?", (legacy_id,)
+                    ).fetchone()[0]
+                    == 0
+                )
+            assert tuple(new_counters[:3]) == (1, 1, 0)
+
+
 def _legacy_gateway(pid, material, script) -> ChatGateway:
     return ChatGateway(
         model=ChatModelGateway(
@@ -1487,6 +2241,220 @@ def test_saved_plan_cannot_borrow_an_occupied_local_slot(tmp_path):
         assert (search["state"], search["attempts"]) == ("completed", 1)
         assert not any(row["step"] == "search.2" for row in journal["calls"])
         assert journal["evidence"][0]["summary"] == NOTE
+
+
+class _SlowLegacyModel:
+    """The old V1 model: first request drains normally, second dies in flight."""
+
+    def __init__(self, entered1, release1, entered2, release2, calls):
+        self.entered1, self.release1 = entered1, release1
+        self.entered2, self.release2 = entered2, release2
+        self.calls = calls
+
+    def compose(self, *, context, **kwargs):
+        with self.calls.get_lock():
+            index = self.calls.value
+            self.calls.value += 1
+        if index == 0:
+            self.entered1.set()
+            self.release1.wait(30)
+            return {"text": "旧路由合成回答。", "sources": []}
+        self.entered2.set()
+        self.release2.wait(30)
+        # Simulate the old service process stopping while its provider call is gone.
+        os._exit(18)
+
+
+class _InertLegacyModel:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def compose(self, *, context, **kwargs):
+        with self.calls.get_lock():
+            self.calls.value += 1
+        return {"text": "不应调用", "sources": []}
+
+
+def _legacy_switch_child(root, pid, entered1, release1, entered2, release2, calls, sock):
+    app = create_app(
+        root,
+        _SlowLegacyModel(entered1, release1, entered2, release2, calls),
+        enabled_activities={"chat"},
+        research_sources={},
+    )
+    uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error", ws="none")).run(
+        sockets=[sock]
+    )
+
+
+def _candidate_switch_child(root, pid, material_id, model_calls, legacy_calls, sock):
+    def respond(request):
+        with model_calls.get_lock():
+            model_calls.value += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps({"action": "answer", "source_required": False})
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    gate = ChatGateway(
+        model=ChatModelGateway(
+            enabled=True,
+            base_url=OFFLINE,
+            model="candidate-chat",
+            transport=httpx.MockTransport(respond),
+        ),
+        allowed_projects=frozenset({pid}),
+        model_materials={pid: frozenset({material_id})},
+    )
+    app = create_app(
+        root,
+        _InertLegacyModel(legacy_calls),
+        runtime_v2=True,
+        chat_gateway=gate,
+        enabled_activities={"chat"},
+        research_sources={},
+        chat_tool_protocol=TEST_PROTOCOL,
+    )
+    uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error", ws="none")).run(
+        sockets=[sock]
+    )
+
+
+@contextmanager
+def serve_child(target, args):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        base = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        proc = CTX.Process(target=target, args=(*args, sock))
+        proc.start()
+        try:
+            with httpx.Client(base_url=base, timeout=15, trust_env=False) as client:
+                deadline = monotonic() + 20
+                while proc.is_alive() and monotonic() < deadline:
+                    try:
+                        client.get("/api/projects").raise_for_status()
+                        break
+                    except httpx.ConnectError:
+                        sleep(0.03)
+                yield client, proc
+        finally:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5)
+            if proc.is_alive():
+                proc.kill()
+            proc.join(10)
+            proc.close()
+
+
+def _legacy_body(key, prompt):
+    return {
+        "activity": "chat",
+        "request_id": key,
+        "prompt": prompt,
+        "session_id": "switch",
+        "tools": [],
+    }
+
+
+def _wait_activity(client, pid, run_id, state, timeout=20):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        view = client.get(f"/api/projects/{pid}/activities/{run_id}").raise_for_status().json()
+        if view["state"] == state:
+            return view
+        sleep(0.02)
+    raise AssertionError(view)
+
+
+def test_switch_drill_finds_late_legacy_request_and_records_drain_gap(tmp_path):
+    pid, doc, _ = setup(tmp_path)
+    entered1, release1 = CTX.Event(), CTX.Event()
+    entered2, release2 = CTX.Event(), CTX.Event()
+    legacy_calls, candidate_calls, candidate_legacy = (
+        CTX.Value("i", 0),
+        CTX.Value("i", 0),
+        CTX.Value("i", 0),
+    )
+    legacy_args = (tmp_path, pid, entered1, release1, entered2, release2, legacy_calls)
+    candidate_args = (
+        tmp_path,
+        pid,
+        doc["id"],
+        candidate_calls,
+        candidate_legacy,
+    )
+    with serve_child(_legacy_switch_child, legacy_args) as (old, old_proc):
+        with serve_child(_candidate_switch_child, candidate_args) as (new, _new_proc):
+            old_path = f"/api/projects/{pid}/runs/activity"
+            # First inventory: the switch planner sees no old work.
+            assert new.get(f"/api/projects/{pid}/activities").raise_for_status().json() == []
+            # A late old-route request arrives after that inventory and is accepted.
+            first = _legacy_body("late-before-switch", "旧路由迟到请求一。")
+            accepted = old.post(old_path, json=first)
+            assert accepted.status_code == 202
+            run1 = accepted.json()["run_id"]
+            assert entered1.wait(10)
+            inventory = new.get(f"/api/projects/{pid}/activities").raise_for_status().json()
+            found = next(job for job in inventory if job["id"] == run1)
+            assert found["state"] in {"running", "queued"}
+            release1.set()
+            assert _wait_activity(new, pid, run1, "completed")["id"] == run1
+            assert legacy_calls.value == 1
+            assert candidate_calls.value == candidate_legacy.value == 0
+            # New worker never owns the V1 identity.
+            assert new.get(f"/api/v2/projects/{pid}/turns/{run1}").status_code == 404
+            # A compatible old receipt replays without a second model send.
+            replay = new.post(old_path, json=first)
+            assert replay.status_code == 202
+            assert replay.json()["run_id"] == run1
+            assert replay.json()["state"] == "completed"
+            assert legacy_calls.value == 1 and candidate_calls.value == 0
+
+            # Gap drill: another old request is already in flight when the switch happens.
+            second = _legacy_body("late-in-flight", "旧路由迟到请求二。")
+            accepted = old.post(old_path, json=second)
+            assert accepted.status_code == 202
+            run2 = accepted.json()["run_id"]
+            assert entered2.wait(10)
+            running = next(
+                job
+                for job in new.get(f"/api/projects/{pid}/activities").raise_for_status().json()
+                if job["id"] == run2
+            )
+            assert running["state"] == "running"
+            # A new-config process resubmitting the running old request only reads its
+            # receipt; it does not claim or dispatch it.
+            replay = new.post(old_path, json=second)
+            assert replay.status_code == 202 and replay.json()["run_id"] == run2
+            assert legacy_calls.value == 2
+            assert candidate_calls.value == candidate_legacy.value == 0
+            release2.set()
+            old_proc.join(10)
+            assert old_proc.exitcode == 18
+            with closing(connect(tmp_path)) as db, db:
+                db.execute("UPDATE activity_runs SET lease_until=0 WHERE id=?", (run2,))
+            interrupted = _wait_activity(new, pid, run2, "interrupted")
+            assert interrupted["state"] == "interrupted"
+            # Recorded gap: inventory notices the stranded V1 turn, but the candidate
+            # has no formal drain/reconcile entry for old work. A safe switch must
+            # close old writers, drain in-flight old admissions, and start an
+            # old-compatible process for any old turn left non-terminal. This test
+            # deliberately does not retry it, because the old engine has no external
+            # sent/unknown receipt and a retry could send twice.
+            assert new.get(f"/api/v2/projects/{pid}/turns/{run2}").status_code == 404
+            assert candidate_calls.value == candidate_legacy.value == 0
+            assert legacy_calls.value == 2
 
 
 def test_legacy_fixture_workers_do_not_cross_claim_and_old_receipts_resume(tmp_path):

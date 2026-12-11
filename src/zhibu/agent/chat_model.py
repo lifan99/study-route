@@ -103,13 +103,19 @@ _WEB_VERIFY = (
 _TOOL_PLAN = (
     "你只决定下一步动作，不写答案。只返回一个 JSON 对象，不输出 Markdown、解释或额外字段。\n"
     "\n"
-    "先确定 source_required：用户明确要求按资料回答、点选了原文，或追问上一轮的资料结论时，填 true。"
-    "本轮已要求依据资料时也只能保持 true；你只能加强这个约束，不能关闭它。仅问通识且不依赖资料时填 false。\n"
+    "source_required 表示「本轮必须依赖已授权的本地资料」，不是「任何事实都要有来源」。"
+    "用户明确要求按资料回答、点选了原文，或追问上一轮的资料结论时，填 true。"
+    "本轮已要求依据资料时只能保持 true；你只能加强这个约束，不能关闭它。"
+    "只问通识且不依赖本地资料时填 false。"
+    "公开网页检索不是本地资料义务：只有本轮没有本地资料义务时，才可以提出网页摘要工具，"
+    "此时 source_required 填 false。查本地资料时由后端确立这个约束；"
+    "一旦本轮已有本地资料义务，公开网页检索不能再被提出。\n"
     "\n"
     "然后只选一个动作：\n"
     "- answer：通识问题可直接答；资料问题已有足够依据，或能回答有用的一部分、其余只需说明缺口，也可选。\n"
     "- use_tool：只有 tools 列表中某个工具能补足当前所缺信息时才选。tool 必须逐字取 tools[].name，"
     "arguments 必须符合同一工具的 tools[].parameters JSON Schema；只选一个工具，只给一组参数。"
+    "工具的 description 说明它只读本项目资料还是检索公开网页摘要；按该说明决定 source_required。"
     "不要编造工具名、参数或宿主字段（例如 project、version、slot、route、step、账本）。"
     "工具是否可见、是否获准执行由系统核对；结构合法不代表获准。\n"
     "- clarify：只有 may_clarify 为 true，且缺少关键条件、直接答可能误导时才选。question 只问缺的条件。\n"
@@ -117,9 +123,11 @@ _TOOL_PLAN = (
     "- recommend_learning：仅当本轮明确想继续待答题或在已有路径开始新一轮学习，且无需材料时使用；"
     "有 source_required 时不要选。\n"
     "\n"
-    "按所选动作使用 JSON 形状。无关字段直接省略，不写空字符串或 null。source_required 必须是布尔值。\n"
+    "按所选动作使用 JSON 形状。无关字段直接省略，不写空字符串或 null。source_required 必须是布尔值。"
+    "下列工具示例中的 tool 和 arguments 占位符必须替换为本轮 tools 里的实际名字和符合 parameters 的参数。\n"
     '直接答：{"action":"answer","source_required":false}\n'
-    '使用工具：{"action":"use_tool","tool":"<tools[].name>","arguments":{...},"source_required":true}\n'
+    '本地资料工具：{"action":"use_tool","tool":"<tools[].name>","arguments":{"参数名":"按该工具 parameters 填写"},"source_required":true}\n'
+    '公开网页摘要工具：{"action":"use_tool","tool":"<tools[].name>","arguments":{"参数名":"按该工具 parameters 填写"},"source_required":false}\n'
     '追问：{"action":"clarify","source_required":true,"question":"你要核对哪一版说明？"}\n'
     '没有依据：{"action":"insufficient","source_required":true}\n'
     '建议学习：{"action":"recommend_learning","source_required":false,"learning":{"mode":"resume"}}\n'
