@@ -40,7 +40,7 @@
 
 ## 执行前先看这里
 
-**交付方式**　这是一次切换的同一条读写链。按任务顺序用 `superpowers:executing-plans` 执行，每步先红后绿，完成一项再提交。中间提交只用于本地验证。任务 12 过关后才可把整条分支作为候选。本轮只写设计和计划，以下复选框都表示后续工作。
+**交付方式**　这是一次切换的同一条读写链。按任务顺序用 `superpowers:executing-plans` 执行，每步先红后绿，完成一项再提交。中间提交只用于本地验证。任务 12 过关后才可把整条分支作为候选。下方保留定稿时的步骤和预期结果。12 项任务的实际实现、调整与验证结果见[交接记录](../source-library-progress.md)。
 
 **已核实的起点**　专用工作树 `~/worktrees/study-route/source-library-migration`，分支 `codex/source-library-migration`。写文档前的 HEAD 是 `61405d62f8532bf39ff37b775d7dbd24e81ad2ef`。工具层最终基线 `b26142225dbb630f53e281d59bec7f8a9f3bf02c` 的父提交就是前者，只改了 `tests/e2e/test_migration_workflows.py`、`tests/e2e/test_teaching_workflow.py` 和 `tests/test_activity_runs.py`。本计划按相同的产品源码编写，未在工具层工作树中操作。工具层的测试结果不计入 V3 验收。
 

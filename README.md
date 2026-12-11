@@ -56,11 +56,11 @@ export ZHIBU_LOCAL_FOLDERS=1
 export ZHIBU_LOCAL_FOLDER_ROOTS="$HOME/StudyMaterials"
 ```
 
-关联后在资料库点「手动同步」。源文件消失时保留已导入副本。外部文件仍在时，下次同步可能重新导入已删文件。展示部署请保持 `ZHIBU_LOCAL_FOLDERS=0`，不配置根目录、不挂载私人文件夹。服务端、命令行和轮询都会拒绝读取本机目录。
+来源文件夹与应用的数据目录必须彼此独立，不能相同或互相包含。关联后在资料库点「手动同步」。源文件消失时保留已导入副本。外部文件仍在时，下次同步可能重新导入已删文件。展示部署请保持 `ZHIBU_LOCAL_FOLDERS=0`，不配置根目录、不挂载私人文件夹。服务端、命令行和轮询都会拒绝读取本机目录。
 
 ### 看图与模型配置
 
-主聊天模型确实支持图片输入时，设置 `ZHIBU_CHAT_MODEL_VISION=1`。只收文字的主模型可配独立视觉服务，使用 `ZHIBU_VISION_MODEL_BASE_URL`、`ZHIBU_VISION_MODEL` 和按需提供的 `ZHIBU_VISION_MODEL_API_KEY`，沿用现有模型服务地址限制。配置后到「设置 → 单页看图」核对接收方并开启。按页解读会消耗一次模型调用，可能产生额外费用。未开启时优先使用可读取的文字。不要把密钥写进前端或版本库。
+主聊天模型确实支持图片输入时，设置 `ZHIBU_CHAT_MODEL_VISION=1`。只收文字的主模型可配独立视觉服务，使用 `ZHIBU_VISION_MODEL_BASE_URL`、`ZHIBU_VISION_MODEL` 和按需提供的 `ZHIBU_VISION_MODEL_API_KEY`，沿用现有模型服务地址限制。配置后到「设置 → 单页看图」核对接收方并开启。接收方发生变化时要重新确认。每个需要解读的页面会消耗一次模型调用，可能产生额外费用。同一回合重复读同一版的同一页会复用已完成的解读。未开启时优先使用可读取的文字。不要把密钥写进前端或版本库。
 
 首页聊天、活动附件、导入续聊和阅读器选段共用同一聊天处理器。请安装本地检索依赖，并在服务端配置聊天模型。专用路由使用 `ZHIBU_CHAT_MODEL_BASE_URL`、`ZHIBU_CHAT_MODEL` 和 `ZHIBU_CHAT_MODEL_API_KEY`。也可沿用已配置的 `ZHIBU_MODEL_BASE_URL` 等通用模型设置。
 
