@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from migration_fixture import MigrationTutor
 from PIL import Image
+from test_chat_tool_planning import ModelScript, counting_gateway
 
 from study_route.app import create_app
 from study_route.backup import export_backup, restore_backup
@@ -18,10 +19,47 @@ from study_route.db import connect
 TYPES = ["choice", "concept", "fill_in_blank", "short_answer", "written", "coding"]
 
 
-def open_app(directory):
+def chat_plan(packet, _script):
+    if packet["searches"] or packet["selected_passage"]:
+        return {"action": "answer", "source_required": True}
+    return {
+        "action": "use_tool",
+        "tool": "search_materials",
+        "arguments": {"query": packet["prompt"]},
+        "source_required": True,
+    }
+
+
+def open_app(directory, *, chat_scope=None):
+    options = {}
+    if chat_scope is not None:
+        pid, material_ids = chat_scope
+        options = {
+            "runtime_v2": True,
+            "chat_gateway": counting_gateway(
+                pid, material_ids, ModelScript(chat_plan), {"local": 0}
+            ),
+        }
     return TestClient(
-        create_app(directory, MigrationTutor(), research_sources={}), base_url="http://127.0.0.1"
+        create_app(directory, MigrationTutor(), research_sources={}, **options),
+        base_url="http://127.0.0.1",
     )
+
+
+def start_chat(client, base, **body):
+    """Use the same background entry and completion read as the workbench."""
+    response = client.post(
+        base + "/runs/activity", json={"activity": "chat", "tools": ["materials"], **body}
+    )
+    assert response.status_code == 202, response.text
+    run_id = response.json()["run_id"]
+    progress = base + "/runs/activity/" + run_id
+    deadline = time.monotonic() + 5
+    while (page := get(client, progress))["state"] in {"queued", "running"}:
+        assert time.monotonic() < deadline, page
+        time.sleep(0.01)
+    assert page["state"] == "completed", page
+    return base + "/activities/" + run_id
 
 
 def post(client, url, **body):
@@ -100,7 +138,8 @@ def test_learn_practice_create_and_reopen_backup(tmp_path, monkeypatch, goal, te
         post(client, url + "/lessons/" + lesson["id"] + "/display", delivery="delivered")
         assert not get(client, url)["turns"]
 
-    with open_app(live) as client:
+    chat_scope = (pid, [mid])
+    with open_app(live, chat_scope=chat_scope) as client:
         resumed = post(client, url + "/lessons/" + lesson["id"] + "/reopen")
         assert resumed["text"] == lesson["text"] and resumed["session_id"] != lesson["session_id"]
         post(client, url + "/lessons/" + resumed["id"] + "/display", delivery="delivered")
@@ -196,19 +235,19 @@ def test_learn_practice_create_and_reopen_backup(tmp_path, monkeypatch, goal, te
             == assigned["id"]
         )
         client.put(url + "/reading", json=anchor).raise_for_status()
-        chat = post(
+        chat = start_chat(
             client,
-            url + "/activities",
-            activity="chat",
+            url,
             request_id="选段问答",
             prompt=goal,
             material_ids=[mid],
             objective_id=a,
             source=anchor,
         )
-        answer = post(client, url + "/activities/" + chat["id"] + "/advance")
-        assert answer["output"]["sources"][0]["quote"] == text
-        assert answer["output"]["sources"][0]["version"] == anchor["version"]
+        answer = get(client, chat)["output"]
+        assert answer["kind"] == "answer"
+        assert answer["sources"][0]["quote"] == text
+        assert answer["sources"][0]["version"] == anchor["version"]
         course = post(
             client, url + "/courses", name="观测课程", material_ids=[mid], strategy="probe_first"
         )
@@ -300,7 +339,10 @@ def test_learn_practice_create_and_reopen_backup(tmp_path, monkeypatch, goal, te
     export_backup(live, archive)
     restore_backup(archive, restored)
     moment = max(moment + 86400, due + 1)
-    with open_app(restored) as client:
+    with open_app(restored, chat_scope=chat_scope) as client:
+        hidden = get(client, chat)["output"]
+        assert hidden["kind"] == "insufficient_evidence" and not hidden["sources"]
+        assert text not in hidden["text"]
         assert get(client, book + "/place")["chapter"] == 0
         assert get(client, research)["output"] == report["output"]
         restored_task = get(client, url + "/organizer")["entries"][0]
