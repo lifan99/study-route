@@ -5,8 +5,7 @@ from threading import Event
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from test_activity_runs import observed as activity_observed
-from test_chat_web_sources import Author, spec
+from test_chat_web_sources import spec
 from test_runtime_kernel import observed, project
 from test_turn_gateway_http import upload
 
@@ -62,16 +61,14 @@ class Planner:
         }
 
 
-def web_app(root, pid, planner, lookup, *, opted=True, material=None, legacy_model=None):
+def web_app(root, pid, planner, lookup, *, opted=True, material=None):
     gate = ChatGateway(
         model=planner,
         max_model_calls=3,
         allowed_projects=frozenset([pid] if opted else []),
         model_materials={pid: frozenset({material})} if material else {},
     )
-    return create_app(
-        root, legacy_model, runtime_v2=True, chat_gateway=gate, research_sources={"web": lookup}
-    )
+    return create_app(root, runtime_v2=True, chat_gateway=gate, research_sources={"web": lookup})
 
 
 def set_enabled(client, enabled):
@@ -410,63 +407,39 @@ def test_reject_model_citation_not_in_saved_snippet(tmp_path):
         assert result["external_sources"] == []
 
 
-def test_legacy_receipt_and_existing_web_lineage_remain_valid_but_nonweb_parent_isnt_bypass(
-    tmp_path,
-):
-    pid = init_project(tmp_path)
-    old = f"/api/projects/{pid}"
-    sent = []
+def test_web_parent_cannot_grant_consent_or_project_access_to_a_followup(tmp_path):
+    pid, planner, queries = init_project(tmp_path), Planner(), []
+    path = f"/api/projects/{pid}/runs/activity"
 
     def lookup(query):
-        sent.append(query)
+        queries.append(query)
         return [HIT]
 
-    def submit(client, request):
-        return client.post(old + "/runs/activity", json=request)
+    def denied(client, key, parent):
+        request = spec(key, PROMPT, tools=["web"], parent_run_id=parent)
+        assert client.post(path, json=request).status_code == 403
+        assert client.get(path + "/receipts/" + key).status_code == 404
 
-    initial = spec("old-granted", PROMPT, tools=["materials", "web"])
-    plain = spec("old-plain", PROMPT, session_id="ordinary")
-    with TestClient(
-        web_app(tmp_path, pid, Planner(), lookup, opted=False, legacy_model=Author()),
-        base_url="http://localhost",
-    ) as client:
-        tid = submit(client, initial).raise_for_status().json()["run_id"]
-        activity_observed(client, old + "/runs/activity/" + tid, "completed")
-        nonweb = submit(client, plain).raise_for_status().json()["run_id"]
-        activity_observed(client, old + "/runs/activity/" + nonweb, "completed")
-    with TestClient(
-        web_app(tmp_path, pid, Planner(), lookup, legacy_model=Author()),
-        base_url="http://localhost",
-    ) as client:
-        assert submit(client, initial).raise_for_status().json()["run_id"] == tid
-        assert (
-            submit(
-                client,
-                spec(
-                    "denied",
-                    PROMPT,
-                    tools=["materials", "web"],
-                    session_id="ordinary",
-                    parent_run_id=nonweb,
-                ),
-            ).status_code
-            == 403
-        )
-        continuation = (
-            submit(
-                client,
-                spec(
-                    "continue",
-                    PROMPT,
-                    tools=["materials", "web"],
-                    parent_run_id=tid,
-                ),
-            )
+    with TestClient(web_app(tmp_path, pid, planner, lookup), base_url="http://localhost") as client:
+        set_enabled(client, True)
+        tid = (
+            client.post(path, json=spec("parent", PROMPT, tools=["web"]))
             .raise_for_status()
             .json()["run_id"]
         )
-        activity_observed(client, old + "/runs/activity/" + continuation, "completed")
-        assert sent == [PROMPT, PROMPT]
+        url = f"/api/v2/projects/{pid}/turns/{tid}"
+        assert observed(client, url, "completed")["external_sources"][0]["quote"] == QUOTE
+        before = list(planner.packets)
+        set_enabled(client, False)
+        denied(client, "revoked-consent", tid)
+        assert planner.packets == before and queries == [QUERY]
+        set_enabled(client, True)
+    with TestClient(
+        web_app(tmp_path, pid, planner, lookup, opted=False), base_url="http://localhost"
+    ) as client:
+        assert client.get("/api/chat-settings").json()["web_search_enabled"]
+        denied(client, "revoked-project", tid)
+        assert planner.packets == before and queries == [QUERY]
 
 
 @pytest.mark.parametrize("stage", ["answer", "verify"])

@@ -254,6 +254,11 @@ def activity_routes(
                 jobs.transition(db, project_id, run_id, "cancel")
             return progress.page(db, jobs.load(db, project_id, run_id), 0)
 
+    def authorize_continuation(row):
+        if row["activity"] == "chat" and row["engine_version"] == 1:
+            raise questions.SubmissionConflict("旧聊天不能继续，请新开对话")
+        jobs.authorize(jobs.Request.model_validate_json(row["spec"]), enabled, providers)
+
     @r.post("/runs/activity/{run_id}/answer")
     def answer_run(project_id: str, run_id: str, body: jobs.ClarificationAnswer) -> RunPage:
         if pinned(project_id, run_id):
@@ -264,7 +269,7 @@ def activity_routes(
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = jobs.load(db, project_id, run_id)
-            jobs.authorize(jobs.Request.model_validate_json(row["spec"]), enabled, providers)
+            authorize_continuation(row)
             accepted = jobs.accept_answer(db, project_id, run_id, body)
             page = progress.page(db, jobs.load(db, project_id, run_id), body.after)
         if accepted:
@@ -293,7 +298,7 @@ def activity_routes(
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = jobs.load(db, project_id, run_id)
-            jobs.authorize(jobs.Request.model_validate_json(row["spec"]), enabled, providers)
+            authorize_continuation(row)
             jobs.transition(db, project_id, run_id, action, expected=after)
             jobs.enroll(db, run_id)
             page = progress.page(db, jobs.load(db, project_id, run_id), after)
