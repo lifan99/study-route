@@ -8,7 +8,7 @@ from chat_activity_client import chat_client, prepare_chat
 from test_activity_runs import observed, submit
 from test_chat_tool_planning import ModelScript, set_web
 
-from zhibu.activities import research
+from study_route.activities import research
 
 TITLE = "North quay hours"
 LINK = "https://example.org/north"

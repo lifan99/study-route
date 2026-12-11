@@ -6,9 +6,9 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from zhibu.app import create_app
-from zhibu.backup import restore_backup
-from zhibu.db import connect
+from study_route.app import create_app
+from study_route.backup import restore_backup
+from study_route.db import connect
 
 FIXTURE = Path(__file__).parent / "fixtures/turn_runtime_0357510.zip"
 PID = "1fe6cea72b49461da1b91e4e219edde4"

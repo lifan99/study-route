@@ -8,8 +8,8 @@ from test_chat_tool_planning import ModelScript, answer_plan, counting_gateway
 from test_quiz_workflow import setup_quiz
 from test_runtime_kernel import BASE
 
-from zhibu.agent.runtime import OpenAICompatibleModel
-from zhibu.app import create_app
+from study_route.agent.runtime import OpenAICompatibleModel
+from study_route.app import create_app
 
 
 def prepare_chat(root):

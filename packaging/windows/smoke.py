@@ -195,7 +195,7 @@ def main() -> None:
             ["export", "--data-dir", str(data), "--output", str(archive)],
             ["restore", "--input", str(archive), "--data-dir", str(restored)],
         ]:
-            subprocess.run([str(python), "-X", "utf8", "-m", "zhibu.backup", *argv], check=True)
+            subprocess.run([str(python), "-X", "utf8", "-m", "study_route.backup", *argv], check=True)
         assert (
             restored / "materials" / m["id"] / m["version"] / "original.pdf"
         ).read_bytes() == content
@@ -209,7 +209,7 @@ def main() -> None:
         if args.browser:
             print("Windows 浏览器已渲染真实学习项目。")
         if args.audio or args.play_stop:
-            from zhibu.activities.media import synthesize, validate_wav
+            from study_route.activities.media import synthesize, validate_wav
 
             phrase = "先找到原始记录，再比较结果。"
             clips = [

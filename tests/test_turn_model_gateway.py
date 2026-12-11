@@ -5,7 +5,7 @@ import json
 import httpx
 import pytest
 
-from zhibu.agent.turn_gateway import ModelFailure, ModelGateway
+from study_route.agent.turn_gateway import ModelFailure, ModelGateway
 
 USAGE = {"prompt_tokens": 18, "completion_tokens": 7, "total_tokens": 25}
 PASSAGE = {"id": "p-test", "text": "合成试片的标签为霜\n蓝。", "private_note": "本地内部备注"}
@@ -228,7 +228,7 @@ def test_answer_only_stage_refuses_a_reply_that_claims_provider_side_tools(field
 def test_legacy_invalid_proxy_is_still_a_safe_model_configuration_error(monkeypatch):
     import time
 
-    from zhibu.agent.model import ModelUnavailable, complete
+    from study_route.agent.model import ModelUnavailable, complete
 
     def forbid_wire(*args):
         pytest.fail("invalid proxy configuration reached a socket transport")
@@ -387,7 +387,7 @@ def test_ambiguous_wire_receipt_cannot_publish_or_charge_an_ambiguous_counter(ra
 def test_legacy_schema_mode_preserves_its_outer_receipt_parser():
     import time
 
-    from zhibu.agent.model import complete
+    from study_route.agent.model import complete
 
     text, usage = complete(
         base_url="http://127.0.0.1/v1",

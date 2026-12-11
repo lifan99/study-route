@@ -4,7 +4,7 @@ from test_activity_runs import observed, submit
 from test_app import api
 from test_quiz_workflow import setup_quiz
 
-from zhibu.agent.model import ModelUnavailable
+from study_route.agent.model import ModelUnavailable
 
 
 class Author:
@@ -95,7 +95,7 @@ def test_book_recovers_unfinished_chapter_after_worker_lease_loss(tmp_path):
     from contextlib import closing
     from threading import Event
 
-    from zhibu.db import connect
+    from study_route.db import connect
 
     entered, release = Event(), Event()
 

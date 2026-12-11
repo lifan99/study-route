@@ -9,8 +9,8 @@ from pptx import Presentation
 from pptx.oxml import parse_xml as ppt_xml
 from pptx.util import Inches
 
-from zhibu.materials.docx import parse as parse_word
-from zhibu.materials.pptx import parse as parse_slides
+from study_route.materials.docx import parse as parse_word
+from study_route.materials.pptx import parse as parse_slides
 
 
 def package(document):

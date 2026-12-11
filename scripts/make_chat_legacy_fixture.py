@@ -18,11 +18,11 @@ import httpx
 from fastapi.testclient import TestClient
 
 from scripts.verify_chat_turn import fixed_body, fixed_response
-from zhibu.activities.chat_turn import ChatGateway
-from zhibu.agent.chat_model import ChatModelGateway
-from zhibu.agent.runtime import OpenAICompatibleModel
-from zhibu.app import create_app
-from zhibu.runtime import gateway
+from study_route.activities.chat_turn import ChatGateway
+from study_route.agent.chat_model import ChatModelGateway
+from study_route.agent.runtime import OpenAICompatibleModel
+from study_route.app import create_app
+from study_route.runtime import gateway
 
 NOTE = "月标规程规定，积水时不得启动纸轮。"
 PROMPT = "请说明指定规程里纸轮的启动条件。"

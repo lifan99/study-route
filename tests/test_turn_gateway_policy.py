@@ -8,8 +8,8 @@ from fastapi.testclient import TestClient
 from test_runtime_kernel import BASE, observed, project, urls
 from test_turn_gateway_http import isolated_app as create_app
 
-from zhibu.activities.turn_tools import TurnGateway
-from zhibu.db import connect
+from study_route.activities.turn_tools import TurnGateway
+from study_route.db import connect
 
 REQUEST = {"capability": "gateway_acceptance", "submission_id": "one", "prompt": "合成灯号是什么？"}
 
@@ -79,7 +79,7 @@ def test_stage_limit_and_turn_reservation_are_independent(tmp_path, stage, turn,
 def test_restart_cannot_enlarge_the_original_send_grant(tmp_path, disabled):
     import httpx
 
-    from zhibu.agent.turn_gateway import ModelGateway
+    from study_route.agent.turn_gateway import ModelGateway
 
     pid, _ = ids(tmp_path)
     with TestClient(create_app(tmp_path), base_url=BASE) as setup:
@@ -265,7 +265,7 @@ def test_completed_citation_does_not_publish_unquoted_checkpoint_excerpt(tmp_pat
 
 
 def test_previous_registered_name_is_valid_when_gateway_is_absent(tmp_path):
-    from zhibu.runtime.contracts import Capability, Finish
+    from study_route.runtime.contracts import Capability, Finish
 
     pid, _ = ids(tmp_path)
     original = {"gateway_acceptance": Capability(1, lambda _: Finish("旧能力"), True)}
@@ -280,7 +280,7 @@ def test_previous_registered_name_is_valid_when_gateway_is_absent(tmp_path):
 def test_wire_truncation_keeps_actual_usage_in_both_protocols(tmp_path):
     import httpx
 
-    from zhibu.agent.turn_gateway import ModelGateway
+    from study_route.agent.turn_gateway import ModelGateway
 
     pid, _ = ids(tmp_path)
 
@@ -323,7 +323,7 @@ def test_wire_truncation_keeps_actual_usage_in_both_protocols(tmp_path):
 def test_expired_owner_cannot_publish_an_invalid_result_after_slow_validation(tmp_path):
     from time import sleep
 
-    from zhibu.runtime.gateway import Failure
+    from study_route.runtime.gateway import Failure
 
     pid, _ = ids(tmp_path)
     validating, release = Event(), Event()

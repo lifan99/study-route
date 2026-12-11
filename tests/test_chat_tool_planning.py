@@ -25,14 +25,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from test_runtime_kernel import BASE, observed, project
 from test_turn_gateway_http import upload
 
-from zhibu.activities.chat_turn import ChatGateway, _audit_tool_slots
-from zhibu.agent.chat_model import ChatModelGateway
-from zhibu.agent.runtime import OpenAICompatibleModel
-from zhibu.app import create_app
-from zhibu.db import connect
-from zhibu.materials import library, turn_evidence
-from zhibu.runtime.gateway import Failure
-from zhibu.tools import (
+from study_route.activities.chat_turn import ChatGateway, _audit_tool_slots
+from study_route.agent.chat_model import ChatModelGateway
+from study_route.agent.runtime import OpenAICompatibleModel
+from study_route.app import create_app
+from study_route.db import connect
+from study_route.materials import library, turn_evidence
+from study_route.runtime.gateway import Failure
+from study_route.tools import (
     BindContext,
     BoundTool,
     ToolCatalog,
@@ -1050,8 +1050,8 @@ def test_third_tool_is_a_real_registered_implementation(tmp_path):
         (search,) = [row for row in journal["calls"] if row["step"] == "read.1"]
         assert (search["state"], search["attempts"]) == ("completed", 1)
         assert journal["evidence"][0]["passage_id"] == view["sources"][0]["passage_id"]
-        assert "fixture_locator" not in Path("src/zhibu/activities/chat_turn.py").read_text()
-        assert "fixture_locator" not in Path("src/zhibu/agent/chat_model.py").read_text()
+        assert "fixture_locator" not in Path("src/study_route/activities/chat_turn.py").read_text()
+        assert "fixture_locator" not in Path("src/study_route/agent/chat_model.py").read_text()
     # A fresh submission after removing the registration only guesses the name.
     bare = ModelScript(
         lambda packet, _s: {
@@ -1503,7 +1503,7 @@ def _duplicate_child(root, pid, mids, sock, pause, entered, release, lease, stag
         # Hold at the answer path after plan.2 is checkpointed but before the answer
         # stage starts. The parent kills this process here, so no answer dispatch is
         # ever recorded.
-        from zhibu.activities import chat_turn as chat_turn_module
+        from study_route.activities import chat_turn as chat_turn_module
 
         original = chat_turn_module._finish
         armed = {"value": True}
@@ -2213,8 +2213,8 @@ def test_unknown_model_receipt_is_not_resent_under_a_new_decoder(tmp_path):
 def test_v1_chat_continuation_cannot_write_or_dispatch(tmp_path, monkeypatch, action, state):
     from unittest.mock import Mock
 
-    from zhibu.activities import jobs
-    from zhibu.api import activity_views
+    from study_route.activities import jobs
+    from study_route.api import activity_views
 
     pid, _, _ = setup(tmp_path, None)
     tid = "synthetic-v1"

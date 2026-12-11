@@ -4,8 +4,8 @@ import httpx
 from test_app import api
 from test_quiz_workflow import setup_quiz
 
-from zhibu.db import connect
-from zhibu.materials import sync
+from study_route.db import connect
+from study_route.materials import sync
 
 
 def test_bad_sitemap_cannot_stop_other_due_sources(tmp_path):

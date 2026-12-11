@@ -1,0 +1,57 @@
+"""HTTP access to the local ordinary-chat settings, isolated from other settings schemas."""
+
+from contextlib import closing
+
+from fastapi import APIRouter
+from pydantic import BaseModel, ConfigDict, Field
+
+from study_route.activities import chat_settings
+from study_route.api.schemas import ApiError
+from study_route.runtime.contracts import Conflict, Denied
+
+
+class ChatWebSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    web_search_enabled: bool = Field(strict=True)
+    revision: int = Field(ge=0, strict=True)
+
+
+class ChatWebSettings(ChatWebSettingsUpdate):
+    web_search_configured: bool
+    web_search_available: bool
+
+
+def chat_settings_routes(open_db, *, configured: bool, available: bool) -> APIRouter:
+    router = APIRouter(prefix="/api/chat-settings")
+
+    def view(enabled: bool, revision: int) -> ChatWebSettings:
+        return ChatWebSettings(
+            web_search_enabled=enabled,
+            revision=revision,
+            web_search_configured=configured,
+            web_search_available=available,
+        )
+
+    @router.get("", response_model=ChatWebSettings)
+    def get() -> ChatWebSettings:
+        with closing(open_db()) as db:
+            return view(*chat_settings.consent(db))
+
+    @router.put("", response_model=ChatWebSettings, responses={409: {"model": ApiError}})
+    def put(request: ChatWebSettingsUpdate) -> ChatWebSettings:
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            enabled, revision = chat_settings.consent(db)
+            if request.revision != revision:
+                raise Conflict("聊天设置已改变，请刷新后再试")
+            if enabled == request.web_search_enabled:
+                return view(enabled, revision)
+            if request.web_search_enabled and not available:
+                raise Denied("当前工作区未开放普通对话的网页检索")
+            db.execute(
+                "UPDATE chat_web_settings SET enabled=?,revision=revision+1 WHERE singleton=1",
+                (request.web_search_enabled,),
+            )
+            return view(request.web_search_enabled, revision + 1)
+
+    return router

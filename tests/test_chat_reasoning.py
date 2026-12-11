@@ -9,9 +9,9 @@ from test_runtime_kernel import BASE, observed, project, urls
 from test_turn_gateway_http import upload
 
 from scripts.verify_chat_turn import fixed_body, fixed_response
-from zhibu.activities.chat_turn import ChatGateway
-from zhibu.agent.chat_model import ChatModelGateway
-from zhibu.app import create_app
+from study_route.activities.chat_turn import ChatGateway
+from study_route.agent.chat_model import ChatModelGateway
+from study_route.app import create_app
 
 
 def app_for(root, provider=None, projects=(), materials=None):
@@ -188,7 +188,7 @@ def test_launch_opt_in_installs_chat_gateway_only_for_selected_projects(tmp_path
 
     import uvicorn
 
-    from zhibu import app as entry
+    from study_route import app as entry
 
     with TestClient(app_for(tmp_path), base_url=BASE) as api:
         selected, other = project(api), project(api)

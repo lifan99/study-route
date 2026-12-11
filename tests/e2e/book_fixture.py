@@ -8,8 +8,8 @@ from pathlib import Path
 import uvicorn
 from migration_fixture import MigrationTutor
 
-from zhibu.agent.model import ModelUnavailable
-from zhibu.app import create_app
+from study_route.agent.model import ModelUnavailable
+from study_route.app import create_app
 
 
 class BookTutor(MigrationTutor):

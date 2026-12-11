@@ -11,9 +11,9 @@ from fastapi.testclient import TestClient
 from migration_fixture import MigrationTutor
 from PIL import Image
 
-from zhibu.app import create_app
-from zhibu.backup import export_backup, restore_backup
-from zhibu.db import connect
+from study_route.app import create_app
+from study_route.backup import export_backup, restore_backup
+from study_route.db import connect
 
 TYPES = ["choice", "concept", "fill_in_blank", "short_answer", "written", "coding"]
 

@@ -28,10 +28,10 @@ from test_turn_gateway_http import (
 
 from scripts.verify_chat_turn import fixed_body, fixed_response
 from scripts.verify_turn_gateway import OFFLINE, local_api
-from zhibu.activities.chat_turn import ChatGateway
-from zhibu.agent.chat_model import ChatModelGateway
-from zhibu.db import connect
-from zhibu.runtime import gateway
+from study_route.activities.chat_turn import ChatGateway
+from study_route.agent.chat_model import ChatModelGateway
+from study_route.db import connect
+from study_route.runtime import gateway
 
 NOTE = "月标规程规定，积水时不得启动纸轮。"
 PROMPT = "请说明指定规程里纸轮的启动条件。"
@@ -665,9 +665,9 @@ def test_chat_receipt_get_does_not_create_or_redispatch(tmp_path, scope):
 
 
 def test_chat_progress_keeps_actions_and_events_on_one_read_snapshot(tmp_path, scope, monkeypatch):
-    from zhibu.activities import progress
-    from zhibu.agent.runtime import OpenAICompatibleModel
-    from zhibu.app import create_app
+    from study_route.activities import progress
+    from study_route.agent.runtime import OpenAICompatibleModel
+    from study_route.app import create_app
 
     pid, _ = scope
     provider_started, release_provider = Event(), Event()

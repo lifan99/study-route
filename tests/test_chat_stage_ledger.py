@@ -5,8 +5,8 @@ from fastapi.testclient import TestClient
 from test_runtime_kernel import BASE, observed, project, urls
 from test_turn_gateway_http import isolated_app
 
-from zhibu.activities.turn_tools import TurnGateway
-from zhibu.runtime import gateway
+from study_route.activities.turn_tools import TurnGateway
+from study_route.runtime import gateway
 
 
 class LocalModel:

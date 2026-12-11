@@ -6,12 +6,12 @@ from contextlib import closing
 import httpx
 import pytest
 
-from zhibu.turns.questions import SubmissionConflict
+from study_route.turns.questions import SubmissionConflict
 
 
 def test_page_uses_consumed_event_cursor_and_allowlists_public_fields():
-    assert importlib.util.find_spec("zhibu.workflows"), "缺少双入口共用的安全事件投影"
-    from zhibu.workflows import make_page
+    assert importlib.util.find_spec("study_route.workflows"), "缺少双入口共用的安全事件投影"
+    from study_route.workflows import make_page
 
     args = dict(
         kind="activity",
@@ -41,11 +41,11 @@ def test_progress_and_diagnostics_exclude_provider_reasoning_secrets_and_prompts
     from test_app import api
     from test_study_runs import observed, submission
 
-    from zhibu.activities.chat_turn import ChatGateway
-    from zhibu.agent.chat_model import ChatModelGateway
-    from zhibu.agent.runtime import OpenAICompatibleModel
-    from zhibu.app import create_app
-    from zhibu.db import connect
+    from study_route.activities.chat_turn import ChatGateway
+    from study_route.agent.chat_model import ChatModelGateway
+    from study_route.agent.runtime import OpenAICompatibleModel
+    from study_route.app import create_app
+    from study_route.db import connect
 
     secret = "SYNTHETIC-AUTH-DO-NOT-EXPOSE"
     reasoning = "SYNTHETIC-PRIVATE-REASONING"

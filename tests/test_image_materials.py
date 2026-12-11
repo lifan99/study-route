@@ -19,7 +19,7 @@ def photo(format="JPEG", orientation=None):
 
 @pytest.mark.parametrize("format", ["PNG", "JPEG"])
 def test_upload_creates_only_a_located_visual_gap_without_invoking_ocr(format):
-    from zhibu.materials import images
+    from study_route.materials import images
 
     document = images.parse(photo(format))
     assert document.units == 1
@@ -33,7 +33,7 @@ def test_upload_creates_only_a_located_visual_gap_without_invoking_ocr(format):
 
 
 def test_preview_and_regional_ocr_use_the_same_oriented_photo_pixels(tmp_path, monkeypatch):
-    from zhibu.materials import images, ocr
+    from study_route.materials import images, ocr
 
     path = tmp_path / "board.jpg"
     path.write_bytes(photo(orientation=6))
@@ -54,7 +54,7 @@ def test_preview_and_regional_ocr_use_the_same_oriented_photo_pixels(tmp_path, m
 
 
 def test_engine_missing_keeps_original_available(tmp_path, monkeypatch):
-    from zhibu.materials import images, ocr
+    from study_route.materials import images, ocr
 
     path = tmp_path / "board.png"
     path.write_bytes(photo("PNG"))
@@ -68,7 +68,7 @@ def test_engine_missing_keeps_original_available(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("bad", [b"missing", photo("GIF"), photo()[:150]])
 def test_reject_unreadable_or_unsupported_image_bytes(bad):
-    from zhibu.materials import images
+    from study_route.materials import images
 
     with pytest.raises(ValueError):
         images.parse(bad)
@@ -76,7 +76,7 @@ def test_reject_unreadable_or_unsupported_image_bytes(bad):
 
 @pytest.mark.parametrize("box", [(0, 0, 1, 1.1), (float("nan"), 0, 1, 1), (0, 0.5, 1, 0.5)])
 def test_invalid_image_region_cannot_reach_ocr(tmp_path, monkeypatch, box):
-    from zhibu.materials import images, ocr
+    from study_route.materials import images, ocr
 
     path = tmp_path / "board.png"
     path.write_bytes(photo("PNG"))
@@ -86,7 +86,7 @@ def test_invalid_image_region_cannot_reach_ocr(tmp_path, monkeypatch, box):
 
 
 def test_crop_preserves_local_detail_on_a_photo_wider_than_the_default_preview(tmp_path):
-    from zhibu.materials import images
+    from study_route.materials import images
 
     path = tmp_path / "board.png"
     with Image.new("RGB", (4000, 200), "white") as source:
@@ -98,7 +98,7 @@ def test_crop_preserves_local_detail_on_a_photo_wider_than_the_default_preview(t
 
 
 def test_animated_png_is_not_reduced_silently_to_first_frame():
-    from zhibu.materials import images
+    from study_route.materials import images
 
     result = BytesIO()
     with Image.new("RGB", (30, 40), "white") as a, Image.new("RGB", (30, 40), "black") as b:
@@ -110,8 +110,8 @@ def test_animated_png_is_not_reduced_silently_to_first_frame():
 def test_declared_png_rejects_a_real_jpeg_without_replacing_the_old_edition(tmp_path):
     from contextlib import closing
 
-    from zhibu.db import connect
-    from zhibu.materials import library
+    from study_route.db import connect
+    from study_route.materials import library
 
     with closing(connect(tmp_path)) as db, db:
         library.init_db(db)

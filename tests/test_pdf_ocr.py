@@ -41,7 +41,7 @@ def two_color_pdf(tmp_path, rotate=False):
 def test_only_pixels_from_requested_page_and_visual_box_reach_engine(
     tmp_path, monkeypatch, page, rotate, box, dark
 ):
-    from zhibu.materials import ocr
+    from study_route.materials import ocr
 
     def engine(data):
         with Image.open(BytesIO(data)) as image:
@@ -58,7 +58,7 @@ def test_only_pixels_from_requested_page_and_visual_box_reach_engine(
     [(0, None), (3, None), (1, (0, 0, float("nan"), 1)), (1, (0, 0, 0, 1)), (1, (0, 0, 1, 2))],
 )
 def test_invalid_region_never_invokes_ocr(tmp_path, monkeypatch, page, box):
-    from zhibu.materials import ocr
+    from study_route.materials import ocr
 
     monkeypatch.setattr(ocr, "_recognize_png", lambda _: pytest.fail("Invalid region reached OCR"))
     with pytest.raises(ValueError):
@@ -66,7 +66,7 @@ def test_invalid_region_never_invokes_ocr(tmp_path, monkeypatch, page, box):
 
 
 def test_large_page_is_downsampled_before_engine(tmp_path, monkeypatch):
-    from zhibu.materials import ocr
+    from study_route.materials import ocr
 
     doc = tmp_path / "large.pdf"
     writer = PdfWriter()
@@ -83,7 +83,7 @@ def test_large_page_is_downsampled_before_engine(tmp_path, monkeypatch):
 
 
 def test_missing_local_engine_has_actionable_message(tmp_path, monkeypatch):
-    from zhibu.materials import ocr
+    from study_route.materials import ocr
 
     monkeypatch.setattr(ocr.shutil, "which", lambda _: None)
     with pytest.raises(ocr.OcrUnavailable, match="OCR|语言"):
@@ -91,7 +91,7 @@ def test_missing_local_engine_has_actionable_message(tmp_path, monkeypatch):
 
 
 def test_small_region_of_a_large_page_keeps_enough_pixels_to_read(tmp_path, monkeypatch):
-    from zhibu.materials import ocr
+    from study_route.materials import ocr
 
     doc = tmp_path / "poster.pdf"
     writer = PdfWriter()
@@ -111,7 +111,7 @@ def test_excessive_parallel_recognition_does_not_start_another_engine(tmp_path, 
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier, Event
 
-    from zhibu.materials import ocr
+    from study_route.materials import ocr
 
     ready = Barrier(3)
     release = Event()

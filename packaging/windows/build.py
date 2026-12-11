@@ -124,7 +124,7 @@ def build(output: Path, cache: Path, offline: bool = False) -> None:
         check_offline_cache(cache)
     if not (ROOT / "web/dist/index.html").is_file():
         raise ValueError("请先在 web/ 安装依赖并构建前端")
-    if not (ROOT / "src/zhibu/app.py").is_file():
+    if not (ROOT / "src/study_route/app.py").is_file():
         raise ValueError("缺少知步 API 入口")
     if output.exists():
         raise ValueError("请指定新的 ZIP 文件名")
@@ -136,8 +136,8 @@ def build(output: Path, cache: Path, offline: bool = False) -> None:
         prepare_runtime(cache, runtime, offline)
         install_packages(cache, runtime, offline)
         shutil.copytree(
-            ROOT / "src/zhibu",
-            stage / "app/zhibu",
+            ROOT / "src/study_route",
+            stage / "app/study_route",
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
         shutil.copytree(ROOT / "web/dist", stage / "web/dist")

@@ -8,10 +8,10 @@ import httpx
 from portable_multiformat import OfflineProvider, fixtures, project, upload
 from test_app import api
 
-from zhibu.agent.runtime import OpenAICompatibleModel
-from zhibu.db import connect
-from zhibu.materials import library
-from zhibu.turns import store
+from study_route.agent.runtime import OpenAICompatibleModel
+from study_route.db import connect
+from study_route.materials import library
+from study_route.turns import store
 
 GOAL = "在采样结果找到火山组乙 2025 温度及单位。"
 ANSWER = "火山组乙 2025 温度看起来是 24℃。"

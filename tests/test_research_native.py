@@ -11,8 +11,8 @@ from fastapi.testclient import TestClient
 from test_agent import envelope
 from test_runtime_kernel import BASE, observed, project, urls
 
-from zhibu.activities.research import Searxng
-from zhibu.app import create_app
+from study_route.activities.research import Searxng
+from study_route.app import create_app
 
 TOPICS = ["first", "conflict", "down", "empty"]
 
@@ -155,8 +155,8 @@ def paused_report(root, endpoint, search_url, pipe):
     from multiprocessing import Event
     from unittest.mock import patch
 
-    from zhibu.activities.research_native import ResearchActivity
-    from zhibu.agent.runtime import OpenAICompatibleModel
+    from study_route.activities.research_native import ResearchActivity
+    from study_route.agent.runtime import OpenAICompatibleModel
 
     step = ResearchActivity.step
 

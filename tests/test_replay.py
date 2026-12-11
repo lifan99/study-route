@@ -35,7 +35,7 @@ def replay_raw(tmp_path, raw):
     path = tmp_path / "study.json"
     path.write_text(raw, encoding="utf-8")
     return subprocess.run(
-        [sys.executable, "-m", "zhibu.replay", str(path)], capture_output=True, text=True
+        [sys.executable, "-m", "study_route.replay", str(path)], capture_output=True, text=True
     )
 
 
@@ -112,7 +112,7 @@ def test_invalid_input_returns_no_partial_results(tmp_path, bad):
 def test_bundled_example_keeps_two_learners_and_their_actual_decisions():
     sample = Path(__file__).resolve().parents[1] / "examples" / "circular-motion.json"
     run = subprocess.run(
-        [sys.executable, "-m", "zhibu.replay", str(sample)], capture_output=True, text=True
+        [sys.executable, "-m", "study_route.replay", str(sample)], capture_output=True, text=True
     )
     assert run.returncode == 0, run.stderr
     rows = json.loads(run.stdout)

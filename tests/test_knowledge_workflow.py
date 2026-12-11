@@ -144,7 +144,7 @@ def cli(root, model_url, *flags):
         ZHIBU_SEARXNG_URL=model_url,
     )
     proc = subprocess.Popen(
-        [sys.executable, "-c", "from zhibu.app import main; main()", "--port", str(port), *flags],
+        [sys.executable, "-c", "from study_route.app import main; main()", "--port", str(port), *flags],
         env=env,
     )
     try:
@@ -430,9 +430,9 @@ def test_cli_library_and_current_chat_inputs(tmp_path, model):
 def test_prior_chat_capability_remains_unclaimed(tmp_path, model):
     from fastapi.testclient import TestClient
 
-    from zhibu.activities.chat_turn import ChatGateway
-    from zhibu.agent.chat_model import ChatModelGateway
-    from zhibu.app import create_app
+    from study_route.activities.chat_turn import ChatGateway
+    from study_route.agent.chat_model import ChatModelGateway
+    from study_route.app import create_app
 
     endpoint, packets, _ = model
     gate = ChatGateway(

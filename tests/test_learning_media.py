@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from test_quiz_workflow import TEXT, setup_quiz
 
-from zhibu.app import create_app
+from study_route.app import create_app
 
 
 class MediaAuthor:
@@ -58,7 +58,7 @@ def test_render_and_open_a_source_linked_teaching_diagram(tmp_path):
 
 
 def test_audio_generation_failure_retains_transcript_and_can_resume(tmp_path):
-    from zhibu.activities.media import VoiceUnavailable
+    from study_route.activities.media import VoiceUnavailable
 
     calls = []
 
@@ -114,7 +114,7 @@ def test_two_voices_produce_playable_wav(tmp_path):
 
 
 def test_pcm_join_preserves_both_clips_and_rejects_a_rate_change():
-    from zhibu.activities.media import VoiceUnavailable, join_clips
+    from study_route.activities.media import VoiceUnavailable, join_clips
 
     def samples(rate):
         data = io.BytesIO()

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import uvicorn
 
-from zhibu.app import create_app
+from study_route.app import create_app
 
 
 class ChatTutor:

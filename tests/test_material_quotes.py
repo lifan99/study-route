@@ -3,8 +3,8 @@
 import json
 import unittest
 
-from zhibu.agent.runtime import ModelUnavailable, _checked_reply
-from zhibu.evidence.adjudication import checked_quotes
+from study_route.agent.runtime import ModelUnavailable, _checked_reply
+from study_route.evidence.adjudication import checked_quotes
 
 
 def check_model(source, proposed, answer="我的原话", evidence="a1"):

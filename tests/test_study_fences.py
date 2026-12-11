@@ -16,10 +16,10 @@ from test_app import project
 from test_study_engine import client
 from test_study_runs import observed, submission
 
-from zhibu.db import connect
-from zhibu.runtime import service as kernel
-from zhibu.runtime import store, worker
-from zhibu.runtime.contracts import Submission
+from study_route.db import connect
+from study_route.runtime import service as kernel
+from study_route.runtime import store, worker
+from study_route.runtime.contracts import Submission
 
 
 def valid(name, _):
@@ -138,7 +138,7 @@ def test_final_sql_failure_rolls_back_and_reuses_result(tmp_path, monkeypatch):
 
 
 def test_expired_after_waiting_for_sql_lock(tmp_path, monkeypatch):
-    from zhibu import app
+    from study_route import app
 
     moment = [1.0]
     clock = SimpleNamespace(time=lambda: moment[0])
@@ -241,13 +241,13 @@ def test_generic_request_and_runtime_import_boundary():
     }
     forbidden = (
         "fastapi",
-        "zhibu.turns",
-        "zhibu.activities",
-        "zhibu.api",
-        "zhibu.agent",
-        "zhibu.app",
+        "study_route.turns",
+        "study_route.activities",
+        "study_route.api",
+        "study_route.agent",
+        "study_route.app",
     )
-    for file in (Path(__file__).resolve().parents[1] / "src/zhibu/runtime").glob("*.py"):
+    for file in (Path(__file__).resolve().parents[1] / "src/study_route/runtime").glob("*.py"):
         for node in ast.walk(ast.parse(file.read_text())):
             if isinstance(node, ast.Import):
                 modules = [alias.name for alias in node.names]
@@ -262,7 +262,7 @@ def test_generic_request_and_runtime_import_boundary():
 
 
 def test_native_namespaces_and_exact_session_links(tmp_path):
-    from zhibu.runtime.contracts import Capability, Finish
+    from study_route.runtime.contracts import Capability, Finish
 
     with (
         provider(valid) as (model, calls),
@@ -516,8 +516,8 @@ def test_unknown_only_blocks_the_original_issued_slot_until_canceled(tmp_path):
 
 
 def test_explicit_retry_of_proven_unsent_stage_keeps_original_id(tmp_path, monkeypatch):
-    from zhibu.agent.model import ModelUnavailable
-    from zhibu.turns import transport
+    from study_route.agent.model import ModelUnavailable
+    from study_route.turns import transport
 
     real = transport.complete
 

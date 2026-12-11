@@ -2,9 +2,9 @@
 
 from dataclasses import replace
 
-from zhibu.agent import runtime
-from zhibu.evidence.adjudication import checked_quotes
-from zhibu.turns import readability
+from study_route.agent import runtime
+from study_route.evidence.adjudication import checked_quotes
+from study_route.turns import readability
 
 LOCATION = {
     "kind": "cell_range",
@@ -50,7 +50,7 @@ def test_gap_prompt_identifies_a_sheet_cell_without_calling_it_a_page(monkeypatc
 
 
 def test_reader_scope_tracks_only_the_selected_format_versions(monkeypatch):
-    from zhibu.materials import formats
+    from study_route.materials import formats
 
     material = {"name": "notes.md", "format": "md"}
     pdf = {"name": "讲义.pdf", "format": "pdf"}

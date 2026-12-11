@@ -18,10 +18,10 @@ import httpx
 import uvicorn
 from pydantic import BaseModel, ConfigDict, Field
 
-from zhibu.activities.turn_tools import TurnGateway
-from zhibu.agent.runtime import OpenAICompatibleModel
-from zhibu.agent.turn_gateway import ModelGateway
-from zhibu.app import create_app
+from study_route.activities.turn_tools import TurnGateway
+from study_route.agent.runtime import OpenAICompatibleModel
+from study_route.agent.turn_gateway import ModelGateway
+from study_route.app import create_app
 
 OFFICIAL = "https://api.deepseek.com/v1"
 OFFLINE = "http://127.0.0.1/v1"

@@ -14,10 +14,10 @@ from test_turn_gateway_http import isolated_app
 
 from scripts.verify_chat_turn import fixed_body, fixed_response
 from scripts.verify_turn_gateway import OFFLINE
-from zhibu.activities.chat_turn import ChatGateway
-from zhibu.agent.chat_model import ChatModelGateway
-from zhibu.app import create_app
-from zhibu.db import connect
+from study_route.activities.chat_turn import ChatGateway
+from study_route.agent.chat_model import ChatModelGateway
+from study_route.app import create_app
+from study_route.db import connect
 
 
 class ChatProject:

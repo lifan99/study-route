@@ -6,8 +6,8 @@ from PIL import Image
 from portable_multiformat import fixtures
 from test_app import api, pdf, project
 
-from zhibu.materials import formats
-from zhibu.materials.formats import parser_version
+from study_route.materials import formats
+from study_route.materials.formats import parser_version
 
 
 def upload(client, pid, name, raw):
@@ -62,7 +62,7 @@ def test_reviewing_a_specific_structured_quote_uses_its_authorized_edition(tmp_p
 
 
 def test_image_preview_region_and_opt_in_ocr_share_original_scope(tmp_path, monkeypatch):
-    from zhibu.materials import images
+    from study_route.materials import images
 
     raw = BytesIO()
     Image.new("RGB", (80, 60), "white").save(raw, format="PNG")

@@ -5,7 +5,7 @@ from io import BytesIO
 import pytest
 from reportlab.pdfgen.canvas import Canvas
 
-from zhibu.materials.ingest import prepare_material
+from study_route.materials.ingest import prepare_material
 
 
 def ruled_page(variant):

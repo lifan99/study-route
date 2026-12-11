@@ -3,7 +3,7 @@ from fastapi.testclient import TestClient
 from test_chat_tool_planning import ModelScript
 from test_quiz_workflow import TEXT, setup_quiz
 
-from zhibu.app import create_app
+from study_route.app import create_app
 
 
 class ActivityAuthor:
@@ -364,7 +364,7 @@ def test_reading_keeps_original_parser_and_queued_chat_rejects_changed_passage(
 ):
     from test_activity_runs import observed
 
-    from zhibu.materials import library
+    from study_route.materials import library
 
     url, req = prepare_chat(tmp_path)
     script = ModelScript(search_index)

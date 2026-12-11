@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from zhibu.agent import runtime
+from study_route.agent import runtime
 
 PAGE = {
     "id": "p1",
@@ -381,7 +381,7 @@ def test_live_pdf_with_only_observations_cannot_establish_a_missing_relationship
 
     if os.getenv("ZHIBU_LIVE_MODEL_TEST") != "1":
         pytest.skip("设置 ZHIBU_LIVE_MODEL_TEST=1 并配置模型后运行实际 PDF 的缺依据对照")
-    from zhibu.materials.ingest import extract
+    from study_route.materials.ingest import extract
 
     path = Path(__file__).resolve().parents[1] / "examples" / "materials" / "仪表盘观察.pdf"
     _, pages = extract(path.read_bytes())

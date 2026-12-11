@@ -1,6 +1,6 @@
 """Public response and error shapes must be advertised to generated web clients."""
 
-from zhibu.app import create_app
+from study_route.app import create_app
 
 
 def test_openapi_describes_project_turns_and_distinct_source_evidence(tmp_path):

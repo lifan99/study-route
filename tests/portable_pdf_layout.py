@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
-from zhibu import app
+from study_route import app
 
 
 def fixture() -> bytes:

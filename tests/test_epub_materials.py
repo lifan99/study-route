@@ -40,7 +40,7 @@ def book(chapters, spine=("z", "a"), *, package=None, heads=None, assets=None):
 
 
 def test_spine_order_and_repeated_titles_still_identify_the_original_paragraph():
-    from zhibu.materials import epub
+    from study_route.materials import epub
 
     document = epub.parse(
         book({"a": "<h1>速度</h1><p>乙段</p>", "z": "<h1>速度</h1><p>甲<span>段</span></p>"})
@@ -54,7 +54,7 @@ def test_spine_order_and_repeated_titles_still_identify_the_original_paragraph()
 
 
 def test_visual_math_alternative_text_hidden_and_script_content_stay_out_of_teaching_text():
-    from zhibu.materials import epub
+    from study_route.materials import epub
 
     sample = book(
         {
@@ -76,7 +76,7 @@ def test_visual_math_alternative_text_hidden_and_script_content_stay_out_of_teac
 def test_damaged_package_or_spine_keeps_real_resources_with_order_explicitly_unconfirmed(
     package, spine
 ):
-    from zhibu.materials import epub
+    from study_route.materials import epub
 
     document = epub.parse(book({"z": "<p>定义</p>", "a": "<p>例子</p>"}, spine, package=package))
     assert {b.text for b in document.blocks} == {"定义", "例子"}
@@ -88,7 +88,7 @@ def test_damaged_package_or_spine_keeps_real_resources_with_order_explicitly_unc
 
 
 def test_restricted_xml_rejects_entity_declarations():
-    from zhibu.materials import epub
+    from study_route.materials import epub
 
     with pytest.raises(ValueError):
         epub.parse(
@@ -100,7 +100,7 @@ def test_restricted_xml_rejects_entity_declarations():
 
 
 def test_spine_excludes_non_linear_supplements_and_does_not_fetch_remote_items():
-    from zhibu.materials import epub
+    from study_route.materials import epub
 
     package = (
         '<package xmlns="http://www.idpf.org/2007/opf"><manifest>'
@@ -116,7 +116,7 @@ def test_spine_excludes_non_linear_supplements_and_does_not_fetch_remote_items()
 
 
 def test_partial_spine_recovers_declared_chapters_without_importing_orphan_answers_or_navigation():
-    from zhibu.materials import epub
+    from study_route.materials import epub
 
     package = (
         '<package xmlns="http://www.idpf.org/2007/opf"><manifest>'
@@ -138,7 +138,7 @@ def test_partial_spine_recovers_declared_chapters_without_importing_orphan_answe
 
 
 def test_inline_styles_keep_teacher_answers_out_of_public_text_even_on_an_ancestor():
-    from zhibu.materials import epub
+    from study_route.materials import epub
 
     raw = book(
         {
@@ -151,7 +151,7 @@ def test_inline_styles_keep_teacher_answers_out_of_public_text_even_on_an_ancest
 
 
 def test_ebook_local_and_embedded_styles_hide_matching_subtrees_only():
-    from zhibu.materials import epub
+    from study_route.materials import epub
 
     chapter = (
         '<div class="answer"><p id="example">答案甲</p></div>'
@@ -184,7 +184,7 @@ def test_ebook_local_and_embedded_styles_hide_matching_subtrees_only():
     ],
 )
 def test_unverified_styles_quarantine_only_the_dependent_chapter(style):
-    from zhibu.materials import epub
+    from study_route.materials import epub
 
     raw = book(
         {"z": '<p class="answer">教师答案</p>', "a": "<p>独立章节的定义</p>"}, heads={"z": style}
@@ -197,7 +197,7 @@ def test_unverified_styles_quarantine_only_the_dependent_chapter(style):
 
 
 def test_invalid_display_override_cannot_make_a_hidden_answer_eligible():
-    from zhibu.materials import epub
+    from study_route.materials import epub
 
     raw = book(
         {"z": '<p class="answer" style="display: misspelled">教师答案</p>'},
@@ -208,7 +208,7 @@ def test_invalid_display_override_cannot_make_a_hidden_answer_eligible():
 
 
 def test_normal_positive_paragraph_indent_keeps_visible_text_and_visibility_can_be_restored():
-    from zhibu.materials import epub
+    from study_route.materials import epub
 
     raw = book(
         {

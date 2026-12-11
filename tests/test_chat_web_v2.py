@@ -9,9 +9,9 @@ from test_chat_web_sources import spec
 from test_runtime_kernel import observed, project
 from test_turn_gateway_http import upload
 
-from zhibu.activities.chat_turn import ChatGateway
-from zhibu.app import create_app
-from zhibu.db import connect
+from study_route.activities.chat_turn import ChatGateway
+from study_route.app import create_app
+from study_route.db import connect
 
 PROMPT = "请帮我查：SQLite 最新稳定版。"
 QUERY = "SQLite 最新稳定版"
@@ -496,7 +496,7 @@ def test_late_web_model_response_keeps_usage_but_discards_payload(tmp_path):
 
 
 def test_web_prompt_has_one_citation_schema_and_preserves_old_prompt(monkeypatch):
-    from zhibu.agent.chat_model import ChatModelGateway
+    from study_route.agent.chat_model import ChatModelGateway
 
     prompts = []
 
@@ -518,7 +518,7 @@ def test_web_prompt_has_one_citation_schema_and_preserves_old_prompt(monkeypatch
 
 
 def test_searxng_transmits_query_as_bounded_form_post_without_logging_url(monkeypatch, caplog):
-    from zhibu.activities import research
+    from study_route.activities import research
 
     requests = []
 
@@ -539,7 +539,7 @@ def test_searxng_transmits_query_as_bounded_form_post_without_logging_url(monkey
 
 
 def test_provider_route_change_does_not_rebind_queued_request(tmp_path, monkeypatch):
-    from zhibu.activities import research
+    from study_route.activities import research
 
     pid, sent = init_project(tmp_path), []
 

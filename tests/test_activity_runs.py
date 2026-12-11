@@ -11,8 +11,8 @@ from test_app import api
 from test_quiz_workflow import TEXT, setup_quiz
 from test_solve_research import Writer
 
-from zhibu.agent.runtime import OpenAICompatibleModel
-from zhibu.db import connect
+from study_route.agent.runtime import OpenAICompatibleModel
+from study_route.db import connect
 
 
 def observed(client, endpoint, state):
@@ -358,7 +358,7 @@ def test_cancel_between_research_tools_stops_the_next_provider_and_author(tmp_pa
 
     from fastapi.testclient import TestClient
 
-    from zhibu.app import create_app
+    from study_route.app import create_app
 
     entered, release = Event(), Event()
     calls = []
@@ -403,7 +403,7 @@ def test_cancel_between_research_tools_stops_the_next_provider_and_author(tmp_pa
 
 
 def test_legacy_advance_between_automatic_steps_does_not_strand_the_queue(tmp_path, monkeypatch):
-    from zhibu.activities import jobs
+    from study_route.activities import jobs
 
     entered, release, worker_done = Event(), Event(), Event()
     original = jobs.drive
@@ -442,8 +442,8 @@ def test_queued_run_reports_revoked_permission_and_rejects_out_of_range_cursor(
 ):
     from fastapi.testclient import TestClient
 
-    from zhibu.activities import jobs
-    from zhibu.app import create_app
+    from study_route.activities import jobs
+    from study_route.app import create_app
 
     enabled = {"solve"}
     original = jobs.drive
@@ -483,7 +483,7 @@ def test_queued_run_reports_revoked_permission_and_rejects_out_of_range_cursor(
 def test_orphaned_automatic_queue_requires_retry_after_dispatch_lease_expires(
     tmp_path, monkeypatch
 ):
-    from zhibu.activities import jobs
+    from study_route.activities import jobs
 
     with api(tmp_path, Writer()) as c:
         url, quiz = setup_quiz(c)
@@ -538,7 +538,7 @@ def test_old_confirmation_continues_an_automatically_run_book(tmp_path):
 
 
 def test_legacy_advance_cannot_restart_an_automatic_failure_without_explicit_retry(tmp_path):
-    from zhibu.agent.model import ModelUnavailable
+    from study_route.agent.model import ModelUnavailable
 
     class Flaky(Writer):
         available = False
@@ -578,7 +578,7 @@ def test_legacy_advance_cannot_restart_an_automatic_failure_without_explicit_ret
 def test_revoked_activity_does_not_publish_the_returning_solve_plan(tmp_path):
     from fastapi.testclient import TestClient
 
-    from zhibu.app import create_app
+    from study_route.app import create_app
 
     entered, release = Event(), Event()
 
@@ -618,7 +618,7 @@ def test_stopped_diagram_does_not_start_a_local_render_after_model_returns(tmp_p
 
     from test_learning_media import MediaAuthor
 
-    from zhibu.activities import media
+    from study_route.activities import media
 
     entered, finish, rendered = Event(), Event(), Event()
 

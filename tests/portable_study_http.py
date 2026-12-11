@@ -13,8 +13,8 @@ from pathlib import Path
 import httpx
 import uvicorn
 
-from zhibu import app
-from zhibu.agent.runtime import OpenAICompatibleModel
+from study_route import app
+from study_route.agent.runtime import OpenAICompatibleModel
 
 GOAL = "比较汽车匀速转弯时速度的大小和方向是否发生变化。"
 TURNING = "汽车以不变的速率转弯时，速度的方向改变，所以速度发生变化。"

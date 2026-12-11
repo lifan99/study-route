@@ -7,9 +7,9 @@ from contextlib import closing
 import pytest
 from test_app import api, pdf, project
 
-from zhibu.agent.runtime import TutorReply
-from zhibu.db import connect
-from zhibu.turns import store
+from study_route.agent.runtime import TutorReply
+from study_route.db import connect
+from study_route.turns import store
 
 
 class Tutor:
@@ -128,7 +128,7 @@ def test_incremental_schema_rolls_back_and_keeps_legacy_time_unknown(tmp_path, m
 
     # Fail the final operation in the actual application startup transaction.
     with monkeypatch.context() as patch:
-        patch.setattr("zhibu.app.connect", fail_before_version)
+        patch.setattr("study_route.app.connect", fail_before_version)
         with pytest.raises(sqlite3.DatabaseError, match="authorized"):
             api(tmp_path)
     with closing(connect(tmp_path)) as db:
@@ -148,7 +148,7 @@ def test_incremental_schema_rolls_back_and_keeps_legacy_time_unknown(tmp_path, m
 
 
 def test_old_archive_cannot_overwrite_a_later_settled_attempt(tmp_path):
-    from zhibu.backup import BackupError, export_backup, restore_backup
+    from study_route.backup import BackupError, export_backup, restore_backup
 
     root = tmp_path / "study"
     archive = tmp_path / "before.zip"
@@ -228,8 +228,8 @@ def test_goal_cannot_silently_change_under_a_frozen_question(tmp_path):
 
 @pytest.mark.parametrize("damage", [None, "quote", "edition_scope"])
 def test_upgrade_pending_old_transfer_rechecks_its_source_before_binding(tmp_path, damage):
-    from zhibu.materials import formats, library
-    from zhibu.materials.quotes import source_reference
+    from study_route.materials import formats, library
+    from study_route.materials.quotes import source_reference
 
     goal, prompt = "解释速度变化", "比较另一个转弯。"
     with closing(connect(tmp_path)) as db, db:

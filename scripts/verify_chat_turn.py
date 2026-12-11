@@ -14,8 +14,8 @@ from typing import Annotated, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from zhibu.activities.chat_turn import CHAT_STAGE_OUTPUT_TOKENS, ChatGateway
-from zhibu.agent.chat_model import ChatModelGateway
+from study_route.activities.chat_turn import CHAT_STAGE_OUTPUT_TOKENS, ChatGateway
+from study_route.agent.chat_model import ChatModelGateway
 
 if __package__:
     from .verify_turn_gateway import (

@@ -69,8 +69,8 @@ def test_v1_receipt_and_bound_attempt_survive_atomic_upgrade(tmp_path):
 
     import pytest
 
-    from zhibu.db import connect
-    from zhibu.turns import questions, store
+    from study_route.db import connect
+    from study_route.turns import questions, store
 
     with closing(connect(tmp_path)) as db, db:
         db.executescript(store.SCHEMA)
@@ -132,9 +132,9 @@ def test_explicit_practice_card_replay_privacy_and_independent_retake(tmp_path):
     import json
     from contextlib import closing
 
-    from zhibu.db import connect
-    from zhibu.materials import library
-    from zhibu.materials.quotes import source_reference
+    from study_route.db import connect
+    from study_route.materials import library
+    from study_route.materials.quotes import source_reference
 
     with api(tmp_path, Tutor()) as client:
         pid = project(client)
@@ -243,7 +243,7 @@ def test_switch_away_and_back_preserves_the_issued_question_context(tmp_path):
 
 
 def test_failed_answer_resumes_after_activity_on_other_goal(tmp_path):
-    from zhibu.agent.model import ModelUnavailable
+    from study_route.agent.model import ModelUnavailable
 
     class Interrupted(Tutor):
         def reply(self, **kw):

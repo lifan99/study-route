@@ -145,7 +145,7 @@ def test_ocr_requires_scoped_page_and_complete_region_before_engine_use(tmp_path
 
 
 def test_explicit_ocr_reads_the_requested_version_and_leaves_no_turn(tmp_path, monkeypatch):
-    from zhibu.materials import ocr
+    from study_route.materials import ocr
 
     raw = original("Earlier edition")
     calls = []

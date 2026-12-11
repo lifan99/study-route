@@ -7,8 +7,8 @@ from test_activity_runs import observed, submit
 from test_chat_tool_planning import ModelScript
 from test_quiz_workflow import TEXT
 
-from zhibu.db import connect
-from zhibu.materials import library, sync
+from study_route.db import connect
+from study_route.materials import library, sync
 
 
 def run_chat(c, url, spec):
@@ -190,7 +190,7 @@ def test_rebuild_leaves_stale_postings_out_and_archive_blocks_a_queued_run(tmp_p
 
 @pytest.mark.parametrize("resource", ["material", "attachment", "memory"])
 def test_revocation_after_lookup_prevents_the_next_model_send(tmp_path, monkeypatch, resource):
-    from zhibu.agent.chat_model import ChatModelGateway
+    from study_route.agent.chat_model import ChatModelGateway
 
     url, q = prepare_chat(tmp_path)
     pid = url.rsplit("/", 1)[1]

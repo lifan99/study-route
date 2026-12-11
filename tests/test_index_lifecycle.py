@@ -3,8 +3,8 @@ from contextlib import closing
 from test_app import api
 from test_quiz_workflow import TEXT, setup_quiz
 
-from zhibu.db import connect
-from zhibu.materials import library, sync
+from study_route.db import connect
+from study_route.materials import library, sync
 
 
 def test_rebuilding_and_reactivating_cached_edition_restores_fts(tmp_path):

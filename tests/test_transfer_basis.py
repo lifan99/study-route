@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 from test_materials import pdf_bytes
 
-from zhibu.materials import library
-from zhibu.turns import service
+from study_route.materials import library
+from study_route.turns import service
 
 GOAL = "解释极端值怎样影响平均数和中位数"
 BASIS = "平均数用总和除以个数，中位数按排序后中间的位置确定。"

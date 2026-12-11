@@ -47,7 +47,7 @@ def main() -> int:
             return 2
         port = listener.getsockname()[1]
         server = uvicorn.Server(
-            uvicorn.Config("zhibu.app:create_app", factory=True, access_log=False, log_config=None)
+            uvicorn.Config("study_route.app:create_app", factory=True, access_log=False, log_config=None)
         )
         url = f"http://127.0.0.1:{port}/"
         print(

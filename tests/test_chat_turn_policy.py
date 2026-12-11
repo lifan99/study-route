@@ -4,8 +4,8 @@ from collections import deque
 
 import pytest
 
-from zhibu.runtime.contracts import StepInput
-from zhibu.runtime.gateway import Failure
+from study_route.runtime.contracts import StepInput
+from study_route.runtime.gateway import Failure
 
 TEXT = "试架不得在积水条件下启动。"
 PASSAGE = {
@@ -68,12 +68,12 @@ class Script:
 
 class Steps:
     def __init__(self, *outputs, hits=()):
-        from zhibu.activities.chat_turn import ChatGateway
+        from study_route.activities.chat_turn import ChatGateway
 
         self.model_api = Script(outputs)
         from dataclasses import replace
 
-        from zhibu.tools.searches import chat_tool_catalog
+        from study_route.tools.searches import chat_tool_catalog
 
         class Gate(ChatGateway):
             def search(gate, db, pid, editions, query):
@@ -88,7 +88,7 @@ class Steps:
         self.hits = deque(hits)
 
     def plan_state(self):
-        from zhibu.runtime.gateway import PlanState
+        from study_route.runtime.gateway import PlanState
 
         return PlanState(self.editions, 2 - len(self.queries), len(self.visible), 0, 0)
 
@@ -126,7 +126,7 @@ class Steps:
 
 
 def run(steps, *, answer=None, **scope):
-    from zhibu.activities.chat_turn import decide_tools
+    from study_route.activities.chat_turn import decide_tools
 
     frozen = SCOPE | scope
     steps.editions = frozen["editions"]
@@ -313,7 +313,7 @@ def test_a_clicked_paragraph_excludes_another_paragraph_even_within_same_edition
 
 
 def test_a_tutoring_question_wait_replays_the_actual_neutral_question():
-    from zhibu.activities.jobs import request_clarification
+    from study_route.activities.jobs import request_clarification
 
     proposed = "合成答案选乙，想知道解法么？"
     _, neutral = request_clarification()
@@ -391,7 +391,7 @@ def test_complete_review_with_no_supported_claims_is_still_insufficient():
 
 
 def test_closing_quote_stays_with_claim_without_swallowing_the_next_sentence():
-    from zhibu.activities.chat_support import answer_claims
+    from study_route.activities.chat_support import answer_claims
 
     assert answer_claims(
         "讲义说：“厚度为 10 mm。”也不得用水。 The manual says “stop.” Do not resume."

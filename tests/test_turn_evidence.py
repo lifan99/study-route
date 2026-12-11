@@ -8,9 +8,9 @@ from dataclasses import replace
 
 import pytest
 
-from zhibu.db import connect
-from zhibu.materials import formats, library
-from zhibu.turns import store
+from study_route.db import connect
+from study_route.materials import formats, library
+from study_route.turns import store
 
 
 @pytest.fixture
@@ -31,7 +31,7 @@ def db(tmp_path, monkeypatch):
 
 
 def test_scoped_lookup_and_ordered_checkpoint_read_after_index_disappears(db, tmp_path):
-    from zhibu.materials import turn_evidence
+    from study_route.materials import turn_evidence
 
     first = "棱镜标记的位置在圆盘北侧。" + "每次读数需先等待指针停止摆动。" * 9
     second = "棱镜的备用基线固定在圆盘南侧。"
@@ -85,7 +85,7 @@ def test_scoped_lookup_and_ordered_checkpoint_read_after_index_disappears(db, tm
 
 @pytest.mark.parametrize("change", ["new_version", "retired_source", "different_project"])
 def test_changed_selection_cannot_be_searched_or_reopened(db, tmp_path, change):
-    from zhibu.materials import turn_evidence
+    from study_route.materials import turn_evidence
 
     note = library.ingest(db, tmp_path, "p", "台账.txt", "帆板的固定点在左舷。".encode())
     editions = turn_evidence.pin_scope(db, "p", [note["id"]], None)
@@ -116,7 +116,7 @@ def test_changed_selection_cannot_be_searched_or_reopened(db, tmp_path, change):
 def test_read_checks_every_saved_passage_against_its_current_source(
     db, tmp_path, monkeypatch, change
 ):
-    from zhibu.materials import turn_evidence
+    from study_route.materials import turn_evidence
 
     content = "风帆试验用的合成段落，记录每天的风向。" * 9
     note = library.ingest(db, tmp_path, "p", "日志.txt", content.encode())

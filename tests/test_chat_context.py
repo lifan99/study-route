@@ -7,14 +7,14 @@ from fastapi.testclient import TestClient
 from test_runtime_kernel import BASE, project
 from test_turn_gateway_http import isolated_app, upload
 
-from zhibu.activities import chat_context
-from zhibu.db import connect
-from zhibu.runtime.contracts import Conflict, Submission
-from zhibu.runtime.gateway import Failure
+from study_route.activities import chat_context
+from study_route.db import connect
+from study_route.runtime.contracts import Conflict, Submission
+from study_route.runtime.gateway import Failure
 
 
 def register(db, pid, tid, *, editions=None, **kwargs):
-    from zhibu.activities.runtime_bridge import ActivityProjection
+    from study_route.activities.runtime_bridge import ActivityProjection
 
     req = Submission(capability="chat", submission_id=tid, prompt="合成问题" + tid, **kwargs)
     db.execute(
@@ -42,7 +42,7 @@ def test_session_parent_and_memory_epoch(tmp_path):
         assert chat_context.load(db, q, "foreign")["history"] == []
         with pytest.raises((Conflict, KeyError)):
             register(db, q, "forged", session_id="session", parent_run_id="first")
-        from zhibu.activities.organizer import invalidate_memory_history
+        from study_route.activities.organizer import invalidate_memory_history
 
         invalidate_memory_history(db, p)
         with pytest.raises(Failure, match="scope_changed"):
@@ -57,10 +57,10 @@ def test_existing_v1_receipt_and_opt_in_workbench_chat_use_their_own_engine(tmp_
     from test_runtime_kernel import observed, urls
 
     from scripts.verify_chat_turn import fixed_body, fixed_response
-    from zhibu.activities.chat_turn import ChatGateway
-    from zhibu.agent.chat_model import ChatModelGateway
-    from zhibu.agent.runtime import OpenAICompatibleModel
-    from zhibu.app import create_app
+    from study_route.activities.chat_turn import ChatGateway
+    from study_route.agent.chat_model import ChatModelGateway
+    from study_route.agent.runtime import OpenAICompatibleModel
+    from study_route.app import create_app
 
     with TestClient(
         create_app(
@@ -176,7 +176,7 @@ def test_clicked_passage_is_frozen_and_replacement_blocks_resume(tmp_path):
             )
             assert chat_context.load(db, pid, "clicked")["memories"] == []
             assert chat_context.load(db, pid, "clicked")["source_required"]
-            from zhibu.runtime import ledger
+            from study_route.runtime import ledger
 
             assert ledger.evidence(db, "clicked")[0]["passage_id"] == passage["id"]
         upload(c, pid, "合成水位改为九格。", "水位.txt")
@@ -191,10 +191,10 @@ def test_followup_exposes_the_published_middle_quote_only_with_current_authority
     from test_runtime_kernel import observed, urls
 
     from scripts.verify_chat_turn import fixed_body, fixed_response
-    from zhibu.activities.chat_turn import ChatGateway
-    from zhibu.agent.chat_model import ChatModelGateway
-    from zhibu.agent.runtime import OpenAICompatibleModel
-    from zhibu.app import create_app
+    from study_route.activities.chat_turn import ChatGateway
+    from study_route.agent.chat_model import ChatModelGateway
+    from study_route.agent.runtime import OpenAICompatibleModel
+    from study_route.app import create_app
 
     middle = "乙槽限用青色墨水。"
     article = "甲槽只用橙色墨水。" + middle + "丙槽标记灰色。"
@@ -290,10 +290,10 @@ def test_material_selection_does_not_reset_chat_or_replay_removed_source(tmp_pat
     from test_runtime_kernel import observed, urls
 
     from scripts.verify_chat_turn import fixed_body, fixed_response
-    from zhibu.activities.chat_turn import ChatGateway
-    from zhibu.agent.chat_model import ChatModelGateway
-    from zhibu.agent.runtime import OpenAICompatibleModel
-    from zhibu.app import create_app
+    from study_route.activities.chat_turn import ChatGateway
+    from study_route.agent.chat_model import ChatModelGateway
+    from study_route.agent.runtime import OpenAICompatibleModel
+    from study_route.app import create_app
 
     source = "桦木试件标记为琥珀三七。"
     first = "用 Java 举例，按讲义查桦木试件。"

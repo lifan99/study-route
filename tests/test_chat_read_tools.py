@@ -10,11 +10,11 @@ from test_chat_tool_planning import ModelScript, calls, counting_gateway, loopba
 from test_materials import pdf_bytes
 from test_runtime_kernel import BASE, observed, project
 
-from zhibu.app import create_app
-from zhibu.db import connect
-from zhibu.materials import library, turn_evidence
-from zhibu.runtime import ledger
-from zhibu.tools import ToolDefinition, ToolResult
+from study_route.app import create_app
+from study_route.db import connect
+from study_route.materials import library, turn_evidence
+from study_route.runtime import ledger
+from study_route.tools import ToolDefinition, ToolResult
 
 
 class Directory(BaseModel):

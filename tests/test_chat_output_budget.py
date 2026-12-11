@@ -13,10 +13,10 @@ from test_turn_gateway_http import edition_count, isolated_app, upload
 
 from scripts.verify_chat_turn import AuditTransport, Budget, Case, fixed_body, fixed_response
 from scripts.verify_turn_gateway import OFFLINE, local_api
-from zhibu.activities.chat_turn import ChatGateway
-from zhibu.activities.turn_tools import TurnGateway
-from zhibu.agent.chat_model import ChatModelGateway
-from zhibu.db import connect
+from study_route.activities.chat_turn import ChatGateway
+from study_route.activities.turn_tools import TurnGateway
+from study_route.agent.chat_model import ChatModelGateway
+from study_route.db import connect
 
 
 @pytest.fixture

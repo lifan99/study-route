@@ -9,11 +9,11 @@ import pytest
 from fastapi.testclient import TestClient
 from test_runtime_kernel import BASE, observed, project, urls
 
-from zhibu.activities import jobs
-from zhibu.app import create_app
-from zhibu.db import connect
-from zhibu.runtime.contracts import Denied
-from zhibu.runtime.native import ActivityCapability, NativeResult, Publication
+from study_route.activities import jobs
+from study_route.app import create_app
+from study_route.db import connect
+from study_route.runtime.contracts import Denied
+from study_route.runtime.native import ActivityCapability, NativeResult, Publication
 
 
 @dataclass(frozen=True)

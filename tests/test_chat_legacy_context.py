@@ -7,8 +7,8 @@ from test_chat_web_v2 import set_enabled
 from test_runtime_kernel import BASE, observed, project, urls
 from test_turn_gateway_http import upload
 
-from zhibu.activities.chat_turn import ChatGateway
-from zhibu.app import create_app
+from study_route.activities.chat_turn import ChatGateway
+from study_route.app import create_app
 
 
 class LocalPlanner:

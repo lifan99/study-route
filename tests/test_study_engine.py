@@ -10,8 +10,8 @@ from test_app import api
 from test_short_answer_flow import Tutor
 from test_study_runs import observed, submission
 
-from zhibu.app import create_app
-from zhibu.db import connect
+from study_route.app import create_app
+from study_route.db import connect
 
 
 @pytest.mark.parametrize("first", ["turns", "runs/study"])

@@ -12,8 +12,8 @@ from test_app import project
 from test_quiz_workflow import TEXT
 from test_study_engine import client
 
-from zhibu.backup import export_backup, restore_backup
-from zhibu.db import connect
+from study_route.backup import export_backup, restore_backup
+from study_route.db import connect
 
 FIXTURE = Path(__file__).parent / "fixtures/quiz_eba4b7b.sql"
 

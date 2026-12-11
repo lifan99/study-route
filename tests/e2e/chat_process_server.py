@@ -9,10 +9,10 @@ import httpx
 
 from scripts.verify_chat_turn import fixed_body, fixed_response
 from scripts.verify_turn_gateway import OFFLINE, local_api
-from zhibu.activities import jobs
-from zhibu.activities.chat_turn import ChatGateway
-from zhibu.agent.chat_model import ChatModelGateway
-from zhibu.db import connect
+from study_route.activities import jobs
+from study_route.activities.chat_turn import ChatGateway
+from study_route.agent.chat_model import ChatModelGateway
+from study_route.db import connect
 
 NOTE = "月标规程记载：纸轮的部件号是青七。"
 FOREIGN = "月标规程记载：另一个项目的部件号是赤九。"

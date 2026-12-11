@@ -6,13 +6,13 @@ import httpx
 import pytest
 from test_app import api
 
-from zhibu.db import connect
-from zhibu.materials import library
+from study_route.db import connect
+from study_route.materials import library
 
 
 @pytest.mark.parametrize("kind", ["folder", "github", "web"])
 def test_sync_publishes_complete_snapshot_and_retires_deleted_hits(tmp_path, kind):
-    from zhibu.materials import sync
+    from study_route.materials import sync
 
     root = tmp_path / "study"
     with api(root) as c:

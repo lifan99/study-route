@@ -9,7 +9,7 @@ from pathlib import Path
 import uvicorn
 from migration_fixture import MigrationTutor
 
-from zhibu.app import create_app
+from study_route.app import create_app
 
 
 class IntegratedTutor(MigrationTutor):
