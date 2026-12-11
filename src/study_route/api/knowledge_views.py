@@ -89,16 +89,4 @@ def knowledge_routes(open_db, upload_material, max_bytes):
                 db, project_id, file.filename or "", raw, True, replace_version, library_id=kid
             )
 
-    @router.get("/chat-library-selection/{sid}")
-    def selection(project_id: str, sid: str):
-        with closing(open_db()) as db:
-            return knowledge.selection(db, project_id, sid)
-
-    @router.put("/chat-library-selection/{sid}")
-    def change(project_id: str, sid: str, body: Selection):
-        with closing(open_db()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            knowledge.set_selection(db, project_id, sid, body.mode, body.library_ids)
-        return body
-
     return router

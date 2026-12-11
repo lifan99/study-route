@@ -115,3 +115,16 @@ def load_pin(db, pid, tid):
     if saved and saved["pid"] == pid:
         return Pin(**saved)
     return None
+
+
+def view_owner(db, pid, mid, version, tid=None):
+    """Select an exact library edition or retain the project reader's current-only contract."""
+    if db.execute(
+        "SELECT 1 FROM materials WHERE id=? AND library_id IS NOT NULL", (mid,)
+    ).fetchone():
+        authorize_open(db, pid, mid, version, tid)
+        return LibraryEditions({mid: version})
+    from study_route.materials.library import require_current
+
+    require_current(db, pid, mid, version)
+    return pid

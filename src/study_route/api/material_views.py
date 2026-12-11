@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from study_route.api import schemas
 from study_route.api.unit_view import render_unit
 from study_route.materials import formats, library, ocr
+from study_route.source_library.scope import view_owner
 
 EDITION = "/api/projects/{project_id}/materials/{material_id}/versions/{version}"
 Binary = {"schema": {"type": "string", "format": "binary"}}
@@ -92,10 +93,10 @@ def material_routes(open_db, root: Path) -> APIRouter:
         response_class=FileResponse,
         responses={200: {"content": {"application/octet-stream": Binary}}},
     )
-    def original(project_id: str, material_id: str, version: str):
+    def original(project_id: str, material_id: str, version: str, turn_id: str | None = None):
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            library.require_current(db, project_id, material_id, version)
+            project_id = view_owner(db, project_id, material_id, version, turn_id)
             path = library.resolve_original(db, root, project_id, material_id, version)
             info = library.edition_info(db, project_id, material_id, version)
         return FileResponse(path, media_type="application/octet-stream", filename=info["name"])
@@ -108,11 +109,11 @@ def material_routes(open_db, root: Path) -> APIRouter:
         parser: Annotated[str | None, Query(max_length=256)] = None,
         passage_id: Annotated[str | None, Query(max_length=256)] = None,
         issue: Annotated[str | None, Query(max_length=64)] = None,
+        turn_id: str | None = None,
     ):
-        keys = (project_id, material_id, version)
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            library.require_current(db, *keys)
+            keys = (view_owner(db, project_id, material_id, version, turn_id), material_id, version)
             if passage_id and parser is None:
                 parser = library.historical_parser(db, *keys, unit, passage_id)
             info = library.edition_info(db, *keys, parser=parser)
@@ -138,10 +139,12 @@ def material_routes(open_db, root: Path) -> APIRouter:
     ):
         return render_unit(*data, part=part)
 
-    def image_path(project_id: str, material_id: str, version: str) -> Path:
+    def image_path(
+        project_id: str, material_id: str, version: str, turn_id: str | None = None
+    ) -> Path:
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            library.require_current(db, project_id, material_id, version)
+            project_id = view_owner(db, project_id, material_id, version, turn_id)
             return library.resolve_original(
                 db, root, project_id, material_id, version, preview="image"
             )

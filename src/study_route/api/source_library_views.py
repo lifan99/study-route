@@ -1,0 +1,188 @@
+"""Personal management operations are deliberately separate from workspace reads."""
+
+import sqlite3
+from contextlib import closing
+from dataclasses import asdict
+from pathlib import Path
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from study_route.api.unit_view import render_unit
+from study_route.materials import editions, library
+from study_route.runtime.contracts import Identifier
+from study_route.source_library import catalog, management, selection
+
+
+class Name(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=120)
+
+
+class Ids(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    library_ids: list[Identifier]
+
+
+class Access(Ids):
+    default_library_ids: list[Identifier]
+
+
+class Choice(Ids):
+    mode: Literal["none", "selected", "inherit"]
+
+
+class Confirm(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirmed: str
+
+
+def source_library_routes(open_db, root: Path, max_bytes: int) -> APIRouter:
+    router = APIRouter(prefix="/api")
+    personal = "/source-libraries"
+    item = personal + "/{lid}"
+    project = "/projects/{project_id}"
+    choice = project + "/chat-library-selection/{sid}"
+
+    @router.get("/workspace-default")
+    def initial():
+        with closing(open_db()) as db:
+            return {"project_id": catalog.home(db)}
+
+    @router.get(personal)
+    def index():
+        with closing(open_db()) as db:
+            return [
+                dict(r)
+                for r in db.execute("""SELECT l.id,l.name,count(m.id) AS file_count
+                FROM source_libraries l LEFT JOIN materials m ON m.library_id=l.id GROUP BY l.id ORDER BY l.name,l.id""")
+            ]
+
+    @router.post(personal, status_code=201)
+    def create(body: Name):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return {"id": catalog.create(db, body.name), "name": body.name}
+
+    @router.get(item + "/files")
+    def files(lid: str):
+        with closing(open_db()) as db:
+            if lid not in catalog.all_ids(db):
+                raise KeyError(lid)
+            return editions.list_files(db, lid)
+
+    @router.get(
+        item + "/files/{mid}/versions/{version}/units/{page}/view", response_class=HTMLResponse
+    )
+    def owner_view(lid: str, mid: str, version: str, page: int):
+        with closing(open_db()) as db:
+            db.execute("BEGIN")
+            if not db.execute(
+                "SELECT 1 FROM materials WHERE library_id=? AND id=?", (lid, mid)
+            ).fetchone():
+                raise KeyError(mid)
+            keys = (library.LibraryEditions({mid: version}), mid, version)
+            info = library.edition_info(db, *keys)
+            blocks = library.unit_contents(db, *keys, page)
+            issues = [i for i in library.page_issues(db, *keys) if i["page"] == page]
+            return render_unit(
+                info, {"unit": page, "blocks": blocks, "issues": issues}, None, None, None, part=1
+            )
+
+    @router.post(item + "/files")
+    def upload(
+        lid: str, files: Annotated[list[UploadFile], File()], paths: Annotated[list[str], Form()]
+    ):
+        if len(paths) != len(files):
+            raise ValueError("每个文件都需要相对路径")
+        results = []
+        with closing(open_db()) as db:
+            if lid not in catalog.all_ids(db):
+                raise KeyError(lid)
+            for file, path in zip(files, paths, strict=True):
+                try:
+                    data = file.file.read(max_bytes + 1)
+                    if len(data) > max_bytes:
+                        raise ValueError("每份材料最大为 24 MiB")
+                    with db:
+                        written = editions.put(db, root, lid, path, data)
+                    results.append(dict(path=path, **asdict(written)))
+                except (ValueError, OSError, sqlite3.IntegrityError) as exc:
+                    results.append(
+                        dict(
+                            path=path,
+                            status="failed",
+                            detail=str(exc)
+                            if isinstance(exc, ValueError)
+                            else "写入失败，请刷新后重试",
+                        )
+                    )
+        return results
+
+    @router.get(item + "/impact")
+    def impact(lid: str, mid: str | None = None):
+        with closing(open_db()) as db:
+            db.execute("BEGIN")
+            return management.impact(db, lid, mid)
+
+    def erase(lid, mid, body):
+        with closing(open_db()) as db:
+            try:
+                return {"status": management.delete(db, root, lid, mid, body.confirmed)}
+            except management.StaleImpact as exc:
+                raise HTTPException(409, str(exc)) from exc
+
+    @router.delete(item + "/files/{mid}")
+    def delete_file(lid: str, mid: str, body: Confirm):
+        return erase(lid, mid, body)
+
+    @router.delete(item)
+    def delete_library(lid: str, body: Confirm):
+        return erase(lid, None, body)
+
+    @router.post(item + "/rebuild")
+    def rebuild(lid: str):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            management.rebuild_library(db, lid)
+            return {"status": "rebuilt"}
+
+    @router.get(project + "/library-access")
+    def access(project_id: str):
+        with closing(open_db()) as db:
+            db.execute("BEGIN")
+            ids = catalog.allowed(db, project_id)
+            return {
+                "home": project_id == catalog.home(db),
+                "library_ids": sorted(ids),
+                "libraries": [
+                    dict(r)
+                    for r in db.execute("SELECT id,name FROM source_libraries ORDER BY name,id")
+                    if r["id"] in ids
+                ],
+                "default_library_ids": selection.defaults(db, project_id),
+            }
+
+    @router.put(project + "/library-access")
+    def assign(project_id: str, body: Access):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            catalog.assign(db, project_id, body.library_ids)
+            selection.set_defaults(db, project_id, body.default_library_ids)
+        return access(project_id)
+
+    @router.get(choice)
+    def get_selection(project_id: str, sid: str):
+        with closing(open_db()) as db:
+            return selection.selection(db, project_id, sid)
+
+    @router.put(choice)
+    def set_choice(project_id: str, sid: str, body: Choice):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            selection.set_selection(db, project_id, sid, body.mode, body.library_ids)
+            return selection.selection(db, project_id, sid)
+
+    return router

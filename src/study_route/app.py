@@ -51,13 +51,13 @@ from study_route.api import schemas
 from study_route.api.activity_views import activity_routes
 from study_route.api.chat_settings import chat_settings_routes
 from study_route.api.knowledge_views import knowledge_routes
-from study_route.source_library import catalog as library_catalog, management
 from study_route.api.material_views import link_issue, material_routes
 from study_route.api.organizer_views import organizer_routes
 from study_route.api.path_views import learning_routes
 from study_route.api.pdf_preview import read_page, region_pdf
 from study_route.api.quiz_views import quiz_routes
 from study_route.api.reading_views import reading_routes
+from study_route.api.source_library_views import source_library_routes
 from study_route.api.study_runs import public_turn, study_routes
 from study_route.api.turn_views import turn_routes
 from study_route.db import connect, default_data_dir
@@ -65,6 +65,9 @@ from study_route.materials import knowledge, library, ocr
 from study_route.runtime import bridge, contracts, gateway, worker
 from study_route.runtime import store as runtime_store
 from study_route.runtime.service import TurnService
+from study_route.source_library import catalog as library_catalog
+from study_route.source_library import management
+from study_route.source_library.scope import view_owner
 from study_route.tools import ToolDefinition
 from study_route.tools.searches import chat_tool_catalog
 from study_route.turns import native as study_native
@@ -559,6 +562,7 @@ def create_app(
             db, root, pid, name, raw, before_publish=check_version, after_publish=published
         )
 
+    app.include_router(source_library_routes(open_db, root, MAX_MATERIAL_BYTES))
     app.include_router(knowledge_routes(open_db, upload_material, MAX_MATERIAL_BYTES))
 
     @app.post(
@@ -593,10 +597,10 @@ def create_app(
             404: {"model": schemas.ApiError},
         },
     )
-    def preview(project_id: str, material_id: str, version: str):
+    def preview(project_id: str, material_id: str, version: str, turn_id: str | None = None):
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            library.require_current(db, project_id, material_id, version)
+            project_id = view_owner(db, project_id, material_id, version, turn_id)
             path = library.resolve_pdf(db, root, project_id, material_id, version)
         return FileResponse(path, media_type="application/pdf", content_disposition_type="inline")
 
@@ -611,10 +615,11 @@ def create_app(
         version: str,
         offset: Annotated[int, Query(ge=0)] = 0,
         limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        turn_id: str | None = None,
     ):
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            library.require_current(db, project_id, material_id, version)
+            project_id = view_owner(db, project_id, material_id, version, turn_id)
             issues = library.page_issues(db, project_id, material_id, version)
         return {
             "issues": [link_issue(i) for i in issues[offset : offset + limit]],
@@ -640,10 +645,11 @@ def create_app(
         top: schemas.Unit,
         right: schemas.Unit,
         bottom: schemas.Unit,
+        turn_id: str | None = None,
     ):
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            library.require_current(db, project_id, material_id, version)
+            project_id = view_owner(db, project_id, material_id, version, turn_id)
             path = library.resolve_pdf(db, root, project_id, material_id, version)
         box = schemas.ordered_box((left, top, right, bottom))
         return Response(
@@ -669,10 +675,11 @@ def create_app(
         top: schemas.Unit | None = None,
         right: schemas.Unit | None = None,
         bottom: schemas.Unit | None = None,
+        turn_id: str | None = None,
     ):
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            library.require_current(db, project_id, material_id, version)
+            project_id = view_owner(db, project_id, material_id, version, turn_id)
             path = library.resolve_pdf(db, root, project_id, material_id, version)
         if left is None and top is None and right is None and bottom is None:
             box = None
