@@ -187,7 +187,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition}: {
       <label>消息<textarea value={prompt} maxLength={2000} disabled={busy || !!pending} onChange={e => {
         setPrompt(e.target.value); sessionStorage.setItem(draftKey, e.target.value);
       }} /></label>
-      <ChatLibrarySelection project={project} session={session} locked={busy || !!pending || !!active} onReady={setScopeReady} />
+      <ChatLibrarySelection project={project} session={session} locked={busy || !!pending} onReady={setScopeReady} />
       {materials.length > 0 && <fieldset><legend>本轮选材</legend>
         {materials.map(m => <label key={m.id}><input type="checkbox" checked={selected.includes(m.id)}
           onChange={e => setSelected(ids => e.target.checked ? [...ids, m.id] : ids.filter(id => id !== m.id))} />{m.name}</label>)}

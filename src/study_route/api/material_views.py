@@ -2,6 +2,7 @@
 
 import json
 from contextlib import closing
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated
@@ -14,7 +15,8 @@ from study_route.agent import vision
 from study_route.api import schemas
 from study_route.api.unit_view import render_unit
 from study_route.materials import formats, library, ocr, pages
-from study_route.source_library.scope import view_owner
+from study_route.runtime import ledger
+from study_route.source_library import scope
 
 EDITION = "/api/projects/{project_id}/materials/{material_id}/versions/{version}"
 Binary = {"schema": {"type": "string", "format": "binary"}}
@@ -40,7 +42,18 @@ def link_issue(issue: dict) -> dict:
     return issue | {"anchor": sha256(data.encode()).hexdigest()[:24]}
 
 
-def material_routes(open_db, root: Path) -> APIRouter:
+def source_reader(runtime):
+    """The same live visibility and recorded evidence guard every turn-linked view."""
+
+    def evidence(db, pid, tid):
+        if runtime.saved_visibility(db, pid, tid, []).scope != "visible":
+            return []
+        return ledger.evidence(db, tid) + vision.sources(db, tid)
+
+    return partial(scope.view_owner, evidence=evidence)
+
+
+def material_routes(open_db, root: Path, view_owner) -> APIRouter:
     router = APIRouter(responses={404: {"model": schemas.ApiError}})
 
     @router.get(EDITION + "/provenance")
@@ -112,7 +125,7 @@ def material_routes(open_db, root: Path) -> APIRouter:
     ):
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            owner = view_owner(db, project_id, material_id, version, turn_id)
+            owner = view_owner(db, project_id, material_id, version, turn_id, page=page)
             ref = {"material_id": material_id, "version": version, "page": page, "view": "image"}
             if not isinstance(owner, library.LibraryEditions) or ref not in vision.sources(
                 db, turn_id
@@ -132,7 +145,13 @@ def material_routes(open_db, root: Path) -> APIRouter:
     ):
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            keys = (view_owner(db, project_id, material_id, version, turn_id), material_id, version)
+            keys = (
+                view_owner(
+                    db, project_id, material_id, version, turn_id, page=unit, passage_id=passage_id
+                ),
+                material_id,
+                version,
+            )
             if passage_id and parser is None:
                 parser = library.historical_parser(db, *keys, unit, passage_id)
             info = library.edition_info(db, *keys, parser=parser)

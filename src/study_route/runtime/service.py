@@ -545,12 +545,10 @@ class TurnService:
             ):
                 refs = ledger.evidence(db, tid)
                 try:
-                    editions = json.loads(pinned["editions"])
                     if self._public_visibility(db, row, []).scope != "visible":
                         refs = []
                     else:
-                        if cap.guard:
-                            cap.guard(db, project_id, tid)
+                        editions = gateway.verified_editions(db, cap, project_id, tid, pinned)
                         cap.ports.read(db, project_id, editions, refs, for_model=False)
                 except gateway.Failure:
                     refs = []

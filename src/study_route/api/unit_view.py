@@ -78,9 +78,9 @@ def render_unit(
         original += "?" + urlencode({"turn_id": info["turn_id"]})
     suffix = "?" + escape(urlencode(params)) if params else ""
     nav = [f'<a href="{original}" download>下载同版原件</a>']
-    if current > 1:
+    if not info.get("turn_id") and current > 1:
         nav.append(f'<a href="../{current - 1}/view{suffix}">上一处</a>')
-    if current < info["pages"]:
+    if not info.get("turn_id") and current < info["pages"]:
         nav.append(f'<a href="../{current + 1}/view{suffix}">下一处</a>')
     items = [*unit["blocks"], *unit["issues"]]
     selected = next(
@@ -112,6 +112,8 @@ def render_unit(
     if info.get("historical"):
         title += " · 旧版 " + escape(info["version"][:8])
     body = "".join(entries) or "<p>此处没有可展示的正文。</p>"
+    if info.get("page_image"):
+        body = '<img src="image" alt="原页图像" style="max-width:100%" />' + body
     html = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} · 材料位置</title>
 <style>body{{max-width:54rem;margin:auto;padding:1.5rem;font:1rem/1.65 system-ui,sans-serif;color:#1a2836}}
@@ -123,6 +125,6 @@ section,aside{{margin-top:1rem;padding:.8rem;border:1px solid #ccc;border-radius
     return HTMLResponse(
         html,
         headers={
-            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
+            "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
         },
     )

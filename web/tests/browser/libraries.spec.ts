@@ -123,6 +123,7 @@ test('上传保留相对路径，删除前确认影响，展示环境关闭本�
   await page.getByRole('button',{name:'删除文件'}).click();
   const confirm=page.getByRole('alertdialog');
   await expect(confirm).toContainText('复习');
+  await expect(confirm).toContainText('单元/a.txt');
   expect(deletes).toBe(0);
   await confirm.getByRole('button',{name:'取消'}).click();
   expect(deletes).toBe(0);
@@ -167,8 +168,11 @@ test('明确开关独立视觉服务，展示接收方和可能费用', async ({
     const json = (data: unknown) => route.fulfill({json:data});
     if (path === '/api/status') return json({model_configured:false});
     if (path === '/api/settings/vision') {
-      if (req.method()==='PUT') enabled=req.postDataJSON().enabled;
-      return json({configured:true, main_can_see:false, enabled, recipient:'localhost / test-eye'});
+      if (req.method()==='PUT') {
+        expect(req.postDataJSON().revision).toBe('visual-revision');
+        enabled=req.postDataJSON().enabled;
+      }
+      return json({configured:true, main_can_see:false, enabled, revision:'visual-revision', recipient:'localhost / test-eye'});
     }
     if (path === '/api/projects') return json([]);
     return route.fulfill({status:404});

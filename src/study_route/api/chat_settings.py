@@ -60,6 +60,7 @@ def chat_settings_routes(open_db, *, configured: bool, available: bool) -> APIRo
 class VisionChoice(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     enabled: bool
+    revision: str
 
 
 def vision_routes(open_db, config):
@@ -76,6 +77,8 @@ def vision_routes(open_db, config):
     def enable_vision(body: VisionChoice):
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if body.revision != vision.status(db, config)["revision"]:
+                raise Conflict("视觉模型设置已变化，请重新核对接收方")
             vision.set_enabled(db, config, body.enabled)
             return vision.status(db, config)
 

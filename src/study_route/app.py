@@ -51,7 +51,7 @@ from study_route.agent.runtime import ModelUnavailable, TutorModel, configured_m
 from study_route.api import schemas
 from study_route.api.activity_views import activity_routes
 from study_route.api.chat_settings import chat_settings_routes, vision_routes
-from study_route.api.material_views import link_issue, material_routes
+from study_route.api.material_views import link_issue, material_routes, source_reader
 from study_route.api.organizer_views import organizer_routes
 from study_route.api.path_views import learning_routes
 from study_route.api.pdf_preview import read_page, region_pdf
@@ -61,13 +61,14 @@ from study_route.api.source_library_views import source_library_routes
 from study_route.api.study_runs import public_turn, study_routes
 from study_route.api.turn_views import turn_routes
 from study_route.db import connect, default_data_dir
+from study_route.materials import editions as library_editions
 from study_route.materials import library, ocr
 from study_route.runtime import bridge, contracts, gateway, worker
 from study_route.runtime import store as runtime_store
 from study_route.runtime.service import TurnService
 from study_route.source_library import catalog as library_catalog
 from study_route.source_library import folders, management
-from study_route.source_library.scope import view_owner
+from study_route.source_library import selection as library_selection
 from study_route.tools import ToolDefinition
 from study_route.tools.searches import chat_tool_catalog
 from study_route.turns import native as study_native
@@ -149,6 +150,7 @@ def create_app(
         library.init_db(db)
         service.init_db(db)
         library_catalog.bootstrap(db)
+        library_editions.recover_candidates(db, root)
         management.retry_cleanup(db, root)
         quiz.init_db(db)
         jobs.init_db(db)
@@ -209,6 +211,10 @@ def create_app(
         web_provider=web_provider,
         web_accepting=chat_accepting and "chat" in enabled,
     )
+    if chat_accepting:
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            library_selection.observe_model_policy(db, chat_gateway.library_policy)
     if chat_gateway.tool_catalog is None:
         catalog = chat_tool_catalog(chat_gateway, web_provider, tuple(chat_tool_definitions))
         chat_gateway = replace(
@@ -284,7 +290,8 @@ def create_app(
 
     exposed = runtime_v2 or has_v2 or bool(runtime.activity_admissions)
     app.include_router(turn_routes(open_db, runtime), include_in_schema=exposed)
-    app.include_router(material_routes(open_db, root))
+    view_owner = source_reader(runtime)
+    app.include_router(material_routes(open_db, root, view_owner))
     app.include_router(quiz_routes(open_db, tutor))
     runtime.closed_capabilities = frozenset({"chat"} - enabled)
     app.include_router(
@@ -609,10 +616,18 @@ def create_app(
             404: {"model": schemas.ApiError},
         },
     )
-    def preview(project_id: str, material_id: str, version: str, turn_id: str | None = None):
+    def preview(
+        project_id: str,
+        material_id: str,
+        version: str,
+        turn_id: str | None = None,
+        page: int | None = None,
+    ):
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            project_id = view_owner(db, project_id, material_id, version, turn_id)
+            project_id = view_owner(
+                db, project_id, material_id, version, turn_id, page=(page or 0) if turn_id else None
+            )
             path = library.resolve_pdf(db, root, project_id, material_id, version)
         return FileResponse(path, media_type="application/pdf", content_disposition_type="inline")
 
@@ -661,7 +676,9 @@ def create_app(
     ):
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            project_id = view_owner(db, project_id, material_id, version, turn_id)
+            project_id = view_owner(
+                db, project_id, material_id, version, turn_id, page=(page or 0) if turn_id else None
+            )
             path = library.resolve_pdf(db, root, project_id, material_id, version)
         box = schemas.ordered_box((left, top, right, bottom))
         return Response(
@@ -691,7 +708,9 @@ def create_app(
     ):
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            project_id = view_owner(db, project_id, material_id, version, turn_id)
+            project_id = view_owner(
+                db, project_id, material_id, version, turn_id, page=(page or 0) if turn_id else None
+            )
             path = library.resolve_pdf(db, root, project_id, material_id, version)
         if left is None and top is None and right is None and bottom is None:
             box = None

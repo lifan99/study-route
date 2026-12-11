@@ -1514,6 +1514,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/source-libraries/{lid}/files/{mid}/versions/{version}/units/{page}/image": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Owner Image */
+        get: operations["owner_image_api_source_libraries__lid__files__mid__versions__version__units__page__image_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/source-libraries/{lid}/impact": {
         parameters: {
             query?: never;
@@ -2778,6 +2795,8 @@ export interface components {
         VisionChoice: {
             /** Enabled */
             enabled: boolean;
+            /** Revision */
+            revision: string;
         };
         /** Edit */
         study_route__activities__editions__Edit: {
@@ -7505,7 +7524,9 @@ export interface operations {
     };
     owner_view_api_source_libraries__lid__files__mid__versions__version__units__page__view_get: {
         parameters: {
-            query?: never;
+            query?: {
+                part?: number;
+            };
             header?: never;
             path: {
                 lid: string;
@@ -7542,6 +7563,47 @@ export interface operations {
                 };
                 content: {
                     "text/html": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    owner_image_api_source_libraries__lid__files__mid__versions__version__units__page__image_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lid: string;
+                mid: string;
+                version: string;
+                page: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };
@@ -8057,6 +8119,7 @@ export interface operations {
         parameters: {
             query?: {
                 turn_id?: string | null;
+                page?: number | null;
             };
             header?: never;
             path: {

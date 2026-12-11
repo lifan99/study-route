@@ -1,6 +1,8 @@
 """Publish a complete document under one library-relative path."""
 
 import hashlib
+import re
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
 
@@ -46,6 +48,33 @@ def _searchable(db, mid, version):
     ).fetchone()
 
 
+def recover_candidates(db, root):
+    """At startup, under the writer lock, remove only marked, unpublished originals."""
+    managed = root / "materials"
+    if managed.is_symlink():
+        return
+    for marker in managed.glob("*/*/.library-candidate"):
+        directory = marker.parent
+        mid, ver = directory.parent.name, directory.name
+        if (
+            directory.is_symlink()
+            or directory.parent.is_symlink()
+            or marker.is_symlink()
+            or not re.fullmatch("[a-f0-9]{32}", mid)
+            or not re.fullmatch("[a-f0-9]{64}", ver)
+        ):
+            continue
+        with suppress(OSError, UnicodeError):
+            fmt = marker.read_text(encoding="ascii")
+            if fmt not in library.FORMATS:
+                continue
+            if not db.execute(
+                "SELECT 1 FROM material_versions WHERE material_id=? AND version=?", (mid, ver)
+            ).fetchone():
+                library._original_path(root, mid, ver, fmt).unlink(missing_ok=True)
+            marker.unlink()
+
+
 def put(db, root, lid, path, raw):
     directory, name = normalize_path(path)
     fmt = material_format(name)
@@ -73,7 +102,10 @@ def put(db, root, lid, path, raw):
         ):
             raise library.SourceChanged("文件已变化，请刷新资料库")
 
+    pending = None
+
     def validate(conn, mid, ver, original):
+        nonlocal pending
         if hashlib.sha256(original.read_bytes()).hexdigest() != ver:
             raise ValueError("原件校验失败")
         pages = conn.execute(
@@ -93,6 +125,11 @@ def put(db, root, lid, path, raw):
             else:
                 raise ValueError("缺少可检索内容")
 
+        # The rename precedes SQLite commit. Keep a durable hint across outer rollbacks.
+        if not library._original_path(root, mid, ver, fmt).exists():
+            pending = original.parent / ".library-candidate"
+            pending.write_text(fmt, encoding="ascii")
+
     doc = library.ingest(
         db,
         root,
@@ -104,6 +141,9 @@ def put(db, root, lid, path, raw):
         before_publish=lock,
         validate_candidate=validate,
     )
+    if pending and not db.in_transaction:
+        with suppress(OSError):
+            pending.unlink(missing_ok=True)
     return WriteResult(doc["id"], doc["version"], "replaced" if previous else "created")
 
 

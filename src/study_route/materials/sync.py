@@ -43,9 +43,7 @@ def register(db: sqlite3.Connection, project_id: str, kind: str, location: str, 
     if period < 60 or kind not in {"folder", "github", "web"}:
         raise ValueError("来源类型或间隔无效")
     if kind == "folder":
-        location = str(folders.checked(location))
-        if not Path(location).is_dir():
-            raise ValueError("需要本机材料目录")
+        location = str(folders.checked(location, db=db))
     elif kind == "web":
         _origin(location)
     else:
@@ -103,15 +101,21 @@ class _PageText(HTMLParser):
             self.words.append(data.strip())
 
 
-def _snapshot(source, client) -> Iterator[tuple[str, str, bytes, bytes | None]]:
+def _snapshot(source, client, root) -> Iterator[tuple[str, str, bytes, bytes | None]]:
     import json
 
     location = source["location"]
     if source["kind"] == "folder":
-        root = folders.checked(location)
-        for path in folders.files(root):
-            with path.open("rb") as f:
-                yield path.relative_to(root).as_posix(), path.name, f.read(FILE_LIMIT + 1), None
+        folder = folders.checked(location, root=root)
+        if str(folder) != location:
+            raise PermissionError("不能同步已变化的目录")
+        for path in folders.files(folder):
+            yield (
+                path.relative_to(folder).as_posix(),
+                path.name,
+                folders.read(folder, path, FILE_LIMIT),
+                None,
+            )
     elif source["kind"] == "github":
         repo, ref = _repository(location)
         base = "https://api.github.com/repos/" + repo + "/git/"
@@ -189,7 +193,7 @@ def refresh(root: Path, source_id: str, *, client: httpx.Client) -> None:
         try:
             snapshot = {}
             total = 0
-            for key, name, raw, capture in _snapshot(source, client):
+            for key, name, raw, capture in _snapshot(source, client, root):
                 total += len(raw) + len(capture or b"")
                 if (
                     len(raw) > FILE_LIMIT

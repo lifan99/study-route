@@ -52,8 +52,11 @@ def set_selection(db, pid, sid, mode, ids):
         raise ValueError("指定资料库时请选择至少一个库")
     require_libraries(db, pid, ids)
     # Removal is durable even when the very same selection is granted again.
-    if mode != "inherit":
-        for lid in allowed(db, pid) - set(ids):
+    # Explicit choices revoke removed libraries. Editing workspace defaults alone
+    # intentionally leaves already running turns pinned to the earlier defaults.
+    keep = set(defaults(db, pid) if mode == "inherit" else ids)
+    if mode != "inherit" or selection(db, pid, sid)["mode"] == "selected":
+        for lid in allowed(db, pid) - keep:
             _invalidate(db, pid, sid, lid)
     db.execute(
         """INSERT INTO session_libraries VALUES(?,?,?,?,?) ON CONFLICT(project_id,session_id)
@@ -77,6 +80,17 @@ def _invalidate(db, pid, sid, lid):
        ON CONFLICT(project_id,session_id,library_id) DO UPDATE SET generation=generation+1""",
         (pid, sid, lid),
     )
+
+
+def observe_model_policy(db, policy_for):
+    """A later grant must never bring an earlier, explicitly revoked call back."""
+    for pid, route in db.execute("SELECT project_id,route FROM library_model_routes").fetchall():
+        policy = policy_for(db, pid)
+        if policy.enabled and policy.route == route:
+            continue
+        for lid in allowed(db, pid):
+            _invalidate(db, pid, "", lid)
+        db.execute("DELETE FROM library_model_routes WHERE project_id=?", (pid,))
 
 
 def revoke(db, pid, lid):

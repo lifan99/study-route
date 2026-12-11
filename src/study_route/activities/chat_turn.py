@@ -55,6 +55,8 @@ def tool_execution_route(model_route: object, protocol: int) -> str:
     return TOOL_PLAN_ROUTE_PREFIX + hashlib.sha256(identity.encode()).hexdigest()
 
 
+_PAGE_MISSING = "无法读取指定页。请核对文件和页码，或在资料库中打开原件。"
+_PAGE_NO_TEXT = "指定页没有可核对的文字。可以尝试看图或在资料库中打开原件。"
 _MISSING = "当前可核对的依据不足，无法确认所问内容。可以补充原文或缩小问题范围。"
 _UNSUPPORTED = "这份回答的引句或结论未能通过原文核对，暂时无法确认。"
 _PARTIAL = "其余部分在当前资料中缺少可核对的依据。"
@@ -275,7 +277,10 @@ class ChatGateway(TurnGateway):
         )
 
     def guard(self, db, pid, tid, *, check_memory=True):
-        ctx = chat_context.load(db, pid, tid, check_memory=check_memory)
+        policy = self.library_policy(db, pid)
+        ctx, verified = chat_context.checked_context(
+            db, pid, tid, check_memory=check_memory, policy=policy
+        )
         if (
             ctx.get("attachments") or ctx.get("external_conversation")
         ) and pid not in self.private_input_projects:
@@ -283,15 +288,13 @@ class ChatGateway(TurnGateway):
 
         if ctx.get("library_pin"):
             if (
-                ctx["library_pin"].get("vision") != page_vision.identity(db, self.vision)
+                ctx["library_pin"].get("vision") != policy.vision
                 and db.execute(
                     "SELECT 1 FROM runtime_calls WHERE turn_id=? AND step GLOB 'vision.*'", (tid,)
                 ).fetchone()
             ):
                 raise Failure("scope_changed")
-            return chat_context.checked_library_scope(
-                db, pid, tid, "resume", self.library_policy(db, pid), ctx
-            )
+            return verified
 
     def library_policy(self, db, pid):
         return scope.Policy(
@@ -338,7 +341,20 @@ class ChatGateway(TurnGateway):
             return explicit
         return scope.check(db, frozen, policy, "read")
 
+    def read(self, db, pid, editions, refs, *, for_model):
+        passages = super().read(db, pid, editions, refs, for_model=for_model)
+        if for_model and isinstance(editions, library.LibraryEditions):
+            for passage in passages:
+                passage["library_location"] = {
+                    key: passage[key] for key in ("material_id", "version", "page")
+                }
+        return passages
+
     def read_scope(self, db, pid, tid, editions):
+        # pin() excludes reader selections from library turns. The host already
+        # verified this scope in the current transaction.
+        if isinstance(editions, library.LibraryEditions):
+            return editions, None
         source = chat_context.load(db, pid, tid)["source"]
         if source is None:
             return editions, None
@@ -381,6 +397,8 @@ class ChatGateway(TurnGateway):
             _UNSUPPORTED,
             *_WEB_LIMITS.values(),
             page_vision.UNAVAILABLE,
+            _PAGE_MISSING,
+            _PAGE_NO_TEXT,
         }:
             return reply["text"], []
         # An implicit history may carry a previous source. A general answer chosen for
@@ -416,6 +434,7 @@ def _eligible_passages(passages: list[dict], context: dict) -> list[dict]:
 
 def _model_passage(passage: dict) -> dict:
     visible = {"id": passage["id"], "text": passage["text"][:1600]}
+    visible.update(passage.get("library_location", {}))
     locator = passage.get("locator") or {}
     sheet = locator.get("sheet")
     # A worksheet name can distinguish identical row labels. It is not part of the quote.
@@ -745,6 +764,10 @@ def _finish(
 ) -> Outcome:
     passages = _eligible_passages(execution.passages(), packet)
     observations = [o["data"] for o in packet.get("tool_results", [])]
+    if observations:
+        issue = observations[-1].get("page_error")
+        if issue:
+            return _gap(_PAGE_NO_TEXT if issue == "no_text" else _PAGE_MISSING)
     text_only = [o for o in observations if o.get("status") == "vision_unavailable"]
     if text_only:
         if not passages or not any(o.get("passage_count") for o in text_only):
@@ -954,10 +977,8 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
             if result.search_query is not None:
                 searches.append(result.search_query)
             if result.information is not None:
-                data = page_vision.observation(
-                    execution, result.information, bound.slot, request.prompt
-                )
-                if data.get("status") == "vision_unavailable" and data.get("passage_count"):
+                data = page_vision.observation(execution, result.information, bound, request.prompt)
+                if data.get("page_ref") and data.get("passage_count"):
                     required = True
                 observations.append({"tool": bound.tool, "data": data})
             if result.receipt is None:

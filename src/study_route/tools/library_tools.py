@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from study_route.materials import library, pages
 from study_route.tools import ToolDefinition, ToolResult, TurnView
 
+PAGE_TOOL = "read_material_page"
 SEARCH_MATERIALS = ("search_materials", "1.0.0")
 
 
@@ -50,6 +51,11 @@ def read_page(bound, execution):
         result = pages.read_page(
             db, editions, args["material_id"], args["page"], "text" if fallback else args["view"]
         )
+        info = result["information"]
+        if info.get("status") in ("unavailable", "no_text") and not (
+            fallback and info.get("page_ref")
+        ):
+            info["page_error"] = info["status"]
         if fallback and result["information"].get("page_ref"):
             result["information"]["status"] = "vision_unavailable"
         return result
@@ -88,7 +94,7 @@ def definitions(gateway):
             execute=execute_materials,
         ),
         ToolDefinition(
-            name="read_material_page",
+            name=PAGE_TOOL,
             version="1.0.0",
             description="核对获准资料指定页。页码从1起，默认文字。仅在需要图表、照片或扫描页时用 image。不能引用邻页。",
             parameters=Page,

@@ -149,7 +149,11 @@ def test_answer_to_clarification_remains_searchable_after_a_long_initial_prompt(
 
 def test_rebuild_leaves_stale_postings_out_and_archive_blocks_a_queued_run(tmp_path, monkeypatch):
     monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "1")
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", str(tmp_path))
+    external = tmp_path / "source"
+    external.mkdir()
+    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", str(external))
+    tmp_path = tmp_path / "instance"
+    tmp_path.mkdir()
     from test_app import api
 
     url, q = prepare_chat(tmp_path)
@@ -177,7 +181,7 @@ def test_rebuild_leaves_stale_postings_out_and_archive_blocks_a_queued_run(tmp_p
             ON p.passage_rowid=f.rowid WHERE p.material_id=? AND p.version=?""",
             (other["id"], other["version"]),
         ).fetchone()
-        sid = sync.register(db, pid, "folder", str(tmp_path), 3600)
+        sid = sync.register(db, pid, "folder", str(external), 3600)
         db.execute("INSERT INTO source_members VALUES(?,?,?,1)", (mid, sid, "index.txt"))
         sync.archive(db, sid)
         assert not db.execute(
@@ -193,7 +197,11 @@ def test_rebuild_leaves_stale_postings_out_and_archive_blocks_a_queued_run(tmp_p
 @pytest.mark.parametrize("resource", ["material", "attachment", "memory"])
 def test_revocation_after_lookup_prevents_the_next_model_send(tmp_path, monkeypatch, resource):
     monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "1")
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", str(tmp_path))
+    external = tmp_path / "source"
+    external.mkdir()
+    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", str(external))
+    tmp_path = tmp_path / "instance"
+    tmp_path.mkdir()
     from study_route.agent.chat_model import ChatModelGateway
 
     url, q = prepare_chat(tmp_path)
@@ -218,7 +226,7 @@ def test_revocation_after_lookup_prevents_the_next_model_send(tmp_path, monkeypa
             .json()
         )
         with closing(connect(tmp_path)) as db, db:
-            sid = sync.register(db, pid, "folder", str(tmp_path), 3600)
+            sid = sync.register(db, pid, "folder", str(external), 3600)
             db.execute("INSERT INTO source_members VALUES(?,?,?,1)", (mid, sid, "index.txt"))
         stage = ChatModelGateway.stage
         changed = []

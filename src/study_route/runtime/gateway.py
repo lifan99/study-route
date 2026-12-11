@@ -16,6 +16,16 @@ StageAuthorization = Callable[[sqlite3.Connection], bool]
 STAGE_SCOPE_CHANGED = "stage_scope_changed"
 
 
+def verified_editions(db, cap, pid, tid, pinned):
+    editions = json.loads(pinned["editions"])
+    verified = cap.guard(db, pid, tid) if cap.guard else None
+    if verified is not None:
+        if verified != editions:
+            raise Failure("scope_changed")
+        return verified
+    return editions
+
+
 class Failure(ValueError):
     """A stable, non-sensitive domain reason safe for the public progress view."""
 
@@ -113,16 +123,12 @@ class Execution:
             raise Conflict("回合执行权已失效")
 
     def _scope(self, db: sqlite3.Connection) -> tuple[dict, Limits, str | None]:
-        verified = self.capability.guard(db, self.pid, self.tid) if self.capability.guard else None
+        # Keep the host-verified edition type through live reads and historical receipts.
         pinned = ledger.scope(db, self.tid)
         if pinned["route_id"] != self.ports.route_id:
             raise Failure("scope_changed")
         limits = Limits(**json.loads(pinned["limits_json"])).restricted_by(self.ports.limits)
-        editions = json.loads(pinned["editions"])
-        if verified is not None:
-            if verified != editions:
-                raise Failure("scope_changed")
-            editions = verified
+        editions = verified_editions(db, self.capability, self.pid, self.tid, pinned)
         return editions, limits, pinned["dispatch_blocker"]
 
     def admitted_limits(self) -> Limits:
@@ -131,8 +137,10 @@ class Execution:
             pinned = ledger.scope(db, self.tid)
             return Limits(**json.loads(pinned["limits_json"]))
 
-    def _passages(self, db: sqlite3.Connection, *, for_model: bool) -> list[dict]:
-        editions, _, blocked = self._scope(db)
+    def _passages(
+        self, db: sqlite3.Connection, *, for_model: bool, checked_scope=None
+    ) -> list[dict]:
+        editions, _, blocked = checked_scope or self._scope(db)
         if for_model and blocked:
             raise Failure(blocked)
         return self.ports.read(
@@ -268,9 +276,9 @@ class Execution:
             raise ValueError("invalid read step")
         with self.write() as db:
             self._owned(db)
-            editions, _, _ = self._scope(db)
-            self._passages(db, for_model=True)
-            selected, passage_id = self.ports.read_scope(db, self.pid, self.tid, editions)
+            checked = self._scope(db)
+            self._passages(db, for_model=True, checked_scope=checked)
+            selected, passage_id = self.ports.read_scope(db, self.pid, self.tid, checked[0])
             saved = ledger.call(db, self.tid, step)
             if saved:
                 if saved["state"] != "completed":

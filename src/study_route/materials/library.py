@@ -1,9 +1,12 @@
 """Project-scoped, versioned material originals and their searchable passages."""
 
 import hashlib
+import heapq
 import json
+import math
 import os
 import sqlite3
+from collections import Counter
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
@@ -337,11 +340,12 @@ def file_page(db, editions, name, offset):
         raise ValueError("目录需要已获准的资料库范围")
     source = """ FROM materials m JOIN json_each(?) j ON m.id=j.key
         JOIN material_versions v ON v.material_id=m.id AND v.version=j.value
+        JOIN source_libraries s ON s.id=m.library_id
         WHERE m.library_id IS NOT NULL AND instr(lower(m.name),lower(?))>0"""
     args = (json.dumps(editions), name)
     total = db.execute("SELECT count(*)" + source, args).fetchone()[0]
     rows = db.execute(
-        "SELECT m.id,m.name,m.relative_directory,v.pages,v.version"
+        "SELECT m.id,m.name,m.relative_directory,v.pages,v.version,s.name AS library_name"
         + source
         + " ORDER BY m.name,m.relative_directory,m.id LIMIT 12 OFFSET ?",
         (*args, min(offset, total)),
@@ -498,6 +502,36 @@ def _nearby_text(anchor: dict, candidate: dict) -> bool:
     )
 
 
+def _rank_scoped_matches(rows, terms, limit):
+    """BM25 over matching authorized passages. Global FTS statistics include other libraries."""
+    query = set(terms)
+    candidates = []
+    frequency = Counter()
+    length = 0
+    for row in rows:
+        tokens_in_row = row["indexed_terms"].split()
+        counts = Counter(t for t in tokens_in_row if t in query)
+        frequency.update(counts.keys())
+        length += len(tokens_in_row)
+        candidates.append((row, len(tokens_in_row), counts))
+    if not candidates:
+        return []
+    n = len(candidates)
+    mean = max(length / n, 1)
+    weights = {word: math.log1p((n - df + 0.5) / (df + 0.5)) for word, df in frequency.items()}
+
+    def rank(item):
+        row, size, counts = item
+        scale = 1.2 * (0.25 + 0.75 * size / mean)
+        score = sum(weights[t] * count * 2.2 / (count + scale) for t, count in counts.items())
+        return -score, row["position"]
+
+    return [
+        {k: row[k] for k in row.keys() if k not in {"position", "indexed_terms"}}
+        for row, _, _ in heapq.nsmallest(limit, candidates, key=rank)
+    ]
+
+
 def search_candidates(
     conn: sqlite3.Connection,
     project_id: str,
@@ -518,8 +552,12 @@ def search_candidates(
     pinned = json.dumps(editions) if editions is not None else None
     current = "" if isinstance(project_id, LibraryEditions) else "AND m.version=p.version"
     predicate, owner_arg = _owner(project_id)
+    scoped = isinstance(project_id, LibraryEditions)
+    extra = ",material_fts.words AS indexed_terms,p.passage_rowid AS position" if scoped else ""
+    ranking = "" if scoped else "ORDER BY rank,p.passage_rowid LIMIT ?"
+    args = (pinned, pinned, match, _active_parsers(), owner_arg, *material_ids)
     rows = conn.execute(
-        f"""SELECT p.id, p.material_id, p.version, p.page, m.name, l.parser_version, l.box, l.kind, l.locator
+        f"""SELECT p.id, p.material_id, p.version, p.page, m.name, l.parser_version, l.box, l.kind, l.locator{extra}
             FROM material_fts
             JOIN material_passages p ON p.passage_rowid=material_fts.rowid
             JOIN material_passage_locations l ON l.passage_rowid=p.passage_rowid
@@ -528,9 +566,11 @@ def search_candidates(
             WHERE p.version=CASE WHEN ? IS NULL THEN m.version ELSE (SELECT value FROM json_each(?) WHERE key=m.id) END
                 AND material_fts MATCH ? AND l.parser_version=json_extract(?, '$.' || v.format)
                 AND p.evidence_use='eligible' AND {predicate} AND m.id IN ({placeholders})
-            ORDER BY rank, p.passage_rowid LIMIT ?""",
-        (pinned, pinned, match, _active_parsers(), owner_arg, *material_ids, 2 * limit),
+            {ranking}""",
+        args if scoped else (*args, 2 * limit),
     )
+    if scoped:
+        rows = _rank_scoped_matches(rows, terms, 2 * limit)
     ranked = [_located_passage(row) for row in rows]
     selected = ranked[:limit]
     if len(ranked) > limit and limit > 1:

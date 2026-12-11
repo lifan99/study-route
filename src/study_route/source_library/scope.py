@@ -95,17 +95,22 @@ def local_editions(db, pid, editions):
     return owners.keys() == editions.keys() and set(owners.values()) <= catalog.allowed(db, pid)
 
 
-def authorize_open(db, pid, mid, version, tid=None):
+def authorize_open(db, pid, mid, version, tid=None, *, evidence=None, page=None, passage_id=None):
     if not local_editions(db, pid, {mid: version}):
         raise KeyError("资料不可用")
-    if tid:
-        frozen = load_pin(db, pid, tid)
-        if not frozen or frozen.editions.get(mid) != version:
-            raise KeyError("资料不可用")
-        try:
-            check(db, frozen, Policy(True, frozen.route), "read")
-        except ScopeChanged:
-            raise KeyError("资料不可用") from None
+    if tid is None:
+        return
+    frozen = load_pin(db, pid, tid)
+    if not frozen or frozen.editions.get(mid) != version or not evidence:
+        raise KeyError("资料不可用")
+    if not any(
+        ref.get("material_id") == mid
+        and ref.get("version") == version
+        and (page is None or ref.get("page") == page)
+        and (passage_id is None or ref.get("passage_id") == passage_id)
+        for ref in evidence(db, pid, tid)
+    ):
+        raise KeyError("该回合没有此处证据")
 
 
 def load_pin(db, pid, tid):
@@ -120,12 +125,14 @@ def load_pin(db, pid, tid):
     return None
 
 
-def view_owner(db, pid, mid, version, tid=None):
+def view_owner(db, pid, mid, version, tid=None, *, evidence=None, page=None, passage_id=None):
     """Select an exact library edition or retain the project reader's current-only contract."""
     if db.execute(
         "SELECT 1 FROM materials WHERE id=? AND library_id IS NOT NULL", (mid,)
     ).fetchone():
-        authorize_open(db, pid, mid, version, tid)
+        authorize_open(
+            db, pid, mid, version, tid, evidence=evidence, page=page, passage_id=passage_id
+        )
         return LibraryEditions({mid: version})
     from study_route.materials.library import require_current
 

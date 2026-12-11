@@ -58,7 +58,7 @@ export function Sources({ projectId, sources, turnId }: { projectId: string; sou
       {sources.map((c, i) => (
         <li key={i}>
           <QuotedSource citation={c} />
-          <SourceLink title={c.name + ' · ' + (c.locator?.label || ('第 ' + c.page + ' 页'))} href={hrefFor(c.locator ? unitViewUrl(editionUrl(projectId, c), c.locator.unit, c.parser_version, c.passage_id) : pdfUrl(projectId, c, c.page))}>
+          <SourceLink title={c.name + ' · ' + (c.locator?.label || ('第 ' + c.page + ' 页'))} href={hrefFor(c.locator || turnId ? unitViewUrl(editionUrl(projectId, c), c.locator?.unit ?? c.page, c.parser_version, c.passage_id) : pdfUrl(projectId, c, c.page))}>
             <Icon name="file" size={14} />
             {c.name} · {c.locator?.label || ('第 ' + c.page + ' 页')}<Icon name="link" size={13} />
           </SourceLink>

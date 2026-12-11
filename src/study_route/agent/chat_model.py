@@ -189,6 +189,19 @@ class ChatModelGateway(ModelGateway):
                 packet.get("may_search_web") if stage == "plan" else packet.get("web_evidence")
             )
             instructions = (_WEB_INSTRUCTIONS if use_web_format else _INSTRUCTIONS)[stage]
+        if packet.get("tool_protocol") and stage in ("plan", "answer"):
+            if any(
+                item["data"].get("interpretation") and item["data"].get("page_ref")
+                for item in packet.get("tool_results", [])
+            ):
+                visual = "工具返回的 interpretation 是已核验页码的图像解读。可以据此回答看图问题，说明是图像解读并标明页码，不能当作逐字原文。"
+                if stage == "answer" and not packet.get("passages"):
+                    instructions = (
+                        visual
+                        + "只依据图像解读回答，无法判断就返回 insufficient。回答返回 text 和空 citations，不要编造引文。"
+                    )
+                else:
+                    instructions += visual
         return self.request_json(
             _COMMON + instructions,
             packet | {"stage": stage},

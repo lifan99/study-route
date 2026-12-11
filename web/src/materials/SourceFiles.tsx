@@ -108,7 +108,7 @@ export function SourceFiles({library,localFolders,reload,revision}:{
       <button className="quiet source-danger" onClick={()=>confirm()}>删除资料库</button>
     </fieldset>
     {pending&&<div className="source-confirm" role="alertdialog" aria-label="确认删除">
-      <strong>永久删除「{pending.file?.name??library.name}」？</strong>
+      <strong>永久删除「{pending.file?[pending.file.relative_directory,pending.file.name].filter(Boolean).join('/'):library.name}」？</strong>
       <p>涉及 {pending.info.file_count} 份文件。受影响的工作区有{labels(pending.info)}。</p>
       <p>所有受管版本和索引都会删除，没有回收站。外部原件和其他库的副本会保留。再次同步可能重新导入。</p>
       <div className="actions"><button onClick={()=>setPending(undefined)}>取消</button>

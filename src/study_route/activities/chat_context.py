@@ -2,7 +2,6 @@
 
 import json
 import sqlite3
-from collections.abc import Mapping
 
 from study_route.materials import library, turn_evidence
 from study_route.materials.quotes import original_quote
@@ -158,6 +157,8 @@ def freeze(
 
     selection.touch_session(db, pid, spec.session_id)
     grant = getattr(editions, "pin", None)
+    if grant:
+        db.execute("INSERT OR REPLACE INTO library_model_routes VALUES(?,?)", (pid, grant.route))
     parent = _parent(db, pid, spec, editions)
     # A recent attachment/import is private even if its reply is ineligible for V2
     # history. A goal or ordinary memories alone do not make a query a private binding.
@@ -305,7 +306,9 @@ def freeze(
         )
 
 
-def _checked(db: sqlite3.Connection, pid: str, tid: str, *, check_memory: bool = True) -> Mapping:
+def checked_context(
+    db: sqlite3.Connection, pid: str, tid: str, *, check_memory: bool = True, policy=None
+):
     row = db.execute(
         """SELECT c.*,a.editions,a.spec FROM runtime_chat_context c JOIN activity_runs a ON a.id=c.turn_id
          WHERE a.project_id=? AND c.turn_id=?""",
@@ -317,8 +320,9 @@ def _checked(db: sqlite3.Connection, pid: str, tid: str, *, check_memory: bool =
         raise Failure("scope_changed")
     ctx = json.loads(row["context"])
     editions = json.loads(row["editions"])
+    verified = None
     if ctx.get("library_pin"):
-        verified = checked_library_scope(db, pid, tid, "read", ctx=ctx)
+        verified = checked_library_scope(db, pid, tid, "read", policy, ctx=ctx)
         if verified != editions:
             raise Failure("scope_changed")
         editions = verified
@@ -333,20 +337,21 @@ def _checked(db: sqlite3.Connection, pid: str, tid: str, *, check_memory: bool =
                     raise Failure("scope_changed")
         except KeyError:
             raise Failure("scope_changed") from None
-    try:
-        turn_evidence.check_scope(db, pid, editions)
-    except turn_evidence.ScopeChanged:
-        raise Failure("scope_changed") from None
-    return row
+    if verified is None:
+        try:
+            turn_evidence.check_scope(db, pid, editions)
+        except turn_evidence.ScopeChanged:
+            raise Failure("scope_changed") from None
+    return ctx, verified
 
 
 def guard(db: sqlite3.Connection, pid: str, tid: str) -> None:
     """A revoked memory epoch cannot be used by a model or its late publication."""
-    _checked(db, pid, tid)
+    checked_context(db, pid, tid)
 
 
 def load(db: sqlite3.Connection, pid: str, tid: str, *, check_memory: bool = True) -> dict:
-    return json.loads(_checked(db, pid, tid, check_memory=check_memory)["context"])
+    return checked_context(db, pid, tid, check_memory=check_memory)[0]
 
 
 def checked_library_scope(db, pid, tid, purpose, policy=None, ctx=None):

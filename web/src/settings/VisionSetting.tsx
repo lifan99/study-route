@@ -3,7 +3,7 @@ import { message, request } from '../api/client';
 import { putJson } from '../materials/libraries';
 
 const endpoint = '/api/settings/vision';
-type State = { main_can_see: boolean; configured: boolean; enabled: boolean; recipient: string | null };
+type State = { revision: string; main_can_see: boolean; configured: boolean; enabled: boolean; recipient: string | null };
 
 export function VisionSetting() {
   const [settings, setSettings] = useState<State>();
@@ -19,8 +19,11 @@ export function VisionSetting() {
   async function save(enabled: boolean) {
     setSaving(true);
     setError('');
-    try { setSettings(await putJson<State>(endpoint, { enabled })); }
-    catch (e) { setError(message(e)); }
+    try { setSettings(await putJson<State>(endpoint, { enabled, revision: settings?.revision })); }
+    catch (e) {
+      setError(message(e));
+      setSettings(await request<State>(endpoint).catch(() => undefined));
+    }
     finally { setSaving(false); }
   }
   return <>

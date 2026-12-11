@@ -32,7 +32,18 @@ def picture():
 
 
 @pytest.mark.parametrize(
-    "mode", ["main", "separate", "unavailable", "fallback", "revoke", "unknown", "budget", "cancel"]
+    "mode",
+    [
+        "main",
+        "separate",
+        "unavailable",
+        "fallback",
+        "revoke",
+        "unknown",
+        "budget",
+        "cancel",
+        "repeat",
+    ],
 )
 def test_exactly_one_visual_recipient_and_safe_resume(tmp_path, mode):
     from study_route.agent import vision
@@ -49,7 +60,7 @@ def test_exactly_one_visual_recipient_and_safe_resume(tmp_path, mode):
         )
 
     def plan(packet, script):
-        if not packet["tool_results"]:
+        if len(packet["tool_results"]) < (2 if mode == "repeat" else 1):
             return {
                 "action": "use_tool",
                 "tool": "read_material_page",
@@ -117,7 +128,9 @@ def test_exactly_one_visual_recipient_and_safe_resume(tmp_path, mode):
         settings = "/api/settings/vision"
         assert "fake-key" not in c.get(settings).text
         if mode not in ("unavailable", "fallback"):
-            c.put(settings, json={"enabled": True}).raise_for_status()
+            c.put(
+                settings, json={"enabled": True, "revision": c.get(settings).json()["revision"]}
+            ).raise_for_status()
         base = f"/api/projects/{pid}"
         tid = submit(c, base, "figure", prompt="read chart")
         phase = {"revoke": "failed", "unknown": "reconciliation_required", "budget": "failed"}.get(
@@ -168,3 +181,34 @@ def test_exactly_one_visual_recipient_and_safe_resume(tmp_path, mode):
                 assert ledger.spent(db, tid)[1] == len(script.packets) + 1
         if mode in ("revoke", "unknown", "cancel"):
             assert "blue figure" not in str(script.packets) and "blue figure" not in saved
+
+
+def test_cannot_enable_a_changed_visual_recipient(tmp_path):
+    from study_route.agent import vision
+    from study_route.agent.turn_gateway import ModelGateway
+
+    pid, _, _ = setup_library(tmp_path)
+    gateway = counting_gateway(pid, [], ModelScript(lambda *_: None), {"local": 0})
+
+    def at(port):
+        return replace(
+            gateway,
+            vision=vision.Vision(
+                tmp_path,
+                False,
+                ModelGateway(enabled=True, base_url=f"http://127.0.0.1:{port}/v1", model="eye"),
+            ),
+        )
+
+    path = "/api/settings/vision"
+    with loopback(tmp_path, at(9987)) as c:
+        shown = c.get(path).json()
+    with loopback(tmp_path, at(9988)) as c:
+        actual = c.get(path).json()
+        assert "9987" in shown["recipient"] and "9988" in actual["recipient"]
+        assert c.put(path, json={"enabled": True, "revision": shown["revision"]}).status_code == 409
+        assert not c.get(path).json()["enabled"]
+        assert c.put(path, json={"enabled": True, "revision": actual["revision"]}).json()["enabled"]
+        assert (
+            c.put(path, json={"enabled": True, "revision": actual["revision"]}).status_code == 409
+        )

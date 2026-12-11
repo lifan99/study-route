@@ -6,12 +6,12 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from study_route.api.unit_view import render_unit
-from study_route.materials import editions, library
+from study_route.materials import editions, library, pages
 from study_route.runtime.contracts import Identifier
 from study_route.source_library import catalog, folders, management, selection
 
@@ -99,15 +99,39 @@ def source_library_routes(open_db, root: Path, max_bytes: int) -> APIRouter:
     @router.get(
         item + "/files/{mid}/versions/{version}/units/{page}/view", response_class=HTMLResponse
     )
-    def owner_view(lid: str, mid: str, version: str, page: int):
+    def owner_view(
+        lid: str, mid: str, version: str, page: int, part: Annotated[int, Query(ge=1)] = 1
+    ):
         with closing(open_db()) as db:
             db.execute("BEGIN")
             keys = owned_edition(db, lid, mid, version)
             info = library.edition_info(db, *keys)
+            info["page_image"] = library.FORMATS[info["format"]].preview in ("image", "pdf")
             blocks = library.unit_contents(db, *keys, page)
             issues = [i for i in library.page_issues(db, *keys) if i["page"] == page]
             return render_unit(
-                info, {"unit": page, "blocks": blocks, "issues": issues}, None, None, None, part=1
+                info,
+                {"unit": page, "blocks": blocks, "issues": issues},
+                None,
+                None,
+                None,
+                part=part,
+            )
+
+    @router.get(
+        item + "/files/{mid}/versions/{version}/units/{page}/image", response_class=Response
+    )
+    def owner_image(lid: str, mid: str, version: str, page: int):
+        with closing(open_db()) as db:
+            db.execute("BEGIN")
+            keys = owned_edition(db, lid, mid, version)
+            if not 1 <= page <= library.edition_info(db, *keys)["pages"]:
+                raise FileNotFoundError("没有对应页图")
+            ref = {"material_id": mid, "version": version, "page": page}
+            return Response(
+                pages.render_page(db, root, keys[0], ref),
+                media_type="image/png",
+                headers={"Cache-Control": "no-store"},
             )
 
     @router.post(item + "/files")
@@ -128,7 +152,7 @@ def source_library_routes(open_db, root: Path, max_bytes: int) -> APIRouter:
                     with db:
                         written = editions.put(db, root, lid, path, data)
                     results.append(dict(path=path, **asdict(written)))
-                except (ValueError, OSError, sqlite3.IntegrityError) as exc:
+                except (ValueError, OSError, sqlite3.Error) as exc:
                     results.append(
                         dict(
                             path=path,

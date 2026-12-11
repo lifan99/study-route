@@ -1,5 +1,6 @@
 """Route one verified page at a time. Pixels only exist inside a fenced model call."""
 
+import hashlib
 import json
 import os
 from contextlib import closing
@@ -10,6 +11,7 @@ from urllib.parse import urlsplit
 from study_route.materials import pages
 from study_route.runtime.gateway import Failure
 from study_route.source_library import scope
+from study_route.tools.library_tools import PAGE_TOOL
 
 from .model import endpoint_identity
 from .turn_gateway import ModelFailure, ModelGateway
@@ -46,14 +48,17 @@ def route(main_can_see, configured, enabled):
 
 def status(db, config):
     aux = config.auxiliary
-    enabled, recipient, _ = db.execute(
+    enabled, recipient, serial = db.execute(
         "SELECT enabled,recipient,revision FROM chat_vision_settings"
     ).fetchone()
     return {
         "main_can_see": config.main_can_see,
         "configured": bool(aux and aux.enabled),
         "enabled": bool(aux and enabled and recipient == aux.route_id),
-        "recipient": f"{urlsplit(aux.base_url).hostname} / {aux.model}" if aux else None,
+        "revision": hashlib.sha256(f"{aux.route_id if aux else ''}:{serial}".encode()).hexdigest(),
+        "recipient": f"{urlsplit(aux.base_url).netloc.rsplit('@', 1)[-1]} / {aux.model}"
+        if aux
+        else None,
     }
 
 
@@ -121,14 +126,20 @@ def describe(execution, page_ref, slot, prompt):
     return execution.model(f"vision.{slot}", invoke, authorized=authorized, max_tokens=1024)
 
 
-def observation(execution, info, slot, prompt):
+def observation(execution, info, bound, prompt):
     ref = info.get("page_ref")
     if not isinstance(ref, dict) or ref.get("view") != "image":
         return info
-    saved = execution.checkpoint(slot)
+    if bound.tool != PAGE_TOOL or any(
+        bound.arguments.get(k) != ref.get(k) for k in ("material_id", "page", "view")
+    ):
+        raise Failure("scope_changed")
+    saved = execution.checkpoint(bound.slot)
     if not saved or saved.get("information", {}).get("page_ref") != ref:
         raise Failure("scope_changed")
-    return info | describe(execution, ref, slot.split(".")[-1], prompt)
+    # Multiple planner steps may request the same page within this turn.
+    key = hashlib.sha256(json.dumps(ref, sort_keys=True).encode()).hexdigest()
+    return info | describe(execution, ref, key, prompt)
 
 
 def sources(db, tid):
