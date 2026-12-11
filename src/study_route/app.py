@@ -51,7 +51,7 @@ from study_route.api import schemas
 from study_route.api.activity_views import activity_routes
 from study_route.api.chat_settings import chat_settings_routes
 from study_route.api.knowledge_views import knowledge_routes
-from study_route.source_library import catalog as library_catalog
+from study_route.source_library import catalog as library_catalog, management
 from study_route.api.material_views import link_issue, material_routes
 from study_route.api.organizer_views import organizer_routes
 from study_route.api.path_views import learning_routes
@@ -146,6 +146,7 @@ def create_app(
         library.init_db(db)
         service.init_db(db)
         library_catalog.bootstrap(db)
+        management.retry_cleanup(db, root)
         knowledge.init_db(db)
         quiz.init_db(db)
         jobs.init_db(db)

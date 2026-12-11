@@ -5,6 +5,7 @@ from study_route.turns import store
 
 
 def bootstrap(db):
+    db.execute("CREATE TABLE IF NOT EXISTS library_cleanup(material_id TEXT PRIMARY KEY)")
     db.execute("""CREATE TABLE IF NOT EXISTS home_workspace(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1),project_id TEXT NOT NULL REFERENCES projects(id))""")
     db.execute("""CREATE TABLE IF NOT EXISTS project_library_refs(

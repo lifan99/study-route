@@ -104,3 +104,21 @@ def put(db, root, lid, path, raw):
         validate_candidate=validate,
     )
     return WriteResult(doc["id"], doc["version"], "replaced" if previous else "created")
+
+
+def forget(db, mid):
+    """Remove all versions in dependency order, including the independent FTS rows."""
+    for table, key in (("material_fts", "rowid"), ("material_passage_locations", "passage_rowid")):
+        db.execute(
+            f"DELETE FROM {table} WHERE {key} IN (SELECT passage_rowid FROM material_passages WHERE material_id=?)",
+            (mid,),
+        )
+    for table in (
+        "source_members",
+        "source_captures",
+        "material_passages",
+        "material_layouts",
+        "material_versions",
+    ):
+        db.execute(f"DELETE FROM {table} WHERE material_id=?", (mid,))
+    db.execute("DELETE FROM materials WHERE id=? AND library_id IS NOT NULL", (mid,))
