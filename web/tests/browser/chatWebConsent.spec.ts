@@ -10,7 +10,7 @@ const archive = {
   ] },
 };
 test('问答逐轮选择网页；送达不明的同一请求重用编号，成功后清除选择', async ({page}) => {
-  const sent: {tools: string[]; request_id: string; parent_run_id?: string}[] = [];
+  const sent: {tools: string[]; web_requested: boolean; request_id: string; parent_run_id?: string}[] = [];
   const webOnly = {...archive, id:'webOnly', prompt:'历史纯网页回合', tools:['web']};
   const projects = ['p', 'q'].map(id => ({id, title: id, goal: '核对来源'}));
   await page.route('/api/**', async route => {
@@ -52,11 +52,13 @@ test('问答逐轮选择网页；送达不明的同一请求重用编号，成�
   await expect(follow).not.toBeChecked();
   await expect(create).not.toBeChecked();
   expect(sent[1].tools).toEqual(['materials','web']);
+  expect(sent[1].web_requested).toBe(true);
   expect(sent[1].request_id).toBe(sent[0].request_id);
   await page.getByLabel('继续追问').fill('本地问题');
   await page.getByRole('button', {name:'提交追问'}).click();
   await expect.poll(() => sent.length).toBe(3);
   expect(sent[2].tools).toEqual(['materials']);
+  expect(sent[2].web_requested).toBe(false);
   expect(sent[2].parent_run_id).toBe('saved');
   await follow.check();
   await page.getByLabel('继续追问').fill('新的公开问题');

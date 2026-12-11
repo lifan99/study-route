@@ -3,13 +3,14 @@ import type { FormEvent } from 'react';
 import { ApiError, message, post, projectUrl, request } from '../api/client';
 import type { Material } from '../api/client';
 import { chatLink, studyLink, type ChatOrigin } from '../learning/navigation';
+import { ChatLibrarySelection } from '../materials/ChatLibrarySelection';
 import { ChatMessage, type SavedChat } from './ChatMessage';
 import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningEffort } from './ChatReasoningChoice';
 import { acceptChatReceipt, clearChatSubmission, listChatSubmissions, startChatSubmission, type ChatSubmission } from './chatSubmission';
 import { useActivityView } from './activitySession';
 import type { RunPage } from './runProgress';
 
-type History = {messages: SavedChat[]; before: number | null; modern: boolean; can_send: boolean};
+type History = {messages: SavedChat[]; before: number | null; modern: boolean; can_send: boolean; send_blocker?: string | null};
 type Capability = {name: string; reasoning_efforts?: ReasoningEffort[]};
 
 export function ChatThread({project, session, anchor, onSent, onPosition}: {
@@ -31,6 +32,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition}: {
     .find(sent => sent.sessionId === session), [project, session]);
   const [pending, setPending] = useState(readPending);
   const [error, setError] = useState('');
+  const [scopeReady, setScopeReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const sending = useRef(false);
   const [generation, setGeneration] = useState(0);
@@ -117,10 +119,12 @@ export function ChatThread({project, session, anchor, onSent, onPosition}: {
   const editions = Object.fromEntries(materials.filter(m => selected.includes(m.id)).map(m => [m.id, m.version]));
   const sameEditions = previous && Object.keys(previous.editions).length === selected.length
     && selected.every(id => previous.editions[id] === editions[id]);
-  const linked = previous?.can_link && sameEditions && (history?.modern || previous.engine === 1);
+  // The server resolves library membership and checks the prior turn against the current scope.
+  const serverScope = history?.modern && selected.length === 0;
+  const linked = !serverScope && previous?.can_link && sameEditions && (history?.modern || previous.engine === 1);
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (sending.current || active || pending || !history?.can_send || archivedPage || !prompt.trim()) return;
+    if (sending.current || !scopeReady || active || pending || !history?.can_send || archivedPage || !prompt.trim()) return;
     const effort = supportedReasoning(options, choice);
     const body = {activity: 'chat', session_id: session, prompt: prompt.trim(), tools: ['materials'],
       material_ids: selected, editions, ...(linked ? {parent_run_id: previous.id} : {}),
@@ -183,16 +187,17 @@ export function ChatThread({project, session, anchor, onSent, onPosition}: {
       <label>消息<textarea value={prompt} maxLength={2000} disabled={busy || !!pending} onChange={e => {
         setPrompt(e.target.value); sessionStorage.setItem(draftKey, e.target.value);
       }} /></label>
+      <ChatLibrarySelection project={project} session={session} locked={busy || !!pending || !!active} onReady={setScopeReady} />
       {materials.length > 0 && <fieldset><legend>本轮选材</legend>
         {materials.map(m => <label key={m.id}><input type="checkbox" checked={selected.includes(m.id)}
           onChange={e => setSelected(ids => e.target.checked ? [...ids, m.id] : ids.filter(id => id !== m.id))} />{m.name}</label>)}
       </fieldset>}
       {options.length > 0 && <ChatReasoningChoice label="下一轮思考档位" options={options}
         value={supportedReasoning(options, choice)} onChange={value => { localStorage.setItem(effortKey, value); setChoice(value); }} />}
-      {!history.can_send && <p>聊天模型尚未配置或此项目未启用聊天。可查看历史和学习内容。</p>}
-      {previous && !linked && <p>{history.modern && previous.can_link
+      {!history.can_send && <p>{history.send_blocker || '聊天模型尚未配置或此项目未启用聊天。可查看历史和学习内容。'}</p>}
+      {previous && !linked && !(serverScope && previous.can_link) && <p>{history.modern && previous.can_link
         ? '选材已变，续聊只沿用当前授权范围内的历史。' : '上一轮的上下文无法安全续接，请在新消息中重述必要约定。'}</p>}
-      <button className="primary" disabled={!history.can_send || active || busy || !!pending || !prompt.trim()}>发送</button>
+      <button className="primary" disabled={!history.can_send || !scopeReady || active || busy || !!pending || !prompt.trim()}>发送</button>
     </form>}
   </>;
 }

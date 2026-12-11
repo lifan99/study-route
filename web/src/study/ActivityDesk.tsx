@@ -352,12 +352,14 @@ export function ActivityDesk({
   projectId,
   materials,
   selected,
+  explicitSelection,
   snapshot,
   selection,
 }: {
   projectId: string;
   materials: Material[];
   selected: string[];
+  explicitSelection: boolean;
   snapshot: Snapshot;
   selection: StudySelection | null;
 }) {
@@ -385,7 +387,8 @@ export function ActivityDesk({
   }
   const [kind, setKind] = useState('chat'),
     [prompt, setPrompt] = useState(''),
-    [ids, setIds] = useState(selected),
+    [activityIds, setActivityIds] = useState(selected),
+    [chatIds, setChatIds] = useState(explicitSelection ? selected : []),
     [extra, setExtra] = useState<string[]>([]);
   const [attachments, setAttachments] = useState<{ id: string; name: string }[]>([]),
     [linked, setLinked] = useState(false);
@@ -395,6 +398,8 @@ export function ActivityDesk({
   const selectionRef=useRef<ActivityLocation|null>(null);
   const openGeneration=useRef(0);
   const navigation = useRef(0);
+  const ids = kind === 'chat' ? chatIds : activityIds;
+  const setIds = kind === 'chat' ? setChatIds : setActivityIds;
   const doing = useRef(false);
   const [pending, setPending] = useState(() => listChatSubmissions(sessionStorage, projectId));
   const syncPending = useCallback(() => setPending(listChatSubmissions(sessionStorage, projectId)), [projectId]);
@@ -577,7 +582,7 @@ export function ActivityDesk({
       ? sessionReasoning(spec.session_id) : 'auto';
     const body = effort === 'auto' ? spec : {...spec, reasoning_effort: effort};
     if (spec.activity === 'chat') {
-      const sent = startChatSubmission(sessionStorage, projectId, body, session);
+      const sent = startChatSubmission(sessionStorage, projectId, {...body, web_requested: spec.tools.includes('web')}, session);
       syncPending();
       if (!original) setExtra([]);
       else if (nextPrompt) setFollowupWeb(false);

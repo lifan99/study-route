@@ -442,6 +442,7 @@ export function SelectedWorkspace({
               snapshot={snapshot}
               materials={materials}
               selected={selected}
+              explicitSelection={draft.selected !== null}
               selection={selection}
             />
           ) : view === 'records' ? (

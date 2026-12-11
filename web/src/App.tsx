@@ -8,6 +8,7 @@ import { Settings } from './settings/Settings';
 import { StudyHome } from './study/StudyHome';
 import { ChatHome } from './study/ChatHome';
 import { Workspace } from './study/Workspace';
+import { LibraryPage } from './materials/LibraryPage';
 import { Icon } from './ui/Icon';
 
 function NewProject({
@@ -128,7 +129,7 @@ export function App() {
     study: '学习对话',
     records: '学习记录',
     practice: '练习',
-    library:'阅读与笔记',activities:'学习活动',organizer:'学习组织',
+    libraries:'资料库',library:'阅读与笔记',activities:'学习活动',organizer:'学习组织',
     missing: '页面未找到',
   }[route.view];
   const create = route.view === 'new';
@@ -170,6 +171,8 @@ export function App() {
             {project && <a className={'project-link' + (route.view === 'chat' ? ' selected' : '')}
               href={origin ? chatLink(project.id, origin.session, origin.message) : projectLink(project.id)}>
               <Icon name="chat" />普通聊天</a>}
+            {project && <a className={'project-link' + (route.view === 'libraries' ? ' selected' : '')}
+              href={studyLink(project.id, 'libraries', chatHere)}><Icon name="stack" />资料库</a>}
             <a href="#/new" className={'project-link' + (route.view === 'new' ? ' selected' : '')}>
               <Icon name="plus" />
               新建学习活动
@@ -266,6 +269,8 @@ export function App() {
               ) : route.view === 'chat' && project ? (
                 <ChatHome key={project.id} project={project} session={route.params.get('session') || ''}
                   anchor={route.params.get('message') || ''} onPosition={setChatPosition} />
+              ) : route.view === 'libraries' && project ? (
+                <LibraryPage key={project.id} project={project.id} />
               ) : route.view !== 'missing' && project && status ? (
                 <Workspace
                   key={project.id + '/' + route.view}

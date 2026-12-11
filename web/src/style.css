@@ -1042,3 +1042,11 @@ fieldset select, fieldset textarea, fieldset input, audio { max-width: 100%; }
 .chat-message:focus {
   outline: 2px solid var(--accent);
 }
+
+.library-page { max-width: 56rem; }
+.library-page > * + * { margin-top: 1.1rem; }
+.library-page form, .library-files, .upload-conflict { display: grid; gap: .75rem; }
+.library-page button, .upload-conflict button { justify-self: start; }
+.library-files .material-list li { display: flex; align-items: baseline; gap: .8rem; flex-wrap: wrap; }
+.library-files .material-list strong { overflow-wrap: anywhere; }
+.chat-library-selection .material-choice, .library-page .material-choice { display: flex; align-items: center; gap: .5rem; }

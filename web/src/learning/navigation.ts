@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 
-export type ProjectView = 'chat' | 'learn' | 'path' | 'study' | 'records' | 'practice' | 'library' | 'activities' | 'organizer';
+export type ProjectView = 'chat' | 'learn' | 'path' | 'study' | 'records' | 'practice' | 'library' | 'libraries' | 'activities' | 'organizer';
 
 export const projectLink = (id: string, view: ProjectView = 'chat') =>
   '#/projects/' + encodeURIComponent(id) + '/' + view;
@@ -46,7 +46,7 @@ function subscribe(notify: () => void) {
 
 export function projectRoute(hash: string) {
   const [pathname, search] = hash.split('?');
-  const match = /^#\/projects\/([^/#]+)(?:\/(chat|learn|path|study|records|practice|library|activities|organizer))?$/.exec(pathname);
+  const match = /^#\/projects\/([^/#]+)(?:\/(chat|learn|path|study|records|practice|library|libraries|activities|organizer))?$/.exec(pathname);
   if (!match) return;
   try {
     const id = decodeURIComponent(match[1]);
