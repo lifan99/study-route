@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { progressPage } from './runPage';
 
 test('空会话在服务端保存选库，切换时晚到的回复不能串到新会话', async ({page}) => {
   const choices = new Map<string, {mode: string; library_ids: string[]}>();
@@ -46,4 +47,45 @@ test('空会话在服务端保存选库，切换时晚到的回复不能串到�
   releases[0]();
   await expect(page.getByLabel('聊天会话')).toHaveValue('chat:new');
   await expect(mode).toHaveValue('inherit');
+});
+
+test('活动追问和重新生成只重发明确选材的原版次，整库由服务端重新解析', async ({page}) => {
+  const editions = Object.fromEntries(Array.from({length:33}, (_, i) => ['file-' + i, 'version-' + i]));
+  const project = {id:'p', title:'项目', goal:'复核选材'};
+  const library = {id:'library', session_id:'s', prompt:'第 33 份资料', activity:'chat', tools:['materials'],
+    state:'completed', editions, material_ids:[], attachment_ids:[], output:{kind:'answer', text:'库内已找到', sources:[]}};
+  const single = {...library, id:'single', material_ids:['file-32'], editions:{'file-32':'version-32'}};
+  const sent: {editions:Record<string,string>; material_ids:string[]; parent_run_id?:string}[] = [];
+  await page.route('/api/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    const json = (value:unknown) => route.fulfill({json:value});
+    if (path === '/api/status') return json({model_configured:true});
+    if (path === '/api/projects') return json([project]);
+    if (path === '/api/projects/p') return json({project,objective:{id:'goal'},turns:[]});
+    if (path.endsWith('/capabilities')) return json([{name:'chat',enabled:true,tools:['materials']}]);
+    if (path.endsWith('/materials')) return json([{id:'file-32',name:'讲义',version:'different-current-version'}]);
+    if (path.endsWith('/activities')) return json([library, single]);
+    if (path.endsWith('/activities/library')) return json(library);
+    if (path.endsWith('/activities/single')) return json(single);
+    if (path.endsWith('/runs/activity') && route.request().method() === 'POST') {
+      sent.push(route.request().postDataJSON());
+      return json(progressPage('activity','library',['completed']));
+    }
+    if (path.includes('/runs/activity/')) return json(progressPage('activity',path.split('/').at(-1)!,['completed'],1));
+    return route.fulfill({status:404});
+  });
+  await page.goto('/#/projects/p/activities?run=library');
+  await page.getByLabel('继续追问').fill('再解释一下');
+  await page.getByRole('button',{name:'提交追问'}).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({parent_run_id:'library', material_ids:[], editions:{}});
+  expect(Object.keys(sent[0].editions)).toHaveLength(0);
+  await page.getByRole('button',{name:'重新生成一份'}).click();
+  await expect.poll(() => sent.length).toBe(2);
+  expect(sent[1].editions).toEqual({});
+  await page.getByLabel('已保存活动').selectOption('single');
+  await page.getByLabel('继续追问').fill('回到原版');
+  await page.getByRole('button',{name:'提交追问'}).click();
+  await expect.poll(() => sent.length).toBe(3);
+  expect(sent[2]).toMatchObject({parent_run_id:'single', material_ids:['file-32'], editions:{'file-32':'version-32'}});
 });

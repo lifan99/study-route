@@ -2023,6 +2023,8 @@ export interface components {
         ModelStatus: {
             /** Model Configured */
             model_configured: boolean;
+            /** Chat Model Configured */
+            chat_model_configured: boolean;
             /** Model */
             model: string;
             /** Message */

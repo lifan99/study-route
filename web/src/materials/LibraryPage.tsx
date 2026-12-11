@@ -51,8 +51,11 @@ function LibraryFiles({project, library}: {project: string; library: Library}) {
         <ul className="material-list">{files.map(file => <li key={file.id}>
           <strong>{file.name}</strong>
           {file.ready ? <a className="material-open" href={unitViewUrl(editionUrl(project,
-            {material_id: file.id, version: file.version}), 1)} target="_blank" rel="noreferrer">查看原文</a> :
-            <p>检索未就绪。请核对原文件，可重新上传重试解析。</p>}
+            {material_id: file.id, version: file.version}), 1)} target="_blank" rel="noreferrer">查看原文</a> : <>
+            <p>暂无可检索正文。请核对原件，如需检索可替换为含可解析文字的版本。</p>
+            <a className="material-open" href={editionUrl(project, {material_id: file.id, version: file.version}) + '/original'}
+              target="_blank" rel="noreferrer">打开原件</a>
+          </>}
           <button type="button" className="inline-button" aria-label={'移出 ' + file.name} disabled={busy}
             onClick={() => void act(() => membership(file.id, 'DELETE'))}>移出资料库</button>
         </li>)}</ul>}

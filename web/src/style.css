@@ -895,6 +895,7 @@ fieldset select, fieldset textarea, fieldset input, audio { max-width: 100%; }
 .chat-retrieval code { overflow-wrap: anywhere; }
 
 /* Workbench settings */
+.rail-models { display: grid; gap: 4px; }
 .rail-model-status {
   display: inline-flex;
   align-items: center;

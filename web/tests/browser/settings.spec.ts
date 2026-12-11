@@ -5,6 +5,8 @@ const settings = (returnTo: string) => '#/settings?' + new URLSearchParams({ ret
 
 async function fixture(page: Page, {
   baseAvailable = true,
+  chatConfigured = false,
+  teachingConfigured = true,
   modern = true,
   canSend = true,
   oldWeb = true,
@@ -18,7 +20,7 @@ async function fixture(page: Page, {
     const json = (value: unknown) => route.fulfill({ json: value });
     if (method !== 'GET') return route.fulfill({ status: 405 });
     if (path === '/api/status') return baseAvailable
-      ? json({ model_configured: true, model: 'base-demo', message: '不显示服务端状态原文' })
+      ? json({ model_configured: teachingConfigured, chat_model_configured: chatConfigured, model: 'base-demo', message: '不显示服务端状态原文' })
       : route.fulfill({ status: 503 });
     if (path === '/api/projects') return json([{ id: 'p', title: '我的项目', goal: '验证设置' }]);
     if (path === '/api/projects/p/capabilities') return projectReadFails
@@ -127,7 +129,8 @@ test('设置在侧栏模型状态旁，从聊天打开、刷新、返回均不�
   await page.goto('/' + chat);
   await expect(page.getByText('保留这段聊天')).toBeVisible();
   const footer = page.locator('.rail-footer');
-  await expect(footer.getByText('模型已配置')).toBeVisible();
+  await expect(footer.getByText('教学模型已配置')).toBeVisible();
+  await expect(footer.getByText('聊天模型待配置')).toBeVisible();
   const storage = () => page.evaluate(() => [JSON.stringify(localStorage), JSON.stringify(sessionStorage)]);
   const before = await storage();
   calls.length = 0;
@@ -136,13 +139,13 @@ test('设置在侧栏模型状态旁，从聊天打开、刷新、返回均不�
   await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeFocused();
   await expect(footer.getByRole('link', { name: '设置' })).toHaveAttribute('aria-current', 'page');
   const connection = page.getByRole('region', { name: '连接状态' });
-  await expect(connection.getByText('基础模型', { exact: true })).toBeVisible();
+  await expect(connection.getByText('教学模型', { exact: true })).toBeVisible();
   await expect(connection.getByText('base-demo')).toBeVisible();
-  await expect(connection.getByText(/不代表当前项目聊天已连通/)).toBeVisible();
+  await expect(connection.locator('.settings-row').filter({has:page.getByText('聊天模型',{exact:true})})).toContainText('待配置');
   await expect(connection.getByText('新聊天 · 服务器标记可发送')).toBeVisible();
   const tools = page.getByRole('region', { name: '聊天工具' });
   await expect(tools.getByText('新聊天尚未接入网页搜索')).toBeVisible();
-  await expect(tools.getByText('旧学习活动的网页检索已启用')).toBeVisible();
+  await expect(tools.getByText('活动页聊天的网页检索已启用')).toBeVisible();
   await expect(page.getByText('不显示服务端状态原文')).toHaveCount(0);
   await expect(page.locator('main').getByRole('button')).toHaveCount(0);
   await expect(page.locator('main').locator('input, select, [role="switch"]')).toHaveCount(0);
@@ -166,7 +169,7 @@ test('无有效项目时仅显示全局信息，拒绝外部或不存在的返�
   await page.goto('/' + settings('https://example.invalid/'));
   const connection = page.getByRole('region', { name: '连接状态' });
   const tools = page.getByRole('region', { name: '聊天工具' });
-  await expect(connection.getByText('模型已配置')).toBeVisible();
+  await expect(connection.getByText('已配置',{exact:true})).toBeVisible();
   await expect(connection.getByText('未选择项目')).toBeVisible();
   await expect(tools.getByText('新聊天尚未接入网页搜索')).toBeVisible();
   await expect(page.getByRole('link', { name: '返回原项目' })).toHaveCount(0);
@@ -191,7 +194,7 @@ test('真实可读字段区分未确认、旧聊天和不可发送；移动端�
   const connection = page.getByRole('region', { name: '连接状态' });
   await expect(connection.getByText('未确认该项目的聊天状态')).toBeVisible();
   await expect(page.getByRole('link', { name: '返回原项目' })).toHaveAttribute('href', '#/projects/p/activities?run=preserved-run');
-  await expect(page.getByText('旧学习活动的网页检索未启用')).toBeVisible();
+  await expect(page.getByText('活动页聊天的网页检索未启用')).toBeVisible();
   expect(calls.some(call => call.path.includes('/chats'))).toBe(false);
   await page.goto('/' + settings(chat));
   await expect(connection.getByText('旧聊天 · 服务器标记暂不可发送')).toBeVisible();
@@ -199,13 +202,25 @@ test('真实可读字段区分未确认、旧聊天和不可发送；移动端�
   expect(calls.every(call => call.method === 'GET')).toBe(true);
 });
 
+test('聊天单独配置时，教学状态与项目许可独立显示', async ({page}) => {
+  await fixture(page,{chatConfigured:true,teachingConfigured:false,canSend:false});
+  await page.goto('/' + settings(chat));
+  const footer=page.locator('.rail-footer');
+  await expect(footer.getByText('聊天模型已配置')).toBeVisible();
+  await expect(footer.getByText('教学模型待配置')).toBeVisible();
+  const connection=page.getByRole('region',{name:'连接状态'});
+  await expect(connection.locator('.settings-row').filter({has:page.getByText('教学模型',{exact:true})})).toContainText('待配置');
+  await expect(connection.locator('.settings-row').filter({has:page.getByText('聊天模型',{exact:true})})).toContainText('已配置');
+  await expect(connection.getByText('新聊天 · 服务器标记暂不可发送')).toBeVisible();
+});
+
 test('读取失败不冒充已连接或未配置，设置页仍可返回', async ({ page }) => {
   const calls = await fixture(page, { baseAvailable: false, projectReadFails: true });
   await page.goto('/' + settings(chat));
   const connection = page.getByRole('region', { name: '连接状态' });
-  await expect(connection.getByText('无法读取基础模型状态')).toBeVisible();
+  await expect(connection.getByText('无法读取模型状态',{exact:true})).toHaveCount(2);
   await expect(connection.getByText('无法读取该项目的聊天状态')).toBeVisible();
-  await expect(page.getByRole('region', { name: '聊天工具' }).getByText('无法读取旧学习活动的网页检索状态')).toBeVisible();
+  await expect(page.getByRole('region', { name: '聊天工具' }).getByText('无法读取活动页聊天的网页检索状态')).toBeVisible();
   await expect(page.getByText('新聊天尚未接入网页搜索')).toBeVisible();
   await expect(page.getByRole('link', { name: '返回原项目' })).toHaveAttribute('href', chat);
   expect(calls.every(call => call.method === 'GET')).toBe(true);

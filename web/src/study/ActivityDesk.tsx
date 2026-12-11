@@ -551,7 +551,9 @@ export function ActivityDesk({
           prompt: nextPrompt ?? original.prompt,
           parent_run_id: nextPrompt ? original.id : original.parent_run_id,
           source: original.source,
-          editions: original.editions,
+          editions: original.activity === 'chat'
+            ? Object.fromEntries(original.material_ids.map(id => [id, original.editions[id]]))
+            : original.editions,
           material_ids: original.material_ids,
           tools: original.activity === 'chat'
             ? chatTools(!original.source && (nextPrompt ? followupWeb : regenerateWeb))
@@ -721,7 +723,7 @@ export function ActivityDesk({
         {kind === 'chat' && chat && (chatWebAvailable ? <>
           <ChatWebChoice label="本轮允许网页检索" checked={extra.includes('web')}
             onChange={selected => setExtra(selected ? ['web'] : [])} />
-          <p>勾选后，搜索服务只会收到本轮问题。</p>
+          <p>允许时，搜索服务只会收到从本轮问题选出的搜索词。</p>
         </> : <p>当前未配置网页检索，仍可使用本地材料问答。</p>)}
         {kind !== 'chat' && allowed?.tools
           .filter((t) => t !== 'materials')

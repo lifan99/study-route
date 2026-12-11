@@ -568,7 +568,7 @@ export function SelectedWorkspace({
                 )}
                 {!modelStatus.model_configured && (
                   <p className="model-note">
-                    模型尚未配置。可以先导入材料、保存草稿；启用辅导请按 README 设置模型连接。
+                    教学模型尚未配置。可以先导入材料、保存草稿；启用辅导请按 README 设置模型连接。
                   </p>
                 )}
               </section>

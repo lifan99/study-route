@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { projectUrl, request, type ModelStatus, type Project } from '../api/client';
+import { modelConfigurationText, projectUrl, request, type ModelStatus, type Project } from '../api/client';
 import { Icon } from '../ui/Icon';
 import { WebSearchSetting } from './WebSearchSetting';
 
@@ -38,10 +38,10 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
         ? chat.enabled && chat.tools.includes('web')
         : null;
       setWebStatus(advertisedWeb === null
-        ? '未确认旧学习活动的网页检索状态'
-        : advertisedWeb ? '旧学习活动的网页检索已启用（仅配置，未试连）' : '旧学习活动的网页检索未启用');
+        ? '未确认活动页聊天的网页检索状态'
+        : advertisedWeb ? '活动页聊天的网页检索已启用（仅配置，未试连）' : '活动页聊天的网页检索未启用');
     }).catch(() => {
-      if (!signal.aborted) setWebStatus('无法读取旧学习活动的网页检索状态');
+      if (!signal.aborted) setWebStatus('无法读取活动页聊天的网页检索状态');
     });
     if (session) {
       // The first possible message is excluded, so we only use the chat endpoint's status fields.
@@ -58,9 +58,8 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
     return () => controller.abort();
   }, [projectId, session]);
 
-  const baseStatus = status
-    ? status.model_configured ? '模型已配置' : '模型待配置'
-    : statusFailed ? '无法读取基础模型状态' : '正在读取基础模型状态…';
+  const configuration = (configured?: boolean) => status ? modelConfigurationText(configured)
+    : statusFailed ? '无法读取模型状态' : '正在读取模型状态…';
   const projectChatStatus = projectContext
     ? session ? chatStatus ?? '正在读取聊天状态…' : '未确认该项目的聊天状态'
     : waitingForProject ? '正在查找原项目…' : projectListFailed ? '无法读取项目列表' : '未选择项目';
@@ -82,13 +81,17 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
         <h2 id="settings-connection">连接状态</h2>
         <dl className="settings-list">
           <div className="settings-row">
-            <dt>基础模型</dt>
+            <dt>教学模型</dt>
             <dd>
               <div className="settings-value" aria-live="polite">
-                <span>{baseStatus}</span>
+                <span>{configuration(status?.model_configured)}</span>
                 {status?.model && <span className="settings-detail">{status.model}</span>}
               </div>
-              <p>这里只显示基础模型配置，不代表当前项目聊天已连通。</p>
+            </dd>
+          </div>
+          <div className="settings-row">
+            <dt>聊天模型</dt>
+            <dd><div className="settings-value" aria-live="polite">{configuration(status?.chat_model_configured)}</div>
             </dd>
           </div>
           <div className="settings-row">
@@ -115,8 +118,8 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
               <WebSearchSetting />
               <p aria-live="polite">
                 {projectContext
-                  ? webStatus ?? '正在读取旧学习活动的网页检索状态…'
-                  : '从项目打开设置，可以查看旧学习活动的网页检索状态。'}
+                  ? webStatus ?? '正在读取活动页聊天的网页检索状态…'
+                  : '从项目打开设置，可以查看活动页聊天的网页检索状态。'}
               </p>
             </dd>
           </div>

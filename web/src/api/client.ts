@@ -13,6 +13,9 @@ export type Turn = Schemas['Turn'];
 export type Snapshot = Schemas['Snapshot'];
 export type ModelStatus = Schemas['ModelStatus'];
 
+export const modelConfigurationText = (configured: boolean | undefined) =>
+  configured === true ? '已配置' : configured === false ? '待配置' : '状态未知';
+
 export const projectUrl = (id: string) => '/api/projects/' + encodeURIComponent(id);
 type Edition = Pick<Citation, 'material_id' | 'version'>;
 export function editionUrl(projectId: string, material: Edition) {

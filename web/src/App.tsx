@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { message, post, request } from './api/client';
+import { message, modelConfigurationText, post, request } from './api/client';
 import type { ModelStatus, Project } from './api/client';
 import { Overview } from './learning/Overview';
 import { useLearningRoute, projectLink, settingsLink, chatLink, studyLink, type ChatOrigin } from './learning/navigation';
@@ -198,10 +198,12 @@ export function App() {
             ))}
           </nav>
           <div className="rail-footer">
-            <span className="rail-model-status">
-              <span className={'status-dot ' + (status?.model_configured ? 'connected' : '')} aria-hidden="true"></span>
-              {status ? (status.model_configured ? '模型已配置' : '模型待配置') : '连接服务中'}
-            </span>
+            {status ? <div className="rail-models">
+              <span className="rail-model-status"><span className={'status-dot ' + (status.chat_model_configured ? 'connected' : '')}
+                aria-hidden="true" />聊天模型{modelConfigurationText(status.chat_model_configured)}</span>
+              <span className="rail-model-status"><span className={'status-dot ' + (status.model_configured ? 'connected' : '')}
+                aria-hidden="true" />教学模型{modelConfigurationText(status.model_configured)}</span>
+            </div> : <span>{statusFailed ? '无法读取模型状态' : '连接服务中'}</span>}
             <a className="rail-settings" href={settingsLink(returnTo ?? ('href' in route ? route : undefined))}
               aria-current={route.view === 'settings' ? 'page' : undefined}>
               <Icon name="settings" size={16} /> 设置
