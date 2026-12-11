@@ -129,15 +129,17 @@ def _original_path(root: Path, material_id: str, version: str, fmt: str) -> Path
     return root / "materials" / material_id / version / f"original.{fmt}"
 
 
-def _store_original(path: Path, raw: bytes) -> None:
+def _store_original(path: Path, raw: bytes, validate=None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    staging = NamedTemporaryFile(dir=path.parent, delete=False)
+    staging = NamedTemporaryFile(dir=path.parent, suffix=path.suffix, delete=False)
     staged_path = Path(staging.name)
     try:
         with staging:
             staging.write(raw)
             staging.flush()
             os.fsync(staging.fileno())
+        if validate:
+            validate(staged_path)
         os.replace(staged_path, path)
     finally:
         staged_path.unlink(missing_ok=True)
@@ -179,13 +181,16 @@ def require_current(
 def ingest(
     conn: sqlite3.Connection,
     root: Path,
-    project_id: str,
+    project_id: str | None,
     filename: str,
     raw: bytes,
     *,
+    library_id: str | None = None,
+    directory: str = "",
     from_source: bool = False,
     before_publish=None,
     after_publish=None,
+    validate_candidate=None,
 ) -> dict:
     name = filename.strip()
     if (
@@ -200,12 +205,21 @@ def ingest(
     fmt = material_format(name)
     signature = parser_version(fmt)
     version = hashlib.sha256(raw).hexdigest()
+    if library_id is None:
+        prior = conn.execute(
+            "SELECT id FROM materials WHERE project_id=? AND name=?", (project_id, name)
+        ).fetchone()
+    else:
+        prior = conn.execute(
+            "SELECT id FROM materials WHERE library_id=? AND relative_directory=? AND name=?",
+            (library_id, directory, name),
+        ).fetchone()
     cached = conn.execute(
         """SELECT COALESCE(l.units, v.pages) AS units
            FROM materials m JOIN material_versions v ON v.material_id=m.id
            JOIN material_layouts l ON l.material_id=v.material_id AND l.version=v.version
-           WHERE m.project_id=? AND m.name=? AND v.version=? AND l.parser_version=?""",
-        (project_id, name, version, signature),
+           WHERE m.id=? AND v.version=? AND l.parser_version=?""",
+        (prior[0] if prior else None, version, signature),
     ).fetchone()
     if cached is not None:
         pages, passages, issues = cached["units"], [], []
@@ -218,12 +232,22 @@ def ingest(
     try:
         if before_publish:
             before_publish(conn, version)
-        material_id = conn.execute(
-            """INSERT INTO materials(id, project_id, name, version) VALUES(?, ?, ?, ?)
-               ON CONFLICT(project_id, name) DO UPDATE SET version=excluded.version
-               RETURNING id""",
-            (uuid4().hex, project_id, name, version),
-        ).fetchone()["id"]
+        if library_id is not None:
+            material_id = prior[0] if prior else uuid4().hex
+            if prior:
+                conn.execute("UPDATE materials SET version=? WHERE id=?", (version, material_id))
+            else:
+                conn.execute(
+                    "INSERT INTO materials(id,library_id,relative_directory,name,version) VALUES(?,?,?,?,?)",
+                    (material_id, library_id, directory, name, version),
+                )
+        else:
+            material_id = conn.execute(
+                """INSERT INTO materials(id, project_id, name, version) VALUES(?, ?, ?, ?)
+                   ON CONFLICT(project_id, name) DO UPDATE SET version=excluded.version
+                   RETURNING id""",
+                (uuid4().hex, project_id, name, version),
+            ).fetchone()["id"]
         conn.execute(
             """INSERT INTO material_versions(material_id, version, pages, format) VALUES(?, ?, ?, ?)
                ON CONFLICT(material_id, version) DO UPDATE SET pages=excluded.pages""",
@@ -267,13 +291,20 @@ def ingest(
                     )
         if not inserted:
             index_cached(conn, material_id, version, signature)
-        conn.execute(
-            """DELETE FROM material_fts WHERE rowid IN (
+        if library_id is None:
+            conn.execute(
+                """DELETE FROM material_fts WHERE rowid IN (
                 SELECT passage_rowid FROM material_passages WHERE material_id=? AND version<>?
             )""",
-            (material_id, version),
-        )
-        _store_original(_original_path(root, material_id, version, fmt), raw)
+                (material_id, version),
+            )
+        original = _original_path(root, material_id, version, fmt)
+        if validate_candidate:
+            _store_original(
+                original, raw, lambda path: validate_candidate(conn, material_id, version, path)
+            )
+        else:
+            _store_original(original, raw)
         if after_publish:
             after_publish(conn, project_id, material_id, version)
         conn.execute("RELEASE ingest_material")
