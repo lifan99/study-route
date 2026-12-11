@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { message, post, projectUrl } from '../api/client';
+import { SourceLink } from '../materials/SourceLink';
+import { editionUrl, message, post, projectUrl } from '../api/client';
 import type { Citation } from '../api/client';
 import { ChatRetrieval, type RetrievalTrace } from './ChatRetrieval';
 import { ChatWebSources, type ChatWebSource } from './ChatWebSources';
@@ -10,6 +11,7 @@ import { useRunProgress } from './useRunProgress';
 
 export type SavedChat = {
   id: string; request_id: string; prompt: string; state: RunState; text: string | null;
+  visual_sources?: {material_id: string; version: string; page: number}[];
   sources: Citation[]; web_sources: ChatWebSource[]; notice: string;
   clarifications: {question: string; answer: string}[];
   editions: Record<string, string>; engine: number; can_link: boolean;
@@ -72,9 +74,13 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
       <p>{item.learning_handoff.path_name} · {item.learning_handoff.goal}</p>
       <a href={handoffHref}>查看学习建议</a>
     </aside>}
-    <Sources projectId={project} sources={item.sources} />
+    <Sources projectId={project} turnId={item.id} sources={item.sources} />
+    {item.visual_sources?.map((ref, i) => <SourceLink key={i} title={'图像解读 · 第 ' + ref.page + ' 页'}
+      href={editionUrl(project, ref) + '/units/' + ref.page + '/view?turn_id=' + encodeURIComponent(item.id)}>
+      图像解读 · 第 {ref.page} 页
+    </SourceLink>)}
     <ChatWebSources sources={item.web_sources} />
-    <ChatRetrieval project={project} trace={item.retrieval} state={item.state} reason={item.reason}
+    <ChatRetrieval turnId={item.id} project={project} trace={item.retrieval} state={item.state} reason={item.reason}
       editions={item.editions} onOpen={() => void refresh(item.id).catch(e => setProblem(message(e)))} />
     {page ? <RunStatus page={page} events={events} error={error}
       stateText={unknown ? '结果待核对，系统不会自动重发' : undefined} />

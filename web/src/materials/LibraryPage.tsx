@@ -1,139 +1,80 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { editionUrl, message, post, projectUrl, request, unitViewUrl, type Material } from '../api/client';
-import { MaterialUpload, useMaterialFormats } from './MaterialUpload';
+import { useCallback, useEffect, useState } from 'react';
+import { message, post, request } from '../api/client';
 import { librariesUrl, putJson, type Library, type LibraryList } from './libraries';
+import { SourceFiles } from './SourceFiles';
+import './source-library.css';
 
-type Member = Pick<Material, 'id' | 'name' | 'version'> & {ready: boolean};
+type Access = LibraryList & {home: boolean; library_ids: string[]};
+type Personal = Library & {file_count:number};
+const change = (values:string[], id:string) => values.includes(id) ? values.filter(k=>k!==id) : [...values,id];
 
-function LibraryFiles({project, library}: {project: string; library: Library}) {
-  const endpoint = librariesUrl(project) + '/' + encodeURIComponent(library.id) + '/files';
-  const [files, setFiles] = useState<Member[] | null>(null);
-  const [materials, setMaterials] = useState<Material[]>([]);
-  const [selected, setSelected] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const policy = useMaterialFormats();
-  const loadNumber = useRef(0);
-
-  const load = useCallback(async (signal?: AbortSignal) => {
-    const number = ++loadNumber.current;
-    const [members, available] = await Promise.all([
-      request<Member[]>(endpoint, {signal}), request<Material[]>(projectUrl(project) + '/materials', {signal}),
-    ]);
-    if (signal?.aborted || number !== loadNumber.current) return;
-    setFiles(members);
-    setMaterials(available);
-    setSelected('');
-    setError('');
-  }, [endpoint, project]);
-  useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal).catch(err => { if (!controller.signal.aborted) setError(message(err)); });
-    return () => controller.abort();
-  }, [load]);
-
-  async function membership(id: string, method: 'PUT' | 'DELETE') {
-    await request(endpoint + '/' + encodeURIComponent(id), {method});
-    await load();
-  }
-  async function act(action: () => Promise<void>) {
-    setBusy(true);
-    try { await action(); }
-    catch (err) { setError(message(err)); }
-    finally { setBusy(false); }
-  }
-  const available = materials.filter(m => !files?.some(file => file.id === m.id));
-  return <section className="card library-files" aria-label={library.name + '的文件'}>
-    <h2>{library.name}</h2>
-    {error && <p role="alert">{error} <button onClick={() => void act(load)}>刷新文件</button></p>}
-    {files === null ? !error && <p role="status">正在读取文件…</p> : <>
-      {files.length === 0 ? <p>资料库中还没有文件。</p> :
-        <ul className="material-list">{files.map(file => <li key={file.id}>
-          <strong>{file.name}</strong>
-          {file.ready ? <a className="material-open" href={unitViewUrl(editionUrl(project,
-            {material_id: file.id, version: file.version}), 1)} target="_blank" rel="noreferrer">查看原文</a> : <>
-            <p>暂无可检索正文。请核对原件，如需检索可替换为含可解析文字的版本。</p>
-            <a className="material-open" href={editionUrl(project, {material_id: file.id, version: file.version}) + '/original'}
-              target="_blank" rel="noreferrer">打开原件</a>
-          </>}
-          <button type="button" className="inline-button" aria-label={'移出 ' + file.name} disabled={busy}
-            onClick={() => void act(() => membership(file.id, 'DELETE'))}>移出资料库</button>
-        </li>)}</ul>}
-      <fieldset disabled={busy}><legend>加入项目已有文件</legend>
-        <label>已有文件<select aria-label="已有文件" value={selected} onChange={e => setSelected(e.target.value)}>
-          <option value="">选择文件</option>
-          {available.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
-        </select></label>
-        <button disabled={!selected} onClick={() => void act(() => membership(selected, 'PUT'))}>加入资料库</button>
-      </fieldset>
-      <MaterialUpload project={project} library={library.id} policy={policy} locked={busy}
-        uploaded={() => load()} onExisting={m => membership(m.id, 'PUT')} />
-    </>}
-  </section>;
-}
-
-export function LibraryPage({project}: {project: string}) {
+export function LibraryPage({project,localFolders=false}: {project:string;localFolders?:boolean}) {
+  const [all,setAll] = useState<Personal[]>([]);
+  const [access,setAccess] = useState<Access>();
+  const [active,setActive] = useState('');
+  const [name,setName] = useState('');
+  const [busy,setBusy] = useState(false);
+  const [notice,setNotice] = useState('');
+  const [error,setError] = useState('');
+  const [revision,refresh] = useState(0);
   const endpoint = librariesUrl(project);
-  const [list, setList] = useState<LibraryList | null>(null);
-  const [current, setCurrent] = useState('');
-  const [name, setName] = useState('');
-  const [defaults, setDefaults] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [generation, setGeneration] = useState(0);
-  useEffect(() => {
-    const controller = new AbortController();
-    request<LibraryList>(endpoint, {signal: controller.signal}).then(result => {
-      if (controller.signal.aborted) return;
-      setList(result);
-      setDefaults(result.default_library_ids);
-      setError('');
-    }).catch(err => { if (!controller.signal.aborted) setError(message(err)); });
-    return () => controller.abort();
-  }, [endpoint, generation]);
+  const reload = useCallback(()=>refresh(n=>n+1),[]);
+  useEffect(()=>{
+    const controller=new AbortController();
+    const options={signal:controller.signal};
+    Promise.all([request<Personal[]>('/api/source-libraries',options),request<Access>(endpoint,options)])
+      .then(([items,current])=>{
+        if(controller.signal.aborted) return;
+        setAll(items); setAccess(current); setError('');
+      }).catch(e=>{if(!controller.signal.aborted)setError(message(e));});
+    return ()=>controller.abort();
+  },[endpoint,revision]);
+  const current=all.find(item=>item.id===active)??all[0];
 
-  async function act(action: () => Promise<void>) {
-    setBusy(true);
-    setError('');
-    try { await action(); }
-    catch (err) { setError(message(err)); }
-    finally { setBusy(false); }
+  async function apply(action:()=>Promise<void>){
+    setBusy(true);setNotice('');setError('');
+    try {await action();} catch(e){setError(message(e));} finally {setBusy(false);}
   }
-  const active = list?.libraries.find(l => l.id === current) || list?.libraries[0];
-  const changed = list && (defaults.length !== list.default_library_ids.length ||
-    defaults.some(id => !list.default_library_ids.includes(id)));
-  return <section className="library-page"><h1>资料库</h1>
-    {error && <p role="alert" className="error">{error} <button disabled={busy}
-      onClick={() => setGeneration(n => n + 1)}>刷新资料库</button></p>}
-    {list ? <>
-      <form className="card" onSubmit={e => {
-        e.preventDefault();
-        if (!name.trim() || busy) return;
-        void act(async () => {
-          const created = await post<Library>(endpoint, {name: name.trim()});
-          setList({...list, libraries: [...list.libraries, created]});
-          setCurrent(created.id);
-          setName('');
-        });
-      }}>
-        <label>资料库名称<input value={name} maxLength={120} required onChange={e => setName(e.target.value)} /></label>
-        <button disabled={busy || !name.trim()}>创建资料库</button>
-      </form>
-      {active && <>
-        <fieldset className="card" disabled={busy}><legend>项目默认资料库</legend>
-          {list.libraries.map(l => <label key={l.id} className="material-choice">
-            <input type="checkbox" checked={defaults.includes(l.id)} onChange={e => setDefaults(
-              e.target.checked ? [...defaults, l.id] : defaults.filter(id => id !== l.id))} />{l.name}</label>)}
-          <button disabled={!changed} onClick={() => void act(async () => {
-            await putJson(endpoint + '/default', {library_ids: defaults});
-            setList({...list, default_library_ids: defaults});
-          })}>保存项目默认</button>
-        </fieldset>
-        <label>管理资料库<select aria-label="管理资料库" value={active.id} onChange={e => setCurrent(e.target.value)}>
-          {list.libraries.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}
-        </select></label>
-        <LibraryFiles key={active.id} project={project} library={active} />
-      </>}
-    </> : !error && <p role="status">正在读取资料库…</p>}
+  return <section className="library-page source-library">
+    <h1>资料库</h1>
+    <p className="muted">同一个库可供多个工作区使用。教材更新后，共用它的工作区一起更新。</p>
+    {error && <p role="alert" className="error">{error} <button onClick={reload}>重试</button></p>}
+    <form className="card source-new" onSubmit={e=>{
+      e.preventDefault();
+      if(!name.trim()||busy)return;
+      void apply(async()=>{
+        const created=await post<Library>('/api/source-libraries',{name:name.trim()});
+        setName('');setActive(created.id);reload();
+      });
+    }}>
+      <label>新建个人资料库<input placeholder="例如，数学教材" value={name} onChange={e=>setName(e.target.value)} required maxLength={120}/></label>
+      <button className="primary" disabled={busy||!name.trim()}>创建资料库</button>
+    </form>
+    {access && all.length>0 && <fieldset className="card" disabled={busy}>
+      <legend>工作区选库</legend>
+      <p className="small muted">{access.home?'默认工作区可以选择全部个人库。':'取消可用会立即撤销本工作区的使用权，其他工作区保留。'} 设为默认后，沿用默认的会话可按需发送文件名、相关片段和单页图像给已配置的模型。</p>
+      {all.map(item=>{
+        const allowed=access.library_ids.includes(item.id);
+        return <div className="source-option" key={item.id}>
+          <strong>{item.name}</strong>
+          <label><input type="checkbox" checked={allowed} disabled={access.home} aria-label={item.name+' 可用'}
+            onChange={()=>setAccess({...access,library_ids:change(access.library_ids,item.id),
+              default_library_ids:access.default_library_ids.filter(k=>k!==item.id)})}/>可用</label>
+          <label><input type="checkbox" disabled={!allowed} checked={access.default_library_ids.includes(item.id)}
+            aria-label={item.name+' 默认'} onChange={()=>setAccess({...access,default_library_ids:change(access.default_library_ids,item.id)})}/>默认</label>
+        </div>;
+      })}
+      <div className="actions"><button onClick={()=>void apply(async()=>{
+        const saved=await putJson<Access>(endpoint,{library_ids:access.library_ids,default_library_ids:access.default_library_ids});
+        setAccess(saved);setNotice('已保存工作区选库');reload();
+      })}>保存工作区选库</button>{notice&&<span role="status">{notice}</span>}</div>
+    </fieldset>}
+    {current && <>
+      <label>管理个人资料库<select value={current.id} onChange={e=>setActive(e.target.value)}>
+        {all.map(item=><option value={item.id} key={item.id}>{item.name} · {item.file_count} 份</option>)}
+      </select></label>
+      <SourceFiles key={current.id} library={current} localFolders={localFolders} reload={reload} revision={revision}/>
+    </>}
+    {access&&!current&&<p>还没有资料库。创建后可以上传单个文件、多份资料或完整文件夹。</p>}
   </section>;
 }

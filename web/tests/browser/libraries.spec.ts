@@ -11,7 +11,7 @@ test('空会话在服务端保存选库，切换时晚到的回复不能串到�
     if (path === '/api/status') return json({model_configured: false});
     if (path === '/api/projects') return json([{id: 'p', title: '课程', goal: '离线验收'}]);
     if (path.endsWith('/capabilities') || path.endsWith('/materials')) return json([]);
-    if (path.endsWith('/libraries')) return json({libraries: [{id:'a', name:'讲义'}, {id:'b', name:'笔记'}], default_library_ids:['a']});
+    if (path.endsWith('/library-access')) return json({libraries: [{id:'a', name:'讲义'}, {id:'b', name:'笔记'}], default_library_ids:['a']});
     if (path.endsWith('/chats')) return json({sessions: ['old','new'].map(id => ({session_id:id, title:id})), before:null});
     if (path.includes('/chats/')) return json({messages:[], before:null, modern:true, can_send:false, send_blocker:'项目未获准使用模型。'});
     if (path.includes('/chat-library-selection/')) {
@@ -88,4 +88,98 @@ test('活动追问和重新生成只重发明确选材的原版次，整库由�
   await page.getByRole('button',{name:'提交追问'}).click();
   await expect.poll(() => sent.length).toBe(3);
   expect(sent[2]).toMatchObject({parent_run_id:'single', material_ids:['file-32'], editions:{'file-32':'version-32'}});
+});
+
+test('上传保留相对路径，删除前确认影响，展示环境关闭本机入口', async ({page}) => {
+  const uploads: string[] = [];
+  let deletes = 0;
+  await page.route('/api/**', route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    const json = (data: unknown) => route.fulfill({json:data});
+    if(path === '/api/projects') return json([{id:'p',title:'自习',goal:'学习'}]);
+    if(path === '/api/status') return json({local_folders_enabled:false});
+    if(path.endsWith('/library-access')) return json({home:true,library_ids:['a'],default_library_ids:[],libraries:[{id:'a',name:'教材'}]});
+    if(path === '/api/source-libraries') return json([{id:'a',name:'教材',file_count:1}]);
+    if(path.endsWith('/impact')) return json({file_count:1,workspaces:[{title:'自习'},{title:'复习'}],revision:'r'});
+    if(path.endsWith('/files') && req.method()==='POST'){
+      uploads.push(req.postDataBuffer()?.toString() ?? '');
+      return json([{path:'a.txt',status:'created'}]);
+    }
+    if(path.endsWith('/files')) return json([{id:'m',name:'a.txt',relative_directory:'单元',version:'v',pages:1,format:'txt',full_text_available:1}]);
+    if(req.method()==='DELETE') {
+      expect(req.postDataJSON()).toEqual({confirmed:'r'});
+      deletes++;
+      return json({status:'deleted'});
+    }
+    return json([]);
+  });
+  await page.goto('/#/projects/p/libraries');
+  await expect(page.getByText('关联本机文件夹')).toHaveCount(0);
+  await expect(page.getByText('单元/a.txt',{exact:true})).toBeVisible();
+  await page.getByLabel('上传文件',{exact:true}).setInputFiles({name:'a.txt',mimeType:'text/plain',buffer:Buffer.from('spec')});
+  await expect.poll(()=>uploads.length).toBe(1);
+  expect(uploads[0]).toContain('name="paths"');
+  await page.getByRole('button',{name:'删除文件'}).click();
+  const confirm=page.getByRole('alertdialog');
+  await expect(confirm).toContainText('复习');
+  expect(deletes).toBe(0);
+  await confirm.getByRole('button',{name:'取消'}).click();
+  expect(deletes).toBe(0);
+  await page.getByRole('button',{name:'删除文件'}).click();
+  await confirm.getByRole('button',{name:'确认永久删除'}).click();
+  await expect.poll(()=>deletes).toBe(1);
+});
+
+
+test('首次进入默认工作区，取消最后一个库后记为不用', async ({page}) => {
+  let mode = 'selected';
+  await page.route('/api/**', route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    const json = (data: unknown) => route.fulfill({json:data});
+    if (path === '/api/workspace-default') return json({project_id:'home'});
+    if (path === '/api/projects') return json([{id:'other',title:'别的工作区',goal:'学习'},{id:'home',title:'默认工作区',goal:'自习'}]);
+    if (path === '/api/status') return json({model_configured:false});
+    if (path.endsWith('/library-access')) return json({libraries:[{id:'a',name:'高数'}],default_library_ids:['a']});
+    if (path.endsWith('/chats')) return json({sessions:[{session_id:'s',title:'自习'}],before:null});
+    if (path.includes('/chats/')) return json({messages:[],before:null,modern:true,can_send:true});
+    if (path.includes('/chat-library-selection/')) {
+      if (req.method()==='PUT') mode = req.postDataJSON().mode;
+      return json({mode,library_ids:mode==='selected'?['a']:[]});
+    }
+    return json([]);
+  });
+  await page.goto('/');
+  await expect(page).toHaveURL(/\/projects\/home\/chat/);
+  await page.getByLabel('高数',{exact:true}).click();
+  await page.getByRole('button',{name:'保存会话选库'}).click();
+  await expect.poll(()=>mode).toBe('none');
+  await page.reload();
+  await expect(page.getByLabel('选库方式')).toHaveValue('none');
+});
+
+test('明确开关独立视觉服务，展示接收方和可能费用', async ({page}) => {
+  let enabled = false;
+  await page.route('/api/**', route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    const json = (data: unknown) => route.fulfill({json:data});
+    if (path === '/api/status') return json({model_configured:false});
+    if (path === '/api/settings/vision') {
+      if (req.method()==='PUT') enabled=req.postDataJSON().enabled;
+      return json({configured:true, main_can_see:false, enabled, recipient:'localhost / test-eye'});
+    }
+    if (path === '/api/projects') return json([]);
+    return route.fulfill({status:404});
+  });
+  await page.goto('/#/settings');
+  await expect(page.getByText(/localhost .*test-eye.*额外费用/)).toBeVisible();
+  const control=page.getByLabel('允许使用独立视觉模型');
+  await control.click();
+  await expect(control).toBeChecked();
+  await page.reload();
+  await expect(control).toBeChecked();
+  await control.click();
+  await expect.poll(()=>enabled).toBe(false);
 });

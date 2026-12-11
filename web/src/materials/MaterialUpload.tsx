@@ -21,9 +21,8 @@ export function useMaterialFormats() {
 
 type Conflict = {file: File; name: string; existing: Material};
 
-export function MaterialUpload({project, library, policy, locked, uploaded, onExisting}: {
+export function MaterialUpload({project, policy, locked, uploaded, onExisting}: {
   project: string;
-  library?: string;
   policy: ReturnType<typeof useMaterialFormats>;
   locked: boolean;
   uploaded: (file: Material) => Promise<void>;
@@ -35,8 +34,8 @@ export function MaterialUpload({project, library, policy, locked, uploaded, onEx
   const [newName, setNewName] = useState('');
   const extensions = policy.formats?.extensions ?? [];
   const materials = projectUrl(project) + '/materials';
-  const endpoint = library ? projectUrl(project) + '/libraries/' + encodeURIComponent(library) + '/upload' : materials;
-  const label = library ? '上传文件到资料库' : '导入学习材料';
+  const endpoint = materials;
+  const label = '导入学习材料';
 
   async function act(action: () => Promise<void>) {
     if (busy || locked) return;
@@ -51,7 +50,7 @@ export function MaterialUpload({project, library, policy, locked, uploaded, onEx
     const data = new FormData();
     data.append('file', file, name);
     const query = new URLSearchParams();
-    if (!library) query.set('protect_name', 'true');
+    query.set('protect_name', 'true');
     if (version) query.set('replace_version', version);
     let result: Material;
     try {
@@ -89,10 +88,10 @@ export function MaterialUpload({project, library, policy, locked, uploaded, onEx
     {policy.error && <p role="alert">{policy.error} <button type="button" onClick={policy.retry}>重新获取格式</button></p>}
     {conflict && <fieldset disabled={busy || locked} className="upload-conflict">
       <legend>同名文件内容不同</legend>
-      <p>{conflict.name} 的当前版本为 <code>{conflict.existing.version.slice(0, 12)}</code>。替换会同时更新使用这份文件的资料库。</p>
+      <p>{conflict.name} 的当前版本为 <code>{conflict.existing.version.slice(0, 12)}</code>。替换只更新本项目学习材料。</p>
       <div className="actions">
         <button type="button" onClick={() => void act(async () => { await onExisting(conflict.existing); setConflict(null); })}>
-          {library ? '加入已有文件' : '使用已有文件'}</button>
+          使用已有文件</button>
         <button type="button" onClick={() => void act(() => upload(conflict.file, conflict.name, conflict.existing.version))}>
           替换当前版本</button>
       </div>

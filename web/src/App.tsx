@@ -99,12 +99,17 @@ export function App() {
   const load = useCallback(async () => {
     setError('');
     setStatusFailed(false);
-    const [list, config] = await Promise.allSettled([
+    const [list, config, home] = await Promise.allSettled([
       request<Project[]>('/api/projects'),
       request<ModelStatus>('/api/status'),
+      window.location.hash ? null : request<{project_id:string}>('/api/workspace-default'),
     ]);
     if (list.status === 'fulfilled') {
       setProjects(list.value);
+      if (!window.location.hash && home.status === 'fulfilled' && home.value &&
+          list.value.some(p => p.id === home.value?.project_id)) {
+        window.location.hash = projectLink(home.value.project_id);
+      }
       setProjectsLoaded(true);
     }
     if (config.status === 'fulfilled') setStatus(config.value);
@@ -272,7 +277,7 @@ export function App() {
                 <ChatHome key={project.id} project={project} session={route.params.get('session') || ''}
                   anchor={route.params.get('message') || ''} onPosition={setChatPosition} />
               ) : route.view === 'libraries' && project ? (
-                <LibraryPage key={project.id} project={project.id} />
+                <LibraryPage key={project.id} project={project.id} localFolders={!!status?.local_folders_enabled} />
               ) : route.view !== 'missing' && project && status ? (
                 <Workspace
                   key={project.id + '/' + route.view}

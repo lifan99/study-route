@@ -56,24 +56,25 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
       <label>选库方式<select value={draft.mode} onChange={e => edit({
         mode: e.target.value as LibrarySelection['mode'], library_ids: [],
       })}>
-        <option value="inherit">继承项目默认</option>
-        <option value="selected">选择指定资料库</option>
+        <option value="inherit">沿用工作区默认</option>
+        <option value="selected">指定资料库</option>
         <option value="none">不用资料库</option>
       </select></label>
       {draft.mode === 'inherit' && <p className="muted small">当前默认：{inherited?.join('、') || '无'}</p>}
       {draft.mode === 'selected' && <>
         {list.libraries.map(l => <label key={l.id} className="material-choice">
           <input type="checkbox" checked={draft.library_ids.includes(l.id)} onChange={e => edit({
-            mode: 'selected', library_ids: e.target.checked ? [...draft.library_ids, l.id]
+            mode: !e.target.checked && draft.library_ids.length === 1 ? 'none' : 'selected', library_ids: e.target.checked ? [...draft.library_ids, l.id]
               : draft.library_ids.filter(id => id !== l.id),
           })} />{l.name}</label>)}
-        {!list.libraries.length && <p>此项目还没有可选的资料库。</p>}
+        {!list.libraries.length && <p>此工作区还没有可选的资料库。</p>}
         {draft.library_ids.some(id => !list.libraries.some(l => l.id === id)) && <p>
           部分已选资料库现已不可用。
           <button type="button" onClick={() => edit({mode: 'selected',
             library_ids: draft.library_ids.filter(id => list.libraries.some(l => l.id === id))})}>移除不可用的选择</button>
         </p>}
       </>}
+      {draft.mode !== 'none' && <p className="muted small">使用资料库会按需向已配置的模型发送文件名、相关片段或指定的单页图像。</p>}
       {!matchesSaved(draft) && <button type="button" disabled={draft.mode === 'selected' && !draft.library_ids.length}
         onClick={() => void save()}>保存会话选库</button>}
     </> : !error && <p role="status">正在读取会话选库…</p>}

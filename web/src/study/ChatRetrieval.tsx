@@ -31,7 +31,8 @@ function answerNotice(reason?: string | null) {
   return '';
 }
 
-export function ChatRetrieval({project, trace, state, reason, editions, onOpen}: {
+export function ChatRetrieval({project, trace, state, reason, editions, onOpen, turnId}: {
+  turnId?: string;
   project: string; trace?: RetrievalTrace; state: RunState; reason?: string | null;
   editions: Record<string, string>; onOpen: () => void;
 }) {
@@ -56,7 +57,7 @@ export function ChatRetrieval({project, trace, state, reason, editions, onOpen}:
         {steps.map((step, index) => <li key={index}>
           <strong>{stepLabels[step.kind]}</strong> · {stepStates[step.status]}
           {step.attempts > 1 && <small>（执行 {step.attempts} 次）</small>}
-          <Sources projectId={project} sources={step.sources} />
+          <Sources projectId={project} turnId={turnId} sources={step.sources} />
         </li>)}
       </ol>
     </>}

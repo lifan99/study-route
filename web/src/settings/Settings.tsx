@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { modelConfigurationText, projectUrl, request, type ModelStatus, type Project } from '../api/client';
 import { Icon } from '../ui/Icon';
+import { VisionSetting } from './VisionSetting';
 import { WebSearchSetting } from './WebSearchSetting';
 
 type ChatStatus = { modern: boolean; can_send: boolean };
@@ -112,6 +113,10 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
       <section className="settings-panel" aria-labelledby="settings-tools">
         <h2 id="settings-tools">聊天工具</h2>
         <dl className="settings-list">
+          <div className="settings-row">
+            <dt>单页看图</dt>
+            <dd><VisionSetting /></dd>
+          </div>
           <div className="settings-row">
             <dt>网页搜索</dt>
             <dd>
