@@ -6,6 +6,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Query
 
 from zhibu.activities import chat_trace, chat_visibility, jobs, learning_handoff
+from zhibu.materials import knowledge
 from zhibu.runtime.contracts import PublicVisibility
 from zhibu.turns import questions, store
 
@@ -15,22 +16,21 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
 
     @router.post("/chats")
     def new_session(project_id: str):
-        with closing(open_db()) as db:
-            store.get_project(db, project_id)
-        # Empty sessions need an address but no saved transcript or receipt.
-        return {"session_id": uuid4().hex}
+        sid = uuid4().hex
+        with closing(open_db()) as db, db:
+            knowledge.set_selection(db, project_id, sid, "inherit", [])
+        return {"session_id": sid}
 
     @router.get("/chats")
     def sessions(project_id: str, before: int | None = Query(None, gt=0)):
         with closing(open_db()) as db:
             store.get_project(db, project_id)
             rows = db.execute(
-                """SELECT json_extract(spec,'$.session_id') AS session_id,
-                   CASE WHEN json_extract(spec,'$.session_id') IS NULL THEN id END AS legacy_id,
-                   substr(json_extract(spec,'$.prompt'),1,60) AS title, max(rowid) AS position
-                   FROM activity_runs WHERE project_id=? AND activity='chat'
-                   GROUP BY session_id,legacy_id
-                   HAVING (? IS NULL OR max(rowid)<?) ORDER BY position DESC LIMIT 41""",
+                """SELECT s.session_id,NULL AS legacy_id,coalesce((SELECT substr(json_extract(a.spec,'$.prompt'),1,60)
+                     FROM activity_runs a WHERE a.project_id=s.project_id AND a.activity='chat'
+                     AND json_extract(a.spec,'$.session_id')=s.session_id ORDER BY a.rowid DESC LIMIT 1),'新聊天') AS title,
+                     s.position FROM chat_library_selections s WHERE s.project_id=? AND (? IS NULL OR s.position<?)
+                     ORDER BY s.position DESC LIMIT 41""",
                 (project_id, before, before),
             ).fetchall()
         return {
@@ -72,7 +72,7 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                    AND (? IS NULL OR rowid<?) ORDER BY rowid DESC LIMIT 31""",
                 (project_id, session_id, before, before),
             ).fetchall()
-            modern = gateway is not None and project_id in gateway.allowed_projects
+            modern = gateway is not None
             history = []
             for row in reversed(rows[:30]):
                 job = jobs.view(row)
@@ -143,9 +143,22 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                 "messages": history,
                 "before": rows[29]["position"] if len(rows) > 30 else None,
                 "modern": modern,
-                "can_send": "chat" in enabled
+                "send_blocker": (
+                    "当前项目未获聊天模型外发许可"
+                    if gateway and not gateway.model_project(project_id)
+                    else "聊天模型未配置或已暂停"
+                    if gateway
+                    and (
+                        not gateway.model or not gateway.model.enabled or not runtime.chat_accepting
+                    )
+                    else "当前工作区未开放聊天"
+                    if "chat" not in enabled
+                    else None
+                ),
+                "can_send": runtime.chat_accepting
+                and "chat" in enabled
                 and (
-                    bool(gateway.model and gateway.model.enabled)
+                    gateway.dispatch_blocker(project_id, {}) is None
                     if modern
                     else getattr(tutor, "configured", True)
                 ),

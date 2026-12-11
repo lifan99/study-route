@@ -1,0 +1,466 @@
+"""User HTTP requests against a real CLI process, with only local fixture transports."""
+
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+
+import httpx
+import pytest
+from test_chat_tool_planning import _answer_body, _verify_body
+from test_materials import pdf_bytes
+
+
+@pytest.fixture
+def model():
+    packets = []
+    web = []
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def do_POST(self):
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/search":
+                web.append(data.decode())
+                reply = {
+                    "results": [
+                        {
+                            "url": "https://example.org/public",
+                            "title": "Fixture",
+                            "content": "Synthetic public summary.",
+                        }
+                    ]
+                }
+            else:
+                packet = json.loads(json.loads(data)["messages"][-1]["content"])
+                packets.append(packet)
+                stage = packet["stage"]
+                if stage == "plan":
+                    prompt = packet["prompt"]
+                    names = {item["name"] for item in packet["tools"]}
+                    if (
+                        prompt.startswith("Find")
+                        and not packet["tool_results"]
+                        and "kb_files" in names
+                    ):
+                        answer = {
+                            "action": "use_tool",
+                            "tool": "kb_files",
+                            "arguments": {"name": "33"},
+                            "source_required": False,
+                        }
+                    elif (
+                        prompt.startswith("Find")
+                        and not packet["searches"]
+                        and "search_materials" in names
+                    ):
+                        answer = {
+                            "action": "use_tool",
+                            "tool": "search_materials",
+                            "arguments": {"query": "quartzsignal"},
+                            "source_required": True,
+                        }
+                    elif prompt == "Check SQLite releases." and "search_web_summaries" in names:
+                        answer = {
+                            "action": "use_tool",
+                            "tool": "search_web_summaries",
+                            "arguments": {"query": "SQLite releases"},
+                            "source_required": False,
+                        }
+                    elif (
+                        prompt.startswith("Find")
+                        and packet["searches"]
+                        and "wait" in prompt
+                        and not packet.get("clarification")
+                    ):
+                        answer = {
+                            "action": "clarify",
+                            "question": "Which detail?",
+                            "source_required": True,
+                        }
+                    else:
+                        answer = {
+                            "action": "answer",
+                            "source_required": bool(packet["source_required"]),
+                        }
+                elif stage == "answer" and (
+                    packet.get("attachments") or packet.get("external_conversation")
+                ):
+                    private_text = (
+                        packet["attachments"][0]["content"]
+                        if packet.get("attachments")
+                        else packet["external_conversation"]["text"]
+                    )
+                    answer = {"text": private_text, "citations": []}
+                elif stage == "answer":
+                    answer = _answer_body(packet)
+                else:
+                    answer = _verify_body(packet)
+                reply = {
+                    "choices": [
+                        {"finish_reason": "stop", "message": {"content": json.dumps(answer)}}
+                    ],
+                    "usage": {"total_tokens": 4, "prompt_tokens": 2, "completion_tokens": 2},
+                }
+            payload = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", packets, web
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@contextmanager
+def cli(root, model_url, *flags):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("ZHIBU_", "LANGCHAIN_", "LANGSMITH_"))
+    }
+    env.update(
+        ZHIBU_DATA_DIR=str(root),
+        ZHIBU_CHAT_MODEL_BASE_URL=model_url + "/v1",
+        ZHIBU_CHAT_MODEL="fixture",
+        ZHIBU_SEARXNG_URL=model_url,
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "from zhibu.app import main; main()", "--port", str(port), *flags],
+        env=env,
+    )
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+            for _ in range(200):
+                assert proc.poll() is None
+                try:
+                    if client.get("/api/projects").is_success:
+                        break
+                except httpx.ConnectError:
+                    time.sleep(0.05)
+            yield client
+    finally:
+        proc.terminate()
+        proc.wait(timeout=15)
+
+
+def post(c, url, body):
+    return c.post(url, json=body).raise_for_status().json()
+
+
+def submit(c, base, key, **extra):
+    return post(
+        c,
+        base + "/runs/activity",
+        {"activity": "chat", "request_id": key, "session_id": key, "prompt": "Hello", **extra},
+    )["run_id"]
+
+
+def finish(c, base, tid, phase="completed"):
+    url = base.replace("/api/", "/api/v2/") + "/turns/" + tid
+    for _ in range(200):
+        view = c.get(url).raise_for_status().json()
+        if view["phase"] not in ("running", "queued"):
+            assert view["phase"] == phase, view
+            return view
+        time.sleep(0.04)
+    pytest.fail("turn did not finish")
+
+
+def test_cli_library_and_current_chat_inputs(tmp_path, model):
+    endpoint, packets, web = model
+
+    def project(c):
+        return (
+            "/api/projects/" + post(c, "/api/projects", {"title": "fixture", "goal": "study"})["id"]
+        )
+
+    def upload(c, url, name, raw):
+        return c.post(url, files={"file": (name, raw)})
+
+    with cli(tmp_path, endpoint) as c:
+        base = project(c)
+        pid = base.rsplit("/", 1)[1]
+        health = c.get("/api/status").raise_for_status().json()
+        assert health["chat_model_configured"] and not health["model_configured"]
+        status = c.get(base + "/chats/empty").raise_for_status().json()
+        assert status["modern"] and not status["can_send"] and status["send_blocker"]
+        tid = submit(c, base, "ungranted")
+        assert finish(c, base, tid, "failed")["reason"] == "egress_denied"
+        assert packets == []
+
+    with cli(tmp_path, endpoint, "--chat-model-all-projects") as c:
+        fresh = project(c)
+        tid = submit(c, fresh, "first-after-launch")
+        finish(c, fresh, tid)
+        hist = c.get(fresh + "/chats/first-after-launch", params={"through": tid}).json()
+        assert hist["messages"][0]["engine"] == 2
+        assert c.get(fresh + "/runs/activity/receipts/first-after-launch").json()["run_id"] == tid
+        sid = post(c, base + "/chats", {})["session_id"]
+        choose = base + "/chat-library-selection/" + sid
+        libs = base + "/libraries"
+        first, second = [post(c, libs, {"name": n})["id"] for n in ["Science", "Lab"]]
+        assert c.get(choose).json() == {"mode": "inherit", "library_ids": []}
+        for mode, ids in [("selected", [first, second]), ("none", []), ("inherit", [])]:
+            body = {"mode": mode, "library_ids": ids}
+            c.put(choose, json=body).raise_for_status()
+            assert c.get(choose).json() == body
+        assert any(s["session_id"] == sid for s in c.get(base + "/chats").json()["sessions"])
+        c.put(libs + "/default", json={"library_ids": [first, second]}).raise_for_status()
+        assert c.get(fresh + "/libraries").json()["libraries"] == []
+        assert (
+            c.put(
+                fresh + "/chat-library-selection/other",
+                json={"mode": "selected", "library_ids": [first]},
+            ).status_code
+            == 404
+        )
+        docs = []
+        for i in range(1, 34):
+            name = f"note-{i:02d}.txt" if i < 33 else "note-33.pdf"
+            raw = (
+                f"Sample {i}".encode()
+                if i < 33
+                else pdf_bytes("Neighbor text.", "The quartzsignal is indigo.")
+            )
+            docs.append(
+                upload(c, libs + "/" + first + "/upload", name, raw).raise_for_status().json()
+            )
+        target = docs[-1]
+        mid = target["id"]
+        c.put(libs + f"/{second}/files/{mid}").raise_for_status()
+        assert (
+            upload(
+                c, libs + "/" + first + "/upload", "note-01.txt", b"Conflicting content"
+            ).status_code
+            == 409
+        )
+        assert (
+            next(d for d in c.get(base + "/materials").json() if d["id"] == docs[0]["id"])[
+                "version"
+            ]
+            == docs[0]["version"]
+        )
+        denied = c.post(
+            base + "/runs/activity",
+            json={
+                "activity": "chat",
+                "request_id": "forbidden",
+                "session_id": sid,
+                "prompt": "Find it",
+            },
+        )
+        assert denied.status_code == 403
+        hidden = (
+            upload(c, libs + "/" + second + "/upload", "private-33.txt", b"quartzsignal PRIVATE-33")
+            .raise_for_status()
+            .json()
+        )
+    flags = ["--chat-v2-project", pid, "--chat-private-input-project", pid]
+    for doc in docs:
+        flags += ["--chat-v2-material", pid + ":" + doc["id"]]
+    with cli(tmp_path, endpoint, *flags) as c:
+        prior = len(packets)
+        tid = submit(c, base, "no-search", session_id=sid)
+        finish(c, base, tid)
+        calls = c.get(f"/api/v2/projects/{pid}/turns/{tid}/calls").json()["calls"]
+        assert not any(row["step"].startswith(("search", "read")) for row in calls)
+        assert [p["stage"] for p in packets[prior:]] == ["plan", "answer"]
+        tid = submit(c, base, "find", session_id=sid, prompt="Find quartzsignal")
+        view = finish(c, base, tid)
+        ref = view["sources"][0]
+        assert (ref["material_id"], ref["version"], ref["page"]) == (mid, target["version"], 2)
+        opened = c.get(
+            base + f"/materials/{mid}/versions/{target['version']}/units/2/view",
+            params={"passage_id": ref["passage_id"]},
+        ).raise_for_status()
+        assert ref["quote"] in opened.text
+        plan = next(p for p in packets if p["stage"] == "plan" and p.get("tool_results"))
+        exposed = json.dumps(packets[prior:], ensure_ascii=False)
+        assert all(
+            secret not in exposed for secret in (hidden["id"], "private-33.txt", "PRIVATE-33")
+        )
+        assert plan["selected_materials"] == 33
+        assert plan["tool_results"][0]["data"]["files"] == [{"id": mid, "name": "note-33.pdf"}]
+        aid = (
+            upload(c, base + "/attachments?session_id=attachment", "temp.txt", b"ATTACH-ONLY")
+            .raise_for_status()
+            .json()["id"]
+        )
+        imp = post(c, base + "/organizer/imports", {"source": "test", "text": "IMPORT-ONLY"})
+        for key, field, marker in [
+            ("attachment", {"attachment_ids": [aid]}, "ATTACH-ONLY"),
+            ("import", {"import_id": imp["id"]}, "IMPORT-ONLY"),
+            (
+                "reader",
+                {
+                    "material_ids": [mid],
+                    "editions": {mid: target["version"]},
+                    "source": {
+                        "material_id": mid,
+                        "version": target["version"],
+                        "unit": 2,
+                        "passage_id": ref["passage_id"],
+                    },
+                },
+                "quartzsignal",
+            ),
+        ]:
+            start = len(packets)
+            tid = submit(c, base, key, **field)
+            result = finish(c, base, tid)
+            if key in ("attachment", "import"):
+                assert marker in result["text"] and not result["sources"]
+            assert marker in json.dumps(packets[start:], ensure_ascii=False)
+            assert all(p["tool_protocol"] == 2 for p in packets[start:])
+            assert all(
+                "search_web_summaries" not in [t["name"] for t in p["tools"]]
+                for p in packets[start:]
+            )
+        assert len(c.get(libs + "/" + first + "/files").json()) == 33
+        job = post(
+            c,
+            base + "/activities",
+            {"activity": "chat", "request_id": "manual", "session_id": "manual", "prompt": "Hello"},
+        )
+        c.post(base + "/activities/" + job["id"] + "/advance").raise_for_status()
+        finish(c, base, job["id"])
+        with sqlite3.connect(tmp_path / "zhibu.sqlite3") as db:
+            assert db.execute(
+                "SELECT DISTINCT engine_version FROM activity_runs WHERE activity='chat'"
+            ).fetchall() == [(2,)]
+        waiting = submit(c, base, "pending", session_id=sid, prompt="Find quartzsignal and wait")
+        wait = finish(c, base, waiting, "waiting_input")
+        c.delete(libs + f"/{first}/files/{mid}").raise_for_status()
+        c.delete(libs + f"/{second}/files/{mid}").raise_for_status()
+        before = len(packets)
+        url = f"/api/v2/projects/{pid}/turns/{waiting}"
+        post(
+            c,
+            url + "/commands",
+            {
+                "action": "answer",
+                "command_id": "resume",
+                "expected_revision": wait["revision"],
+                "wait_id": wait["wait_id"],
+                "answer": "The color",
+            },
+        )
+        assert finish(c, base, waiting, "failed")["reason"] == "scope_changed"
+        assert len(packets) == before
+        assert any(d["id"] == mid for d in c.get(base + "/materials").json())
+        c.put(libs + f"/{second}/files/{mid}").raise_for_status()
+        waiting = submit(
+            c, base, "edition-pending", session_id=sid, prompt="Find quartzsignal and wait"
+        )
+        wait = finish(c, base, waiting, "waiting_input")
+        fresh = (
+            c.post(
+                libs + f"/{second}/upload",
+                params={"replace_version": target["version"]},
+                files={
+                    "file": ("note-33.pdf", pdf_bytes("Neighbor.", "The quartzsignal is copper."))
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert fresh["id"] == mid and fresh["version"] != target["version"]
+        before = len(packets)
+        post(
+            c,
+            f"/api/v2/projects/{pid}/turns/{waiting}/commands",
+            {
+                "action": "answer",
+                "command_id": "resume-new-edition",
+                "expected_revision": wait["revision"],
+                "wait_id": wait["wait_id"],
+                "answer": "color",
+            },
+        )
+        assert (
+            finish(c, base, waiting, "failed")["reason"] == "scope_changed"
+            and len(packets) == before
+        )
+        after = finish(
+            c, base, submit(c, base, "new-edition", session_id=sid, prompt="Find quartzsignal")
+        )
+        assert after["sources"][0]["version"] == fresh["version"] and "copper" in after["text"]
+        c.put(choose, json={"mode": "none", "library_ids": []}).raise_for_status()
+        revision = c.get("/api/chat-settings").json()["revision"]
+        assert (
+            c.post(
+                base + "/runs/activity",
+                json={
+                    "activity": "chat",
+                    "request_id": "denied-web",
+                    "session_id": sid,
+                    "prompt": "Check SQLite releases.",
+                    "tools": ["web"],
+                },
+            ).status_code
+            == 403
+        )
+        c.put(
+            "/api/chat-settings", json={"web_search_enabled": True, "revision": revision}
+        ).raise_for_status()
+        tid = submit(c, base, "web", prompt="Check SQLite releases.", tools=["web"])
+        finish(c, base, tid)
+        assert len(web) == 1 and "SQLite" in web[0]
+
+
+def test_prior_chat_capability_remains_unclaimed(tmp_path, model):
+    from fastapi.testclient import TestClient
+
+    from zhibu.activities.chat_turn import ChatGateway
+    from zhibu.agent.chat_model import ChatModelGateway
+    from zhibu.app import create_app
+
+    endpoint, packets, _ = model
+    gate = ChatGateway(
+        model=ChatModelGateway(enabled=True, base_url=endpoint + "/v1", model="fixture"),
+        open_admission=True,
+        all_model_projects=True,
+    )
+    # Submit before the lifespan starts so the synthetic earlier turn has never dispatched.
+    c = TestClient(create_app(tmp_path, chat_gateway=gate), base_url="http://127.0.0.1")
+    try:
+        pid = post(c, "/api/projects", {"title": "test", "goal": "study"})["id"]
+        base = "/api/projects/" + pid
+        old = submit(c, base, "prior")
+    finally:
+        c.close()
+    with sqlite3.connect(tmp_path / "zhibu.sqlite3") as db:
+        assert (
+            db.execute(
+                "UPDATE runtime_turns SET capability_version=1 WHERE id=? AND phase='queued' AND capability_version=2",
+                (old,),
+            ).rowcount
+            == 1
+        )
+    with cli(tmp_path, endpoint, "--chat-model-all-projects") as c:
+        new = submit(c, base, "new", prompt="New turn")
+        finish(c, base, new)
+        assert (
+            c.get(f"/api/v2/projects/{pid}/turns/{old}").raise_for_status().json()["phase"]
+            == "queued"
+        )
+        assert packets and all(p["prompt"] == "New turn" for p in packets)

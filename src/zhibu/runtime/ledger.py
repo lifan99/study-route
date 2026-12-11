@@ -59,6 +59,10 @@ def selection(req: Submission) -> str:
         fields.append(
             req.model_dump(
                 include={
+                    "attachment_ids",
+                    "import_id",
+                    "web_requested",
+                    "materials_requested",
                     "session_id",
                     "parent_run_id",
                     "source",

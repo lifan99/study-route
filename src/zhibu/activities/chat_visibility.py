@@ -43,7 +43,7 @@ def runtime_visibility(
     if editions and (
         chat_gateway is None
         or gateway_version != row["capability_version"]
-        or pid not in chat_gateway.allowed_projects
+        or not chat_gateway.model_project(pid)
         or not editions.keys() <= chat_gateway.model_materials.get(pid, frozenset())
     ):
         return PublicVisibility("unavailable")
@@ -51,7 +51,9 @@ def runtime_visibility(
     if scope != "visible":
         return PublicVisibility(scope)
     try:
-        chat_context.guard(db, pid, tid)
+        if chat_gateway is None:
+            return PublicVisibility("unavailable")
+        chat_gateway.guard(db, pid, tid, check_memory=False)
     except Failure:
         return PublicVisibility("unavailable")
     external = json.loads(row["external_sources"])

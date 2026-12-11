@@ -25,7 +25,7 @@ def process(
     if visible != "visible":
         return {"status": visible, "steps": []}
     pinned = ledger.scope(db, tid) if engine == 2 else None
-    if pinned is None or gateway is None or pid not in gateway.allowed_projects:
+    if pinned is None or gateway is None or not gateway.model_project(pid):
         return {"status": "unrecorded", "steps": []}
     rows = [
         (row, json.loads(row["checkpoint"]) if row["state"] == "completed" else [])

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 if TYPE_CHECKING:
     from zhibu.activities.chat_turn import ChatGateway
 
+
 from fastapi import (
     FastAPI,
     File,
@@ -49,6 +50,7 @@ from zhibu.agent.runtime import ModelUnavailable, TutorModel, configured_model
 from zhibu.api import schemas
 from zhibu.api.activity_views import activity_routes
 from zhibu.api.chat_settings import chat_settings_routes
+from zhibu.api.knowledge_views import knowledge_routes
 from zhibu.api.material_views import link_issue, material_routes
 from zhibu.api.organizer_views import organizer_routes
 from zhibu.api.path_views import learning_routes
@@ -58,7 +60,7 @@ from zhibu.api.reading_views import reading_routes
 from zhibu.api.study_runs import public_turn, study_routes
 from zhibu.api.turn_views import turn_routes
 from zhibu.db import connect, default_data_dir
-from zhibu.materials import library, ocr
+from zhibu.materials import knowledge, library, ocr
 from zhibu.runtime import bridge, contracts, gateway, worker
 from zhibu.runtime import store as runtime_store
 from zhibu.runtime.service import TurnService
@@ -139,6 +141,7 @@ def create_app(
         db.execute("BEGIN IMMEDIATE")
         library.init_db(db)
         service.init_db(db)
+        knowledge.init_db(db)
         quiz.init_db(db)
         jobs.init_db(db)
         reading.init_db(db)
@@ -182,37 +185,35 @@ def create_app(
         )
     if enabled - jobs.TOOLS.keys():
         raise ValueError("工作区配置了未知的活动名称")
-    chat_version = None
-    if chat_tool_protocol is not None and chat_gateway is None:
-        raise ValueError("工具规划协议必须与聊天网关一起装配")
-    if chat_gateway is not None:
-        from zhibu.activities.chat_turn import workflow
+    from zhibu.activities.chat_turn import ChatGateway, workflow
+    from zhibu.agent.chat_model import ChatModelGateway
 
+    if chat_gateway is None and chat_tool_protocol is not None:
+        raise ValueError("工具规划协议必须与聊天网关一起装配")
+    chat_accepting = runtime_v2 or chat_gateway is None or chat_gateway.open_admission
+    if chat_gateway is None:
+        chat_gateway = ChatGateway(model=ChatModelGateway(), open_admission=True)
+    elif chat_gateway.model is None:
+        chat_gateway = replace(chat_gateway, model=ChatModelGateway())
+    chat_gateway = replace(
+        chat_gateway, web_provider=web_provider, web_accepting=chat_accepting and "chat" in enabled
+    )
+    if chat_gateway.tool_catalog is None:
+        catalog = chat_tool_catalog(chat_gateway, web_provider, tuple(chat_tool_definitions))
         chat_gateway = replace(
-            chat_gateway, web_provider=web_provider, web_accepting=runtime_v2 and "chat" in enabled
+            chat_gateway, tool_protocol_version=chat_tool_protocol or 2, tool_catalog=catalog
         )
-        if chat_tool_definitions and chat_tool_protocol is None:
-            raise ValueError("测试工具定义需要显式工具协议版本")
-        if chat_tool_protocol is not None:
-            if chat_gateway.tool_protocol_version is not None:
-                raise ValueError("工具规划协议已经装配，不能二次派生")
-            catalog = chat_tool_catalog(chat_gateway, web_provider, tuple(chat_tool_definitions))
-            chat_gateway = replace(
-                chat_gateway,
-                tool_protocol_version=chat_tool_protocol,
-                tool_catalog=catalog,
-            )
-        elif chat_gateway.tool_protocol_version is not None and chat_gateway.tool_catalog is None:
-            raise ValueError("工具规划协议缺少定义目录")
-        chat = gateway.GatewayCapability(
-            chat_gateway,
-            version=1,
-            workflow=workflow,
-            guard=chat_context.guard,
-            publish_external=chat_gateway.publish_web,
-        )
-        capabilities["chat"] = chat
-        chat_version = chat.version
+    elif chat_tool_definitions or chat_tool_protocol is not None:
+        raise ValueError("工具规划协议已经装配，不能二次派生")
+    chat = gateway.GatewayCapability(
+        chat_gateway,
+        version=2,
+        workflow=workflow,
+        guard=chat_gateway.guard,
+        publish_external=chat_gateway.publish_web,
+    )
+    capabilities["chat"] = chat
+    chat_version = chat.version
     tutor = model if model is not None else configured_model()
     from zhibu.activities.book_native import BookActivity
     from zhibu.activities.durable import SolveActivity
@@ -255,6 +256,8 @@ def create_app(
         },
     )
 
+    runtime.chat_accepting = chat_accepting
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         with worker.running(runtime):
@@ -289,9 +292,10 @@ def create_app(
             configured=web_provider is not None,
             available=(
                 web_provider is not None
-                and runtime.accepting
+                and runtime.chat_accepting
                 and chat_gateway is not None
-                and bool(chat_gateway.allowed_projects)
+                and chat_gateway.model.enabled
+                and bool(chat_gateway.all_model_projects or chat_gateway.allowed_projects)
                 and "chat" in enabled
             ),
         )
@@ -367,6 +371,7 @@ def create_app(
     def status():
         return {
             "model_configured": getattr(tutor, "configured", True),
+            "chat_model_configured": bool(chat_gateway.model and chat_gateway.model.enabled),
             "model": os.environ.get("ZHIBU_MODEL", ""),
             "message": getattr(tutor, "status", ""),
         }
@@ -525,20 +530,49 @@ def create_app(
             service.get_project(db, project_id)
             return library.list_materials(db, project_id)
 
+    def upload_material(db, pid, name, raw, protect_name, replace_version, *, library_id=None):
+        service.get_project(db, pid)
+
+        def check_version(conn, version):
+            old = conn.execute(
+                "SELECT version FROM materials WHERE project_id=? AND name=?", (pid, name.strip())
+            ).fetchone()
+            if replace_version is not None and (old is None or old[0] != replace_version):
+                raise contracts.Conflict("文件版次已改变，请刷新后再替换")
+            if protect_name and old and old[0] != version and replace_version is None:
+                raise contracts.Conflict(
+                    "同名文件内容不同。请选择加入已有文件、确认替换版次或换名上传"
+                )
+
+        def published(conn, project, mid, version):
+            margins.update_edition(conn, project, mid, version)
+            if library_id is not None:
+                knowledge.member(conn, project, library_id, mid, add=True)
+
+        return library.ingest(
+            db, root, pid, name, raw, before_publish=check_version, after_publish=published
+        )
+
+    app.include_router(knowledge_routes(open_db, upload_material, MAX_MATERIAL_BYTES))
+
     @app.post(
         "/api/projects/{project_id}/materials",
         status_code=201,
         response_model=schemas.Material,
         responses={404: {"model": schemas.ApiError}, 413: {"model": schemas.ApiError}},
     )
-    def upload(project_id: str, file: Annotated[UploadFile, File()]):
+    def upload(
+        project_id: str,
+        file: Annotated[UploadFile, File()],
+        protect_name: bool = False,
+        replace_version: str | None = None,
+    ):
         raw = file.file.read(MAX_MATERIAL_BYTES + 1)
         if len(raw) > MAX_MATERIAL_BYTES:
             raise HTTPException(413, "每份材料最大为 24 MiB")
         with closing(open_db()) as db, db:
-            service.get_project(db, project_id)
-            return library.ingest(
-                db, root, project_id, file.filename or "", raw, after_publish=margins.update_edition
+            return upload_material(
+                db, project_id, file.filename or "", raw, protect_name, replace_version
             )
 
     edition = "/api/projects/{project_id}/materials/{material_id}/versions/{version}"
@@ -722,6 +756,18 @@ def main() -> None:
         default=[],
         metavar="ACTIVITY:PROJECT_ID:ATTACHMENT_ID",
     )
+    parser.add_argument(
+        "--chat-model-all-projects",
+        action="store_true",
+        help="明确允许所有项目（含新项目）发送聊天提问。资料仍须单独授权",
+    )
+    parser.add_argument(
+        "--chat-private-input-project",
+        action="append",
+        default=[],
+        metavar="PROJECT_ID",
+        help="允许此项目将本轮明确选择的临时附件或导入对话交给聊天模型",
+    )
     args = parser.parse_args()
 
     def parse_grants(entries, size):
@@ -747,36 +793,63 @@ def main() -> None:
         if not project or not sep or not material or ":" in material:
             parser.error("--study-model-material 需要项目编号:材料编号")
         study_grants.setdefault(project, set()).add(material)
-    chat_gateway = None
-    if args.chat_v2_project or args.chat_v2_material:
-        from zhibu.activities.chat_turn import ChatGateway
-        from zhibu.agent.chat_model import ChatModelGateway
+    from zhibu.activities.chat_turn import ChatGateway
+    from zhibu.agent.chat_model import ChatModelGateway
 
-        projects = frozenset(args.chat_v2_project)
-        grants: dict[str, set[str]] = {}
-        for grant in args.chat_v2_material:
-            project, _, material = grant.partition(":")
-            if project not in projects or not material or ":" in material:
-                parser.error("--chat-v2-material 必须是已选择的项目编号:资料编号")
-            grants.setdefault(project, set()).add(material)
-        chat_model = ChatModelGateway(
-            enabled=True,
-            base_url=os.getenv("ZHIBU_CHAT_MODEL_BASE_URL", "https://api.deepseek.com/v1").strip(),
-            model=os.getenv("ZHIBU_CHAT_MODEL", "deepseek-flash").strip(),
-            api_key=os.getenv("ZHIBU_CHAT_MODEL_API_KEY", "").strip(),
+    projects = frozenset(args.chat_v2_project)
+    grants: dict[str, set[str]] = {}
+    for grant in args.chat_v2_material:
+        pid, sep, mid = grant.partition(":")
+        if (
+            not pid
+            or not sep
+            or not mid
+            or ":" in mid
+            or (pid not in projects and not args.chat_model_all_projects)
+        ):
+            parser.error("--chat-v2-material 需要已授权的项目编号:资料编号")
+        grants.setdefault(pid, set()).add(mid)
+    private = frozenset(args.chat_private_input_project)
+    if not args.chat_model_all_projects and not private <= projects:
+        parser.error("临时来源的项目须先开放聊天模型")
+    # A dedicated chat endpoint never inherits another endpoint's credentials.
+    dedicated = any(
+        os.getenv(k)
+        for k in ("ZHIBU_CHAT_MODEL_BASE_URL", "ZHIBU_CHAT_MODEL_API_KEY", "ZHIBU_CHAT_MODEL")
+    )
+    prefix = (
+        "ZHIBU_CHAT_MODEL" if dedicated or not os.getenv("ZHIBU_MODEL_BASE_URL") else "ZHIBU_MODEL"
+    )
+    chat_base = os.getenv(prefix + "_BASE_URL", "https://api.deepseek.com/v1").strip()
+    chat_key = os.getenv(prefix + "_API_KEY", "").strip()
+    from zhibu.agent.model import endpoint_identity, provider_reasoning_efforts
+
+    identity = endpoint_identity(chat_base)
+    chat_name = os.getenv(prefix, "deepseek-flash").strip()
+    model_enabled = bool(
+        chat_name
+        and identity
+        and (
+            identity[1] != "api.deepseek.com"
+            or (chat_key and provider_reasoning_efforts(chat_base, chat_name))
         )
-        if not chat_model.reasoning_efforts:
-            parser.error("思考档位要求已配置官方 DeepSeek API 和支持的模型")
-        chat_gateway = ChatGateway(
-            model=chat_model,
-            allowed_projects=projects,
-            model_materials={
-                project: frozenset(materials) for project, materials in grants.items()
-            },
-        )
+    )
+    chat_gateway = ChatGateway(
+        model=ChatModelGateway(
+            enabled=model_enabled,
+            base_url=chat_base,
+            model=chat_name,
+            api_key=chat_key,
+        ),
+        open_admission=True,
+        all_model_projects=args.chat_model_all_projects,
+        allowed_projects=projects,
+        private_input_projects=private,
+        model_materials={pid: frozenset(mids) for pid, mids in grants.items()},
+    )
     uvicorn.run(
         create_app(
-            runtime_v2=chat_gateway is not None,
+            runtime_v2=bool(projects or args.chat_model_all_projects),
             chat_gateway=chat_gateway,
             chat_tool_protocol=2 if chat_gateway is not None else None,
             study_v2=args.study_v2,

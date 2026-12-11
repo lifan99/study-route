@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
 from zhibu.activities.chat_turn import ChatGateway
+from zhibu.agent.chat_model import ChatModelGateway
 from zhibu.app import create_app
 
 
@@ -9,7 +10,12 @@ def test_workspace_web_setting_is_strict_cas_and_persists(tmp_path):
         options = {
             "research_sources": {"web": lambda q: []},
             "runtime_v2": True,
-            "chat_gateway": ChatGateway(allowed_projects=frozenset({"opt-in-project"})),
+            "chat_gateway": ChatGateway(
+                model=ChatModelGateway(
+                    enabled=True, base_url="http://localhost:1/v1", model="fixed"
+                ),
+                allowed_projects=frozenset({"opt-in-project"}),
+            ),
         } | overrides
         return TestClient(create_app(tmp_path, **options), base_url="http://localhost")
 

@@ -5,10 +5,50 @@ from test_quiz_workflow import setup_quiz
 class Chat:
     def __init__(self):
         self.contexts = []
+        self.private_projects = set()
 
-    def compose(self, *, context, **kwargs):
-        self.contexts.append(context)
-        return {"kind": "answer", "text": "fixed", "sources": []}
+    def reply(self, context):
+        return "fixed"
+
+    def client(self, root):
+        import json
+
+        import httpx
+        from fastapi.testclient import TestClient
+
+        from scripts.verify_chat_turn import fixed_body, fixed_response
+        from scripts.verify_turn_gateway import OFFLINE
+        from zhibu.activities.chat_turn import ChatGateway
+        from zhibu.agent.chat_model import ChatModelGateway
+        from zhibu.app import create_app
+
+        def dispatch(request):
+            packet = json.loads(json.loads(request.content)["messages"][-1]["content"])
+            self.contexts.append(packet)
+            answer = fixed_body(packet, "answer")
+            if packet["stage"] == "answer":
+                answer["text"] = self.reply(packet)
+            return fixed_response(answer)
+
+        gateway = ChatGateway(
+            model=ChatModelGateway(
+                enabled=True,
+                base_url=OFFLINE,
+                model="fixed",
+                transport=httpx.MockTransport(dispatch),
+            ),
+            all_model_projects=True,
+            open_admission=True,
+            private_input_projects=self.private_projects,
+        )
+        return TestClient(create_app(root, chat_gateway=gateway), base_url="http://127.0.0.1:8787")
+
+
+def completed(client, base, tid):
+    from test_runtime_kernel import observed
+
+    observed(client, base.replace("/api/", "/api/v2/") + "/turns/" + tid, "completed")
+    return client.post(base + "/activities/" + tid + "/advance").raise_for_status().json()
 
 
 def test_workspace_organizer_pins_object_and_calendar(tmp_path):
@@ -40,9 +80,10 @@ def test_workspace_organizer_pins_object_and_calendar(tmp_path):
 
 def test_import_and_optional_memory_are_scoped_on_every_new_chat(tmp_path):
     model = Chat()
-    with api(tmp_path, model) as c:
+    with model.client(tmp_path) as c:
         a, _ = setup_quiz(c)
         b, _ = setup_quiz(c)
+        model.private_projects.update(url.rsplit("/", 1)[1] for url in (a, b))
         transcript = {"source": "合成导入", "text": "Synthetic external text"}
         imported = c.post(a + "/organizer/imports", json=transcript).raise_for_status().json()
 
@@ -52,11 +93,7 @@ def test_import_and_optional_memory_are_scoped_on_every_new_chat(tmp_path):
                 json={"activity": "chat", "request_id": key, "prompt": "继续", **extra},
             )
             job.raise_for_status()
-            return (
-                c.post(url + "/activities/" + job.json()["id"] + "/advance")
-                .raise_for_status()
-                .json()
-            )
+            return completed(c, url, job.json()["id"])
 
         initial = chat(a, "import", import_id=imported["id"], session_id="import-session")
         assert initial["state"] == "completed"
@@ -81,13 +118,13 @@ def test_import_and_optional_memory_are_scoped_on_every_new_chat(tmp_path):
             a + "/organizer/settings", json={"style": "examples", "week_start": 7}
         ).raise_for_status()
         chat(a, "enabled")
-        assert model.contexts[-1]["preferences"][
-            "style"
-        ] == "examples" and "prefer examples" in str(model.contexts[-1])
+        assert model.contexts[-1]["style"] == "examples" and "prefer examples" in str(
+            model.contexts[-1]
+        )
         chat(b, "other")
         assert "prefer examples" not in str(model.contexts[-1])
         c.delete(a + "/organizer/memories/" + m["id"]).raise_for_status()
-    with api(tmp_path, model) as c:
+    with model.client(tmp_path) as c:
         chat(a, "cleared")
         assert "prefer examples" not in str(model.contexts[-1])
         assert (
@@ -106,16 +143,11 @@ def test_import_and_optional_memory_are_scoped_on_every_new_chat(tmp_path):
 
 def test_cleared_memory_cannot_return_through_a_saved_reply(tmp_path):
     class Echo(Chat):
-        def compose(self, *, context, **kwargs):
-            self.contexts.append(context)
-            return {
-                "kind": "answer",
-                "text": str(context["preferences"]["memories"]) or "reply",
-                "sources": [],
-            }
+        def reply(self, context):
+            return str(context["memories"]) or "reply"
 
     model = Echo()
-    with api(tmp_path, model) as c:
+    with model.client(tmp_path) as c:
         a, _ = setup_quiz(c)
         memory = c.post(
             a + "/organizer/memories",
@@ -137,7 +169,7 @@ def test_cleared_memory_cannot_return_through_a_saved_reply(tmp_path):
                 .raise_for_status()
                 .json()
             )
-            return c.post(a + "/activities/" + run["id"] + "/advance").raise_for_status().json()
+            return completed(c, a, run["id"])
 
         previous = send("first")
         assert "remember-47" in previous["output"]["text"]

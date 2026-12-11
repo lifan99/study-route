@@ -65,6 +65,9 @@ class TurnGateway:
             self, "route_id", self.model.route_id if self.model is not None else "disabled"
         )
 
+    def admits_project(self, pid):
+        return pid in self.allowed_projects
+
     def dispatch_blocker(self, pid: str, editions: dict) -> str | None:
         if self.model is None or not self.model.enabled:
             return "model_disabled"
@@ -73,7 +76,7 @@ class TurnGateway:
         return None
 
     def pin(self, db: sqlite3.Connection, pid: str, req: Submission) -> dict[str, str]:
-        if pid not in self.allowed_projects:
+        if not self.admits_project(pid):
             raise Denied("该项目未开放工具与模型网关")
         if len(req.material_ids) != len(set(req.material_ids)):
             raise Conflict("所选资料编号重复")
@@ -85,7 +88,7 @@ class TurnGateway:
     def read(
         self, db: sqlite3.Connection, pid: str, editions: dict, refs: list[dict], *, for_model: bool
     ) -> list[dict]:
-        if pid not in self.allowed_projects:
+        if not self.admits_project(pid):
             raise Failure("scope_changed")
         try:
             passages = turn_evidence.read_evidence(db, pid, editions, refs)
@@ -96,7 +99,7 @@ class TurnGateway:
         return [p | {"id": p["passage_id"]} for p in passages]
 
     def search(self, db: sqlite3.Connection, pid: str, editions: dict, prompt: str) -> list[dict]:
-        if pid not in self.allowed_projects:
+        if not self.admits_project(pid):
             raise Failure("scope_changed")
         try:
             return turn_evidence.search(db, pid, editions, prompt)

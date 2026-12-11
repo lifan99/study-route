@@ -177,6 +177,7 @@ def ingest(
     raw: bytes,
     *,
     from_source: bool = False,
+    before_publish=None,
     after_publish=None,
 ) -> dict:
     name = filename.strip()
@@ -204,8 +205,12 @@ def ingest(
     else:
         pages, passages, issues = prepare_material(raw, name)
     # Parse before taking the write lock. Publish the new index only when the file exists.
+    if before_publish and not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     conn.execute("SAVEPOINT ingest_material")
     try:
+        if before_publish:
+            before_publish(conn, version)
         material_id = conn.execute(
             """INSERT INTO materials(id, project_id, name, version) VALUES(?, ?, ?, ?)
                ON CONFLICT(project_id, name) DO UPDATE SET version=excluded.version

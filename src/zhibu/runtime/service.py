@@ -72,6 +72,7 @@ class TurnService:
         self.activity_admissions = activity_admissions
         self.paused_activities = paused_activities
         self.accepting = accepting
+        self.chat_accepting = accepting
         self.lease_seconds = lease_seconds
 
     @contextmanager
@@ -153,7 +154,8 @@ class TurnService:
             return self._admit_activity(db, project_id, req, cap)
         if isinstance(req, ActivitySubmission):
             raise Denied("此能力未接受这些工具或附件")
-        if not self.accepting or cap is None or req.capability in self.closed_capabilities:
+        accepting = self.chat_accepting if req.capability == "chat" else self.accepting
+        if not accepting or cap is None or req.capability in self.closed_capabilities:
             raise Denied("工作区未开放此能力的新回合")
         editions = {}
         if isinstance(cap, gateway.GatewayCapability):

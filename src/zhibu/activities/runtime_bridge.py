@@ -11,15 +11,6 @@ from . import chat_context, learning_handoff
 from .jobs import Request
 
 
-def local_chat(req: Request) -> bool:
-    return (
-        req.activity == "chat"
-        and set(req.tools) <= {"materials"}
-        and not req.attachment_ids
-        and not req.import_id
-    )
-
-
 def from_legacy(req: Request, *, structured: bool = False) -> Submission | ActivitySubmission:
     """Translate only the tool grant representable by a pinned material selection."""
     if structured:
@@ -37,12 +28,20 @@ def from_legacy(req: Request, *, structured: bool = False) -> Submission | Activ
             tools=req.tools,
             attachment_ids=req.attachment_ids,
         )
-    if local_chat(req):
+    if req.activity == "chat":
+        if set(req.tools) - {"materials", "web"} or (
+            "web" in req.tools and req.web_requested is False
+        ):
+            raise Denied("本轮工具与网页许可不符")
         if req.material_ids and "materials" not in req.tools:
             raise Denied("本轮未授权检索资料")
         return Submission(
             capability="chat",
             submission_id=req.request_id,
+            materials_requested="materials" in req.tools,
+            attachment_ids=req.attachment_ids,
+            import_id=req.import_id,
+            web_requested=True if "web" in req.tools else req.web_requested,
             **req.model_dump(
                 include={
                     "prompt",
@@ -106,9 +105,16 @@ class ActivityProjection:
             activity=submission.capability,
             request_id=submission.submission_id,
             prompt=submission.prompt,
-            tools=["materials"]
-            if submission.material_ids or submission.capability == "chat"
-            else [],
+            attachment_ids=submission.attachment_ids,
+            import_id=submission.import_id,
+            web_requested=submission.web_requested,
+            tools=(
+                ["materials"]
+                if submission.material_ids
+                or (submission.capability == "chat" and submission.materials_requested)
+                else []
+            )
+            + (["web"] if submission.web_requested else []),
             session_id=submission.session_id,
             parent_run_id=submission.parent_run_id,
             objective_id=submission.objective_id,

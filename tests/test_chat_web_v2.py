@@ -40,7 +40,12 @@ class Planner:
         on_usage({"completion_tokens": 1})
         if stage == "plan":
             if self.action == "web":
-                return {"action": "search_web", "source_required": False, "query": self.query}
+                return {
+                    "action": "use_tool",
+                    "tool": "search_web_summaries",
+                    "source_required": False,
+                    "arguments": {"query": self.query},
+                }
             return {"action": "answer", "source_required": False}
         if stage == "answer":
             if not packet.get("web_evidence"):
@@ -581,6 +586,6 @@ def test_provider_route_change_does_not_rebind_queued_request(tmp_path, monkeypa
     with TestClient(
         web_app(tmp_path, pid, Planner(), replacement), base_url="http://localhost"
     ) as second:
-        assert observed(second, url, "completed")["reason"] == "web_search_revoked"
+        assert observed(second, url, "completed")["reason"] == "web_search_not_allowed"
         assert submit_web(second, pid)[0] == tid
         assert not sent

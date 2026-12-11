@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from zhibu.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from zhibu.agent.turn_gateway import ModelFailure
+from zhibu.materials import knowledge
 from zhibu.runtime.contracts import Denied, ReasoningEffort, StepInput, Submission
 from zhibu.runtime.gateway import STAGE_SCOPE_CHANGED, Execution, Failure, Outcome
 from zhibu.tools import (
@@ -89,29 +90,6 @@ class _LearningIntent(_StageData):
     topic: str | None = Field(None, min_length=1, max_length=128)
     session: str | None = Field(None, min_length=1, max_length=128)
     path: str | None = Field(None, min_length=1, max_length=128)
-
-
-class _Plan(_StageData):
-    learning: _LearningIntent | None = None
-    action: Literal[
-        "answer", "search", "search_web", "clarify", "insufficient", "recommend_learning"
-    ]
-    source_required: bool
-    query: str | None = Field(default=None, min_length=1, max_length=240)
-    question: str | None = Field(default=None, min_length=1, max_length=1000)
-    resolved_question: str | None = Field(default=None, min_length=1, max_length=480)
-
-    @model_validator(mode="after")
-    def check_action(self):
-        if (self.action == "recommend_learning") != (self.learning is not None) or (
-            self.learning and self.source_required
-        ):
-            raise ValueError("learning intent does not match action")
-        if (self.action in {"search", "search_web"}) != (self.query is not None) or (
-            (self.action == "clarify") != (self.question is not None)
-        ):
-            raise ValueError("action fields do not match")
-        return self
 
 
 class _ToolPlan(_StageData):
@@ -236,9 +214,8 @@ class _WebDraft(_StageData):
 def _validated(stage: str, raw: dict, packet: dict) -> dict:
     if stage == "answer" and raw == {"kind": "insufficient"}:
         return raw
-    plan_schema = _ToolPlan if packet.get("tool_protocol") is not None else _Plan
     schema = {
-        "plan": plan_schema,
+        "plan": _ToolPlan,
         "answer": _WebDraft if packet.get("web_evidence") else _Draft,
         "verify": SupportReview,
     }[stage]
@@ -248,13 +225,6 @@ def _validated(stage: str, raw: dict, packet: dict) -> dict:
         raise Failure("model_output_invalid") from None
     if stage == "plan" and result.get("learning") is None:
         result.pop("learning", None)
-    if stage == "plan" and plan_schema is _Plan and result["action"] == "search_web":
-        query = result.pop("query")
-        result["web_span"] = (
-            chat_web.phrase_span(packet["prompt"], query)
-            if packet.get("may_search_web") and not result["source_required"]
-            else None
-        )
     return result
 
 
@@ -270,6 +240,9 @@ class ChatGateway(TurnGateway):
     turn_output_tokens: int = 6 * CHAT_STAGE_OUTPUT_TOKENS
     max_model_calls: int = 8
     max_searches: int = 2
+    open_admission: bool = False
+    all_model_projects: bool = False
+    private_input_projects: frozenset[str] = frozenset()
     tool_protocol_version: int | None = None
     tool_catalog: ToolCatalog | None = field(default=None, repr=False)
 
@@ -278,15 +251,33 @@ class ChatGateway(TurnGateway):
         if (self.tool_protocol_version is None) != (self.tool_catalog is None):
             raise ToolConfigurationError("工具规划协议与目录必须同时注入")
         if self.tool_protocol_version is not None:
-            if self.model is None or not getattr(self.model, "enabled", False):
+            if self.model is None:
                 raise ToolConfigurationError("工具规划协议需要已启用的模型路由")
             route = tool_execution_route(
                 getattr(self.model, "route_id", None), self.tool_protocol_version
             )
             object.__setattr__(self, "route_id", route)
 
+    def model_project(self, pid):
+        return self.all_model_projects or pid in self.allowed_projects
+
+    def admits_project(self, pid):
+        return self.open_admission or self.model_project(pid)
+
+    def dispatch_blocker(self, pid, editions):
+        if not self.model_project(pid):
+            return "egress_denied"
+        return super().dispatch_blocker(pid, editions)
+
+    def guard(self, db, pid, tid, *, check_memory=True):
+        ctx = chat_context.load(db, pid, tid, check_memory=check_memory)
+        if (
+            ctx.get("attachments") or ctx.get("external_conversation")
+        ) and pid not in self.private_input_projects:
+            raise Failure("egress_denied")
+
     def available_reasoning(self, project_id: str) -> tuple[ReasoningEffort, ...]:
-        if project_id not in self.allowed_projects:
+        if not self.model_project(project_id):
             return ()
         return getattr(self.model, "reasoning_efforts", ())
 
@@ -296,7 +287,27 @@ class ChatGateway(TurnGateway):
             and req.reasoning_effort not in self.available_reasoning(pid)
         ):
             raise Denied("当前对话模型不支持所选思考档位")
-        return super().pin(db, pid, req)
+        if req.source and (req.attachment_ids or req.import_id):
+            raise Denied("阅读器选段只允许原版原段")
+        explicit = super().pin(db, pid, req)
+        if req.web_requested and (
+            not self.web_route or not chat_context.chat_settings.consent(db)[0]
+        ):
+            raise Denied("本轮网页检索未获许可")
+        if req.web_requested and (req.attachment_ids or req.import_id or req.source):
+            raise Denied("含私人来源的聊天不能同时外发网页检索词")
+        if req.attachment_ids or req.import_id:
+            if pid not in self.private_input_projects:
+                raise Denied("该项目未授权将临时附件或导入对话发给聊天模型")
+        ids = knowledge.turn_ids(db, pid, req)
+        if not ids:
+            return explicit
+        members = knowledge.pinned_members(db, pid, ids)
+        permitted = self.model_materials.get(pid, frozenset())
+        selected = {mid: ver for mid, ver in members.items() if mid in permitted}
+        if members and not selected:
+            raise Denied("此资料库没有允许发给聊天模型的文件")
+        return selected
 
     def read_scope(self, db, pid, tid, editions):
         source = chat_context.load(db, pid, tid)["source"]
@@ -311,7 +322,7 @@ class ChatGateway(TurnGateway):
 
     def web_authorized(self, db: sqlite3.Connection, pid: str, tid: str) -> bool:
         if (
-            pid not in self.allowed_projects
+            not self.model_project(pid)
             or not self.web_route
             or self.dispatch_blocker(pid, {}) is not None
         ):
@@ -363,11 +374,9 @@ def _web_gap(reason: str) -> Outcome:
     )
 
 
-def _eligible_passages(
-    passages: list[dict], context: dict, *, planning: bool = False
-) -> list[dict]:
+def _eligible_passages(passages: list[dict], context: dict) -> list[dict]:
     """A click binds to one original paragraph even when other saved references share its edition."""
-    if not planning and not context["source_required"]:
+    if not context["source_required"]:
         return []
     selected = context["selected_passage"]
     if selected is None:
@@ -435,6 +444,7 @@ def _tool_view(
         round=round_number,
         source_required=required,
         has_fixed_source=bool(frozen.get("source")),
+        has_library=bool(frozen.get("library_ids")),
         material_count=len(state.editions),
         history_count=len(frozen.get("history", [])),
         previous_quote_count=len(frozen.get("previous_quotes", [])),
@@ -617,6 +627,13 @@ def _tool_plan_stage(
     def validator(inner_stage: str, raw: dict, packet: dict) -> dict:
         return _normalize_tool_plan(_validated(inner_stage, raw, packet), host)
 
+    current_reads = set()
+    if not context["source_required"]:
+        for bound in host.prior:
+            if bound.channel == "read":
+                result = execution.checkpoint(bound.slot) or {}
+                current_reads.update(ref["passage_id"] for ref in result.get("refs", []))
+
     return _stage(
         execution,
         step,
@@ -625,6 +642,7 @@ def _tool_plan_stage(
         max_tokens=max_tokens,
         reasoning_effort=reasoning_effort,
         validator=validator,
+        current_reads=current_reads,
     )
 
 
@@ -637,6 +655,7 @@ def _stage(
     max_tokens: int,
     reasoning_effort: ReasoningEffort | None,
     validator: Callable[[str, dict, dict], dict] | None = None,
+    current_reads: set[str] | None = None,
 ) -> dict:
     def invoke(
         passages: list[dict],
@@ -650,16 +669,16 @@ def _stage(
             raise Failure("model_disabled")
         # Send bounded original text, its identity and, for a table, the sheet name.
         # Review sees the same authorized window as the writer, in first-hit order.
-        shown = _eligible_passages(
-            passages, context, planning=stage == "plan" and "tool_protocol" in context
-        )
+        shown = _eligible_passages(passages, context)
+        if current_reads and not context["source_required"]:
+            shown = [p for p in passages if p["id"] in current_reads]
         packet = context | {"passages": [_model_passage(p) for p in shown]}
         # A live paragraph can contain several valid sentences. Identify the one originally
         # published only if that exact slice is in the current authorized model window.
         saved_quotes = packet.pop("previous_quotes", [])
         by_id = {p["id"]: p["text"] for p in packet["passages"]}
         previous = [q for q in saved_quotes if q["quote"] in by_id.get(q["passage_id"], "")]
-        if previous:
+        if previous and context["source_required"]:
             packet["previous_quotes"] = previous
         if len(encode_context(packet)) > MAX_CONTEXT_CHARS:
             raise Failure("model_input_budget_exhausted")
@@ -768,138 +787,6 @@ def _finish(
     )
 
 
-def decide(execution: Execution, request: StepInput, frozen: dict) -> Outcome:
-    """Replay the same decision path across waits and worker changes, using stable step identities.
-
-    A confirmed source obligation only grows. Returning from a wait first replays the pre-wait
-    decision, then adds the user's clarification to a fresh planning step.
-    """
-    # Older admissions only persisted the gateway ceiling. Preserve their original
-    # per-action caps as well when resuming under a newer host configuration.
-    plan_cap = frozen.get("stage_output_cap", 384)
-    response_cap = frozen.get("stage_output_cap", 768)
-    # A continued turn keeps the admitted profile; no reasoning option goes into prompt text.
-    reasoning_effort = frozen.get("reasoning_effort")
-    answer_policy = frozen.get("answer_policy", "legacy")
-    searches: list[str] = []
-    clarification = None
-    resolved_question = None
-    required = frozen["source_required"] or bool(frozen["source"])
-    search_limit = min(2, execution.admitted_limits().max_searches) if not frozen["source"] else 0
-    round_number = 0
-    while True:
-        packet = {
-            k: frozen[k]
-            for k in ("history", "previous_quotes", "memories", "goal", "question", "style")
-            if k in frozen
-        } | {
-            "prompt": request.prompt,
-            "clarification": clarification,
-            "source_required": required,
-            "selected_passage": frozen["source"]["passage_id"] if frozen["source"] else None,
-            "selected_materials": len(frozen["editions"]),
-            "searches": list(searches),
-            "may_search": bool(frozen["editions"]) and len(searches) < search_limit,
-            "may_clarify": clarification is None,
-        }
-        if resolved_question is not None:
-            packet["resolved_question"] = resolved_question
-        if frozen.get("web") and not (clarification or required or searches or round_number):
-            packet["may_search_web"] = True
-        plan = _stage(
-            execution,
-            f"plan.{round_number}",
-            "plan",
-            packet,
-            max_tokens=plan_cap,
-            reasoning_effort=reasoning_effort,
-        )
-        round_number += 1
-        if clarification is not None:
-            # Save the first rewrite in the existing plan receipt. Later plans may change
-            # search terms, but must not change what the user has already clarified.
-            resolved_question = resolved_question or plan.get("resolved_question")
-            if resolved_question is not None:
-                packet["resolved_question"] = resolved_question
-        if plan["action"] == "recommend_learning":
-            if searches or required or frozen.get("question"):
-                return _gap()
-            return Outcome(
-                reply={"kind": "general", "text": "请确认本次学习的目标。", "citations": []},
-                completion_reason="learning_proposal",
-            )
-        if plan["action"] == "search_web":
-            query = chat_web.from_span(request.prompt, plan.get("web_span"))
-            if not packet.get("may_search_web") or not query:
-                return _web_gap("web_search_not_allowed")
-            provider = execution.ports.web_provider
-            if provider is None:
-                return _web_gap("web_search_revoked")
-            result = execution.external(
-                chat_web.STEP,
-                authorized=lambda db: execution.ports.web_authorized(
-                    db, execution.pid, execution.tid
-                ),
-                invoke=partial(chat_web.lookup, provider, query),
-            )
-            if result["status"] != "found":
-                return _web_gap(f"web_search_{result['status']}")
-            hits = result["hits"]
-            try:
-                return _finish(
-                    execution,
-                    packet
-                    | {
-                        "source_required": True,
-                        "web_evidence": [chat_web.model_hit(hit) for hit in hits],
-                    },
-                    output_cap=response_cap,
-                    reasoning_effort=reasoning_effort,
-                    answer_policy=answer_policy,
-                    web_hits=hits,
-                )
-            except Failure as exc:
-                if exc.reason == STAGE_SCOPE_CHANGED:
-                    return _web_gap("web_search_revoked")
-                raise
-        required = required or plan["source_required"] or plan["action"] == "search"
-        packet["source_required"] = required
-        if plan["action"] == "clarify":
-            if clarification is not None:
-                return _gap()
-            question = plan["question"]
-            if frozen.get("question") is not None:
-                # A wait has no teaching-help receipt. Its visible wording cannot reveal
-                # an exercise solution; the resumed model must see what the learner saw.
-                from .jobs import request_clarification
-
-                _, neutral = request_clarification()
-                question = neutral["text"]
-            if request.answer is None:
-                return Outcome(question=question)
-            clarification = {"question": question, "answer": request.answer}
-            continue
-        if plan["action"] == "insufficient" and not (
-            answer_policy == "review" and required and searches
-        ):
-            return _gap()
-        # A stop after searching ends the search, not necessarily the answer. The writer
-        # can use earlier hits or report that none support the question; empty hits cost no send.
-        if plan["action"] == "search" and packet["may_search"]:
-            query = " ".join(plan["query"].split())
-            if query.casefold() not in {old.casefold() for old in searches}:
-                searches.append(query)
-                execution.search(f"search.{len(searches)}", query)
-                continue
-        return _finish(
-            execution,
-            packet,
-            output_cap=response_cap,
-            reasoning_effort=reasoning_effort,
-            answer_policy=answer_policy,
-        )
-
-
 def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outcome:
     """The new route interprets only its own `use_tool` plans and fixed definitions."""
     ports = execution.ports
@@ -921,7 +808,7 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
     round_number = 0
     while True:
         state = execution.plan_state()
-        web_authorized = _web_authorized_now(execution)
+        web_authorized = bool(frozen.get("web")) and _web_authorized_now(execution)
         view = _tool_view(
             frozen,
             state,
@@ -934,7 +821,16 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
         )
         packet = {
             k: frozen[k]
-            for k in ("history", "previous_quotes", "memories", "goal", "question", "style")
+            for k in (
+                "history",
+                "previous_quotes",
+                "memories",
+                "goal",
+                "question",
+                "style",
+                "attachments",
+                "external_conversation",
+            )
             if k in frozen
         } | {
             "prompt": request.prompt,
@@ -1075,6 +971,4 @@ def workflow(execution: Execution, request: StepInput) -> Outcome:
 
     with closing(execution.open_db()) as db:
         frozen = chat_context.load(db, execution.pid, execution.tid)
-    if getattr(execution.ports, "tool_protocol_version", None) is not None:
-        return decide_tools(execution, request, frozen)
-    return decide(execution, request, frozen)
+    return decide_tools(execution, request, frozen)

@@ -27,6 +27,14 @@ SCOPE = {
 
 
 def plan(action, required=False, **fields):
+    if action == "search":
+        return {
+            "action": "use_tool",
+            "tool": "search_materials",
+            "arguments": {"query": fields.pop("query")},
+            "source_required": required,
+            **fields,
+        }
     return {"action": action, "source_required": required} | fields
 
 
@@ -63,9 +71,38 @@ class Steps:
         from zhibu.activities.chat_turn import ChatGateway
 
         self.model_api = Script(outputs)
-        self.ports = ChatGateway(model=self.model_api)
+        from dataclasses import replace
+
+        from zhibu.tools.searches import chat_tool_catalog
+
+        class Gate(ChatGateway):
+            def search(gate, db, pid, editions, query):
+                self.queries.append(query)
+                return self.hits.popleft()
+
+        gate = Gate(model=self.model_api)
+        self.ports = replace(
+            gate, tool_protocol_version=2, tool_catalog=chat_tool_catalog(gate, None)
+        )
         self.cache, self.queries, self.visible = {}, [], []
         self.hits = deque(hits)
+
+    def plan_state(self):
+        from zhibu.runtime.gateway import PlanState
+
+        return PlanState(self.editions, 2 - len(self.queries), len(self.visible), 0, 0)
+
+    def plan_checkpoints(self):
+        return [value for key, value in self.cache.items() if key.startswith("plan.")]
+
+    def local_slots(self):
+        return [{"step": key} for key in self.cache if key.startswith("search.")]
+
+    def checkpoint(self, step):
+        return self.cache.get(step)
+
+    def call_state(self, step):
+        return {"state": "completed", "attempts": 1} if step in self.cache else None
 
     def model(self, step, invoke, *, max_tokens=None):
         if step not in self.cache:
@@ -77,24 +114,23 @@ class Steps:
             )
         return self.cache[step]
 
-    def search(self, step, query):
+    def local(self, step, start):
         if step not in self.cache:
-            self.queries.append(query)
-            self.visible.extend(self.hits.popleft())
+            rows = start(None, "fixture", self.editions)
+            self.visible.extend(row for row in rows if row not in self.visible)
             self.cache[step] = True
         return self.visible
-
-    def admitted_limits(self):
-        return self.ports.limits
 
     def passages(self):
         return self.visible
 
 
 def run(steps, *, answer=None, **scope):
-    from zhibu.activities.chat_turn import decide
+    from zhibu.activities.chat_turn import decide_tools
 
-    return decide(steps, StepInput("解释所问事项", answer), SCOPE | scope)
+    frozen = SCOPE | scope
+    steps.editions = frozen["editions"]
+    return decide_tools(steps, StepInput("解释所问事项", answer), frozen)
 
 
 def test_selected_general_question_can_answer_without_searching():
@@ -159,16 +195,17 @@ def test_invalid_quote_is_checked_before_verification():
     assert [s for s, _ in steps.model_api.packets] == ["plan", "plan", "answer"]
 
 
-def test_repeated_query_never_spends_a_second_search_and_still_uses_first_hit():
+def test_repeated_query_in_a_new_step_spends_a_second_search_and_keeps_first_hit():
     steps = Steps(
         plan("search", True, query="试架"),
         plan("search", True, query=" 试架 "),
+        plan("answer"),
         draft(),
         review("supported"),
-        hits=[[PASSAGE]],
+        hits=[[PASSAGE], []],
     )
     assert run(steps).reply["text"] == TEXT
-    assert steps.queries == ["试架"]
+    assert steps.queries == ["试架", "试架"]
 
 
 def test_unknown_decision_schema_cannot_drive_a_tool():
@@ -253,7 +290,7 @@ def test_clicked_original_is_scoped_to_its_seed_even_if_plan_requests_more():
     steps.visible = [PASSAGE]
     result = run(steps, source={"passage_id": PASSAGE["id"]})
     assert result.reply["text"] == TEXT
-    assert steps.model_api.packets[0][1]["may_search"] is False and not steps.queries
+    assert not steps.model_api.packets[0][1]["tools"] and not steps.queries
 
 
 def test_a_clicked_paragraph_excludes_another_paragraph_even_within_same_edition():

@@ -4,7 +4,7 @@ import json
 import sqlite3
 from collections.abc import Mapping
 
-from zhibu.materials import library, turn_evidence
+from zhibu.materials import knowledge, library, turn_evidence
 from zhibu.materials.quotes import original_quote
 from zhibu.runtime.contracts import Conflict, Submission
 from zhibu.runtime.gateway import Failure
@@ -51,7 +51,11 @@ def _parent(db, pid, spec, editions):
         # An absent session never authorizes automatic history discovery.
         return None
     saved = jobs.Request.model_validate_json(row["spec"])
-    if row["state"] == "completed" and _same_conversation(spec, saved):
+    if (
+        row["engine_version"] == 2
+        and row["state"] == "completed"
+        and _same_conversation(spec, saved)
+    ):
         if not spec.parent_run_id or _same_sources(spec, saved, row, editions):
             return row
     if spec.parent_run_id:
@@ -62,9 +66,8 @@ def _parent(db, pid, spec, editions):
 def _same_conversation(spec: jobs.Request, saved: jobs.Request) -> bool:
     return (
         saved.activity == "chat"
-        and not saved.attachment_ids
-        and saved.import_id is None
-        and set(saved.tools) <= {"materials"}
+        and saved.attachment_ids == spec.attachment_ids
+        and saved.import_id == spec.import_id
         and saved.session_id == spec.session_id
         and saved.objective_id == spec.objective_id
         and saved.question_id == spec.question_id
@@ -152,6 +155,7 @@ def freeze(
 ) -> None:
     from .chat_turn import CHAT_STAGE_OUTPUT_TOKENS
 
+    knowledge.touch_session(db, pid, spec.session_id)
     parent = _parent(db, pid, spec, editions)
     # A recent attachment/import is private even if its reply is ineligible for V2
     # history. A goal or ordinary memories alone do not make a query a private binding.
@@ -190,9 +194,7 @@ def freeze(
         pair = {"prompt": saved.prompt}
         clarifications = jobs._clarifications(db, parent["id"])
         same_sources = _same_sources(spec, saved, parent, editions)
-        if reply.get("external_sources") or (
-            parent["engine_version"] == 1 and jobs.used_web_history(db, pid, parent["id"])
-        ):
+        if reply.get("external_sources"):
             same_sources = False
         if same_sources:
             pair["reply"] = reply.get("text", "")
@@ -251,6 +253,8 @@ def freeze(
         previous_quotes=previous_quotes,
         source_required=required,
         editions=editions,
+        session_id=req.session_id,
+        library_ids=knowledge.turn_ids(db, pid, req),
         source=spec.source.model_dump(exclude_none=True) if spec.source else None,
         goal=questions.objective_for(db, store.get_project(db, pid), spec.objective_id)["goal"],
         question=questions.public_card(db, spec.objective_id, spec.question_id)
@@ -258,18 +262,30 @@ def freeze(
         else None,
         **prefs,
     )
-    if web_route and not (
-        editions
-        or spec.source
-        or spec.question_id
-        or spec.import_id
-        or spec.attachment_ids
-        or required
-        or private_history
+    if spec.attachment_ids:
+        ctx["attachments"] = jobs.attachment_text(db, pid, spec)
+    if spec.import_id and not editions:
+        imported = organizer.record(db, pid, "imports", spec.import_id)
+        ctx["external_conversation"] = {"source": imported["source"], "text": imported["text"]}
+    if (
+        req.web_requested is not False
+        and web_route
+        and not (
+            ctx["library_ids"]
+            or editions
+            or spec.source
+            or spec.question_id
+            or spec.import_id
+            or spec.attachment_ids
+            or required
+            or private_history
+        )
     ):
         enabled, revision = chat_settings.consent(db)
         if enabled:
             ctx["web"] = {"route": web_route, "revision": revision}
+    if req.web_requested and "web" not in ctx:
+        raise jobs.Denied("本轮来源或会话范围不允许网页检索")
     db.execute(
         "INSERT INTO runtime_chat_context VALUES(?,?,?,?,?)",
         (tid, first, req.memory, epoch, json.dumps(ctx, ensure_ascii=False)),
@@ -283,16 +299,35 @@ def freeze(
         )
 
 
-def _checked(db: sqlite3.Connection, pid: str, tid: str) -> Mapping:
+def _checked(db: sqlite3.Connection, pid: str, tid: str, *, check_memory: bool = True) -> Mapping:
     row = db.execute(
-        """SELECT c.*,a.editions FROM runtime_chat_context c JOIN activity_runs a ON a.id=c.turn_id
+        """SELECT c.*,a.editions,a.spec FROM runtime_chat_context c JOIN activity_runs a ON a.id=c.turn_id
          WHERE a.project_id=? AND c.turn_id=?""",
         (pid, tid),
     ).fetchone()
-    if not row or (row["memory"] and row["epoch"] != organizer.memory_epoch(db, pid)):
+    if not row or (
+        check_memory and row["memory"] and row["epoch"] != organizer.memory_epoch(db, pid)
+    ):
         raise Failure("scope_changed")
+    ctx = json.loads(row["context"])
+    editions = json.loads(row["editions"])
+    if ctx.get("library_ids") and not knowledge.still_available(
+        db, pid, ctx["session_id"], ctx["library_ids"], editions
+    ):
+        raise Failure("scope_changed")
+    if ctx.get("attachments") or ctx.get("external_conversation"):
+        spec = jobs.Request.model_validate_json(row["spec"])
+        try:
+            if ctx.get("attachments") and jobs.attachment_text(db, pid, spec) != ctx["attachments"]:
+                raise Failure("scope_changed")
+            if ctx.get("external_conversation"):
+                imp = organizer.record(db, pid, "imports", spec.import_id)
+                if any(imp[k] != v for k, v in ctx["external_conversation"].items()):
+                    raise Failure("scope_changed")
+        except KeyError:
+            raise Failure("scope_changed") from None
     try:
-        turn_evidence.check_scope(db, pid, json.loads(row["editions"]))
+        turn_evidence.check_scope(db, pid, editions)
     except turn_evidence.ScopeChanged:
         raise Failure("scope_changed") from None
     return row
@@ -303,5 +338,5 @@ def guard(db: sqlite3.Connection, pid: str, tid: str) -> None:
     _checked(db, pid, tid)
 
 
-def load(db: sqlite3.Connection, pid: str, tid: str) -> dict:
-    return json.loads(_checked(db, pid, tid)["context"])
+def load(db: sqlite3.Connection, pid: str, tid: str, *, check_memory: bool = True) -> dict:
+    return json.loads(_checked(db, pid, tid, check_memory=check_memory)["context"])

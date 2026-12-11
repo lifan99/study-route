@@ -66,6 +66,11 @@ class ActivityIdentity(WireModel):
 
 
 class Submission(ActivityIdentity):
+    materials_requested: bool = Field(default=True, strict=True)
+    attachment_ids: list[Identifier] = Field(default_factory=list, max_length=5)
+    import_id: Identifier | None = None
+    web_requested: bool | None = Field(default=None, strict=True)
+
     session_id: Identifier | None = None
     parent_run_id: Identifier | None = None
     objective_id: Identifier | None = None
@@ -80,6 +85,10 @@ class Submission(ActivityIdentity):
         if self.capability != "chat" and self.reasoning_effort is not None:
             raise ValueError("思考档位只用于普通对话")
         if self.capability != "chat" and self.model_fields_set & {
+            "attachment_ids",
+            "import_id",
+            "web_requested",
+            "materials_requested",
             "source_required",
             "source",
             "memory",

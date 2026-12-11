@@ -1,5 +1,6 @@
 """Chat adapters for the existing authorized material and web searches."""
 
+import json
 from functools import partial
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -19,6 +20,38 @@ class ChatToolQuery(BaseModel):
 class ChatWebQuery(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     query: str = Field(min_length=3, max_length=96)
+
+
+class FilePage(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    offset: int = Field(default=0, ge=0)
+    name: str = Field(default="", max_length=100)
+
+
+def file_catalog(bound, execution):
+    def read(db, pid, editions, _passage):
+        rows = db.execute(
+            """SELECT id,name FROM current_materials
+            WHERE project_id=? AND id IN (SELECT key FROM json_each(?))
+            AND instr(lower(name),lower(?))>0 ORDER BY name,id LIMIT 13 OFFSET ?""",
+            (
+                pid,
+                json.dumps(editions),
+                bound.arguments["name"],
+                min(bound.arguments["offset"], len(editions)),
+            ),
+        ).fetchall()
+        entries = [{"id": r["id"], "name": r["name"][:160]} for r in rows[:12]]
+        return {
+            "refs": [],
+            "information": {
+                "files": entries,
+                "next_offset": bound.arguments["offset"] + 12 if len(rows) > 12 else None,
+            },
+        }
+
+    result = execution.read_tool(bound.slot, read)
+    return ToolResult("read", information=result["information"])
 
 
 def chat_tool_catalog(
@@ -94,6 +127,17 @@ def chat_tool_catalog(
             normalize=normalize_web,
             restore=restore_web,
             execute=execute_web,
+        ),
+        ToolDefinition(
+            name="kb_files",
+            version="1.0.0",
+            description="列出本轮获准资料库文件，可按名称过滤或翻页。目录仅供查找，不是引文。",
+            parameters=FilePage,
+            channel="read",
+            visible=lambda view: view.has_library and not view.has_fixed_source,
+            normalize=lambda args, ctx: args.model_dump(),
+            restore=lambda args, ctx: args,
+            execute=file_catalog,
         ),
         *extra,
     )

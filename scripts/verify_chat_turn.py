@@ -80,7 +80,12 @@ def fixed_body(packet: dict, action: str) -> dict:
     if stage == "plan":
         required = bool(packet["source_required"] or action.startswith("search:"))
         if action.startswith("search:"):
-            return {"action": "search", "source_required": True, "query": action.split(":", 1)[1]}
+            return {
+                "action": "use_tool",
+                "tool": "search_materials",
+                "arguments": {"query": action.split(":", 1)[1]},
+                "source_required": True,
+            }
         if action == "clarify":
             return {
                 "action": "clarify",

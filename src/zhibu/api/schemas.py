@@ -22,6 +22,7 @@ class ApiError(ResponseModel):
 
 class ModelStatus(ResponseModel):
     model_configured: bool
+    chat_model_configured: bool
     model: str
     message: str
 

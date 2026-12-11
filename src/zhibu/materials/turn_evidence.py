@@ -35,11 +35,8 @@ def pin_scope(
 
 def check_scope(db: sqlite3.Connection, project_id: str, editions: dict[str, str]) -> None:
     """Recheck visibility, active source membership and version through the library."""
-    try:
-        for material_id, version in editions.items():
-            library.require_current(db, project_id, material_id, version)
-    except FileNotFoundError:
-        raise ScopeChanged("所选资料已不可用或版本已改变。") from None
+    if editions != library.current_versions(db, project_id, list(editions)):
+        raise ScopeChanged("所选资料已不可用或版本已改变。")
 
 
 def reference(passage: dict) -> dict:

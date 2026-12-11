@@ -48,6 +48,7 @@ class TurnView:
 
     round: int = 0
     source_required: bool = False
+    has_library: bool = False
     has_fixed_source: bool = False
     material_count: int = 0
     history_count: int = 0

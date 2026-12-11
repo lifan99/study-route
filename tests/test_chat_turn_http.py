@@ -142,7 +142,7 @@ def submit(api, pid, material=None, *, prompt=PROMPT):
 
 @pytest.mark.parametrize(
     ("scenario", "expected_searches"),
-    [("direct", 0), ("once", 1), ("duplicate", 1), ("second", 2), ("repeat_hit", 2)],
+    [("direct", 0), ("once", 1), ("duplicate", 2), ("second", 2), ("repeat_hit", 2)],
 )
 def test_ordinary_chat_decisions_and_verbatim_source(tmp_path, scope, scenario, expected_searches):
     pid, doc = scope
@@ -174,7 +174,7 @@ def test_ordinary_chat_decisions_and_verbatim_source(tmp_path, scope, scenario, 
         assert [step["kind"] for step in process["steps"]] == ["initial", "followup"][
             :expected_searches
         ]
-        second_status = "repeated" if scenario == "repeat_hit" else "empty"
+        second_status = "repeated" if scenario in {"repeat_hit", "duplicate"} else "empty"
         assert [step["status"] for step in process["steps"]] == ["found", second_status][
             :expected_searches
         ]
@@ -435,6 +435,8 @@ def test_independent_verifier_offline_frozen_cases_and_denied_scope(tmp_path):
             str(repo / "scripts/verify_chat_turn.py"),
             "--cases",
             str(casefile),
+            "--max-tokens",
+            "350000",
             "--report",
             str(result),
         ]

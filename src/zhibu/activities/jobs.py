@@ -15,7 +15,7 @@ from zhibu.materials.ingest import prepare_material
 from zhibu.runtime.contracts import ReasoningEffort
 from zhibu.turns import questions, store
 
-from . import book, chat, media, organizer, progress, reading, research, solve
+from . import book, media, progress, reading, research, solve
 from .quiz import Identifier, Text
 
 TOOLS = {
@@ -43,6 +43,7 @@ class Request(BaseModel):
     session_id: Identifier | None = None
     editions: dict[Identifier, Identifier] | None = Field(default=None, max_length=32)
     source: reading.Pointer | None = None
+    web_requested: bool | None = Field(default=None, strict=True)
     import_id: Identifier | None = None
     parent_run_id: Identifier | None = None
     attachment_ids: list[Identifier] = Field(default_factory=list, max_length=5)
@@ -206,9 +207,10 @@ def start(
     enabled: set[str],
     providers,
     *,
-    require_v2_web=False,
     runtime_id=None,
 ) -> dict:
+    if req.activity == "chat":
+        raise Denied("请使用统一聊天入口")
     if req.reasoning_effort is not None:
         raise Denied("此问答入口不支持所选思考档位")
     project = store.get_project(db, project_id)
@@ -217,27 +219,12 @@ def start(
         (project_id, req.request_id),
     ).fetchone()
     saved = Request.model_validate_json(row["spec"]) if row else None
-    # A lost acknowledgement for completed work can be replayed without the old provider.
-    # Project lookup, activity enablement and full request equality still apply.
-    if row and row["state"] == "completed" and saved.activity == "chat" and "web" in saved.tools:
-        authorize(saved, enabled, {*providers, "web"})
-    else:
-        authorize(req, enabled, providers)
-    # Legacy unbound chats replay as they were saved; new workspace chats pin their default goal.
-    if (
-        req.activity == "chat"
-        and req.objective_id is None
-        and (saved is None or saved.objective_id)
-    ):
-        default = questions.objective_for(db, project)
-        req = req.model_copy(update={"objective_id": default["id"]})
+    authorize(req, enabled, providers)
     spec = req.model_dump_json(exclude_none=True)
     if row and saved != req:
         raise questions.SubmissionConflict("同一活动编号的内容或资料已改变")
-    if req.import_id:
-        if req.activity != "chat":
-            raise ValueError("导入记录只用于明确选择的对话")
-        organizer.record(db, project_id, "imports", req.import_id)
+    if req.import_id or req.parent_run_id or req.source:
+        raise ValueError("此活动不接受聊天来源或追问")
     if row:
         return view(row)
     if req.objective_id:
@@ -251,55 +238,6 @@ def start(
         raise KeyError("所选资料不在当前项目中")
     attachment_text(db, project_id, req)
     editions = {mid: selected[mid] for mid in req.material_ids}
-    if req.source:
-        if req.activity != "chat" or req.material_ids != [req.source.material_id]:
-            raise ValueError("选段问答需要唯一对应的材料")
-        library.require_current(db, project_id, req.source.material_id, req.source.version)
-        _selected_passage(db, project_id, req.source)
-    explicit_legacy_web = require_v2_web and req.activity == "chat" and "web" in req.tools
-    legacy_web_parent = False
-    if req.parent_run_id:
-        parent_row = load(db, project_id, req.parent_run_id)
-        parent = view(parent_row)
-        requested = json.loads(spec)
-        scope = (
-            "session_id",
-            "objective_id",
-            "question_id",
-            "source",
-            "attachment_ids",
-            "import_id",
-        )
-        if (
-            not req.session_id
-            or parent["activity"] != req.activity
-            or req.activity != "chat"
-            or parent["state"] != "completed"
-            or set(parent["editions"]) != set(editions)
-            or (set(parent["tools"]) - {"web"}) != (set(req.tools) - {"web"})
-            or any(parent[key] != requested.get(key) for key in scope)
-        ):
-            raise questions.SubmissionConflict("追问与原问答的会话、目标或资料范围不同")
-        if parent["editions"] != editions:
-            raise questions.SubmissionConflict("原问答的来源已更新，请用当前资料重新提问")
-        if "engine_version" in parent_row.keys() and parent_row["engine_version"] == 2:
-            from . import chat_context
-
-            # The legacy worker cannot enforce a V2 material's original export grant or
-            # replace missing local evidence with a web result.
-            if editions or chat_context.requires_source(db, parent["id"], parent["output"]):
-                raise questions.SubmissionConflict(
-                    "原问答的资料范围需要由原执行器继续，请使用原问答入口或重新提问"
-                )
-        legacy_web_parent = (
-            explicit_legacy_web
-            and parent_row["engine_version"] == 1
-            and used_web_history(db, project_id, parent_row["id"])
-        )
-    if explicit_legacy_web and not legacy_web_parent:
-        # Only a validated, existing web lineage keeps the explicit V1 grant. A fresh
-        # material-free V1 parent from the historical API is not an escape hatch.
-        raise Denied("请在聊天设置开启网页检索，并使用普通对话入口")
     if req.editions is not None and req.editions != editions:
         raise questions.SubmissionConflict("材料版本已改变，请重新选择材料")
     run_id = runtime_id or uuid4().hex
@@ -348,75 +286,6 @@ def _clarifications(db: sqlite3.Connection, run_id: str) -> list[dict]:
     ]
 
 
-def used_web_history(db: sqlite3.Connection, project_id: str, run_id: str) -> bool:
-    """Older V1 replies could paraphrase an earlier web answer after web was switched off."""
-    return (
-        db.execute(
-            """WITH RECURSIVE lineage(id) AS (
-            SELECT ? UNION SELECT json_extract(r.spec,'$.parent_run_id') FROM activity_runs r
-            JOIN lineage l ON l.id=r.id WHERE r.project_id=? AND r.engine_version=1
-        ) SELECT 1 FROM lineage l JOIN activity_runs r ON r.id=l.id, json_each(r.spec,'$.tools') t
-        WHERE r.project_id=? AND t.value='web' LIMIT 1""",
-            (run_id, project_id, project_id),
-        ).fetchone()
-        is not None
-    )
-
-
-def _chat_context(db, project_id, req, run_id):
-    goal = (
-        questions.objective_for(db, store.get_project(db, project_id), req.objective_id)["goal"]
-        if req.objective_id
-        else None
-    )
-    card = questions.public_card(db, req.objective_id, req.question_id) if req.question_id else None
-    history = []
-    budget = 6000
-    parent_id = req.parent_run_id
-    epoch = organizer.memory_epoch(db, project_id)
-    while parent_id and len(history) < 4:
-        stamp = db.execute("SELECT epoch FROM chat_epochs WHERE run_id=?", (parent_id,)).fetchone()
-        if (stamp[0] if stamp else 0) != epoch:
-            break
-        parent_row = load(db, project_id, parent_id)
-        if "engine_version" in parent_row.keys() and parent_row["engine_version"] == 2:
-            # V1 has no live grant for the V2 model route. Even a previously enabled
-            # memory does not authorize handing that transcript to a different model.
-            break
-        parent = view(parent_row)
-        # A legacy reply or clarification may quote a web result even without a
-        # separate citation. Do not carry it across a withdrawn per-turn grant.
-        pair = {"prompt": parent["prompt"]}
-        clarified = _clarifications(db, parent_id)
-        if "web" not in req.tools and used_web_history(db, project_id, parent_id):
-            clarified = [{"answer": item["answer"]} for item in clarified]
-        else:
-            pair["reply"] = parent["output"]["text"]
-        if clarified:
-            pair["clarifications"] = clarified
-        size = len(store.encode(pair))
-        if size > budget:
-            break
-        history.append(pair)
-        budget -= size
-        parent_id = parent["parent_run_id"]
-    context = {
-        "goal": goal,
-        "question": card,
-        "clarifications": _clarifications(db, run_id),
-        "history": list(reversed(history)),
-        "preferences": (
-            {"style": organizer.settings(db, project_id)["style"]}
-            if req.material_ids
-            else organizer.context(db, project_id)
-        ),
-    }
-    if req.import_id and not req.material_ids:
-        imported = organizer.record(db, project_id, "imports", req.import_id)
-        context["external_conversation"] = {"source": imported["source"], "text": imported["text"]}
-    return context
-
-
 def check_scope(db, project_id, req, editions):
     current = {m["id"]: m["version"] for m in library.list_materials(db, project_id)}
     if any(mid not in current for mid in editions):
@@ -427,11 +296,6 @@ def check_scope(db, project_id, req, editions):
 
 def read_scope(db, project_id, req, editions, query):
     check_scope(db, project_id, req, editions)
-    if req.source:
-        return _selected_passage(db, project_id, req.source), attachment_text(db, project_id, req)
-    if req.activity == "chat":
-        sources = library.search(db, project_id, req.material_ids, query, editions=editions)
-        return sources, attachment_text(db, project_id, req)
     sources = []
     for mid in editions:
         hits = library.search(
@@ -450,9 +314,7 @@ def request_clarification() -> tuple[str, dict]:
     }
 
 
-def step(
-    model, req, output, sources, attachments, providers, renderer, conversation, search_chat=None
-):
+def step(model, req, output, sources, attachments, providers, renderer):
     context = {
         "prompt": req.prompt,
         "passages": [{"id": p["id"], "text": p["text"][:1600]} for p in sources],
@@ -464,43 +326,6 @@ def step(
         return solve.advance(model, context, output, sources)
     if req.activity == "research":
         return research.advance(model, context, output, sources, req.tools, providers)
-    if req.activity == "chat":
-        web_sources = None
-        unavailable = []
-        if "web" in req.tools:
-            # A clarification resumes the original disclosed query, including after a restart.
-            if "_chat_web_lookup" in output:
-                web_sources, unavailable = output["_chat_web_lookup"]
-            else:
-                web_sources, unavailable = research.collect(
-                    req.prompt, {"web"}, providers, excerpt_limit=chat.WEB_EXCERPT_CHARS
-                )
-            if not web_sources and not req.material_ids:
-                return "completed", chat.web_gap(unavailable=bool(unavailable))
-        answer = chat.respond(
-            model,
-            context | conversation,
-            sources,
-            material_question=bool(req.material_ids),
-            search=search_chat,
-            web_sources=web_sources,
-        )
-        if answer["kind"] == "clarification":
-            state, waiting = request_clarification()
-            if web_sources is not None:
-                waiting["_chat_web_lookup"] = [web_sources, unavailable]
-            return state, waiting
-        if (
-            web_sources is not None
-            and answer["kind"] == "answer"
-            and not answer["external_sources"]
-        ):
-            notice = "网页检索服务暂不可用" if unavailable else "本轮没有可引用的网页依据"
-            answer["web_notice"] = notice + "。本次回答依据所选材料。"
-        if req.material_ids and web_sources == [] and answer["kind"] == "insufficient_evidence":
-            notice = "网页检索服务暂不可用" if unavailable else "本次网页检索没有可引用结果"
-            answer["text"] = notice + "。本次也未能从所选材料核实足够的回答依据。"
-        return "completed", answer
     return book.step(model, context, output, sources)
 
 
@@ -524,6 +349,8 @@ def advance(
             if "engine_version" in row.keys() and row["engine_version"] == 2:
                 raise questions.SubmissionConflict("此回合由统一运行入口推进")
             req = Request.model_validate_json(row["spec"])
+            if req.activity == "chat":
+                raise Denied("请使用统一聊天入口")
             cursor = progress.last_seq(db, run_id)
             if after is not None and after != cursor:
                 if automatic:
@@ -577,14 +404,7 @@ def advance(
         try:
             with db:
                 db.execute("BEGIN")
-                epoch = organizer.memory_epoch(db, project_id) if req.activity == "chat" else None
-                conversation = (
-                    _chat_context(db, project_id, req, run_id) if req.activity == "chat" else {}
-                )
-
-                # Search admits a bounded number of terms. Keep the latest clarification first.
-                answers = [p["answer"] for p in reversed(conversation.get("clarifications", []))]
-                query = " ".join([*answers, req.prompt])
+                query = req.prompt
                 if req.activity == "book" and "outline" in output:
                     title = output["outline"]["chapters"][book.next_index(output)]
                     check_scope(db, project_id, req, editions)
@@ -598,28 +418,13 @@ def advance(
                 else:
                     sources, attachments = read_scope(db, project_id, req, editions, query)
 
-            def search_chat(query: str) -> list[dict]:
-                with db:
-                    db.execute("BEGIN")
-                    check_scope(db, project_id, req, editions)
-                    return library.search(
-                        db, project_id, req.material_ids, query, editions=editions
-                    )
-
             def guard() -> None:
                 current = load(db, project_id, run_id)
                 if current["owner"] != owner or (current["lease_until"] or 0) <= time.time():
                     raise questions.SubmissionConflict("本次活动执行已停止")
                 authorize(req, enabled, providers)
-                if req.activity in {"chat", "book"}:
+                if req.activity == "book":
                     check_scope(db, project_id, req, editions)
-                if req.activity == "chat":
-                    if organizer.memory_epoch(db, project_id) != epoch:
-                        raise Denied("生成期间记忆设置已改变")
-                    try:
-                        attachment_text(db, project_id, req)
-                    except KeyError as exc:
-                        raise Denied("临时附件已不可用") from exc
 
             with progress.claim_calls(db, run_id, owner, guard):
                 guard()
@@ -631,15 +436,11 @@ def advance(
                     attachments,
                     providers,
                     renderer,
-                    conversation,
-                    search_chat if req.material_ids and not req.source else None,
                 )
         except questions.SubmissionConflict:
             raise
         except Denied:
             state, reason, error = "failed", "scope_changed", "活动所需权限已改变。"
-        except chat.BudgetExceeded as exc:
-            state, reason, error = "failed", "budget_exhausted", str(exc)
         except media.VoiceUnavailable:
             state, reason, error = (
                 "failed",
@@ -682,16 +483,6 @@ def advance(
                         "生成期间资料范围已改变。",
                         json.loads(row["output"]),
                     )
-            if state == "completed" and req.activity == "chat":
-                if organizer.memory_epoch(db, project_id) != epoch:
-                    reason = "scope_changed"
-                    state, error, output = (
-                        "failed",
-                        "生成期间记忆设置已改变，请重试。",
-                        json.loads(row["output"]),
-                    )
-                else:
-                    db.execute("INSERT INTO chat_epochs VALUES(?,?)", (run_id, epoch))
             if (
                 claims + 1 == MAX_STEP_CLAIMS
                 and state not in {"completed", "canceled"}
