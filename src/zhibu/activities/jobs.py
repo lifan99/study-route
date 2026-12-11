@@ -376,7 +376,6 @@ def advance(
                 "running",
                 "canceled",
                 "awaiting_confirmation",
-                "awaiting_answer",
             }:
                 raise questions.SubmissionConflict("活动正在执行、已取消或正在等待确认")
             claims = db.execute(
@@ -519,10 +518,6 @@ def transition(db, project_id, run_id, action, *, expected: int | None = None):
         if row["state"] == "completed" or row["reason"] == "budget_exhausted":
             raise questions.SubmissionConflict("活动已经结束")
         state = "canceled"
-    elif action == "answer":
-        if row["activity"] != "chat" or row["state"] != "awaiting_answer":
-            raise questions.SubmissionConflict("没有待回答的澄清问题")
-        state = "queued"
     elif action == "retry":
         previous = view(row)["state"]
         indices = []
@@ -561,30 +556,6 @@ def transition(db, project_id, run_id, action, *, expected: int | None = None):
     )
     event(db, run_id, state)
     return view(load(db, project_id, run_id))
-
-
-def accept_answer(
-    db: sqlite3.Connection, project_id: str, run_id: str, body: ClarificationAnswer
-) -> bool:
-    """Accept one answer per waiting event. Caller owns the write transaction and dispatch."""
-    row = load(db, project_id, run_id)
-    if body.after > progress.last_seq(db, run_id):
-        raise questions.SubmissionConflict("事件位置超出本次运行，请重新载入")
-    answered = db.execute(
-        "SELECT answer FROM chat_clarifications WHERE run_id=? AND wait_seq=?",
-        (run_id, body.after),
-    ).fetchone()
-    if answered:
-        if answered["answer"] != body.answer:
-            raise questions.SubmissionConflict("这次澄清已经收到不同的回答")
-        return False
-    transition(db, project_id, run_id, "answer", expected=body.after)
-    db.execute(
-        "INSERT INTO chat_clarifications(run_id,wait_seq,question,answer) VALUES(?,?,?,?)",
-        (run_id, body.after, json.loads(row["output"])["text"], body.answer),
-    )
-    enroll(db, run_id)
-    return True
 
 
 def drive(

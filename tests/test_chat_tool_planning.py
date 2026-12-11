@@ -2043,10 +2043,85 @@ def test_saved_plan_cannot_borrow_an_occupied_local_slot(tmp_path):
         assert journal["evidence"][0]["summary"] == NOTE
 
 
-def test_prior_capability_keeps_frozen_checkpoints_while_current_work_finishes(tmp_path):
+@pytest.fixture
+def prior_chat_database(tmp_path):
     fixture = Path(__file__).parent / "fixtures/chat_tool_planning"
     manifest = json.loads((fixture / "legacy.json").read_text())
     shutil.copyfile(fixture / "legacy.db", tmp_path / "zhibu.sqlite3")
+    return manifest
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["public", "native"])
+@pytest.mark.parametrize(
+    ("action", "key"), [("answer", "local-waiting"), ("retry", "local-retryable")]
+)
+def test_old_chat_commands_refuse_before_writing(
+    tmp_path, prior_chat_database, native, action, key
+):
+    pid = prior_chat_database["project_id"]
+    tid = prior_chat_database["turns"][key]["turn_id"]
+    script = ModelScript(answer_plan)
+    with loopback(
+        tmp_path, counting_gateway(pid, [], script, {"local": 0}), protocol=None
+    ) as client:
+        url = f"/api/v2/projects/{pid}/turns/{tid}"
+        progress = f"/api/projects/{pid}/runs/activity/{tid}"
+        turn = client.get(url).raise_for_status().json()
+        public = client.get(progress).raise_for_status().json()
+        assert turn["phase"] == ("waiting_input" if action == "answer" else "failed")
+        with closing(connect(tmp_path)) as db:
+            assert (
+                db.execute(
+                    "SELECT capability_version FROM runtime_turns WHERE id=?", (tid,)
+                ).fetchone()[0]
+                == 1
+            )
+            original = list(db.iterdump())
+        command = {"action": action, "command_id": "repeat", "expected_revision": turn["revision"]}
+        if action == "answer":
+            command.update(wait_id=turn["wait_id"], answer="合成答复")
+        if native:
+            response = client.post(url + "/commands", json=command)
+        elif action == "answer":
+            response = client.post(
+                progress + "/answer",
+                json={"after": public["last_seq"], "answer": command["answer"]},
+            )
+        else:
+            response = client.post(progress + "/retry", params={"after": public["last_seq"]})
+        after = client.get(url).raise_for_status().json()
+        with closing(connect(tmp_path)) as db:
+            unchanged = list(db.iterdump()) == original
+        assert (
+            response.status_code,
+            after["phase"],
+            after["last_seq"] - turn["last_seq"],
+            unchanged,
+        ) == (409, turn["phase"], 0, True)
+        assert response.json()["detail"] == "旧聊天不能继续，请新开对话"
+        assert after == turn and client.get(progress).raise_for_status().json() == public
+        if action == "answer":
+            cancel = (
+                client.post(
+                    url + "/commands",
+                    json={
+                        "action": "cancel",
+                        "command_id": "cancel",
+                        "expected_revision": turn["revision"],
+                    },
+                )
+                if native
+                else client.post(progress + "/cancel")
+            )
+            cancel.raise_for_status()
+            assert client.get(url).raise_for_status().json()["phase"] == "canceled"
+        assert script.packets == []
+
+
+def test_prior_capability_keeps_frozen_checkpoints_while_current_work_finishes(
+    tmp_path, prior_chat_database
+):
+    manifest = prior_chat_database
     pid, turns = manifest["project_id"], manifest["turns"]
     ids = [v["turn_id"] for v in turns.values()]
     script = ModelScript(answer_plan)

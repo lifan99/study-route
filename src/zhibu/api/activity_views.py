@@ -261,20 +261,13 @@ def activity_routes(
 
     @r.post("/runs/activity/{run_id}/answer")
     def answer_run(project_id: str, run_id: str, body: jobs.ClarificationAnswer) -> RunPage:
-        if pinned(project_id, run_id):
-            runtime.legacy_command(
-                project_id, run_id, "answer", after=body.after, answer=body.answer
-            )
-            return read_run(project_id, run_id, body.after)
-        with closing(open_db()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        with closing(open_db()) as db:
             row = jobs.load(db, project_id, run_id)
-            authorize_continuation(row)
-            accepted = jobs.accept_answer(db, project_id, run_id, body)
-            page = progress.page(db, jobs.load(db, project_id, run_id), body.after)
-        if accepted:
-            dispatch(project_id, page)
-        return page
+            if row["engine_version"] != 2:
+                authorize_continuation(row)
+                raise questions.SubmissionConflict("没有待回答的澄清问题")
+        runtime.legacy_command(project_id, run_id, "answer", after=body.after, answer=body.answer)
+        return read_run(project_id, run_id, body.after)
 
     @r.post("/runs/activity/{run_id}/{action}")
     def resume_run(

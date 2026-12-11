@@ -327,6 +327,10 @@ class TurnService:
     def _apply(
         self, db: sqlite3.Connection, row: sqlite3.Row, cmd: TurnCommand, origin: str
     ) -> Snapshot:
+        if row["capability"] == "chat" and cmd.action in {"answer", "retry"}:
+            chat = self.capabilities.get("chat")
+            if chat is None or chat.version != row["capability_version"]:
+                raise Conflict("旧聊天不能继续，请新开对话")
         tid = row["id"]
         request = cmd.model_dump_json()
         # Preserve historical receipts in their original namespace. Activity transports
