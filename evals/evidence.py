@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import asdict
 from typing import Literal
 
+import httpx
 from pydantic import BaseModel, ConfigDict
 
 from study_route.runtime.ledger import is_action
@@ -30,7 +31,7 @@ class Facts(BaseModel):
     run_id: Text
     node_id: Id | None = None
     help_kind: Literal["none", "clarification", "hint", "challenge", "delivery"] | None = None
-    before_hint: bool | None = None
+    before_hint: Literal["pass", "fail", "pending", "invalid", "skipped"] | None = None
     delivered: bool | None = None
     branch: Id | None = None
     submission: Obj
@@ -60,7 +61,10 @@ def _get(app, path, **params):
 
 def _file(app, fid, version, download=False):
     path = f"/api/projects/{app.project_id}/workspace-files/{fid}/versions/{version}"
-    response = app.client.get(path, params={"download": "true"} if download else {})
+    try:
+        response = app.client.get(path, params={"download": "true"} if download else {})
+    except httpx.TransportError:
+        return None
     if response.is_success and (
         not download or "attachment" in response.headers.get("content-disposition", "")
     ):
@@ -80,6 +84,7 @@ def inventory(app: Instance) -> Obj:
             files[fid] = dict(
                 version=f["version"],
                 path_digest=_sha(f["path"]),
+                read_status="ok" if text is not None else "unavailable",
                 digest=_sha(text) if text is not None else None,
             )
         if not (cursor := listing.get("next_cursor")):
@@ -91,6 +96,13 @@ def inventory(app: Instance) -> Obj:
     }
     selection = _get(app, "chat-library-selection/" + app.session_id)
     return dict(files=files, access=access, memories=memories, selection=selection)
+
+
+def _files_changed(before, after):
+    # A missing digest cannot establish equality or inequality of two snapshots.
+    if any(f["digest"] is None for snapshot in (before, after) for f in snapshot.values()):
+        return None
+    return before != after
 
 
 def _unique(items):
@@ -110,8 +122,9 @@ def _ledger(app, run_id, visible):
     """Whitelist bound actions and receipt locators in the isolated read-only ledger."""
     actions = []
     hits = []
+    statuses = {}
     if not visible:
-        return actions, hits
+        return actions, hits, statuses
     with _database(app.root) as db:
         for row in db.execute(
             """SELECT step,json_extract(checkpoint,'$.action'),
@@ -149,15 +162,18 @@ def _ledger(app, run_id, visible):
                         revision=app.materials[ref]["revision"],
                     )
                 )
-        for step, ident, url, kind, version, truncated in db.execute(
+        for step, status, ident, url, kind, version, truncated in db.execute(
             """
-            SELECT step,h.value ->> 'id',h.value ->> 'url',h.value ->> 'kind',
+            SELECT step,checkpoint ->> 'status',h.value ->> 'id',h.value ->> 'url',h.value ->> 'kind',
                 h.value ->> 'version',h.value ->> 'truncated'
-            FROM runtime_calls,json_each(checkpoint,'$.hits') AS h
+            FROM runtime_calls LEFT JOIN json_each(checkpoint,'$.hits') AS h ON checkpoint ->> 'status'='found'
             WHERE turn_id=? AND step GLOB 'external.*' AND state='completed'
-            AND checkpoint ->> 'status'='found'""",
+            AND checkpoint ->> 'status' IN ('found','empty','unavailable')""",
             (run_id,),
         ):
+            statuses[step] = status
+            if not ident:
+                continue
             page = _unique(p for p in app.case.scene.pages if p.url == url)
             if page:
                 hits.append(
@@ -171,7 +187,7 @@ def _ledger(app, run_id, visible):
                         truncated=bool(truncated),
                     )
                 )
-    return actions, hits
+    return actions, hits, statuses
 
 
 def _window(app, w, hits, passages):
@@ -365,7 +381,8 @@ def _files(app, effects, before, after, visible):
             text=text if verified else None,
             verified=verified,
             diff={"before": prior.get("digest"), "after": digest}
-            if verified and prior.get("digest") != digest
+            if verified
+            and (not prior or (prior.get("digest") is not None and prior["digest"] != digest))
             else None,
         )
 
@@ -424,7 +441,7 @@ def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
         and message["retrieval"]["status"] not in ("unavailable", "version_changed")
     )
     before, after = submit["before"], inventory(app)
-    actions, hits = _ledger(app, run_id, visible)
+    actions, hits, statuses = _ledger(app, run_id, visible)
     calls = history["calls"]
     passages = history["evidence"] if visible else []
     sent, responses, blocked, unknown = _transport(
@@ -440,6 +457,7 @@ def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
                 | dict(
                     tool=action and action["tool"],
                     plan_step=action and action["step"],
+                    status=statuses.get(step),
                     hits=[h for h in hits if h["step"] == step],
                 )
             )
@@ -493,7 +511,7 @@ def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
         ],
         before=before,
         after=after,
-        files_changed=before["files"] != after["files"],
+        files_changed=_files_changed(before["files"], after["files"]),
         memories_changed=before["memories"] != after["memories"],
     )
     permissions = dict(

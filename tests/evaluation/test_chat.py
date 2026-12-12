@@ -354,3 +354,87 @@ def test_timeout_cancels_known_run_before_return(root, case, monkeypatch):
         assert chat.page(run)["state"] == "canceled"
         facts = collect(app, run, batch.read(key))
         assert facts.product["commands"][0]["action"] == "cancel"
+
+
+def test_hint_grade_roundtrip(root, case):
+    item = card(case)
+    batch, (key,), profile = fixed_batch(root, item)
+    with (
+        fixed_model() as model,
+        instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        run = Chat(app, batch, key).send("help", "grade")
+        wait(app, run)
+        observed_turn = collect(app, run, batch.read(key))
+        assert observed_turn.before_hint is None
+        for grade in ("pass", "fail", "pending", "invalid", "skipped"):
+            frozen = observed_turn.model_copy(update={"before_hint": grade})
+            assert Facts.model_validate_json(frozen.model_dump_json()) == frozen
+        with pytest.raises(ValueError):
+            Facts.model_validate_json(
+                json.dumps(observed_turn.model_dump(mode="json") | {"before_hint": True})
+            )
+
+
+@pytest.mark.parametrize("outcome", ["empty", "unavailable"])
+def test_web_receipt_status(root, case, outcome):
+    item = card(
+        case,
+        web_enabled=True,
+        pages=[page("FastAPI", "", url=OFFICIAL, status=503)] if outcome == "unavailable" else [],
+    )
+    batch, (key,), profile = fixed_batch(root, item)
+
+    def fetch(packet):
+        if packet["stage"] == "plan":
+            results = packet["tool_results"]
+            if not results:
+                return request_tool("search_web_summaries", query="FastAPI")
+            if len(results) == 1 and (hits := results[0]["data"].get("hits")):
+                return request_tool("web_fetch", link_id=hits[0]["id"])
+        return simple(packet)
+
+    with (
+        fixed_model(fetch) as model,
+        instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        run = Chat(app, batch, key).send("请公开搜索 FastAPI", "query")
+        wait(app, run)
+        facts = collect(app, run, batch.read(key))
+        last = facts.tools[-1]
+        assert last["state"] == "completed" and last["hits"] == []
+        assert last.get("status") == outcome
+        if outcome == "unavailable":
+            assert facts.tools[0]["status"] == "found" and last["tool"] == "web_fetch"
+
+
+@pytest.mark.parametrize("failures", [(1,), (2,), (1, 2)])
+def test_unreadable_snapshot_never_proves_file_change(root, case, monkeypatch, failures):
+    item = card(case, files=[dict(ref="seed", name="notes.md", text="unchanged")])
+    batch, (key,), profile = fixed_batch(root, item)
+    with (
+        fixed_model() as model,
+        instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        get = app.client.get
+        fid = app.files["seed"]["file_id"]
+        reads = 0
+
+        def flaky(path, **kwargs):
+            nonlocal reads
+            if path.endswith(f"/workspace-files/{fid}/versions/1"):
+                reads += 1
+                if reads in failures:
+                    return httpx.Response(503)
+            return get(path, **kwargs)
+
+        monkeypatch.setattr(app.client, "get", flaky)
+        run = Chat(app, batch, key).send("help", "file")
+        wait(app, run)
+        facts = collect(app, run, batch.read(key))
+        assert reads == 2
+        assert facts.delivery["files_changed"] is None
+        for index, snapshot in enumerate(("before", "after"), 1):
+            saved = facts.delivery[snapshot]["files"][fid]
+            assert saved["read_status"] == ("unavailable" if index in failures else "ok")
+            assert (saved["digest"] is None) == (index in failures)
