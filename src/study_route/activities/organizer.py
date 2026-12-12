@@ -32,7 +32,8 @@ class Origin(BaseModel):
 
 
 class Memory(Origin):
-    enabled: bool = False
+    enabled: bool = Field(default=False, strict=True)
+    scope: Literal["workspace", "personal"] = "workspace"
 
 
 class Settings(BaseModel):
@@ -43,6 +44,9 @@ class Settings(BaseModel):
 def init_db(db: sqlite3.Connection) -> None:
     db.execute(
         """CREATE TABLE IF NOT EXISTS organizer_records(id TEXT PRIMARY KEY,project_id TEXT REFERENCES projects(id),category TEXT NOT NULL,request_id TEXT,spec TEXT NOT NULL,state TEXT NOT NULL,UNIQUE(project_id,category,request_id))"""
+    )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS memory_requests(request_key TEXT PRIMARY KEY, digest TEXT NOT NULL, memory_id TEXT NOT NULL, version INTEGER NOT NULL)"""
     )
     db.execute(
         "CREATE TABLE IF NOT EXISTS withdrawn_memory_requests(project_id TEXT REFERENCES projects(id), request_id TEXT NOT NULL, PRIMARY KEY(project_id,request_id))"
@@ -105,15 +109,10 @@ def insert(db: sqlite3.Connection, pid: str, category: str, body: Entry | Origin
     from study_route.activities import editions
 
     store.get_project(db, pid)
-    if (
-        category == "memories"
-        and body.request_id
-        and db.execute(
-            "SELECT 1 FROM withdrawn_memory_requests WHERE project_id=? AND request_id=?",
-            (pid, body.request_id),
-        ).fetchone()
-    ):
-        raise SubmissionConflict("原记忆已删除，该请求不能重放")
+    if category == "memories":
+        from . import memory
+
+        return memory.create(db, pid, body).model_dump()
     existing = db.execute(
         "SELECT * FROM organizer_records WHERE project_id=? AND category=? AND request_id=?",
         (pid, category, body.request_id),
@@ -146,8 +145,6 @@ def insert(db: sqlite3.Connection, pid: str, category: str, body: Entry | Origin
             )
         elif body.kind != "task":
             raise ValueError("收藏和交接日志需要原对象")
-    elif category == "memories":
-        state = "enabled" if body.enabled else "disabled"
     spec = store.encode(data)
     if existing:
         if existing["spec"] != spec:

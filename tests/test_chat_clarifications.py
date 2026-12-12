@@ -130,6 +130,8 @@ def test_followup_recalls_clarified_condition_only_within_current_memory_epoch(t
         child = request("next") | {"parent_run_id": parent, "prompt": "index followup"}
         observed(c, submit(c, url, child), "completed")
         assert script.packets[-1]["history"][-1]["clarifications"][-1]["answer"] == "index 472"
-        c.delete(url + "/organizer/memories/" + memory["id"]).raise_for_status()
+        c.delete(
+            url + "/organizer/memories/" + memory["id"], params={"version": memory["version"]}
+        ).raise_for_status()
         observed(c, submit(c, url, child | {"request_id": "after-delete"}), "completed")
         assert not script.packets[-1]["history"]

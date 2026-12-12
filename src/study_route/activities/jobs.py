@@ -7,7 +7,7 @@ from collections.abc import Callable
 from contextlib import closing
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from study_route.agent.model import ModelUnavailable
 from study_route.materials import library
@@ -44,6 +44,7 @@ class Request(BaseModel):
     editions: dict[Identifier, Identifier] | None = Field(default=None, max_length=32)
     source: reading.Pointer | None = None
     web_requested: bool | None = Field(default=None, strict=True)
+    memory: bool = Field(default=True, strict=True, exclude_if=lambda value: value)
     import_id: Identifier | None = None
     parent_run_id: Identifier | None = None
     attachment_ids: list[Identifier] = Field(default_factory=list, max_length=5)
@@ -51,6 +52,12 @@ class Request(BaseModel):
     objective_id: Identifier | None = None
     question_id: Identifier | None = None
     reasoning_effort: ReasoningEffort | None = None
+
+    @model_validator(mode="after")
+    def chat_memory_only(self):
+        if self.activity != "chat" and "memory" in self.model_fields_set:
+            raise ValueError("记忆开关仅适用于普通聊天")
+        return self
 
 
 class ClarificationAnswer(BaseModel):

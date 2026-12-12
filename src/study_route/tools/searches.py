@@ -15,6 +15,7 @@ from study_route.tools import (
     file_tools,
     interaction_tools,
     library_tools,
+    memory_tools,
     web_tools,
 )
 
@@ -104,6 +105,7 @@ def chat_tool_catalog(
         ),
         *(interaction_tools.definitions() if protocol == GENERAL_TOOL_PROTOCOL else ()),
         *(file_tools.definitions(gateway) if protocol == GENERAL_TOOL_PROTOCOL else ()),
+        *(memory_tools.definitions(gateway) if protocol == GENERAL_TOOL_PROTOCOL else ()),
         *(
             web_tools.definitions(transport=web_transport)
             if protocol == GENERAL_TOOL_PROTOCOL

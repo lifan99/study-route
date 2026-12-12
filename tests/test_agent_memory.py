@@ -1,0 +1,526 @@
+"""Real chat, organizer and file endpoints with isolated preferences and a fixed model."""
+
+import json
+from contextlib import closing
+from dataclasses import replace
+
+import pytest
+from fastapi.testclient import TestClient
+from test_activity_runs import observed, submit
+from test_chat_read_tools import request_tool
+from test_chat_tool_planning import counting_gateway, setup
+from test_chat_web_sources import spec
+from test_library_revocation import setup_library
+from test_runtime_kernel import BASE
+from test_runtime_kernel import observed as runtime_observed
+from test_tool_effects import choice
+from test_workspace_files import base, item
+from test_workspace_writes import PowerLoss, get_effect, manual_worker, plans, routine, write
+
+from study_route.app import create_app
+from study_route.db import connect
+from study_route.runtime import gateway
+
+
+def url(pid):
+    return base(pid) + "/organizer/memories"
+
+
+def create(c, pid, text, scope="workspace", **extras):
+    return (
+        c.post(
+            url(pid),
+            json={
+                "source": "SOURCE-DO-NOT-SHARE",
+                "text": text,
+                "enabled": True,
+                "scope": scope,
+                **extras,
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+
+
+def entries(c, pid):
+    return c.get(url(pid)).raise_for_status().json()
+
+
+def chat(c, pid, key, prompt="概括一下", **options):
+    return submit(c, base(pid), spec(key, prompt, **options))
+
+
+def two(root, a, b, script):
+    gate = replace(
+        counting_gateway(a, [], script, {"local": 0}), allowed_projects=frozenset({a, b})
+    )
+    return TestClient(
+        create_app(
+            root, runtime_v2=True, chat_gateway=gate, chat_tool_protocol=3, research_sources={}
+        ),
+        base_url=BASE,
+    )
+
+
+def proposal(text, **kw):
+    return request_tool("write_memory", text=text, **kw)
+
+
+def test_scope_and_precedence(tmp_path):
+    a, _, b = setup(tmp_path, None)
+    script = plans(request_tool("read_memory", query="回答"))
+    with two(tmp_path, a, b, script) as c:
+        global_pref = create(c, a, "用中文回答", "personal")
+        local_pref = create(c, a, "用英语回答")
+        create(c, a, "SECRET-INACTIVE", enabled=False)
+        assert {r["id"] for r in entries(c, a)} == {
+            r["id"] for r in c.get(base(a) + "/organizer").json()["memories"]
+        }
+        assert [r["id"] for r in entries(c, b)] == [global_pref["id"]]
+        assert "SOURCE-DO-NOT-SHARE" not in str(entries(c, b))
+        for pid, expected in ((a, local_pref), (b, global_pref)):
+            script.packets.clear()
+            observed(c, chat(c, pid, "priority"), "completed")
+            prefs = script.packets[0]["memories"]
+            assert [p["text"] for p in prefs] == [expected["text"]]
+            assert prefs[0]["memory_id"] == expected["id"]
+            assert script.packets[1]["tool_results"][0]["data"]["memories"] == prefs
+            assert "SECRET-INACTIVE" not in str(script.packets)
+            assert "SOURCE-DO-NOT-SHARE" not in str(script.packets)
+            assert a not in str(script.packets)
+        script.packets.clear()
+        observed(c, chat(c, a, "specific", "本次用日语回答", session_id="explicit"), "completed")
+        assert not script.packets[0]["memories"]
+        assert not script.packets[1]["tool_results"][0]["data"]["memories"]
+
+
+def test_old_record_versioned_management_and_private_scope(tmp_path):
+    a, _, b = setup(tmp_path, None)
+    with closing(connect(tmp_path)) as db, db:
+        db.execute(
+            "INSERT INTO organizer_records VALUES(?,?,'memories',?,?,?)",
+            (
+                "a" * 32,
+                a,
+                "legacy",
+                json.dumps(
+                    dict(source="legacy", text="仅本区", enabled=False, request_id="legacy")
+                ),
+                "disabled",
+            ),
+        )
+    with routine(tmp_path, a, plans()) as c:
+        old = entries(c, a)[0]
+        assert old["scope"] == "workspace" and old["version"] == 1 and not old["enabled"]
+        path = url(a) + "/" + old["id"]
+        assert c.patch(path, json={"enabled": True}).status_code == 422
+        assert c.delete(path).status_code == 422
+        assert (
+            c.patch(url(b) + "/" + old["id"], json={"version": 1, "enabled": True}).status_code
+            == 404
+        )
+        second = (
+            c.patch(
+                path,
+                json={
+                    "version": 1,
+                    "enabled": True,
+                    "text": "所有工作区的偏好",
+                    "scope": "personal",
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert second["version"] == 2 and second["enabled"]
+        assert "legacy" not in str(entries(c, b))
+        assert c.patch(path, json={"version": 1, "enabled": False}).status_code == 409
+        assert c.delete(path, params={"version": 1}).status_code == 409
+        third = (
+            c.patch(url(b) + "/" + old["id"], json={"version": 2, "scope": "workspace"})
+            .raise_for_status()
+            .json()
+        )
+        assert third["version"] == 3 and entries(c, a) == []
+        assert c.delete(path, params={"version": 3}).status_code == 404
+        c.delete(url(b) + "/" + old["id"], params={"version": 3}).raise_for_status()
+        assert not entries(c, b)
+        assert (
+            c.post(
+                url(a),
+                json={
+                    "source": "legacy",
+                    "text": "仅本区",
+                    "enabled": False,
+                    "request_id": "legacy",
+                },
+            ).status_code
+            == 409
+        )
+
+
+def test_library_and_preference_can_coexist_and_switch_off(tmp_path):
+    pid, _, _ = setup_library(tmp_path)
+    script = plans()
+    with routine(tmp_path, pid, script) as c:
+        create(c, pid, "MEMORY-77")
+        observed(c, chat(c, pid, "enabled"), "completed")
+        first = script.packets[0]
+        assert first["selected_materials"] == 1
+        assert first["memories"][0]["text"] == "MEMORY-77"
+        assert {"read_memory", "write_memory"} <= {t["name"] for t in first["tools"]}
+        script.packets.clear()
+        observed(c, chat(c, pid, "off", memory=False), "completed")
+        assert "MEMORY-77" not in str(script.packets)
+        assert not script.packets[0]["memories"]
+        assert not {"read_memory", "write_memory"} & {t["name"] for t in script.packets[0]["tools"]}
+
+
+@pytest.mark.parametrize(
+    "prompt,text,command,expected",
+    [
+        ("以后都用中文回答", "用中文回答", None, "workspace"),
+        ("所有工作区都用中文回答", "用中文回答", None, "personal"),
+        ("我喜欢先看例子", "先看例子", "approve", "workspace"),
+        ("我喜欢先看例子", "先看例子", "reject", None),
+        ("本次用中文回答", "用中文回答", None, None),
+        ("仅这次用中文回答", "用中文回答", None, None),
+    ],
+)
+def test_direct_preference_or_proposal(tmp_path, prompt, text, command, expected):
+    a, _, b = setup(tmp_path, None)
+    script = plans(
+        proposal(text, **({"scope": "personal"} if expected == "personal" else {})),
+        request_tool("read_memory"),
+    )
+    with routine(tmp_path, a, script) as c:
+        run = chat(c, a, "create", prompt)
+        if command:
+            pending = observed(c, run, "waiting")["chat_runtime"]["pending"]
+            assert pending["preview"]["content"] == text and not entries(c, a)
+            c.post(run + "/tool-response", json=choice(pending, command)).raise_for_status()
+        page = observed(c, run, "completed")
+        assert not script.packets[-1]["tool_results"][-1]["data"]["memories"]
+        result = entries(c, a)
+        if not expected:
+            assert result == [] and not page["chat_runtime"].get("effects")
+            return
+        assert [(r["text"], r["scope"]) for r in result] == [(text, expected)]
+        assert bool(entries(c, b)) == (expected == "personal")
+        receipt = page["chat_runtime"]["effects"][0]
+        assert (
+            receipt["memory_id"] == result[0]["id"]
+            and receipt["version"] == 1
+            and not receipt["duplicate"]
+        )
+        replay = chat(c, a, "create", prompt)
+        assert replay == run and get_effect(c, replay) == receipt
+        link = url(a) + "/" + receipt["memory_id"]
+        assert c.delete(link, params={"version": 1, "effect_id": "b" * 32}).status_code == 409
+        c.delete(link, params={"version": 1, "effect_id": receipt["effect_id"]}).raise_for_status()
+        assert chat(c, a, "create", prompt) == run and not entries(c, a)
+
+
+def test_duplicate_and_changed_preference_require_distinct_receipts(tmp_path):
+    a, _, _ = setup(tmp_path, None)
+    with routine(tmp_path, a, plans(proposal("用中文回答"))) as c:
+        initial = create(c, a, "用中文回答")
+        receipt = get_effect(c, chat(c, a, "same", "以后都用中文回答"))
+        assert receipt["duplicate"] and receipt["memory_id"] == initial["id"]
+        path = url(a) + "/" + initial["id"]
+        assert (
+            c.delete(path, params={"version": 1, "effect_id": receipt["effect_id"]}).status_code
+            == 409
+        )
+        assert entries(c, a) == [initial]
+    with routine(tmp_path, a, plans(proposal("用英语回答"))) as c:
+        run = chat(c, a, "conflict", "以后都用英语回答")
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert (
+            card["preview"]["operation"] == "overwrite" and "用中文回答" in card["preview"]["diff"]
+        )
+        old = entries(c, a)[0]
+        c.patch(path, json={"version": old["version"], "text": "用日语回答"}).raise_for_status()
+        assert c.post(run + "/tool-response", json=choice(card)).status_code == 409
+        assert entries(c, a)[0]["text"] == "用日语回答"
+
+
+def test_personal_revocation_beats_replay(tmp_path, monkeypatch):
+    a, _, b = setup(tmp_path, None)
+    script = plans(proposal("用汉语回答", scope="personal"))
+    mutate = gateway.Execution.mutate
+
+    def interrupt(self, bound):
+        mutate(self, bound)
+        raise PowerLoss
+
+    with manual_worker(tmp_path, a, script, monkeypatch) as (c, service):
+        run = chat(c, a, "interrupted", "所有工作区都用汉语回答")
+        claim = service.claim()
+        with monkeypatch.context() as m:
+            m.setattr(gateway.Execution, "mutate", interrupt)
+            with pytest.raises(PowerLoss):
+                service.execute(claim)
+        pref = entries(c, b)[0]
+        assert len(entries(c, a)) == 1
+    with closing(connect(tmp_path)) as db, db:
+        db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (claim.turn_id,))
+    with routine(tmp_path, a, script) as c:
+        runtime_observed(
+            c, run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/"), "completed"
+        )
+        assert get_effect(c, run)["memory_id"] == pref["id"]
+        assert script.plan_calls == 2 and entries(c, b) == [pref]
+        assert not script.packets[-1]["memories"]
+        path = url(b) + "/" + pref["id"]
+        for version, enabled in [(1, False), (2, True), (3, False)]:
+            c.patch(path, json={"version": version, "enabled": enabled}).raise_for_status()
+        assert chat(c, a, "interrupted", "所有工作区都用汉语回答") == run
+        assert not entries(c, a)[0]["enabled"]
+    fresh = plans()
+    with routine(tmp_path, a, fresh) as c:
+        observed(c, chat(c, a, "after"), "completed")
+        assert "用汉语回答" not in str(fresh.packets)
+
+
+def test_revocation_covers_saved_files_and_late_grants(tmp_path):
+    a, _, b = setup(tmp_path, None)
+    script = plans(write(path="summary.md", content="PRIVATE-TOPIC"))
+    with routine(tmp_path, a, script) as c:
+        pref = create(c, a, "PRIVATE-TOPIC", "personal")
+        receipt = get_effect(c, chat(c, a, "note", "保存为summary.md"))
+        assert "PRIVATE-TOPIC" in str(script.packets)
+        c.patch(
+            url(b) + "/" + pref["id"], json={"version": 1, "scope": "workspace"}
+        ).raise_for_status()
+        assert c.get(item(a, receipt["file_id"])).text == "PRIVATE-TOPIC"
+    script = plans(request_tool("list_files"))
+    with routine(tmp_path, a, script) as c:
+        observed(c, chat(c, a, "after"), "completed")
+        assert not script.packets[1]["tool_results"][0]["data"]["files"]
+        assert "PRIVATE-TOPIC" not in str(script.packets)
+
+
+def test_memory_off_survives_resubmit_and_restart(tmp_path):
+    a, _, _ = setup(tmp_path, None)
+    script = plans()
+    with routine(tmp_path, a, script) as c:
+        create(c, a, "OFF-MARKER")
+        for flag in (True, False):
+            assert (
+                c.post(
+                    base(a) + "/runs/activity",
+                    json=spec("nonchat", "任务", activity="book", memory=flag),
+                ).status_code
+                == 422
+            )
+        run = chat(c, a, "opt-out", memory=False)
+        observed(c, run, "completed")
+    with routine(tmp_path, a, script) as c:
+        assert chat(c, a, "opt-out", memory=False) == run
+        assert (
+            c.post(
+                base(a) + "/runs/activity", json=spec("opt-out", "概括一下", memory=True)
+            ).status_code
+            == 409
+        )
+        observed(c, chat(c, a, "next", memory=False), "completed")
+    assert "OFF-MARKER" not in str(script.packets)
+    assert all(not p["memories"] for p in script.packets)
+
+
+def test_only_current_words_can_become_a_preference(tmp_path):
+    a, _, b = setup(tmp_path, None)
+    script = plans(proposal("SECRET-OLD-PREFERENCE", scope="personal"))
+    with routine(tmp_path, a, script) as c:
+        create(c, a, "SECRET-OLD-PREFERENCE")
+        run = chat(c, a, "forged", "帮我整理工作区偏好")
+        observed(c, run, "completed")
+        assert not entries(c, b)
+        assert len(entries(c, a)) == 1
+
+
+def test_uncertain_scope_and_redacted_receipt(tmp_path):
+    a, _, b = setup(tmp_path, None)
+    script = plans(proposal("先看例子", scope="personal"))
+    with routine(tmp_path, a, script) as c:
+        run = chat(c, a, "unsure", "我喜欢先看例子")
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["area"] == "workspace_memory"
+        c.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        receipt = get_effect(c, run)
+        assert "先看例子" not in str(receipt)
+        assert "先看例子" not in str(script.packets[-1]["tool_results"])
+        assert not entries(c, b)
+        with closing(connect(tmp_path)) as db:
+            assert (
+                "先看例子"
+                not in db.execute(
+                    "SELECT checkpoint FROM runtime_calls WHERE turn_id=? AND step='write.1'",
+                    (run.rsplit("/", 1)[1],),
+                ).fetchone()[0]
+            )
+
+
+def test_relevant_personal_result_survives_unrelated_workspace_limit(tmp_path):
+    a, _, _ = setup(tmp_path, None)
+    script = plans(request_tool("read_memory", query="速记"))
+    with routine(tmp_path, a, script) as c:
+        create(c, a, "速记偏好" + "x" * 500, "personal")
+        for i in range(10):
+            create(c, a, f"本区{i}")
+        observed(c, chat(c, a, "relevant"), "completed")
+        assert len(script.packets[0]["memories"]) == 8
+        matches = script.packets[1]["tool_results"][0]["data"]["memories"]
+        assert matches[0]["text"].startswith("速记偏好")
+        assert all(len(p["text"]) <= 320 for p in matches)
+
+
+def test_memory_off_retry_uses_original_grant(tmp_path, monkeypatch):
+    from chat_activity_client import chat_client, prepare_chat, search_index
+    from test_chat_tool_planning import ModelScript
+
+    from study_route.activities.chat_turn import ChatGateway
+    from study_route.runtime.gateway import Failure
+
+    url_, doc = prepare_chat(tmp_path)
+    a = url_.rsplit("/", 1)[1]
+    script = ModelScript(search_index)
+    original = ChatGateway.search
+    attempts = []
+
+    def once(self, *args):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise Failure("execution_failed")
+        return original(self, *args)
+
+    monkeypatch.setattr(ChatGateway, "search", once)
+    with chat_client(tmp_path, url_, doc["material_ids"], script=script, chat_tool_protocol=3) as c:
+        create(c, a, "NO-RETRY-MEMORY")
+        run = chat(c, a, "retry", "index", memory=False, material_ids=doc["material_ids"])
+        page = observed(c, run, "failed")
+    with chat_client(tmp_path, url_, doc["material_ids"], script=script, chat_tool_protocol=3) as c:
+        c.post(run + "/retry", params={"after": page["last_seq"]}).raise_for_status()
+        observed(c, run, "completed")
+        assert len(attempts) == 2
+        assert "NO-RETRY-MEMORY" not in str(script.packets)
+        assert all(not p["memories"] for p in script.packets)
+
+
+def test_disable_before_resume_preserves_receipt_and_blocks_sends(tmp_path, monkeypatch):
+    a, _, b = setup(tmp_path, None)
+    script = plans(proposal("用汉语回答", scope="personal"))
+    mutate = gateway.Execution.mutate
+
+    def interrupt(self, bound):
+        mutate(self, bound)
+        raise PowerLoss
+
+    with manual_worker(tmp_path, a, script, monkeypatch) as (c, service):
+        run = chat(c, a, "stop", "所有工作区都用汉语回答")
+        claim = service.claim()
+        with monkeypatch.context() as m:
+            m.setattr(gateway.Execution, "mutate", interrupt)
+            with pytest.raises(PowerLoss):
+                service.execute(claim)
+        pref = entries(c, b)[0]
+        c.patch(url(b) + "/" + pref["id"], json={"version": 1, "enabled": False}).raise_for_status()
+    with closing(connect(tmp_path)) as db, db:
+        db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (claim.turn_id,))
+    with routine(tmp_path, a, script) as c:
+        runtime_observed(
+            c, run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/"), "failed"
+        )
+        receipt = get_effect(c, run, "failed")
+        assert receipt["memory_id"] == pref["id"] and "target" not in receipt
+        assert script.plan_calls == 1 and not entries(c, a)[0]["enabled"]
+
+
+def test_prompt_span_no_preference_text_in_call_ledger(tmp_path):
+    a, _, _ = setup(tmp_path, None)
+    with routine(tmp_path, a, plans(proposal("Marker-4477"))) as c:
+        run = chat(c, a, "private-span", "记住Marker-4477")
+        tid = get_effect(c, run)["effect_id"]
+        with closing(connect(tmp_path)) as db:
+            rows = db.execute(
+                "SELECT step,checkpoint FROM runtime_calls WHERE turn_id=(SELECT turn_id FROM runtime_effects WHERE effect_id=?) AND (step LIKE 'plan.%' OR step LIKE 'write.%')",
+                (tid,),
+            ).fetchall()
+            assert rows
+            assert "Marker-4477" not in str([tuple(r) for r in rows])
+
+
+def test_receipt_and_record_roll_back_together(tmp_path, monkeypatch):
+    from study_route.runtime import effects
+
+    a, _, _ = setup(tmp_path, None)
+    script = plans(proposal("用中文回答"))
+
+    def fail_before_receipt(*args):
+        raise PowerLoss
+
+    with manual_worker(tmp_path, a, script, monkeypatch) as (c, service):
+        run = chat(c, a, "transaction", "以后都用中文回答")
+        claim = service.claim()
+        with monkeypatch.context() as m:
+            m.setattr(effects, "_finish", fail_before_receipt)
+            with pytest.raises(PowerLoss):
+                service.execute(claim)
+        assert entries(c, a) == []
+        with closing(connect(tmp_path)) as db, db:
+            assert effects.receipts(db, claim.turn_id) is None
+            db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (claim.turn_id,))
+    with routine(tmp_path, a, script) as c:
+        runtime_observed(
+            c, run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/"), "completed"
+        )
+        assert get_effect(c, run)["memory_id"] == entries(c, a)[0]["id"]
+        assert len(entries(c, a)) == 1
+
+
+def test_delete_memory_requires_explicit_name_and_second_decision(tmp_path):
+    a, _, _ = setup(tmp_path, None)
+    with routine(tmp_path, a, plans()) as c:
+        record = create(c, a, "使用小步提示")
+    action = proposal("", operation="delete", memory_id=record["id"], version=1)
+    with routine(tmp_path, a, plans(action)) as c:
+        run = chat(c, a, "not-delete", "看一下记忆")
+        assert not observed(c, run, "completed")["chat_runtime"].get("effects")
+        run = chat(c, a, "explicit-delete", "删除工作区记忆使用小步提示")
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["operation"] == "delete"
+        assert entries(c, a) == [record]
+        c.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        assert get_effect(c, run, "failed")["operation"] == "delete"
+        assert entries(c, a) == []
+
+
+def test_unrelated_workspace_preference_does_not_hide_clean_file(tmp_path):
+    a, _, _ = setup(tmp_path, None)
+    with routine(tmp_path, a, plans(write(path="clean.md", content="plain"))) as c:
+        run = chat(c, a, "write", "保存为clean.md")
+        fid = get_effect(c, run)["file_id"]
+        record = create(c, a, "不相干的偏好")
+        c.delete(url(a) + "/" + record["id"], params={"version": 1}).raise_for_status()
+    script = plans(request_tool("list_files"))
+    with routine(tmp_path, a, script) as c:
+        observed(c, chat(c, a, "read"), "completed")
+        assert [
+            entry["file_id"] for entry in script.packets[1]["tool_results"][0]["data"]["files"]
+        ] == [fid]
+
+
+def test_ownerless_legacy_record_is_not_a_shared_preference(tmp_path):
+    a, _, b = setup(tmp_path, None)
+    with closing(connect(tmp_path)) as db, db:
+        db.execute(
+            "INSERT INTO organizer_records VALUES(?,NULL,'memories',NULL,?,'enabled')",
+            ("e" * 32, json.dumps(dict(text="UNKNOWN-OWNER", source="legacy"))),
+        )
+    script = plans()
+    with two(tmp_path, a, b, script) as c:
+        assert not entries(c, a) and not entries(c, b)
+        observed(c, chat(c, b, "unknown-owner"), "completed")
+        assert "UNKNOWN-OWNER" not in str(script.packets)

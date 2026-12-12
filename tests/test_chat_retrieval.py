@@ -236,7 +236,8 @@ def test_revocation_after_lookup_prevents_the_next_model_send(tmp_path, monkeypa
                 changed.append(resource)
                 if resource == "memory":
                     c.patch(
-                        url + "/organizer/memories/" + memory["id"], json={"enabled": False}
+                        url + "/organizer/memories/" + memory["id"],
+                        json={"enabled": False, "version": memory["version"]},
                     ).raise_for_status()
                 else:
                     with closing(connect(tmp_path)) as db, db:

@@ -880,10 +880,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** Memories */
+        get: operations["memories_api_projects__project_id__organizer_memories_get"];
         put?: never;
-        /** Memory */
-        post: operations["memory_api_projects__project_id__organizer_memories_post"];
+        /** Preference */
+        post: operations["preference_api_projects__project_id__organizer_memories_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -921,8 +922,8 @@ export interface paths {
         delete: operations["remove_api_projects__project_id__organizer_memories__rid__delete"];
         options?: never;
         head?: never;
-        /** Enable */
-        patch: operations["enable_api_projects__project_id__organizer_memories__rid__patch"];
+        /** Revise */
+        patch: operations["revise_api_projects__project_id__organizer_memories__rid__patch"];
         trace?: never;
     };
     "/api/projects/{project_id}/organizer/settings": {
@@ -2299,11 +2300,6 @@ export interface components {
             /** Save As */
             save_as: string | null;
         };
-        /** Enabled */
-        Enabled: {
-            /** Enabled */
-            enabled: boolean;
-        };
         /** Entry */
         Entry: {
             /**
@@ -2475,6 +2471,12 @@ export interface components {
              * @default false
              */
             enabled: boolean;
+            /**
+             * Scope
+             * @default workspace
+             * @enum {string}
+             */
+            scope: "workspace" | "personal";
         };
         /** ModelStatus */
         ModelStatus: {
@@ -2746,6 +2748,29 @@ export interface components {
             /** Recipient */
             recipient: string | null;
         };
+        /** Record */
+        Record: {
+            /** Id */
+            id: string;
+            /** Text */
+            text: string;
+            /** Source */
+            source: string;
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "enabled" | "disabled";
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "workspace" | "personal";
+            /** Version */
+            version: number;
+        };
         /** Request */
         Request: {
             /** Activity */
@@ -2765,6 +2790,11 @@ export interface components {
             source?: components["schemas"]["Pointer"] | null;
             /** Web Requested */
             web_requested?: boolean | null;
+            /**
+             * Memory
+             * @default true
+             */
+            memory: boolean;
             /** Import Id */
             import_id?: string | null;
             /** Parent Run Id */
@@ -3157,6 +3187,20 @@ export interface components {
             node?: number | null;
             /** Text */
             text: string;
+        };
+        /** Edit */
+        study_route__activities__memory__Edit: {
+            /** Version */
+            version: number;
+            /** Text */
+            text?: string;
+            /** Enabled */
+            enabled?: boolean;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope?: "workspace" | "personal";
         };
         /** Display */
         study_route__activities__reading__Display: {
@@ -5801,7 +5845,47 @@ export interface operations {
             };
         };
     };
-    memory_api_projects__project_id__organizer_memories_post: {
+    memories_api_projects__project_id__organizer_memories_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Record"][];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    preference_api_projects__project_id__organizer_memories_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -5822,7 +5906,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Record"];
                 };
             };
             /** @description Forbidden */
@@ -5892,7 +5976,10 @@ export interface operations {
     };
     remove_api_projects__project_id__organizer_memories__rid__delete: {
         parameters: {
-            query?: never;
+            query: {
+                version: number;
+                effect_id?: string | null;
+            };
             header?: never;
             path: {
                 project_id: string;
@@ -5929,7 +6016,7 @@ export interface operations {
             };
         };
     };
-    enable_api_projects__project_id__organizer_memories__rid__patch: {
+    revise_api_projects__project_id__organizer_memories__rid__patch: {
         parameters: {
             query?: never;
             header?: never;
@@ -5941,7 +6028,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Enabled"];
+                "application/json": components["schemas"]["study_route__activities__memory__Edit"];
             };
         };
         responses: {
@@ -5951,7 +6038,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Record"];
                 };
             };
             /** @description Forbidden */

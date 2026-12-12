@@ -63,6 +63,7 @@ class TurnView:
     may_search_web: bool = False
     may_fetch_web: bool = False
     may_use_files: bool = False
+    may_use_memory: bool = False
     web_authorized: bool = False
     clarification: bool = False
     has_prior_web: bool = False
@@ -84,6 +85,7 @@ class TurnView:
             self.may_search_web,
             self.may_fetch_web,
             self.may_use_files,
+            self.may_use_memory,
             self.web_authorized,
             self.clarification,
             self.has_prior_web,

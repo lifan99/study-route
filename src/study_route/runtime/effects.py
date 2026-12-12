@@ -91,6 +91,25 @@ _DELETE = re.compile(
 )
 
 
+def preference_scope(prompt: str) -> Literal["personal", "workspace"]:
+    """Choose the narrow scope unless the user specifies shared usage.
+
+    This selects which area is proposed. Only _instruction can grant the write.
+    """
+    if _INDIRECT.search(prompt) or re.search(_LOCAL, prompt):
+        return "workspace"
+    request = _PREFERENCE.fullmatch(prompt.rstrip("。！! "))
+    if (
+        request
+        and request["personal"]
+        and re.match(r"(?:以后|今后|请|默认|优先)*(?:用|使用|先|按|以|采用)", request["body"])
+    ):
+        return "personal"
+    if re.search(r"(?:存入|记入|保存为|设为)(?:个人记忆|个人偏好)", prompt):
+        return "personal"
+    return "workspace"
+
+
 def _preference(text: str, change: Change) -> bool:
     match = _PREFERENCE.fullmatch(text)
     if not match or change.content not in {text, match["body"]}:
@@ -173,7 +192,8 @@ def _rejected(db, tid, change):
 
 def propose(db, scope: ToolScope, change: Change) -> Decision:
     turn = store.load(db, scope.pid, scope.tid)
-    if change.operation == "create" and change.expected_version is not None:
+    same_preference = change.area != "file" and change.target == change.content
+    if change.operation == "create" and change.expected_version is not None and not same_preference:
         change = change.model_copy(update={"operation": "overwrite"})
     prompt = turn["prompt"]
     span = _instruction(prompt, change)
@@ -394,7 +414,9 @@ def commit_once(
         | {
             "effect_id": effect_id,
             "area": change.area,
-            "target": change.target,
+            "target": {"personal_memory": "个人记忆", "workspace_memory": "工作区记忆"}.get(
+                change.area, change.target
+            ),
             "operation": change.operation,
         },
     )
@@ -439,7 +461,9 @@ def _result(data):
     # Do not reflect arbitrary receipt fields or the proposed contents into a model request.
     receipt = data["receipt"]
     information = {
-        key: receipt[key] for key in ("target", "version", "area", "operation") if key in receipt
+        key: receipt[key]
+        for key in ("target", "version", "area", "operation", "duplicate")
+        if key in receipt
     }
     return dict(
         status=data["status"],
@@ -507,8 +531,20 @@ def receipts(db, tid, *, local_only=False):
         # A user retains their local copy even when the original inputs may no
         # longer enter a model request. No names, draft contents or source IDs.
         items = [
-            {k: r[k] for k in ("file_id", "version", "effect_id", "operation", "area")}
+            {
+                k: r[k]
+                for k in (
+                    "file_id",
+                    "memory_id",
+                    "duplicate",
+                    "version",
+                    "effect_id",
+                    "operation",
+                    "area",
+                )
+                if k in r
+            }
             for r in items
-            if r.get("area") == "file" and r.get("file_id")
+            if r.get("file_id") or r.get("memory_id")
         ]
     return items or None

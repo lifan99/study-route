@@ -1,20 +1,16 @@
 from contextlib import closing
 from typing import Literal
 
-from fastapi import APIRouter, UploadFile
+from fastapi import APIRouter, Query, UploadFile
 from pydantic import BaseModel
 
+from study_route.activities import memory, references
 from study_route.activities import organizer as org
-from study_route.activities import references
 from study_route.turns import store
 
 
 class State(BaseModel):
     state: Literal["todo", "active", "done", "archived"]
-
-
-class Enabled(BaseModel):
-    enabled: bool
 
 
 def organizer_routes(open_db):
@@ -26,9 +22,11 @@ def organizer_routes(open_db):
             db.execute("BEGIN")
             store.get_project(db, project_id)
             return {
-                k: org.records(db, project_id, k)
-                for k in ("entries", "imports", "memories", "references")
-            } | {"settings": org.settings(db, project_id)}
+                k: org.records(db, project_id, k) for k in ("entries", "imports", "references")
+            } | {
+                "settings": org.settings(db, project_id),
+                "memories": memory.records(db, project_id),
+            }
 
     def add(pid, category, body):
         with closing(open_db()) as db, db:
@@ -50,16 +48,20 @@ def organizer_routes(open_db):
     def imported(project_id: str, body: org.Origin):
         return add(project_id, "imports", body)
 
+    @r.get("/memories")
+    def memories(project_id: str) -> list[memory.Record]:
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            return memory.records(db, project_id)
+
     @r.post("/memories", status_code=201)
-    def memory(project_id: str, body: org.Memory):
+    def preference(project_id: str, body: org.Memory) -> memory.Record:
         return add(project_id, "memories", body)
 
     def update(pid, category, rid, state):
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            previous = org.record(db, pid, category, rid)
-            if category == "memories" and previous["enabled"] and state == "disabled":
-                org.invalidate_memory_history(db, pid)
+            org.record(db, pid, category, rid)
             db.execute("UPDATE organizer_records SET state=? WHERE id=?", (state, rid))
             return org.record(db, pid, category, rid)
 
@@ -68,26 +70,21 @@ def organizer_routes(open_db):
         return update(project_id, "entries", rid, body.state)
 
     @r.patch("/memories/{rid}")
-    def enable(project_id: str, rid: str, body: Enabled):
-        return update(project_id, "memories", rid, "enabled" if body.enabled else "disabled")
-
-    @r.delete("/memories/{rid}", status_code=204)
-    def remove(project_id: str, rid: str):
+    def revise(project_id: str, rid: str, body: memory.Edit) -> memory.Record:
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            original = org.record(db, project_id, "memories", rid)
-            if original.get("request_id"):
-                db.execute(
-                    "INSERT INTO withdrawn_memory_requests VALUES(?,?)",
-                    (project_id, original["request_id"]),
-                )
-            if original["enabled"]:
-                org.invalidate_memory_history(db, project_id)
-            if not db.execute(
-                "DELETE FROM organizer_records WHERE project_id=? AND id=? AND category='memories'",
-                (project_id, rid),
-            ).rowcount:
-                raise KeyError("找不到项目内记忆")
+            return memory.edit(db, project_id, rid, body)
+
+    @r.delete("/memories/{rid}", status_code=204)
+    def remove(
+        project_id: str,
+        rid: str,
+        version: int = Query(ge=1),
+        effect_id: str | None = Query(None, pattern="^[0-9a-f]{32}$"),
+    ):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            memory.remove(db, project_id, rid, version, effect_id)
 
     @r.put("/settings")
     def save(project_id: str, body: org.Settings):

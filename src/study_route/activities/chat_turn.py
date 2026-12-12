@@ -632,6 +632,7 @@ def _tool_view(
         searches=tuple(searches),
         remaining_searches=remaining,
         may_search_local=(bool(state.editions) and not frozen.get("source") and remaining > 0),
+        may_use_memory=(frozen.get("tool_scope") or {}).get("memories") is not None,
         may_use_files=bool(
             (frozen.get("tool_scope") or {}).get("files") and not frozen.get("source")
         ),

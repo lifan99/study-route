@@ -12,7 +12,7 @@ from study_route.source_library import selection
 from study_route.turns import store
 from study_route.workspace_files import store as file_store
 
-from . import chat_web
+from . import chat_web, memory
 
 
 def migrate(db):
@@ -107,12 +107,13 @@ class ToolScope:
     demo: bool
     files: dict | None = None
     private_inputs: bool = False
+    memories: dict[str, int] | None = None
 
     def check_origin(self, db, tid, refs, trail):
         check_origin(db, self, tid, refs, trail)
 
 
-def freeze(db, pid, tid, gateway):
+def freeze(db, pid, tid, gateway, *, memories=False):
     current = status(db, pid, gateway)
     recipient = _digest(gateway.model.route_id)
     if current["enabled"]:
@@ -128,6 +129,9 @@ def freeze(db, pid, tid, gateway):
             gateway.shared_demo,
             file_store.grant(db, pid) if current["enabled"] and not gateway.shared_demo else None,
             pid in gateway.private_input_projects,
+            memory.grant(db, pid)
+            if memories and current["enabled"] and not gateway.shared_demo
+            else None,
         )
     )
 
@@ -155,14 +159,16 @@ def pin(db, pid: str, tid: str, recipient: str) -> ToolScope:
 
 def dependencies(db, tid: str) -> tuple[str, ...]:
     """Never let an uncited source disappear when a result is saved or republished."""
-    return tuple(
+    saved = memory.saved_refs(db, tid)
+    collected = {
         row[0]
         for row in db.execute(
             """SELECT DISTINCT j.value FROM chat_model_inputs i,
         json_each(i.refs) j WHERE i.turn_id=? ORDER BY j.value""",
             (tid,),
         )
-    )
+    }
+    return tuple(sorted(collected | saved))
 
 
 def remember_inputs(db, tid: str, step: str, refs: tuple[str, ...]) -> None:
@@ -237,8 +243,10 @@ def packet_refs(db, tid, packet):
         refs.add("goal")
     if packet.get("question"):
         refs.add("question")
-    if packet.get("memories"):
+    for pref in packet.get("memories", ()):
         refs.add("memory")
+        if "memory_id" in pref:
+            refs.add(f"memory:{pref['memory_id']}:{pref['version']}")
     if packet.get("attachments"):
         refs.update("attachment:" + aid for aid in ctx["attachment_ids"])
     if packet.get("external_conversation"):
@@ -246,9 +254,9 @@ def packet_refs(db, tid, packet):
     if count := len(packet.get("history", ())):
         for previous in ctx["history_ids"][-count:]:
             refs.add("history:" + previous)
-            previous_files = tuple(
-                ref for ref in dependencies(db, previous) if ref.startswith("file:")
-            )
+            prior_refs = dependencies(db, previous)
+            previous_files = tuple(ref for ref in prior_refs if ref.startswith("file:"))
+            refs.update(ref for ref in prior_refs if ref.startswith(("memory:", "saved_memory:")))
             if previous_files:
                 check_origin(db, viewer, previous, previous_files, trail)
                 refs.update(previous_files)
@@ -256,10 +264,15 @@ def packet_refs(db, tid, packet):
     for item in packet.get("tool_results", ()):
         refs.add("slot:" + item["slot"])
         refs.update("ref:" + item["slot"] + ":" + r for r in item["refs"])
+        if item["data"].get("kind") == "preferences":
+            for pref in item["data"].get("memories", ()):
+                refs.add("memory")
+                refs.add(f"memory:{pref['memory_id']}:{pref['version']}")
         if item["tool"] == "kb_files":
             refs.update("material:" + entry["id"] for entry in item["data"]["files"])
     if packet.get("web_evidence"):
         refs.add("slot:" + chat_web.STEP)
+    memory.check_refs(db, viewer, refs)
     refs.update(_file_refs(db, viewer, packet, trail))
     refs.update(chat_web.input_refs(db, tid, packet))
     return tuple(sorted(refs))
@@ -285,7 +298,16 @@ def checked(
         raise Failure("egress_denied")
     pid, tid = scope.pid, scope.tid
     purpose = {"commit": "publish", "external": "send", "history": "resume"}.get(action, action)
-    ctx, verified = chat_context.checked_context(db, pid, tid, policy=policy, purpose=purpose)
+    # A derived file carries exact memory versions. Do not let a later,
+    # unrelated workspace edit revoke a file that never used that preference.
+    ctx, verified = chat_context.checked_context(
+        db,
+        pid,
+        tid,
+        policy=policy,
+        purpose=purpose,
+        check_memory=viewer is None or scope.memories is None,
+    )
     # Normalize older protocol-3 receipts using the dataclass defaults. An absent
     # grant stays absent even if file access has since been enabled.
     try:
@@ -301,6 +323,7 @@ def checked(
         raise Failure("scope_changed")
     if scope.private and (not row or not row[1]):
         raise Failure("scope_changed")
+    memory.check_refs(db, viewer or scope, refs)
     file_store.check_refs(db, viewer or scope, refs, trail)
     web = ctx.get("web")
     if action == "external":

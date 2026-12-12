@@ -113,7 +113,14 @@ def test_import_and_optional_memory_are_scoped_on_every_new_chat(tmp_path):
         ).json()
         chat(a, "disabled")
         assert "prefer examples" not in str(model.contexts[-1])
-        c.patch(a + "/organizer/memories/" + m["id"], json={"enabled": True}).raise_for_status()
+        m = (
+            c.patch(
+                a + "/organizer/memories/" + m["id"],
+                json={"enabled": True, "version": m["version"]},
+            )
+            .raise_for_status()
+            .json()
+        )
         c.put(
             a + "/organizer/settings", json={"style": "examples", "week_start": 7}
         ).raise_for_status()
@@ -123,7 +130,9 @@ def test_import_and_optional_memory_are_scoped_on_every_new_chat(tmp_path):
         )
         chat(b, "other")
         assert "prefer examples" not in str(model.contexts[-1])
-        c.delete(a + "/organizer/memories/" + m["id"]).raise_for_status()
+        c.delete(
+            a + "/organizer/memories/" + m["id"], params={"version": m["version"]}
+        ).raise_for_status()
     with model.client(tmp_path) as c:
         chat(a, "cleared")
         assert "prefer examples" not in str(model.contexts[-1])
@@ -173,7 +182,9 @@ def test_cleared_memory_cannot_return_through_a_saved_reply(tmp_path):
 
         previous = send("first")
         assert "remember-47" in previous["output"]["text"]
-        c.delete(a + "/organizer/memories/" + memory["id"]).raise_for_status()
+        c.delete(
+            a + "/organizer/memories/" + memory["id"], params={"version": memory["version"]}
+        ).raise_for_status()
         send("second", parent_run_id=previous["id"])
         assert "remember-47" not in str(model.contexts[-1])
         assert "remember-47" in c.get(a + "/activities/" + previous["id"]).json()["output"]["text"]
@@ -185,7 +196,9 @@ def test_replayed_create_cannot_restore_deleted_memory(tmp_path):
         url = a + "/organizer/memories"
         req = {"source": "fixture", "text": "forget-47", "enabled": True, "request_id": "old"}
         created = c.post(url, json=req).json()
-        c.delete(url + "/" + created["id"]).raise_for_status()
+        c.delete(
+            url + "/" + created["id"], params={"version": created["version"]}
+        ).raise_for_status()
         assert c.post(url, json=req).status_code == 409
         assert c.get(a + "/organizer").json()["memories"] == []
 
@@ -196,7 +209,9 @@ def test_lesson_aborts_if_used_memory_revoked_during_generation(tmp_path):
     class Author(LessonAuthor):
         def compose(self, **kwargs):
             response = super().compose(**kwargs)
-            c.delete(a + "/organizer/memories/" + mid).raise_for_status()
+            c.delete(
+                a + "/organizer/memories/" + mid["id"], params={"version": mid["version"]}
+            ).raise_for_status()
             return response
 
     with api(tmp_path, Author()) as c:
@@ -204,7 +219,7 @@ def test_lesson_aborts_if_used_memory_revoked_during_generation(tmp_path):
         mid = c.post(
             a + "/organizer/memories",
             json={"source": "fixture", "text": "forget-47", "enabled": True},
-        ).json()["id"]
+        ).json()
         lesson = c.post(a + "/lessons", json={k: q[k] for k in ("objective_id", "material_ids")})
         assert lesson.status_code == 409
 

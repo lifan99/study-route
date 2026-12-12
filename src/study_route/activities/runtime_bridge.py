@@ -42,6 +42,7 @@ def from_legacy(req: Request, *, structured: bool = False) -> Submission | Activ
             attachment_ids=req.attachment_ids,
             import_id=req.import_id,
             web_requested=True if "web" in req.tools else req.web_requested,
+            memory=req.memory,
             **req.model_dump(
                 include={
                     "prompt",
@@ -109,6 +110,7 @@ class ActivityProjection:
             attachment_ids=submission.attachment_ids,
             import_id=submission.import_id,
             web_requested=submission.web_requested,
+            **({"memory": submission.memory} if submission.capability == "chat" else {}),
             tools=(
                 ["materials"]
                 if submission.material_ids

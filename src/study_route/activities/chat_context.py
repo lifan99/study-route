@@ -11,7 +11,7 @@ from study_route.runtime.gateway import Failure
 from study_route.source_library import scope, selection
 from study_route.turns import questions, store
 
-from . import chat_settings, jobs, organizer, tool_scope
+from . import chat_settings, jobs, memory, organizer, tool_scope
 
 
 def migrate(db: sqlite3.Connection) -> None:
@@ -159,7 +159,11 @@ def freeze(
 ) -> None:
     from .chat_turn import CHAT_STAGE_OUTPUT_TOKENS
 
-    authority = tool_scope.freeze(db, pid, tid, gateway) if gateway else None
+    authority = (
+        tool_scope.freeze(db, pid, tid, gateway, memories=req.memory and not spec.source)
+        if gateway
+        else None
+    )
     private = not authority or authority["private"]
     selection.touch_session(db, pid, spec.session_id)
     grant = getattr(editions, "pin", None)
@@ -264,9 +268,14 @@ def freeze(
             break
     prefs = (
         organizer.context(db, pid)
-        if private and req.memory and not editions
+        if not authority and private and req.memory and not editions
         else {"memories": [], "style": organizer.settings(db, pid)["style"]}
     )
+    if authority and authority["memories"] is not None:
+        prefs["memories"] = [
+            p.model_dump()
+            for p in memory.effective(db, tool_scope.ToolScope(**authority), req.prompt)
+        ]
     if not private:
         prefs["style"] = "standard"
     ctx = dict(
