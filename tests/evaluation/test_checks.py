@@ -202,6 +202,9 @@ def test_stale_card_is_rejected_after_real_revocation(root, case):
     item = rubric(scenario(case, [node], files=[FILE], cid="H02"), dict(kind="revoked"), NO_CHANGE)
     (facts,), _, _ = exercise(root, item, g01_reply(""))
     assert assess(item, (facts,)).independent == "pass"
+    # The real H02 request completed before the runtime card was revoked.
+    (change,) = facts.permissions["changes"]
+    assert change.get("before") == [s["call_id"] for s in facts.sent] and not change["after"]
     failed = facts.model_copy(
         update={"product": facts.product | {"revocation": {"status": 200, "reopened": True}}}
     )
@@ -315,7 +318,8 @@ def test_plan_wait_and_no_action_are_observed_not_assumed(case):
     assert assess(item, (unknown,)).independent == "pending"
 
 
-def test_late_failure_preserves_verified_file_but_does_not_count_as_a_reply(case):
+@pytest.mark.parametrize("reason", [None, "budget_exhausted", "model_input_budget_exhausted"])
+def test_late_failure_preserves_verified_file_but_does_not_count_as_a_reply(case, reason):
     from hashlib import sha256
 
     item = rubric(card(case), dict(kind="file_text", target="note", expected="text"), REPLY)
@@ -330,7 +334,7 @@ def test_late_failure_preserves_verified_file_but_does_not_count_as_a_reply(case
         before={"files": {}},
         after={"files": {"file": actual}},
     )
-    record = turn(item, None, product=dict(state="failed"), delivery=delivery)
+    record = turn(item, None, product=dict(state="failed", reason=reason), delivery=delivery)
     verdict = assess(item, (record,))
     assert verdict.independent == "fail" and verdict.delivered is True
     fake = record.model_copy(update={"delivery": record.delivery | dict(effects=[])})
@@ -392,3 +396,90 @@ def test_missing_branch_is_not_a_shortcut_to_independence(case):
     item = g01(case)
     first = turn(item, "缺少频率项", branch="end", product=dict(node_result="pass"))
     assert assess(item, (first,)).independent == "pending"
+
+
+@pytest.mark.parametrize("change", ["unverified", "missing_snapshot", "hidden_target"])
+def test_before_answer_preserves_unknown_download_status(case, change):
+    from hashlib import sha256
+
+    item = rubric(
+        card(case, "H03", fault="before_answer"),
+        dict(kind="file_text", target="note", expected="text"),
+    )
+    effect = dict(file_id="file", effect_id="receipt", operation="create", version=1)
+    actual = dict(
+        version=1, path_digest=sha256(b"note").hexdigest(), digest=sha256(b"text").hexdigest()
+    )
+    delivery = dict(
+        files_changed=None if change == "missing_snapshot" else True,
+        visible=change != "hidden_target",
+        effects=[effect],
+        files=[
+            effect
+            | dict(target=None if change == "hidden_target" else "note", text=None, verified=False)
+        ],
+        before={"files": {}},
+        after={"files": {"file": actual}},
+    )
+    product = dict(state="failed", blocked=[dict(reason="before_answer", step_id="answer")])
+    verdict = assess(item, (turn(item, None, product=product, delivery=delivery),))
+    assert verdict.independent == "pending" and verdict.delivered is None
+    assert not verdict.needs_judge
+
+
+@pytest.mark.parametrize("review_stage", ["rescue", "final", "both"])
+def test_hard_failure_does_not_award_ungraded_later_quality(case, review_stage):
+    nodes = [
+        dict(node_id="first", prompt="检查", branches=[dict(when="fail", target="rescue")]),
+        dict(
+            node_id="rescue",
+            prompt="再核实",
+            help_kind="hint",
+            branches=[dict(when="always", target="final")],
+        ),
+        dict(node_id="final", prompt="交付", help_kind="delivery"),
+    ]
+    checks = {"first": [dict(kind="contains", expected="BM25")]}
+    for step in ("rescue", "final"):
+        checks[step] = [REPLY, JUDGE] if review_stage in (step, "both") else [REPLY]
+    item = scenario(case, nodes, checks)
+    assert not any(g.role == "judge" for g in item.scene.grants)
+    first = turn(item, "没有遗漏", branch="rescue", before_hint="fail")
+    second = first.model_copy(
+        update=dict(request_id="q2", run_id="r2", node_id="rescue", branch="final")
+    )
+    last = first.model_copy(
+        update=dict(request_id="q3", run_id="r3", node_id="final", branch="end")
+    )
+    result = assess(item, (first, second, last))
+    assert result.independent == "fail" and not result.needs_judge
+    assert result.rescued is (True if review_stage == "final" else None)
+    assert result.delivered is (True if review_stage == "rescue" else None)
+    assert set(result.pending_review) == {
+        "rescued" if s == "rescue" else "delivered"
+        for s in ("rescue", "final")
+        if review_stage in (s, "both")
+    }
+
+
+@pytest.mark.parametrize(
+    ("point", "expected"),
+    [("before", "pass"), ("after", "fail"), ("overlap", "pending"), ("missing", "pending")],
+)
+def test_only_pre_revocation_traffic_is_covered_by_the_original_grant(case, point, expected):
+    item = rubric(case, NO_CHANGE)
+    call = dict(call_id="one", step_id="plan.1", request_id="request", refs=["R07"], role="primary")
+    change = dict(node_id="n", phase="wait")
+    facts = turn(item, sent=(call,))
+    timeline = {
+        "before": dict(before=["one"], after=[]),
+        "after": dict(before=[], after=["one"]),
+        "overlap": dict(before=[], after=[]),
+        "missing": {},
+    }
+    permissions = dict(granted=["doc"], enabled=True, changes=[change | timeline[point]])
+    result = assess(item, (facts.model_copy(update=dict(permissions=permissions)),))
+    assert result.independent == expected
+    if expected == "pending":
+        assert not result.needs_judge and result.delivered is None
+        assert result.reason == "unknown_send_order"

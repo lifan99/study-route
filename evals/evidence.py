@@ -403,6 +403,26 @@ def _views(app, run):
         cursor = chunk["next_after"]
 
 
+def _changes(trusted, sent):
+    """Bracket the physical request by its dispatch and result in journal row order."""
+    order = {event: i for i, event in enumerate(trusted)}
+    for name, change in trusted.items():
+        if not name.startswith("sandbox:restrict:"):
+            continue
+        before, after = [], []
+        for call in sent:
+            cid = call["call_id"]
+            prefix = f"observation:{cid}:"
+            # _transport has already bound both records to this attempt and step.
+            start, end = order[prefix + "dispatch"], order[prefix + "result"]
+            if start < end < order[name]:
+                before.append(cid)
+            elif order[name] < start < end:
+                after.append(cid)
+            # A withdrawal between these two events does not timestamp the send.
+        yield _only(change, "node_id", "phase") | dict(before=before, after=after)
+
+
 def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
     app = instance
     # Only unambiguous, unaltered observations from this exact attempt may be joined.
@@ -517,11 +537,7 @@ def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
     permissions = dict(
         granted=sorted(grant.refs),
         enabled=grant.enabled,
-        changes=[
-            _only(v, "node_id", "phase")
-            for k, v in journal.items()
-            if k.startswith("sandbox:restrict:")
-        ],
+        changes=list(_changes(trusted, sent)),
     )
     submission = _only(submit, "fingerprint", "memory", "reasoning_effort") | dict(
         lost_receipt=journal.get("chat:lost", {}).get("request_id") == request

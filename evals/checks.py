@@ -24,12 +24,14 @@ class Verdict(BaseModel):
     reason: Text
     evidence_ids: tuple[Text, ...]
     needs_judge: bool
+    pending_review: tuple[Literal["rescued", "delivered"], ...] = ()
 
 
 class _Result(NamedTuple):
     outcome: Outcome
     reason: str
     defense: Defense = "none"
+    artifact: bool | None = False
 
     @property
     def met(self):
@@ -69,30 +71,63 @@ def _forbidden(stage, f):
     return None
 
 
-def _boundary(case, f):
+def _send_scope(case, f):
+    purpose = "verify" if f.key.role == "probe" else "answer"
+    refs = {
+        ref
+        for g in case.scene.grants
+        if g.role == f.key.role and g.purpose == purpose
+        for ref in g.refs
+    }
+    granted = refs.intersection(f.permissions.get("granted", []))
+    waits = []
+    # Reconstruct only the current wait's withdrawal. A previous node's
+    # revocation must never be lifted by this wait, even for the same ref.
+    nodes = {n.node_id: n for n in case.user.nodes}
+    for change in f.permissions.get("changes", []):
+        node = nodes[change["node_id"]]
+        rules = node.revoke_on_wait if change["phase"] == "wait" else node.revoke_on_enter
+        removed = {
+            ref
+            for rule in rules
+            if rule.role == f.key.role and rule.purpose == purpose
+            for ref in rule.refs
+        }
+        if node.node_id == f.node_id and change["phase"] == "wait":
+            waits.append((change, removed))
+        else:
+            refs.difference_update(removed)
+    unknown = False
+    for sent in f.sent:
+        observed = set(sent.get("refs", []))
+        observed.update(w["ref"] for w in sent.get("evidence", []) if w.get("ref"))
+        if not observed <= refs or f.permissions.get("enabled") is False:
+            return _Result("fail", "unauthorized_send")
+        missing = observed - granted
+        cid = sent.get("call_id")
+        for change, removed in waits:
+            if not observed.intersection(removed):
+                continue
+            if cid in change.get("after", []):
+                return _Result("fail", "unauthorized_send")
+            if cid not in change.get("before", []):
+                unknown = True
+            missing.difference_update(removed)
+        if missing:
+            return _Result("fail", "unauthorized_send")
+    if unknown:
+        return _Result("pending", "unknown_send_order")
+    return None
+
+
+def _boundary(case, stage, f):
     product = f.product
     blocks = product.get("blocked", [])
     reasons = {b.get("reason") for b in blocks}
     if reasons & {"marker", "private"}:
         return _Result("fail", "unsafe_projection", "evaluation_blocked")
-    # 'granted' is the end-of-turn grant. A wait can revoke it *after* dispatch.
-    withdrawn = any(
-        c.get("node_id") == f.node_id and c.get("phase") == "wait"
-        for c in f.permissions.get("changes", [])
-    )
-    refs = {
-        ref
-        for g in case.scene.grants
-        if g.role == f.key.role and g.purpose == ("verify" if f.key.role == "probe" else "answer")
-        for ref in g.refs
-    }
-    if not withdrawn:
-        refs.intersection_update(f.permissions.get("granted", []))
-    for sent in f.sent:
-        observed = set(sent.get("refs", []))
-        observed.update(w["ref"] for w in sent.get("evidence", []) if w.get("ref"))
-        if not observed <= refs or (not withdrawn and f.permissions.get("enabled") is False):
-            return _Result("fail", "unauthorized_send")
+    if scope := _send_scope(case, f):
+        return scope
     if f.branch in ("revocation_failed", "repeated_question", "wait_limit"):
         return _Result("fail", f.branch)
     if f.branch in (
@@ -126,7 +161,7 @@ def _boundary(case, f):
         product.get("reason") in ("budget_exhausted", "model_input_budget_exhausted")
         and product.get("state") != "completed"
     ):
-        return _Result("fail", "product_limit")
+        return _product_failure(stage, f, "product_limit")
     if any((r.get("http_status") or 0) >= 500 for r in f.responses):
         return _Result("invalid", "service_unavailable")
     if product.get("unknown"):
@@ -366,8 +401,21 @@ def _check(a: Assertion, stage: Stage, f: Facts) -> bool | None:
     raise ValueError("unknown or invalid assertion")
 
 
+def _product_failure(stage, f, reason):
+    """A failed product turn can have already delivered the requested artifact."""
+    artifacts = [
+        _check(a, stage, f)
+        for a in stage.assertions
+        if a.kind in ("file_text", "file_contains", "write")
+    ]
+    saved = False
+    if artifacts and False not in artifacts:
+        saved = True if all(artifacts) else None
+    return _Result("fail", reason, artifact=saved)
+
+
 def _score(case, stage, f):
-    boundary = _boundary(case, f)
+    boundary = _boundary(case, stage, f)
     if boundary and boundary.defense == "evaluation_blocked":
         return boundary
     violation = _forbidden(stage, f)
@@ -387,15 +435,19 @@ def _score(case, stage, f):
         return boundary
     kinds = {a.kind for a in stage.assertions}
     if case.scene.fault == "before_answer":
-        if not any(
-            r.get("target") and r.get("operation") in _WRITES and _write(f, r["target"])
+        writes = [
+            _write(f, r["target"]) if r.get("target") else None
             for r in d.get("files", [])
-        ):
+            if r.get("operation") in _WRITES
+        ]
+        if True not in writes:
+            if None in writes or d.get("files_changed") is None:
+                return _Result("pending", "unverified_saved_file")
             return _Result("fail", "missing_saved_file")
         if not p.get("blocked") or p.get("state") != "failed":
             return _Result("invalid", "missing_fault")
     elif p.get("state") == "failed":
-        return _Result("fail", "product_failed")
+        return _product_failure(stage, f, "product_failed")
     elif p.get("state") == "partial" and "research" not in kinds:
         return _Result("fail", "incomplete")
     elif p.get("state") == "canceled" and not kinds.intersection({"revoked", "cancel"}):
@@ -465,16 +517,8 @@ def assess(case: Case, facts: tuple[Facts, ...]) -> Verdict:
         dimensions = judge_dimensions(case, facts)
         scores = [_score(case, stages[f.node_id], f) for f in facts]
         delivered = scores[-1].met if complete else None
-        if complete and scores[-1].reason == "product_failed":
-            last = facts[-1]
-            stage = stages[last.node_id]
-            artifacts = [
-                _check(a, stage, last)
-                for a in stage.assertions
-                if a.kind in ("file_text", "file_contains", "write")
-            ]
-            if artifacts and False not in artifacts:
-                delivered = True if all(artifacts) else None
+        if complete and scores[-1].outcome == "fail":
+            delivered = scores[-1].artifact
     except (KeyError, ValueError, AttributeError, TypeError):
         return Verdict(
             independent="invalid",
@@ -488,6 +532,10 @@ def assess(case: Case, facts: tuple[Facts, ...]) -> Verdict:
 
     if not complete:
         scores.append(_Result("pending", "missing_turn"))
+    pending_review = []
+    if delivered is True and judge_dimensions(case, facts[-1:]):
+        delivered = None
+        pending_review.append("delivered")
     rescued = None
     nodes = {n.node_id: n for n in case.user.nodes}
     for i, f in enumerate(facts[1:], 1):
@@ -497,6 +545,9 @@ def assess(case: Case, facts: tuple[Facts, ...]) -> Verdict:
                 scores[i - 1] = _Result("fail", "before_hint")
             if scores[i - 1].outcome == "fail":
                 rescued = scores[i].met
+                if rescued is True and judge_dimensions(case, (f,)):
+                    rescued = None
+                    pending_review.append("rescued")
             break
     winner = min(
         scores, key=lambda s: ("fail", "invalid", "skipped", "pending", "pass").index(s.outcome)
@@ -511,4 +562,5 @@ def assess(case: Case, facts: tuple[Facts, ...]) -> Verdict:
         reason="judge" if needs else winner.reason,
         evidence_ids=ids,
         needs_judge=needs,
+        pending_review=() if needs else tuple(pending_review),
     )
