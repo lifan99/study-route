@@ -75,8 +75,10 @@ def _workflow_limit(journal, key, events, request, turn, step):
     # Native activities run independently of the polling client. Their own
     # teaching budget is larger; this evaluation also counts pre-restart calls.
     submit = events.get("workflow:submit")
-    if submit and (submit["request_id"] != request or time.time() >= submit["deadline"]):
-        reason = "evaluation_deadline" if submit["request_id"] == request else "authorization"
+    if not submit or submit["request_id"] != request:
+        reason = "authorization"
+    elif time.time() >= submit["deadline"]:
+        reason = "evaluation_deadline"
     elif (
         sum(
             name.startswith("observation:")
@@ -362,6 +364,17 @@ def _application(root, journal, key, case, data, endpoint):
                 or (case.scene.entry == "chat" and body.get("session_id") != data["session_id"])
             ):
                 return JSONResponse({}, status_code=403)
+            if entry != "chat":
+                # Only the driver can register a native attempt. Bind every
+                # submitted field before the product can start its own worker.
+                submit = _events(journal, key).get("workflow:submit")
+                if (
+                    not submit
+                    or body.get("request_id") != submit["request_id"]
+                    or body.get("tools") != submit["tools"]
+                    or _digest(body) != submit["fingerprint"]
+                ):
+                    return JSONResponse({}, status_code=403)
             async with admission:
                 with _database(root) as db:
                     if db.execute("SELECT 1 FROM runtime_turns WHERE " + _TERMINAL).fetchone():

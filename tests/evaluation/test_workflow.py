@@ -504,3 +504,76 @@ def test_before_answer_is_not_triggered_by_a_delete_receipt(root, case):
         assert final["chat_runtime"]["effects"][0]["operation"] == "delete"
         assert model.packets[-1]["stage"] == "answer"
         assert not any(e["event"] == "sandbox:before_answer" for e in batch.read(key))
+
+
+def test_unregistered_native_submissions_cannot_start_or_charge(root, case):
+    item = workflow_card(case, "solve")
+    batch, (key,), profile = fixed_batch(root, item)
+    with (
+        fixed_model(native_reply) as model,
+        instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        url = f"/api/projects/{app.project_id}"
+        project = app.client.get(url).raise_for_status().json()
+        editions = {m["material_id"]: m["version"] for m in app.materials.values()}
+        body = dict(
+            activity="solve",
+            prompt=item.user.nodes[0].prompt,
+            session_id=app.session_id,
+            objective_id=project["objective"]["id"],
+            material_ids=list(editions),
+            editions=editions,
+            attachment_ids=[],
+            question_id=None,
+            tools=["materials"],
+        )
+        states = []
+        for rid in ("first", "second"):
+            response = app.client.post(url + "/runs/activity", json=body | {"request_id": rid})
+            states.append(response.status_code)
+            if response.status_code == 202:
+                observed(
+                    app.client, url + "/runs/activity/" + response.json()["run_id"], "completed"
+                )
+        assert len(model.packets) == len(batch.snapshot()["calls"]) == 0
+        assert states == [403, 403]
+        assert app.client.get(url + "/activities").raise_for_status().json() == []
+
+
+@pytest.mark.parametrize(
+    "changed", [{"request_id": "other"}, {"tools": ["materials"]}, {"objective_id": None}]
+)
+def test_workflow_only_admits_the_registered_post(root, case, monkeypatch, changed):
+    item = workflow_card(case, "research", web_enabled=True, pages=[page("snapshot", "fixture")])
+    batch, (key,), profile = fixed_batch(root, item)
+    with (
+        fixed_model(native_reply) as model,
+        instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        post = app.client.post
+        rejected = []
+
+        def altered(url, *, json):
+            attempted = post(url, json=json | changed)
+            assert attempted.status_code == 403
+            rejected.append(attempted.status_code)
+            assert not model.packets and not batch.snapshot()["calls"]
+            return post(url, json=json)
+
+        monkeypatch.setattr(app.client, "post", altered)
+        (facts,) = play(app, item, batch, key)
+        assert rejected == [403]
+        assert facts.product["state"] == "partial" and len(model.packets) == 3
+
+
+def test_missing_workflow_registration_is_blocked_at_dispatch(root, case):
+    from evals.sandbox import _workflow_limit
+    from study_route.agent.turn_gateway import ModelFailure
+
+    item = workflow_card(case, "solve")
+    batch, (key,), _ = fixed_batch(root, item)
+    with pytest.raises(ModelFailure):
+        _workflow_limit(batch, key, {}, "unknown", "turn", "solve_plan.0.1")
+    (blocked,) = batch.read(key)
+    assert blocked["value"]["reason"] == "authorization"
+    assert not batch.snapshot()["calls"]
