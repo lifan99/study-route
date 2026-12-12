@@ -158,18 +158,32 @@ def clarification(db, tid, wait_seq):
     return "\n".join(q.text for q in card.questions), "\n".join(lines)
 
 
-def _status(row, snapshot):
+def _status(row, snapshot, data):
     state = row["state"] if row else None
     if state == "unknown":
         return "unknown"
     if state == "failed":
         return "failed"
     if state == "completed" and row["step"] != "answer":
-        data = json.loads(row["checkpoint"] or "{}")
         if isinstance(data, dict):
-            if data.get("status") == "unknown":
+            status = data.get("status") or data.get("information", {}).get("status")
+            if status == "unknown":
                 return "unknown"
-            if data.get("status") in {"failed", "revoked", "unavailable", "denied", "rejected"}:
+            if status in {
+                "failed",
+                "revoked",
+                "unavailable",
+                "denied",
+                "rejected",
+                "no_text",
+                "vision_unavailable",
+                "empty",
+                "blocked",
+            }:
+                return "failed"
+            if row["step"].startswith("write.") and (
+                status != "applied" or not data.get("receipt", {}).get("effect_id")
+            ):
                 return "failed"
         return "completed"
     if state == "completed" and snapshot.phase == "completed":
@@ -183,15 +197,73 @@ def _status(row, snapshot):
     }.get(snapshot.phase, "pending")
 
 
+def _labels(db, tid, action, data):
+    """Only exact, observable action labels can inherit a receipt. No substring guesses."""
+    channel = action.get("channel")
+    if action["action"] == "answer":
+        return {"回答", "拟答", "组织答复", "回答问题", "整理回答", "生成回答"}
+    if action["action"] == "recommend_learning":
+        return {"推荐待答练习", "推荐学习"}
+    if action["action"] == "clarify" or channel == "interaction":
+        return {"选择教材", "询问教材", "选择章节", "询问章节", "询问用户", "澄清问题", "确认需求"}
+    if channel == "local":
+        return {"查询教材", "查阅教材", "检索教材", "查询资料", "检索资料", "查阅资料库"}
+    if channel == "write":
+        receipt = data.get("receipt") or {}
+        area, operation = receipt.get("area"), receipt.get("operation")
+        if not area:
+            draft = db.execute(
+                """SELECT json_extract(draft,'$.area'),json_extract(draft,'$.operation')
+                   FROM runtime_effects WHERE turn_id=? AND step=?""",
+                (tid, action["slot"]),
+            ).fetchone()
+            if not draft:
+                return set()
+            area, operation = draft
+        if area == "file":
+            if operation == "delete":
+                return {"删除文件"}
+            return {"保存文件", "写入文件", "保存结果", "保存工作区文件"} | {
+                "create": {"创建文件", "新建文件"},
+                "overwrite": {"覆盖文件"},
+                "append": {"追加文件"},
+            }.get(operation, set())
+        if area in {"personal_memory", "workspace_memory"}:
+            return {"删除记忆"} if operation == "delete" else {"保存记忆", "保存偏好"}
+    if channel == "external":
+        if any(hit.get("kind") == "page" for hit in data.get("hits", [])):
+            return {"阅读正文", "查阅网页", "读取网页", "阅读网页", "追读链接"}
+        return {"搜索官网", "搜索网页", "检索网页", "查询网页"}
+    if channel == "read":
+        info = data.get("information", {})
+        kind = info.get("kind")
+        if kind == "file" or (kind == "file_status" and "file_id" in action["arguments"]):
+            return {"读取文件", "阅读文件", "读取工作区文件"}
+        if kind in {"file_list", "file_status"}:
+            return (
+                {"搜索文件", "检索文件"}
+                if "query" in action["arguments"]
+                else {"列出文件", "文件目录"}
+            )
+        if kind == "preferences":
+            return {"读取记忆", "读取偏好"}
+        if info.get("page_ref") or info.get("page_error"):
+            return {"读取教材页", "阅读教材", "阅读原页"}
+        if "files" in info:
+            return {"查询目录", "查阅资料库目录"}
+    return set()
+
+
 def progress(db, snapshot: Snapshot, *, learning_published: bool = False) -> PlanProgress | None:
-    """Match visible steps to dispatched operations. Never infer success from a plan."""
+    """Pair each current-plan step with at most one matching action receipt."""
     tid = snapshot.turn_id
     plan = db.execute(
         "SELECT * FROM runtime_plans WHERE turn_id=? ORDER BY revision DESC LIMIT 1", (tid,)
     ).fetchone()
     if not plan:
         return None
-    statuses = []
+    labels = json.loads(plan["steps"])
+    statuses = [None] * len(labels)
     for step, checkpoint in db.execute(
         """SELECT step,checkpoint FROM runtime_calls
         WHERE turn_id=? AND step GLOB 'plan.*' AND state='completed' ORDER BY rowid""",
@@ -200,32 +272,33 @@ def progress(db, snapshot: Snapshot, *, learning_published: bool = False) -> Pla
         if int(step.split(".")[1]) < int(plan["step"].split(".")[1]):
             continue
         action = json.loads(checkpoint)
-        if action.get("tool") == "update_plan":
+        if action.get("channel") == "interaction" and "steps" in action["arguments"]:
+            continue
+        row = ledger.call(db, tid, action.get("slot", "answer"))
+        data = json.loads(row["checkpoint"]) if row and row["checkpoint"] else {}
+        candidates = _labels(db, tid, action, data)
+        index = next(
+            (i for i, label in enumerate(labels) if statuses[i] is None and label in candidates),
+            None,
+        )
+        if index is None:
             continue
         if action.get("action") == "clarify":
             status = (
                 "completed"
                 if db.execute("SELECT answer FROM runtime_turns WHERE id=?", (tid,)).fetchone()[0]
-                else _status(None, snapshot)
+                else _status(None, snapshot, {})
             )
-        elif action.get("action") == "recommend_learning":
-            # The planning decision publishes a local handoff without an answer call.
-            # A completed turn can also contain a fallback asking for a clearer target.
-            if snapshot.phase == "completed":
-                status = "completed" if learning_published else "failed"
-            else:
-                status = _status(None, snapshot)
-        elif action.get("action") in {"blocked", "insufficient"}:
-            status = "failed"
+        elif action.get("action") == "recommend_learning" and snapshot.phase == "completed":
+            status = "completed" if learning_published else "failed"
         else:
-            status = _status(ledger.call(db, tid, action.get("slot", "answer")), snapshot)
-        statuses.append(status)
-    labels = json.loads(plan["steps"])
+            status = _status(row, snapshot, data)
+        statuses[index] = status
     return PlanProgress(
         revision=plan["revision"],
         reason=plan["reason"],
         steps=[
-            {"text": label, "status": statuses[i] if i < len(statuses) else "pending"}
-            for i, label in enumerate(labels)
+            {"text": label, "status": status or "pending"}
+            for label, status in zip(labels, statuses, strict=True)
         ],
     )

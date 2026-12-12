@@ -284,3 +284,67 @@ def test_learning_plan_follows_published_handoff_without_an_answer_call(tmp_path
             assert state["plan"]["steps"] == [{"text": "推荐待答练习", "status": expected}]
             assert message["chat_runtime"] == state
         assert script.stages == ["plan", "plan"]
+
+
+def test_answer_cannot_finish_an_unperformed_save_or_unverified_plan_label(tmp_path):
+    from test_chat_web_sources import spec
+    from test_library_revocation import search, setup_library
+
+    pid, _, _ = setup_library(tmp_path)
+    url = f"/api/projects/{pid}"
+
+    def step(packet, script):
+        action = search(packet, script)
+        if not packet["tool_results"]:
+            action["update_plan"] = {"steps": ["查询教材", "保存文件", "提交全部修改", "回答"]}
+        return action
+
+    script = ModelScript(step)
+    with chat_client(tmp_path, url, script=script, chat_tool_protocol=3) as c:
+        run = submit(c, url, spec("skip", "quartzsignal", tools=["materials"]))
+        state = observed(c, run, "completed")["chat_runtime"]
+        assert not state.get("effects")
+        assert state["plan"]["steps"] == [
+            {"text": "查询教材", "status": "completed"},
+            {"text": "保存文件", "status": "pending"},
+            {"text": "提交全部修改", "status": "pending"},
+            {"text": "回答", "status": "completed"},
+        ]
+
+
+def test_failed_read_and_plan_revision_follow_receipts(tmp_path):
+    from test_workspace_writes import plans
+
+    url, _ = prepare_chat(tmp_path)
+    first = request_tool("list_files") | {"update_plan": {"steps": ["文件目录", "保存文件"]}}
+    second = request_tool("read_file", file_id="0" * 32, version=1) | {
+        "update_plan": {"steps": ["保存文件", "读取文件", "回答"], "reason": "先核对原件"}
+    }
+    script = plans(first, second)
+    with chat_client(tmp_path, url, script=script, chat_tool_protocol=3) as c:
+        run = submit(c, url, request())
+        state = observed(c, run, "completed")["chat_runtime"]
+        assert state["plan"]["revision"] == 2
+        assert state["plan"]["steps"] == [
+            {"text": "保存文件", "status": "pending"},
+            {"text": "读取文件", "status": "failed"},
+            {"text": "回答", "status": "completed"},
+        ]
+        assert history(c, url)["chat_runtime"] == state
+
+
+def test_file_receipt_does_not_sign_memory_or_deletion_steps(tmp_path):
+    from test_workspace_writes import plans, write
+
+    url, _ = prepare_chat(tmp_path)
+    action = write() | {"update_plan": {"steps": ["保存记忆", "删除文件", "保存文件"]}}
+    script = plans(action)
+    with chat_client(tmp_path, url, script=script, chat_tool_protocol=3) as c:
+        run = submit(c, url, request() | {"prompt": "整理为文件，保存在这里"})
+        state = observed(c, run, "completed")["chat_runtime"]
+        assert state["effects"][0]["operation"] == "create"
+        assert state["plan"]["steps"] == [
+            {"text": "保存记忆", "status": "pending"},
+            {"text": "删除文件", "status": "pending"},
+            {"text": "保存文件", "status": "completed"},
+        ]
