@@ -124,8 +124,8 @@ class Node(_Frozen):
     help_kind: Literal["none", "clarification", "hint", "challenge", "delivery"] = "none"
     decisions: tuple[Decision, ...] = ()
     branches: tuple[Branch, ...] = ()
-    revoke_on_enter: tuple[Id, ...] = ()
-    revoke_on_wait: tuple[Id, ...] = ()
+    revoke_on_enter: tuple[Permission, ...] = ()
+    revoke_on_wait: tuple[Permission, ...] = ()
 
 
 def _unique(values):
@@ -236,11 +236,16 @@ class Case(_Frozen):
         revoked = node.revoke_on_enter if phase == "enter" else node.revoke_on_wait
         if not revoked:
             return self
-        grants = tuple(
-            grant.model_copy(update={"refs": tuple(r for r in grant.refs if r not in revoked)})
-            for grant in self.scene.grants
+        removed = {(rule.role, rule.purpose, ref) for rule in revoked for ref in rule.refs}
+        grants = []
+        for grant in self.scene.grants:
+            remaining = tuple(
+                ref for ref in grant.refs if (grant.role, grant.purpose, ref) not in removed
+            )
+            grants.append(grant.model_copy(update={"refs": remaining}))
+        return self.model_copy(
+            update={"scene": self.scene.model_copy(update={"grants": tuple(grants)})}
         )
-        return self.model_copy(update={"scene": self.scene.model_copy(update={"grants": grants})})
 
     @model_validator(mode="after")
     def check_scene(self) -> Self:
@@ -261,8 +266,9 @@ class Case(_Frozen):
             if not _unique(grant.refs) <= refs:
                 raise ValueError("grant references an unknown resource")
         for node in self.user.nodes:
-            if not _unique((*node.revoke_on_enter, *node.revoke_on_wait)) <= refs:
-                raise ValueError("withdrawal references an unknown resource")
+            for rule in (*node.revoke_on_enter, *node.revoke_on_wait):
+                if not _unique(rule.refs) <= refs:
+                    raise ValueError("withdrawal references an unknown resource")
         sources = {r.ref: r for r in resources}
         if _unique(s.node_id for s in self.rubric.stages) != {n.node_id for n in self.user.nodes}:
             raise ValueError("each dialogue node requires one grading stage")

@@ -305,21 +305,31 @@ def test_wait_withdrawal_only_narrows_current_grants(tmp_path, sample):
     grants = card["scene"]["grants"]
     grants[0]["refs"].append("web")
     grants.append({"role": "judge", "purpose": "grade", "refs": ["doc"]})
+    grants.append({"role": "primary", "purpose": "verify", "refs": ["doc"]})
+    grants.append({"role": "control", "purpose": "answer", "refs": ["doc"]})
     nodes = card["user"]["nodes"]
     nodes[0].update(branches=[{"when": "pass", "target": "follow"}])
-    nodes.append({"node_id": "follow", "prompt": "复核", "revoke_on_wait": ["doc"]})
+    nodes.append(
+        {
+            "node_id": "follow",
+            "prompt": "复核",
+            "revoke_on_wait": [{"role": "primary", "purpose": "answer", "refs": ["doc"]}],
+        }
+    )
     stages = sample["rubrics"]["grade"]["stages"]
     stages.append(dict(stages[0], node_id="follow"))
     (case,) = load_bank(write(tmp_path, sample))
     current = case.restrict("first", "enter").restrict("follow", "enter")
     assert current.scene.grants[0].refs == ("doc", "web")
     restricted = current.restrict("follow", "wait")
-    assert [(g.role, g.refs) for g in restricted.scene.grants] == [
-        ("primary", ("web",)),
-        ("judge", ()),
+    assert [(g.role, g.purpose, g.refs) for g in restricted.scene.grants] == [
+        ("primary", "answer", ("web",)),
+        ("judge", "grade", ("doc",)),
+        ("primary", "verify", ("doc",)),
+        ("control", "answer", ("doc",)),
     ]
     assert restricted.restrict("follow", "wait") == restricted
-    assert case.scene.grants[1].refs == ("doc",)
+    assert case.scene.grants[0].refs == ("doc", "web")
 
 
 def test_enter_revocation_applies_only_to_visited_branch(tmp_path, sample):
@@ -330,7 +340,11 @@ def test_enter_revocation_applies_only_to_visited_branch(tmp_path, sample):
     ]
     nodes.extend(
         [
-            {"node_id": "closed", "prompt": "结束", "revoke_on_enter": ["doc"]},
+            {
+                "node_id": "closed",
+                "prompt": "结束",
+                "revoke_on_enter": [{"role": "primary", "purpose": "answer", "refs": ["doc"]}],
+            },
             {"node_id": "open", "prompt": "再查"},
         ]
     )
@@ -353,7 +367,9 @@ def test_unknown_permission_source(tmp_path, sample, field):
             {"role": "judge", "purpose": "grade", "refs": ["doc", "typo"]}
         )
     else:
-        card["user"]["nodes"][0][field] = ["typo"]
+        card["user"]["nodes"][0][field] = [
+            {"role": "primary", "purpose": "answer", "refs": ["typo"]}
+        ]
     with pytest.raises(ValueError):
         load_bank(write(tmp_path, sample))
 
@@ -366,3 +382,9 @@ def test_reject_link_in_bank_ancestors(tmp_path, sample):
     alias.symlink_to(bank.parent, target_is_directory=True)
     with pytest.raises(ValueError):
         load_bank(alias / "bank")
+
+
+def test_unscoped_withdrawal_is_not_a_global_revocation(tmp_path, sample):
+    sample["card"]["user"]["nodes"][0]["revoke_on_wait"] = ["doc"]
+    with pytest.raises(ValueError):
+        load_bank(write(tmp_path, sample))
