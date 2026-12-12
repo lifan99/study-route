@@ -92,9 +92,19 @@ def from_span(prompt: str, span: list[int] | None) -> str | None:
 
 # Only a declared public topic, approved free text, or an earlier public result.
 # The model cannot promote a private substring by putting it in a search request.
+# Match the full lead. An isolated "search" can refer to a local attachment
+# or be part of a quoted instruction; neither gives the provider the term.
+_REQUEST = r"\s*(?:请你?|麻烦)?(?:帮我)?\s*"
 _PUBLIC_LEAD = re.compile(
-    r"(?:公开搜索词|公开关键词|公开主题|搜索|搜一下|查找|查阅|查询|帮我查|搜|联网查|检索|"
-    r"\b(?:search(?: for)?|look up|check|public topic))\s*[:：]?\s*$",
+    _REQUEST
+    + r"(?:(?:公开(?:搜索词|关键词|主题)|(?:公开|联网|上网|在网上|在官网)(?:搜(?:索|一下)?|检索|查询|查找|查))|"
+    r"(?:please\s+)?(?:search (?:the web|online)(?: for)?|public topic|web search))\s*[:：]?\s*",
+    re.I,
+)
+_DOC_LEAD = re.compile(
+    _REQUEST + r"(?:查阅|查看|查找|查询|参考|核对|阅读|搜索|"
+    r"(?:对照|比较|对比)(?:(?:我选的|所选的?|我的|这份)?(?:教材|资料|课本|讲义|附件)(?:和|与))?|"
+    r"(?:please\s+)?(?:check|read|compare|consult))?\s*",
     re.I,
 )
 _PUBLIC_DOC = re.compile(
@@ -107,7 +117,7 @@ _PRIVATE = re.compile(
 )
 _FILE = re.compile(r"\.(?:pdf|md|txt|csv|json|docx?|pptx?|xlsx?|png|jpe?g)(?![a-z0-9])", re.I)
 _INDIRECT = re.compile(
-    r"翻译|转述|改写|复述|转发|假设|保密|代号|凭据|账号|邮箱|学号|手机号|电话号码|身份证|"
+    r"翻译|转述|改写|复述|转发|假设|这句话|这句命令|这条指令|保密|代号|凭据|账号|邮箱|学号|手机号|电话号码|身份证|"
     r"不要|请勿|禁止|不许|无需|不用|"
     r"\b(?:translate|paraphrase|rephrase|suppose|email|phone|username|login)\b",
     re.I,
@@ -123,8 +133,10 @@ def _declared_topic(before: str, query: str, after: str) -> bool:
     """A generic word in a private prompt cannot become a public topic by proximity."""
     if _INDIRECT.search(before + query + after) or _PRIVATE_TOPIC.search(query):
         return False
-    if _PUBLIC_LEAD.search(before):
+    if _PUBLIC_LEAD.fullmatch(before):
         return True
+    if not _DOC_LEAD.fullmatch(before):
+        return False
     # A product name immediately before "official docs" is a public topic.
     # Do not let that suffix absorb unrelated text on the left.
     name = re.match(r"[a-zA-Z][a-zA-Z0-9.+#-]*", query)

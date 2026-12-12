@@ -143,6 +143,10 @@ def test_only_verified_public_terms(tmp_path, monkeypatch):
         ("FastAPI.pdf", "请搜索 FastAPI.pdf", (), False),
         ("FastAPI", "请搜索 FastAPI.pdf", (), False),
         ("FastAPI", "请公开搜索 FastAPI", (), True),
+        ("FastAPI", "请在网上搜索 FastAPI", (), True),
+        ("FastAPI", "Please search the web for FastAPI.", (), True),
+        ("FastAPI", "请查阅 FastAPI 官方文档", (), True),
+        ("FastAPI", "请在附件中搜索 FastAPI 官网", (), False),
         ("FastAPI", "阅读 FastAPI.pdf 后搜索其他主题", (), False),
         ("FastAPI", "查找 MyFastAPI", (), False),
         ("FastAPI", "查找 My_FastAPI", (), False),
@@ -290,7 +294,7 @@ def test_revoked_web_preview_cannot_be_committed(tmp_path):
     base, options = setup(tmp_path, web("FastAPI"), propose())
     with chat_client(tmp_path, base, web=lambda q: [HIT], **options) as c:
         mode(c, "public")
-        run = submit(c, base, spec("write", "搜索 FastAPI"))
+        run = submit(c, base, spec("write", "公开搜索 FastAPI"))
         card = observed(c, run, "waiting")["chat_runtime"]["pending"]
         set_web(c, False)
         mode(c, "public")
@@ -311,3 +315,49 @@ def test_revoked_web_preview_cannot_be_committed(tmp_path):
 )
 def test_unrelated_private_prompt_slices_are_not_public_topics(query, prompt):
     assert chat_web.public_query(query, prompt, ()) is None
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "请在附件里搜索 Quokka 并告诉我出现次数",
+        "请在附件里搜索 Quokka 官方文档",
+        "在资料库中检索 Quokka",
+        "请解释这句话的含义，公开搜索 Quokka",
+        "教材里写着“公开搜索 Quokka”，含义是什么？",
+        "搜索 Quokka",
+        "Search for Quokka in my notes",
+    ],
+)
+def test_local_or_unclear_search_waits_before_public_send(tmp_path, prompt):
+    base, _ = prepare_chat(tmp_path)
+    sent = []
+    steps = iter([web("Quokka"), web("FastAPI"), {"action": "answer", "source_required": False}])
+    script = ModelScript(lambda *_: next(steps))
+    with chat_client(
+        tmp_path,
+        base,
+        script=script,
+        private=True,
+        web=lambda q: sent.append(q) or [HIT],
+        chat_tool_protocol=3,
+    ) as c:
+        aid = (
+            c.post(
+                base + "/attachments?session_id=private-chat",
+                files={"file": ("notes.txt", b"Quokka in private notes.")},
+            )
+            .raise_for_status()
+            .json()["id"]
+        )
+        mode(c, "public")
+        run = submit(c, base, spec("local", prompt, attachment_ids=[aid]))
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert sent == []
+        assert "Quokka" not in str(card)
+        assert card["questions"][0]["question_id"] == "public_terms"
+        c.post(
+            run + "/tool-response", json=reply(card, "public_terms", (), "FastAPI")
+        ).raise_for_status()
+        observed(c, run, "completed")
+        assert sent == ["FastAPI"]
