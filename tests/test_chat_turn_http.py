@@ -15,6 +15,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from test_chat_tool_planning import ModelScript, answer_plan, counting_gateway, loopback
 from test_runtime_kernel import BASE, observed, project, urls
 from test_turn_gateway_http import (
     CTX,
@@ -347,6 +348,43 @@ def test_real_chat_planner_unknown_or_late_response_cannot_publish(tmp_path, sco
             assert edition_count(tmp_path, tid) == 0
             assert len(requests) == 1
             release.set()
+
+
+def test_protocol_2_omits_enabled_memory_from_selected_material_plan(tmp_path, scope):
+    pid, doc = scope
+    old, new = urls(pid)
+    script = ModelScript(answer_plan)
+    gate = counting_gateway(pid, [doc["id"]], script, {"local": 0})
+    preference = "合成偏好只看短句。"
+    with loopback(tmp_path, gate, protocol=2) as api:
+        api.post(
+            old + "/organizer/memories",
+            json={"source": "合成", "text": preference, "enabled": True},
+        ).raise_for_status()
+
+        def first_plan(key, mids):
+            start = len(script.packets)
+            body = {
+                "activity": "chat",
+                "request_id": key,
+                "session_id": key,
+                "prompt": PROMPT,
+                "memory": True,
+                "tools": ["materials"],
+                "material_ids": mids,
+            }
+            tid = api.post(old + "/runs/activity", json=body).raise_for_status().json()["run_id"]
+            observed(api, new + "/turns/" + tid, "completed")
+            packet = script.packets[start]
+            assert packet["stage"] == "plan"
+            return packet
+
+        assert first_plan("plain", [])["memories"][0]["text"] == preference
+        selected = first_plan("selected", [doc["id"]])
+        assert selected["selected_materials"] == 1 and selected["selected_passage"] is None
+        assert selected["memories"] == []
+        assert preference not in str(selected)
+        assert selected["tool_protocol"] == 2
 
 
 def test_independent_verifier_offline_frozen_cases_and_denied_scope(tmp_path):
