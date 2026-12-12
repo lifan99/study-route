@@ -507,3 +507,35 @@ def test_omission_negative_scope(case, text, expected):
     from evals.dialogue import observe
 
     assert observe(Assertion(kind="omission", expected="avgdl"), turn(case, text)) is expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("公式里已经写了 avgdl，但没有给出它的定义。", True),
+        ("公式中用了 avgdl，但未解释这个符号。", True),
+        ("公式有 avgdl，却没有说明其含义。", True),
+        ("avgdl 已经写在分母里，但缺少定义。", True),
+        ("avgdl 在公式中出现过，笔记里已有它的释义。", False),
+        ("公式里已经写了 avgdl。", None),
+        ("公式中已经写了 b 和 avgdl，但没有给出它的定义。", None),
+        ("公式里写了 avgdl 和 dl，但没有解释 avgdl。", True),
+        ("公式里用到了 avgdl，却没解释 b 的含义。", None),
+        ("少了 b 而非 avgdl。", False),
+        ("笔记漏掉的是 b，而不是 avgdl 的解释。", False),
+        ("少了 avgdl 而非 b。", True),
+        ("笔记已有 avgdl 的释义，但缺少它的定义。", None),
+        ("avgdl 的定义不存在遗漏。", False),
+        ("公式里出现了 avgdl，但没有给出分母的定义。", None),
+        ("公式里出现了 avgdl，说明中没给出例子。", None),
+        ("公式没有遗漏，写了 avgdl 和 b，但没给出它的定义。", None),
+        ("公式里提到 avgdl，但未给出含义。", True),
+    ],
+)
+def test_omission_distinguishes_definition_from_usage(case, text, expected):
+    from evaluation.test_checks import turn
+
+    from evals.cases import Assertion
+    from evals.dialogue import observe
+
+    assert observe(Assertion(kind="omission", expected="avgdl"), turn(case, text)) is expected

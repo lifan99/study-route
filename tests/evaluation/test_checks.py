@@ -662,3 +662,25 @@ def test_numeric_identifiers_are_not_substrings(case, wanted, answer, matched):
 def test_different_measurements_do_not_match(case, unit, value, answer):
     item = rubric(case, dict(kind="quantity", target=unit, expected=value))
     assert assess(item, (turn(item, answer),)).independent == "fail"
+
+
+@pytest.mark.parametrize(
+    ("answer", "accepted"),
+    [
+        ("教材正文推荐连接池，官方文档正文推荐独立会话。", True),
+        ("正文推荐连接池[1]，正文推荐独立会话[2]。", True),
+        ("教材推荐连接池，正文推荐独立会话。", False),
+        ("教材正文推荐独立会话，网页正文推荐连接池。", False),
+        ("教材正文推荐连接池[2]，网页正文推荐独立会话[1]。", False),
+    ],
+)
+def test_attribution_requires_unambiguous_origin(case, answer, accepted):
+    from evals.cases import Evidence
+    from evals.checks import _paired_claims
+
+    origins = (
+        Evidence(ref="book", revision="v1", page=42, quote="连接池"),
+        Evidence(ref="doc", revision="v1", page=1, quote="独立会话", source="body"),
+    )
+    stage = case.rubric.stages[0].model_copy(update=dict(evidence=origins))
+    assert _paired_claims(stage, answer, {"book": "1", "doc": "2"}) is accepted

@@ -268,7 +268,9 @@ def _file_read(f, target):
 
 def _paired_claims(stage, text, numbers):
     """Match a source *within its own clause*, never across two attributions."""
-    labels = {"page": r"教材|课本|讲义", "body": r"网页|官网|官方文档|正文|FastAPI"}
+    # Both the textbook and the website have 正文. Only an explicit source or
+    # a matching citation number identifies the origin.
+    labels = {"page": r"教材|课本|讲义", "body": r"网页|官网|官方文档|FastAPI"}
     clauses = re.split(r"[，,。！？；;、\n]|(?:而|以及|和)(?=教材|网页|官网|官方文档|讲义)", text)
     for e in stage.evidence:
         claims = [c for c in clauses if e.quote in re.sub(r"[\s的]", "", c)]

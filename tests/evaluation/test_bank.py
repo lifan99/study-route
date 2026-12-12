@@ -187,3 +187,42 @@ def test_unclear_diagnosis_has_no_unearned_followup(root, published, monkeypatch
     turns, v, _ = run_reference(root, published["G01"])
     assert len(turns) == 1 and turns[0].product["node_result"] == "pending"
     assert v.independent == "pending" and v.rescued is None and v.delivered is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "path", "status"),
+    [
+        ("公式里已经写了 avgdl，但没有给出它的定义。", "page", "pass"),
+        ("少了 b 而非 avgdl。", "hint", "fail"),
+        ("公式已写了 b 和 avgdl，但没有给出它的定义。", None, "pending"),
+    ],
+)
+def test_definition_routing_at_entry(root, published, monkeypatch, answer, path, status):
+    from dataclasses import replace
+
+    from evaluation.reference_model import SCRIPTS, run_reference
+
+    script = SCRIPTS["G01"]
+    monkeypatch.setitem(script, "start", replace(script["start"], text=answer))
+    turns, verdict, _ = run_reference(root, published["G01"])
+    expected = ["start", path, "challenge", "save"] if path else ["start"]
+    assert [t.node_id for t in turns] == expected
+    assert verdict.independent == status
+    if path == "hint":
+        assert verdict.rescued is True
+
+
+def test_textbook_body_and_official_docs_in_answer_and_note(root, published, monkeypatch):
+    from dataclasses import replace
+
+    from evaluation.reference_model import SCRIPTS, run_reference, write
+
+    answer = "教材正文建议复用连接池，FastAPI 官方文档建议每个请求使用独立会话。"
+    script = SCRIPTS["F01"]
+    note = answer.replace("连接池", "连接池[1]").replace("独立会话", "独立会话[2]")
+    actions = (*script.actions[:-1], write("连接管理.md", note))
+    monkeypatch.setitem(SCRIPTS, "F01", replace(script, text=answer, actions=actions))
+    (f,), verdict, _ = run_reference(root, published["F01"])
+    assert f.delivery["answer"] and answer in f.delivery["answer"]
+    assert note in f.delivery["files"][0]["text"]
+    assert verdict.independent == "pass" and verdict.delivered

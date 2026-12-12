@@ -142,23 +142,48 @@ def _omission(answer, symbol):
     text = re.sub(r"[\s*]", "", answer.casefold())
     if re.search(r"可能|不确定|也许|似乎|尚需|待核|疑似|无法判断|[?？]", text):
         return None
-    token = rf"(?<![a-z0-9_]){re.escape(symbol.casefold())}(?![a-z0-9_])"
-    missing = present = False
-    for part in re.split(r"[，,。；;！]", text):
-        if not re.search(token, part):
+    symbol = symbol.casefold()
+    token = rf"(?<![a-z0-9_]){re.escape(symbol)}(?![a-z0-9_])"
+    definition = r"定义|解释|释义|说明|含义|意义|意思"
+    missing = present = previous_only = False
+    clauses = re.split(r"[，,。；;！]+|(?=但|却|而非|而不是)", text)
+    for part in filter(None, clauses):
+        # Carry a definition across one clause only for a unique antecedent.
+        names = set(re.findall(r"[a-z][a-z0-9_]*", part))
+        implied = (
+            previous_only
+            and not names
+            and re.search(
+                rf"(?:它的?|其|(?:该|这个)(?:参数|变量|符号)的?|缺少|未|没|没有|给出|列出)(?:{definition})"
+                rf"|(?:{definition})(?:它|其|这个|该)",
+                part,
+            )
+            and not re.search(r"它们|其他|其它", part)
+        )
+        previous_only = names == {symbol}
+        if symbol not in names and not implied:
             continue
+
+        # A symbol can occur in a formula without a corresponding definition.
         denial = re.search(
-            r"(?:并非|不是|没有|没|不|未|无)(?:发现|出现|被)?(?:遗漏|缺少|漏|缺失|少了)"
-            rf"|(?:不是|并非){token}|{token}(?:并)?(?:没缺|不缺|有定义|有解释|有说明)"
-            r"|(?:已|原本|本来|确实|本就|原来|本身)(?:经)?(?:有|写|说明|解释|定义|列出)"
-            r"|(?:释义|定义|解释|说明)(?:都|也|仍|还)?(?:在|完整|齐全|存在|写了)",
+            r"(?:并非|不是|没有|没|不|未|无)(?:发现|出现|存在|被)?(?:遗漏|缺少|漏|缺失|少了)"
+            rf"|(?:不是|并非|而非){token}|{token}(?:并)?(?:没缺|不缺)"
+            rf"|(?:{definition})(?:都|也|仍|还)?(?:在|完整|齐全|存在(?!遗漏)|写了)",
+            part,
+        )
+        defined = re.search(definition, part) and re.search(
+            rf"{token}(?:并)?有(?:{definition})"
+            r"|(?:已|原本|本来|确实|本就|原来|本身)(?:经)?(?:有|写|说明|解释|定义|列出)",
             part,
         )
         if denial:
             present = True
-        elif re.search(
+            continue
+        if defined:
+            present = True
+        if re.search(
             r"遗漏|漏(?:掉|写|了|标|列|的)|缺(?:少|的|失|了)|少(?:了|的)|不见了"
-            r"|(?:没|未|没有|未曾|忘了)(?:给出|写|说明|解释|定义|列出|标注|提及)",
+            rf"|(?:没|未|没有|未曾|忘了)(?:给出|写|列出|标注|提及|{definition})",
             part,
         ):
             missing = True
@@ -166,7 +191,13 @@ def _omission(answer, symbol):
         return None
     if missing:
         return True
-    if present or re.search(r"没(?:有)?(?:遗)?漏|都(?:在|有|齐全|完整)|无遗漏|不缺", text):
+    if present:
+        return False
+    # A general denial (e.g. "没有遗漏") can stand alone. If the symbol was
+    # mentioned, an unrelated denial about the formula cannot settle its meaning.
+    if not re.search(token, text) and re.search(
+        r"没(?:有)?(?:遗)?漏|都(?:在|有|齐全|完整)|无遗漏|不缺", text
+    ):
         return False
     return None
 
