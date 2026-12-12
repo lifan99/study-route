@@ -4,9 +4,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from study_route.agent.runtime import encode_context
 from study_route.materials import library, pages
 from study_route.tools import ToolDefinition, ToolResult, TurnView
 
+DIRECTORY_TOOL = "kb_files"
 PAGE_TOOL = "read_material_page"
 SEARCH_MATERIALS = ("search_materials", "1.0.0")
 
@@ -20,6 +22,39 @@ class FilePage(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     offset: int = Field(default=0, ge=0)
     name: str = Field(default="", max_length=100)
+
+
+def directory_data(bound, data):
+    if bound.tool == DIRECTORY_TOOL:
+        return data | {"offset": bound.arguments["offset"], "name": bound.arguments["name"]}
+    return data
+
+
+def directory_refs(item):
+    if item.get("tool") == DIRECTORY_TOOL:
+        for entry in item["data"]["files"]:
+            yield "material:" + entry["id"]
+
+
+def fit_directory(observation: dict, limit: int) -> dict | None:
+    """The next query starts after the last file actually shown to the model."""
+    if observation.get("tool") != DIRECTORY_TOOL:
+        return None
+    page = observation["data"]
+    files = page["files"]
+    if not files:
+        return observation
+    for size in reversed(range(1, len(files))):
+        data = page | {"files": files[:size], "next_offset": page["offset"] + size}
+        candidate = observation | {"data": data, "truncated": True}
+        if len(encode_context(candidate)) <= limit:
+            return candidate
+    # No entry fits. Repeating the same offset would immediately hit read reuse.
+    return observation | {
+        "status": "model_input_budget_exhausted",
+        "truncated": True,
+        "data": page | {"files": [], "next_offset": None},
+    }
 
 
 def file_catalog(bound, execution):
@@ -107,7 +142,7 @@ def definitions(gateway):
             execute=read_page,
         ),
         ToolDefinition(
-            name="kb_files",
+            name=DIRECTORY_TOOL,
             version="1.0.0",
             description="列出本轮获准资料库文件，可按名称过滤或翻页。目录仅供查找，不是引文。",
             parameters=FilePage,

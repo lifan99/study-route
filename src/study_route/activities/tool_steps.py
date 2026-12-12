@@ -1,28 +1,9 @@
 """Protocol 3 model projections. Only tool-provided information is public data."""
 
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
-from study_route.tools import BoundTool, ToolResult
+from study_route.tools import BoundTool, ToolResult, library_tools
 
 _OBSERVATION_LIMIT = 4096
-
-
-def _fit_directory(observation: dict, limit: int) -> dict:
-    """The next query starts after the last file actually shown to the model."""
-    page = observation["data"]
-    files = page["files"]
-    if not files:
-        return observation
-    for size in reversed(range(1, len(files))):
-        data = page | {"files": files[:size], "next_offset": page["offset"] + size}
-        candidate = observation | {"data": data, "truncated": True}
-        if len(encode_context(candidate)) <= limit:
-            return candidate
-    # No entry fits. Repeating the same offset would immediately hit read reuse.
-    return observation | {
-        "status": "model_input_budget_exhausted",
-        "truncated": True,
-        "data": page | {"files": [], "next_offset": None},
-    }
 
 
 def observe(bound: BoundTool, result: ToolResult) -> dict:
@@ -32,8 +13,7 @@ def observe(bound: BoundTool, result: ToolResult) -> dict:
     limit = (
         9000 if result.channel == "external" and data.get("kind") == "page" else _OBSERVATION_LIMIT
     )
-    if bound.tool == "kb_files":
-        data = data | {"offset": bound.arguments["offset"], "name": bound.arguments["name"]}
+    data = library_tools.directory_data(bound, data)
     observation = {
         "tool": bound.tool,
         "slot": bound.slot,
@@ -47,8 +27,8 @@ def observe(bound: BoundTool, result: ToolResult) -> dict:
         observation["truncated"] = True
     if len(encode_context(observation)) <= limit:
         return observation
-    if bound.tool == "kb_files":
-        return _fit_directory(observation, limit)
+    if directory := library_tools.fit_directory(observation, limit):
+        return directory
     # Keep locators intact. Never shorten an opaque identifier into a different one.
     observation.update(truncated=True, data={}, refs=[])
     for ref in result.refs[:16]:
@@ -96,9 +76,9 @@ def fit_packet(packet: dict, stage: str) -> dict:
         for i, item in enumerate(results):
             if fits():
                 break
-            if item.get("tool") == "kb_files":
-                excess = len(encode_context(packet)) - MAX_CONTEXT_CHARS
-                results[i] = _fit_directory(item, len(encode_context(item)) - excess)
+            excess = len(encode_context(packet)) - MAX_CONTEXT_CHARS
+            if directory := library_tools.fit_directory(item, len(encode_context(item)) - excess):
+                results[i] = directory
                 continue
             locators = {
                 key: value

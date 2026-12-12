@@ -356,6 +356,20 @@ def saved_refs(db, tid):
     }
 
 
+def input_refs(packet):
+    refs = set()
+    for pref in packet.get("memories", ()):
+        refs.add("memory")
+        if "memory_id" in pref:
+            refs.add(f"memory:{pref['memory_id']}:{pref['version']}")
+    for item in packet.get("tool_results", ()):
+        if item["data"].get("kind") == "preferences":
+            for pref in item["data"].get("memories", ()):
+                refs.add("memory")
+                refs.add(f"memory:{pref['memory_id']}:{pref['version']}")
+    return refs
+
+
 def check_refs(db, scope, refs):
     for ref in refs:
         if not ref.startswith(("memory:", "saved_memory:")):

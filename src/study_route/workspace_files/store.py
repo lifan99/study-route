@@ -276,6 +276,24 @@ def read_file(db, scope, file_id, version, offset=0, limit=1600):
     return FileSlice(file_id, row["path"], version, offset, text, end if end < len(body) else None)
 
 
+def input_refs(db, scope, packet, trail):
+    """Only the fitted text window becomes citable. A result ID grants no authority."""
+    refs = set()
+    for item in packet.get("tool_results", ()):
+        data = item["data"]
+        if data.get("kind") == "file_list":
+            for hit in data.get("files", ()):
+                refs.add(f"file:{hit['file_id']}:{hit['version']}")
+        elif data.get("kind") == "file":
+            fid, version = data["file_id"], data["version"]
+            refs.add(f"file:{fid}:{version}")
+            if data.get("text"):
+                refs.add(f"slice:{fid}:{version}:{data['offset']}:{len(data['text'])}")
+    if refs:
+        check_refs(db, scope, refs, trail)
+    return refs
+
+
 def check_refs(db, scope, refs, trail=None):
     validation = trail or Validation(scope)
     if validation.viewer is not scope:

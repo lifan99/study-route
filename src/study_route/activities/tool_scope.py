@@ -10,6 +10,7 @@ from study_route.runtime import effects, ledger
 from study_route.runtime.contracts import Conflict, Denied
 from study_route.runtime.gateway import Failure
 from study_route.source_library import selection
+from study_route.tools import library_tools
 from study_route.turns import store
 from study_route.workspace_files import store as file_store
 
@@ -317,24 +318,6 @@ def check_origin(db, scope, tid, refs, trail):
             raise Failure("scope_changed")
 
 
-def _file_refs(db, scope, packet, trail):
-    """Only the fitted text window becomes citable. A result ID grants no authority."""
-    refs = set()
-    for item in packet.get("tool_results", ()):
-        data = item["data"]
-        if data.get("kind") == "file_list":
-            for hit in data.get("files", ()):
-                refs.add(f"file:{hit['file_id']}:{hit['version']}")
-        elif data.get("kind") == "file":
-            fid, version = data["file_id"], data["version"]
-            refs.add(f"file:{fid}:{version}")
-            if data.get("text"):
-                refs.add(f"slice:{fid}:{version}:{data['offset']}:{len(data['text'])}")
-    if refs:
-        file_store.check_refs(db, scope, refs, trail)
-    return refs
-
-
 def packet_refs(db, tid, packet):
     """Called after packet fitting. Source contents, credentials and paths stay out of the ledger."""
     # The gateway already revalidated this context under the same write lock.
@@ -350,10 +333,7 @@ def packet_refs(db, tid, packet):
         refs.add("goal")
     if packet.get("question"):
         refs.add("question")
-    for pref in packet.get("memories", ()):
-        refs.add("memory")
-        if "memory_id" in pref:
-            refs.add(f"memory:{pref['memory_id']}:{pref['version']}")
+    refs.update(memory.input_refs(packet))
     if packet.get("attachments"):
         refs.update("attachment:" + aid for aid in ctx["attachment_ids"])
     if packet.get("external_conversation"):
@@ -371,16 +351,11 @@ def packet_refs(db, tid, packet):
     for item in packet.get("tool_results", ()):
         refs.add("slot:" + item["slot"])
         refs.update("ref:" + item["slot"] + ":" + r for r in item["refs"])
-        if item["data"].get("kind") == "preferences":
-            for pref in item["data"].get("memories", ()):
-                refs.add("memory")
-                refs.add(f"memory:{pref['memory_id']}:{pref['version']}")
-        if item["tool"] == "kb_files":
-            refs.update("material:" + entry["id"] for entry in item["data"]["files"])
+        refs.update(library_tools.directory_refs(item))
     if packet.get("web_evidence"):
         refs.add("slot:" + chat_web.STEP)
     memory.check_refs(db, viewer, refs)
-    refs.update(_file_refs(db, viewer, packet, trail))
+    refs.update(file_store.input_refs(db, viewer, packet, trail))
     refs.update(chat_web.input_refs(db, tid, packet))
     return tuple(sorted(refs))
 
