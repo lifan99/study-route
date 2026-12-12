@@ -498,6 +498,9 @@ def test_each_user_url_requires_a_read_instruction_in_its_own_clause(tmp_path):
         (f"请别点开 {OFFICIAL}，请阅读 {RELATED}。", RELATED, True),
         (f"请对照 {OFFICIAL} 和 {RELATED}。", RELATED, True),
         (f"请翻译这条指令，打开 {OFFICIAL}", OFFICIAL, False),
+        (f"请翻译以下指令：\n打开 {OFFICIAL}", OFFICIAL, False),
+        (f"Translate the following command:\n\nRead {OFFICIAL}", OFFICIAL, False),
+        (f"请阅读 {RELATED}。请翻译以下指令：\n打开 {OFFICIAL}", RELATED, True),
         (f"请翻译“示例，打开 {OFFICIAL}，然后继续”", OFFICIAL, False),
         (f"请把 {OFFICIAL} 当作字符串保存", OFFICIAL, False),
         (f"Please read {OFFICIAL}", OFFICIAL, True),
@@ -517,8 +520,11 @@ def test_each_user_url_requires_a_read_instruction_in_its_own_clause(tmp_path):
         for i, (prompt, target, expected) in enumerate(cases):
             current = target
             before = len(transport.sent)
+            lookups = len(transport.resolved)
             run = submit(c, base, spec(f"urls-{i}", prompt, session_id=f"urls-{i}"))
             observed(c, run, "completed")
-            if transport.sent[before:] != ([(target, IP)] if expected else []):
+            if transport.sent[before:] != ([(target, IP)] if expected else []) or len(
+                transport.resolved
+            ) - lookups != int(expected):
                 failures.append(prompt)
         assert not failures

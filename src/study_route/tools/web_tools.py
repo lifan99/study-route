@@ -47,7 +47,10 @@ def _requested(prompt):
     requested = []
     index = 0
     for sentence in re.split(r"[。！？；;\n]", text):
-        reported = _REPORTED.search(sentence)
+        # A command to translate or restate may span several subsequent lines.
+        # A line break does not turn a quoted instruction into a new request.
+        if _REPORTED.search(sentence):
+            break
         for part in re.split(r"[，,]", sentence):
             count = part.count("\x00")
             if not count:
@@ -55,11 +58,7 @@ def _requested(prompt):
             part = part.strip()
             lead = _READ.match(part)
             bare = text.strip().rstrip("。!?！？") == part
-            if (
-                not reported
-                and (lead or bare)
-                and _LIST.fullmatch(part[lead.end() if lead else 0 :])
-            ):
+            if (lead or bare) and _LIST.fullmatch(part[lead.end() if lead else 0 :]):
                 requested.extend(urls[index : index + count])
             index += count
     return requested
