@@ -250,7 +250,7 @@ class Case(_Frozen):
     @model_validator(mode="after")
     def check_scene(self) -> Self:
         expected = {"W01": "solve", "W02": "research"}.get(self.case_id, "chat")
-        if self.case_id not in CASE_IDS or self.scene.entry != expected:
+        if self.case_id not in CASE_IDS | {"SMOKE"} or self.scene.entry != expected:
             raise ValueError("invalid v1 case or entry")
         _unique(self.tags)
         tools = _unique(self.scene.tools)
@@ -346,6 +346,8 @@ def load_bank(root: Path) -> tuple[Case, ...]:
     for number, line in enumerate(_read(root, "v1.jsonl").splitlines(), 1):
         try:
             card = json.loads(line, object_pairs_hook=_object)
+            if card["case_id"] not in CASE_IDS:
+                raise ValueError("not a published card")
             scene = card["scene"]
             for name, index in (("materials", materials), ("pages", pages)):
                 pointers = scene.get(name, [])

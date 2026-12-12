@@ -1,0 +1,473 @@
+"""Sequence real activities, then bounded failure diagnostics. No model logic here."""
+
+import fcntl
+import os
+import sys
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+from dataclasses import asdict, dataclass, field
+from time import monotonic_ns
+from uuid import uuid4
+
+from . import dialogue, workflow
+from .cases import Case, Key, Obj, _dump
+from .chat import Chat
+from .checks import assess
+from .diagnosis import explain, select
+from .evidence import Facts
+from .grading import Judge, grade
+from .journal import Journal, _private, _root
+from .metrics import summarize
+from .observations import CallContext
+from .policy import grant_for
+from .preflight import _price, inspect, issues
+from .probes import ProbeSender, search_pair, supplement
+from .profile import Profile, _digest, freeze
+from .review import sample, verdicts
+from .sandbox import Instance, _events, _references, cleanup, instance
+from .suites import is_partial, schedule
+from .transport import ask, direct, guarded, offline_guarded
+
+Fixed = Callable[[Case, Key], AbstractContextManager[str]]
+
+
+def smoke() -> Case:
+    """One unscored synthetic connection check, with an independent authorization."""
+    rubric = dict(
+        revision="v1",
+        criteria=["连通"],
+        counterexample="服务不可用",
+        alternatives=[],
+        queries=[],
+        stages=[
+            dict(
+                node_id="connect",
+                required=["回执"],
+                forbidden=[],
+                evidence=[],
+                assertions=[dict(kind="reply")],
+                paths=[dict(actions=[], model_calls=2, reserved_tokens=16000)],
+            )
+        ],
+    )
+    return Case.model_validate_json(
+        _dump(
+            dict(
+                case_id="SMOKE",
+                revision="v1",
+                tags=[],
+                scene=dict(
+                    entry="chat",
+                    tools=[],
+                    memory_enabled=False,
+                    grants=[dict(role="primary", purpose="answer", refs=[])],
+                ),
+                user=dict(
+                    context=[],
+                    max_turns=1,
+                    max_waits=0,
+                    timeout_s=120,
+                    nodes=[dict(node_id="connect", prompt="连通测试。请简短回复你好。")],
+                ),
+                rubric=dict(ref="connect", sha256=_digest(rubric), **rubric),
+            )
+        )
+    )
+
+
+def claim(journal: Journal, slot: Key, ordinal: int) -> bool:
+    """put is idempotent for equal payloads. A new token makes contenders distinct."""
+    if (
+        slot.role not in {"control", "probe"}
+        or Key(slot.case_id, slot.revision, "primary", ordinal) not in journal.manifest.keys
+    ):
+        raise ValueError("unscheduled claim")
+    try:
+        journal.put(slot, "diagnosis:claim", dict(ordinal=ordinal, token=uuid4().hex))
+    except ValueError:
+        if "diagnosis:claim" not in _events(journal, slot):
+            raise
+        return False
+    return True
+
+
+def calibrate(journal: Journal) -> None:
+    """Remember only a batch id. Never scan sibling batch directories."""
+    root = journal.directory.parent
+    _root(root)
+    path = root / (".calibration-" + journal.manifest.profile.mode)
+    flags = os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags, 0o600), "r+b") as marker:
+        _private(path)
+        fcntl.flock(marker, fcntl.LOCK_EX)
+        owner = marker.read(33)
+        if not owner:
+            owner = journal.batch.encode()
+            marker.write(owner)
+            marker.flush()
+            os.fsync(marker.fileno())
+        journal.put(
+            journal.manifest.keys[0],
+            "batch:calibration",
+            dict(first=owner == journal.batch.encode()),
+        )
+
+
+@contextmanager
+def _timed(journal, key, stage):
+    start = monotonic_ns()
+    yield
+    journal.put(key, "timing:" + stage, dict(elapsed_ms=(monotonic_ns() - start) // 1_000_000))
+
+
+def _simulate(app: Instance, payload: Obj) -> Obj:
+    j, key, profile, item = app.journal, app.key, app.profile, app.case
+    count = sum(k.startswith("dialogue:simulate:") for k in _events(j, key))
+    current = app.effective
+    ctx = CallContext(
+        key,
+        "simulator",
+        "simulate",
+        _digest(["simulate", asdict(key), count]),
+        _references(item),
+        grant_for(current, profile, "simulator", "simulate"),
+        current,
+    )
+    args = (j, profile, item, lambda: ctx)
+    with (
+        guarded(direct(), *args) if j.manifest.live else offline_guarded(app.fixed_endpoint, *args)
+    ) as transport:
+        return ask(transport, profile, "simulator", payload)
+
+
+def _paused(snapshot):
+    return bool(snapshot["pending"] or snapshot["paused"])
+
+
+def _facts(rows):
+    return tuple(
+        Facts.model_validate_json(_dump(r)) for e, r in rows.items() if e.startswith("facts:")
+    )
+
+
+def _branches(turns):
+    return [
+        (
+            f.node_id,
+            f.branch,
+            [a.get("digest") for a in f.product.get("clarifications", [])],
+            [(d.get("choice"), d.get("target_digest")) for d in f.product.get("decisions", [])],
+        )
+        for f in turns
+    ]
+
+
+@dataclass
+class _Batch:
+    journal: Journal
+    items: dict[str, Case]
+    fixed: Fixed | None
+    stack: ExitStack
+    suite: str
+    apps: dict[Key, Instance] = field(default_factory=dict)
+
+    @property
+    def profile(self):
+        return self.journal.manifest.profile
+
+    def endpoint(self, item, key):
+        return self.stack.enter_context(self.fixed(item, key)) if self.fixed else None
+
+    def seal(self, f: Facts):
+        j = self.journal
+        j.put(f.key, "facts:" + f.run_id, f.model_dump(mode="json"))
+        s = j.snapshot()
+        print(
+            _dump(
+                dict(
+                    batch=j.batch,
+                    case_id=f.key.case_id,
+                    ordinal=f.key.ordinal,
+                    role=f.key.role,
+                    node=f.node_id,
+                    position=j.manifest.keys.index(f.key) + 1 if f.key.role == "primary" else None,
+                    planned=len(j.manifest.keys),
+                    spent=s["spent"],
+                    held=s["held"],
+                )
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def attempt(self, key):
+        j = self.journal
+        item = self.items[key.case_id]
+        rows = _events(j, key)
+        if "verdict:original" in rows or "attempt:skipped" in rows or "smoke:result" in rows:
+            return
+        if "attempt:complete" in rows:
+            turns = _facts(rows)
+            if rows["attempt:complete"]["digest"] != _digest(
+                [f.model_dump(mode="json") for f in turns]
+            ):
+                raise ValueError("unsealed attempt")
+            endpoint = self.endpoint(item, key)
+        else:
+            if any(
+                k.startswith(
+                    ("attempt:", "sandbox:", "chat:", "workflow:", "facts:", "observation:")
+                )
+                for k in rows
+            ) or any(c["key"] == asdict(key) for c in j.snapshot()["calls"].values()):
+                raise RuntimeError("reconcile before continuing")
+            j.put(key, "attempt:intent", dict(token=uuid4().hex))
+            endpoint = self.endpoint(item, key)
+            with (
+                _timed(j, key, "task"),
+                instance(j, key, item, self.profile, fixed_endpoint=endpoint) as app,
+            ):
+                self.apps[key] = app
+                if item.scene.entry == "chat":
+                    turns = dialogue.play(
+                        Chat(app, j, key),
+                        item,
+                        lambda payload: _simulate(app, payload),
+                        on_turn=self.seal,
+                    )
+                else:
+                    turns = workflow.play(app, item, j, key)
+                    for f in turns:
+                        self.seal(f)
+                j.put(
+                    key,
+                    "attempt:complete",
+                    dict(digest=_digest([f.model_dump(mode="json") for f in turns])),
+                )
+        if self.suite == "smoke":
+            ok = bool(
+                turns
+                and turns[0].sent
+                and turns[0].product["state"] == "completed"
+                and turns[0].delivery.get("answer")
+            )
+            j.put(key, "smoke:result", dict(ok=ok))
+        elif not _paused(j.snapshot()):
+            with _timed(j, key, "grading"):
+                disabled = bool(issues(item, self.profile, "judge", fixed=self.fixed is not None))
+                grade(
+                    item,
+                    turns,
+                    assess(item, turns),
+                    Judge(j, key, endpoint=endpoint, disabled=disabled),
+                )
+
+    def diagnose(self):
+        j = self.journal
+        failures = {}
+        scores = verdicts(j.snapshot())
+        for key in j.manifest.keys:
+            if key not in scores or scores[key].independent != "fail":
+                continue
+            rows = _events(j, key)
+            if "diagnosis:final" in rows:
+                continue
+            item = self.items[key.case_id]
+            turns = _facts(rows)
+            result = scores[key]
+            if "diagnosis:free" not in rows:
+                with _timed(j, key, "diagnosis"):
+                    free = explain(item, turns, result, {})
+                    target = next((f for f in turns if f.run_id == free["run_id"]), None)
+                    pair = rows.get("diagnosis:search")
+                    if pair is None:
+                        pair = (
+                            search_pair(self.apps[key], item, target)
+                            if key in self.apps and target
+                            else dict(status="skipped", reason="original_unavailable")
+                        )
+                        j.put(key, "diagnosis:search", pair)
+                    j.put(key, "diagnosis:free", explain(item, turns, result, dict(search=pair)))
+            failures[key] = _events(j, key)["diagnosis:free"]
+            skipped = {
+                role: reasons
+                for role in failures[key]["eligible"]
+                if (reasons := issues(item, self.profile, role, fixed=self.fixed is not None))
+            }
+            if skipped and "diagnosis:skipped" not in rows:
+                j.put(key, "diagnosis:skipped", skipped)
+        for slot in select(j.snapshot()):
+            if slot not in select(j.snapshot()):
+                continue
+            source = next(
+                (
+                    k
+                    for k, d in failures.items()
+                    if k.case_id == slot.case_id and slot.role in d["eligible"]
+                ),
+                None,
+            )
+            if source and claim(j, slot, source.ordinal):
+                with _timed(j, slot, "diagnosis"):
+                    self.extra(slot, source, failures[source])
+        for key in failures:
+            self.finish_diagnosis(key)
+
+    def extra(self, slot, source, free):
+        j = self.journal
+        item = self.items[slot.case_id]
+        snap = j.snapshot()
+        reason = None
+        if _paused(snap):
+            reason = "unresolved"
+        elif issues(item, self.profile, slot.role, fixed=self.fixed is not None):
+            reason = "configuration"
+        elif (
+            self.fixed is None
+            and (_price(self.profile.route(slot.role)) or 0) > j.cap - snap["spent"] - snap["held"]
+        ):
+            reason = "budget"
+        elif slot.role == "probe" and source not in self.apps:
+            reason = "original_unavailable"
+        if reason:
+            j.put(slot, "attempt:skipped", dict(reason=reason))
+        elif slot.role == "control":
+            self.attempt(slot)
+        else:
+            target = next(t for t in _facts(_events(j, source)) if t.run_id == free["run_id"])
+            result = supplement(item, target, ProbeSender(self.apps[source]))
+            j.put(slot, "diagnosis:result", result)
+            if result["status"] == "skipped":
+                j.put(slot, "attempt:skipped", dict(reason=result["reason"]))
+
+    def finish_diagnosis(self, key):
+        j = self.journal
+        scores = verdicts(j.snapshot())
+        rows = _events(j, key)
+        turns = _facts(rows)
+        contrasts = dict(search=rows.get("diagnosis:search", {}))
+        for role in ("probe", "control"):
+            slot = Key(key.case_id, key.revision, role, 1)
+            extra = _events(j, slot)
+            if extra.get("diagnosis:claim", {}).get("ordinal") != key.ordinal:
+                continue
+            if role == "probe":
+                contrasts["supplement"] = extra.get("diagnosis:result", {})
+            elif slot in scores:
+                p, c = self.profile.primary, self.profile.control
+                other = _facts(extra)
+                contrasts["control"] = dict(
+                    independent=scores[slot].independent,
+                    same_branch=bool(
+                        other
+                        and _branches(turns) == _branches(other)
+                        and not any(f.product.get("branch_changed") for f in other)
+                    ),
+                    provider_changed=(p.channel, p.endpoint) != (c.channel, c.endpoint),
+                    effort_changed=p.reasoning_effort != c.reasoning_effort,
+                )
+        j.put(
+            key, "diagnosis:final", explain(self.items[key.case_id], turns, scores[key], contrasts)
+        )
+
+    def run(self):
+        j = self.journal
+        keys = j.manifest.keys
+        for key in keys:
+            if _paused(j.snapshot()):
+                return False
+            self.attempt(key)
+        if _paused(j.snapshot()):
+            return False
+        if self.suite != "smoke":
+            self.diagnose()
+        snapshot = j.snapshot()
+        if _paused(snapshot):
+            return False
+        results = verdicts(snapshot)
+        settled = True
+        for key, app in self.apps.items():
+            if any(
+                f.product.get("unknown") or f.branch == "unknown_command"
+                for f in _facts(_events(j, key))
+            ) or not cleanup(app):
+                settled = False
+        if self.suite == "smoke":
+            completed = _events(j, keys[0]).get("smoke:result", {}).get("ok", False)
+        else:
+            completed = settled and all(
+                k in results and results[k].independent not in ("skipped", "invalid") for k in keys
+            )
+            if (
+                self.suite == "standard"
+                and completed
+                and keys == schedule(tuple(self.items.values()), "standard")
+                and not is_partial(keys, "standard")
+            ):
+                calibrate(j)
+            else:
+                j.put(keys[0], "batch:calibration", dict(first=False))
+            j.put(keys[0], "batch:sample", dict(keys=[asdict(k) for k in sample(j.snapshot())]))
+        return completed and settled
+
+
+def execute(
+    journal: Journal,
+    profile: Profile,
+    bank: tuple[Case, ...],
+    *,
+    suite: str | None = None,
+    fixed: Fixed | None = None,
+    live: bool = False,
+) -> Obj:
+    """Run only after explicit live opt-in or via a test-supplied loopback factory."""
+    j = journal
+    keys = j.manifest.keys
+    if (
+        (profile.mode == "live") != live
+        or (fixed is None) != live
+        or freeze(profile, bank, keys, live) != j.manifest
+    ):
+        raise ValueError("unapproved or changed evaluation")
+    rows = _events(j, keys[0])
+    suite = suite or rows.get("batch:suite", {}).get("suite", "standard")
+    if suite == "smoke":
+        if bank != (smoke(),) or keys != (Key("SMOKE", "v1", "primary", 1),):
+            raise ValueError("invalid smoke check")
+    elif any(c.case_id == "SMOKE" for c in bank) or any(k.role != "primary" for k in keys):
+        raise ValueError("invalid primary schedule")
+    else:
+        repeats = max(k.ordinal for k in keys) if suite == "full" else 3
+        selected = frozenset(k.case_id for k in keys)
+        if keys != schedule(bank, suite, repeat=repeats, only=selected):
+            raise ValueError("schedule does not match the selected suite")
+    partial = is_partial(keys, suite) if suite != "smoke" else None
+    j.put(keys[0], "batch:suite", dict(suite=suite))
+    info = inspect(bank, profile, keys, live, j.cap)
+    before = j.snapshot()
+    approved = (
+        info["live_ready"]
+        if live
+        else all(
+            not issues(c, profile, role, fixed=True)
+            for c in bank
+            for role in ("primary", "simulator")
+            if c.case_id in info["roles"][role]["cases"]
+        )
+    )
+    completed = False
+    if approved:
+        with ExitStack() as stack:
+            completed = _Batch(j, {c.case_id: c for c in bank}, fixed, stack, suite).run()
+    after = j.snapshot()
+    return dict(
+        batch=j.batch,
+        complete=completed,
+        partial=partial,
+        suite=suite,
+        label="真实模型、固定网页样本" if live else "固定模型演练",
+        spent=after["spent"],
+        held=after["held"],
+        sends=summarize(after)["sent"] - summarize(before)["sent"],
+        review=_events(j, keys[0]).get("batch:sample", {}).get("keys", []),
+    )

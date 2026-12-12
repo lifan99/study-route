@@ -120,10 +120,19 @@ _SEVERE = {
 
 
 def sample(snapshot: Obj) -> tuple[Key, ...]:
-    """Calibrate all complete standard batches when earlier batch history is unavailable."""
+    """Only the first complete standard batch per mode triggers routine calibration."""
     results = verdicts(snapshot)
     keys = tuple(Key(**a["key"]) for a in snapshot["attempts"])
-    standard = not is_partial(keys, "standard")
+    first = next(
+        (
+            e["value"]["first"]
+            for row in snapshot["attempts"]
+            for e in row["events"]
+            if e["event"] == "batch:calibration"
+        ),
+        True,
+    )
+    standard = first and not is_partial(keys, "standard")
     reviewed = verdicts(snapshot, basis="reviewed")
     categories = set()
     selected = []

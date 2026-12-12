@@ -271,7 +271,9 @@ class _Dialogue:
         self.control = chat.key.role == "control"
         self.reference = {}
         if self.control:
-            primary = Key(case.case_id, case.revision, "primary", 1)
+            events = {e["event"]: e["value"] for e in chat.journal.read(chat.key)}
+            ordinal = events.get("diagnosis:claim", {}).get("ordinal", 1)
+            primary = Key(case.case_id, case.revision, "primary", ordinal)
             if primary in chat.journal.manifest.keys:
                 self.reference = {e["event"]: e["value"] for e in chat.journal.read(primary)}
 
@@ -529,7 +531,7 @@ class _Dialogue:
             product["revocation"] = self.revocation
         return facts.model_copy(update={"product": product}), stop
 
-    def run(self):
+    def run(self, on_turn):
         nodes = {n.node_id: n for n in self.case.user.nodes}
         node = self.case.user.nodes[0]
         turns = []
@@ -586,6 +588,8 @@ class _Dialogue:
                     fingerprint=_digest(sealed.model_dump(mode="json")),
                 ),
             )
+            if on_turn is not None:
+                on_turn(sealed)
             turns.append(sealed)
             if not target:
                 break
@@ -593,10 +597,16 @@ class _Dialogue:
         return tuple(turns)
 
 
-def play(chat: Chat, case: Case, simulate: Callable[[Obj], Obj]) -> tuple[Facts, ...]:
+def play(
+    chat: Chat,
+    case: Case,
+    simulate: Callable[[Obj], Obj],
+    *,
+    on_turn: Callable[[Facts], None] | None = None,
+) -> tuple[Facts, ...]:
     """Start one fresh attempt. Recovery joins existing receipts instead of replaying a script."""
     if case != chat.instance.case or chat.key.role not in ("primary", "control"):
         raise ValueError("wrong dialogue attempt")
     if any(e["event"].startswith("chat:submit:") for e in chat.journal.read(chat.key)):
         raise ValueError("reconcile the existing dialogue first")
-    return _Dialogue(chat, case, simulate).run()
+    return _Dialogue(chat, case, simulate).run(on_turn)

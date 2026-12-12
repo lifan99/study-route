@@ -1,0 +1,154 @@
+"""Check frozen inputs and quote upper bounds. Never resolve a secret or probe a route."""
+
+import os
+from collections import Counter
+from dataclasses import asdict
+from pathlib import Path
+
+from study_route.activities.durable import Inputs
+from study_route.runtime.tool_budget import CHAT_LIMITS, GENERAL_TOOL_PROTOCOL
+
+from .cases import Case, Key, Obj, load_bank
+from .cost import quote
+from .journal import _money
+from .policy import allowed
+from .profile import Profile, Route, freeze
+from .sandbox import _references
+
+_PURPOSE = dict(
+    primary="answer", simulator="simulate", judge="grade", probe="verify", control="answer"
+)
+
+
+def _price(route: Route) -> int | None:
+    if route.price and route.bounds:
+        try:
+            amount = quote(
+                route.price.model_dump(mode="json"), route.bounds.model_dump(mode="json")
+            )
+            _money(amount)
+            return amount
+        except (ValueError, ArithmeticError):
+            pass
+    return None
+
+
+def issues(item: Case, profile: Profile, role: str, *, fixed: bool) -> list[str]:
+    """Require the actual receiver, purpose, and union of source dependencies."""
+    out = []
+    route = profile.route(role)
+    if not route.endpoint or not route.model:
+        out.append("route")
+    if not allowed(item, profile, role, _PURPOSE[role], _references(item)):
+        out.append("authorization")
+    if fixed:
+        return out
+    workflow = item.scene.entry != "chat" and role in ("primary", "control")
+    capability = "json_schema" if workflow else "json_object"
+    if capability not in route.capabilities:
+        out.append(capability)
+    if workflow and route.reasoning_effort:
+        out.append("unsupported_workflow_effort")
+    name = route.key_env
+    if (
+        not name
+        or name.startswith(("ZHIBU_", "PYTHON", "LD_", "STUDYROUTE_"))
+        or name in {"HOME", "PATH", "LANG", "TMPDIR"}
+        or name not in frozenset(os.environ)
+    ):
+        out.append("credential")
+    required = (Inputs.limits if workflow else CHAT_LIMITS).stage_output_tokens
+    if not route.bounds or (role not in ("simulator", "judge") and route.bounds.output < required):
+        out.append("bounds")
+    if not route.price or (route.bounds and _price(route) is None):
+        out.append("price")
+    return out
+
+
+def inspect(
+    bank: tuple[Case, ...], profile: Profile, keys: tuple[Key, ...], live: bool, cap: int | None
+) -> Obj:
+    if cap is not None:
+        _money(cap)
+    if profile.mode == "live" and any(c.case_id != "SMOKE" for c in bank):
+        # Re-read pinned recipes before live use, including when called without the CLI.
+        published = {c.case_id: c for c in load_bank(Path(__file__).with_name("bank"))}
+        if any(published.get(c.case_id) != c for c in bank):
+            raise ValueError("unpublished or changed live card")
+    manifest = freeze(profile, bank, keys, profile.mode == "live")
+    if any(k.role != "primary" for k in keys) or GENERAL_TOOL_PROTOCOL != 3 or manifest.engine != 2:
+        raise ValueError("unsupported protocol or schedule")
+    counts = Counter(k.case_id for k in keys)
+    roles = {
+        role: dict(
+            recipient=profile.recipient(role),
+            blocked={},
+            cases=[],
+            per_request_micro_cny=_price(profile.route(role)),
+        )
+        for role in _PURPOSE
+    }
+    turns = 0
+    requests = Counter()
+    required = {"primary", "simulator"}
+    for c in bank:
+        n = counts[c.case_id]
+        if not n:
+            continue
+        turns += n * c.user.max_turns
+        maximum = c.user.max_turns * CHAT_LIMITS.max_model_calls
+        smoke = c.case_id == "SMOKE"
+        uses = {"primary": n * maximum}
+        if not smoke:
+            uses["control"] = maximum
+            if c.scene.entry == "chat" and any(m.access == "selected" for m in c.scene.materials):
+                uses["probe"] = 1
+            if any(
+                "=" in fact and not fact.partition("=")[2].startswith(">") for fact in c.user.facts
+            ):
+                uses["simulator"] = 2 * (n + 1)
+            if any(a.kind == "judge" for s in c.rubric.stages for a in s.assertions):
+                uses["judge"] = n + 1
+        requests.update(uses)
+        for role in uses:
+            roles[role]["cases"].append(c.case_id)
+            if failures := issues(c, profile, role, fixed=False):
+                roles[role]["blocked"][c.case_id] = failures
+
+    missing = [r for r in requests if roles[r]["blocked"]]
+    if profile.mode != "live":
+        missing.append("live_profile")
+    if not cap or (roles["primary"]["per_request_micro_cny"] or 0) > cap:
+        missing.append("budget")
+    upper = tokens = 0
+    for role, total in requests.items():
+        bounds = profile.route(role).bounds
+        amount = roles[role]["per_request_micro_cny"]
+        tokens = (
+            tokens + total * (bounds.input + bounds.output)
+            if bounds and tokens is not None
+            else None
+        )
+        upper = upper + total * amount if amount is not None and upper is not None else None
+    return dict(
+        cases=len(counts),
+        attempts=len(keys),
+        turns=turns,
+        sends=0,
+        live_requested=live,
+        live_ready=not required.union({"budget", "live_profile"}).intersection(missing),
+        missing=missing,
+        roles=roles,
+        requests=dict(requests),
+        request_range=[0, sum(requests.values())],
+        token_range=[0, tokens],
+        cost_micro_cny=[0, upper],
+        cap_micro_cny=cap,
+        covers_worst_case=cap >= upper if cap is not None and upper is not None else None,
+        assumptions="暂无实测样本。下限按未发请求，上限按每题最长对话、每轮最多 8 次主模型调用，含必要模拟与盲评、每题至多一次对照与一次补证。按各渠道输入输出上限和最高适用价估算，缺项为未知。专项另受测评 8 次调用上限约束，先触及按跳过处理。金额单位为微元。",
+        limits=asdict(manifest.limits),
+        workflow_limits=asdict(Inputs.limits),
+        engine=manifest.engine,
+        protocol=manifest.protocol,
+        fingerprint=manifest.fingerprint,
+    )

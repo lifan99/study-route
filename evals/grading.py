@@ -240,6 +240,7 @@ class Judge:
     journal: Journal
     key: Key
     endpoint: str | None = field(default=None, kw_only=True)
+    disabled: bool = field(default=False, kw_only=True)
 
     @property
     def call_id(self):
@@ -277,6 +278,8 @@ class Judge:
             e.startswith(f"observation:{self.call_id}:") for e in events
         ):
             return dict(status="judge_unresolved")
+        if self.disabled:
+            return dict(status="judge_unavailable")
         effective = _effective(case, events)
         refs = _sources(case, facts)
         for f in facts:

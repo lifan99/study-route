@@ -495,6 +495,19 @@ class Instance:
 
 def _settled(app):
     events = _events(app.journal, app.key)
+    for name in events:
+        if (
+            name.startswith("chat:submit:")
+            and name.replace("chat:submit:", "chat:receipt:", 1) not in events
+        ):
+            return False
+        if name.startswith("chat:command:") and "chat:result:" + name not in events:
+            return False
+        if (
+            name.startswith("dialogue:replay:")
+            and name.replace("dialogue:replay:", "dialogue:replay_result:", 1) not in events
+        ):
+            return False
     if "workflow:submit" in events and "workflow:receipt" not in events:
         return False
     if any(
@@ -632,9 +645,34 @@ def instance(
                 )
                 yield app
         if app._release:
-            _restore(root, journal, key, fixed_endpoint)
-            if _settled(app):
-                shutil.rmtree(root)
+            _release_locked(app)
+
+
+def _release_locked(app):
+    data = _restore(app.root, app.journal, app.key, app.fixed_endpoint)
+    if any(getattr(app, name) != value for name, value in data.items()):
+        raise ValueError("changed instance identity")
+    if not _settled(app):
+        return False
+    shutil.rmtree(app.root)
+    return True
+
+
+def cleanup(app: Instance) -> bool:
+    """Recheck a stopped attempt under its original lock, without restarting a worker."""
+    j = app.journal
+    if not app.client.is_closed or app.root != _validate(
+        j, app.key, app.case, app.profile, app.fixed_endpoint
+    ):
+        raise ValueError("not a stopped batch instance")
+    path = app.root.with_suffix(".lock")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as lock:
+        _private(path)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        snapshot = j.snapshot()
+        if snapshot["pending"] or snapshot["paused"]:
+            return False
+        return _release_locked(app)
 
 
 if __name__ == "__main__":
