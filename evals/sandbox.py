@@ -473,6 +473,7 @@ class Instance:
     libraries: Obj
     files: Obj
     memories: Obj
+    fixed_endpoint: str | None = None
     _release: bool = False
 
     @property
@@ -618,7 +619,17 @@ def instance(
                     client.put(
                         "/api/chat-settings", json={"web_mode": "public", "revision": 0}
                     ).raise_for_status()
-                app = Instance(client, base, root, case, profile, journal, key, **data)
+                app = Instance(
+                    client,
+                    base,
+                    root,
+                    case,
+                    profile,
+                    journal,
+                    key,
+                    fixed_endpoint=fixed_endpoint,
+                    **data,
+                )
                 yield app
         if app._release:
             _restore(root, journal, key, fixed_endpoint)
