@@ -41,7 +41,7 @@ def runtime_visibility(
     if chat_gateway is None or (editions and gateway_version != row["capability_version"]):
         return PublicVisibility("unavailable")
     try:
-        verified = chat_gateway.guard(db, pid, tid, check_memory=False)
+        verified = chat_gateway.guard(db, pid, tid, check_memory=False, action="history")
     except Failure:
         if editions:
             state = editions_visibility(db, pid, editions)

@@ -684,6 +684,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/chat-recipient": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Recipient */
+        get: operations["get_recipient_api_projects__project_id__chat_recipient_get"];
+        /** Set Recipient */
+        put: operations["set_recipient_api_projects__project_id__chat_recipient_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project_id}/organizer": {
         parameters: {
             query?: never;
@@ -2467,6 +2485,22 @@ export interface components {
             material_ids: string[];
             /** Questions */
             questions: (components["schemas"]["ChoiceCard"] | components["schemas"]["TextCard"])[];
+        };
+        /** RecipientChoice */
+        RecipientChoice: {
+            /** Enabled */
+            enabled: boolean;
+            /** Revision */
+            revision: string;
+        };
+        /** RecipientStatus */
+        RecipientStatus: {
+            /** Enabled */
+            enabled: boolean;
+            /** Revision */
+            revision: string;
+            /** Recipient */
+            recipient: string | null;
         };
         /** Request */
         Request: {
@@ -4843,6 +4877,99 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ChatWebSettings"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_recipient_api_projects__project_id__chat_recipient_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecipientStatus"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    set_recipient_api_projects__project_id__chat_recipient_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecipientChoice"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecipientStatus"];
                 };
             };
             /** @description Forbidden */

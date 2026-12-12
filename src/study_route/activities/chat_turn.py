@@ -29,7 +29,7 @@ from study_route.tools import (
     TurnView,
 )
 
-from . import chat_context, chat_web, tool_steps
+from . import chat_context, chat_web, tool_scope, tool_steps
 from .chat_support import SupportReview, answer_claims, supported_claims
 from .research import Provider
 from .turn_tools import TurnGateway
@@ -257,6 +257,7 @@ class ChatGateway(TurnGateway):
     max_model_calls: int = 8
     max_searches: int = 2
     open_admission: bool = False
+    shared_demo: bool = False
     all_model_projects: bool = False
     private_input_projects: frozenset[str] = frozenset()
     tool_protocol_version: int | None = None
@@ -291,11 +292,37 @@ class ChatGateway(TurnGateway):
             pid, {} if isinstance(editions, library.LibraryEditions) else editions
         )
 
-    def guard(self, db, pid, tid, *, check_memory=True):
+    def guard(self, db, pid, tid, *, check_memory=True, action="read"):
         policy = self.library_policy(db, pid)
-        ctx, verified = chat_context.checked_context(
-            db, pid, tid, check_memory=check_memory, policy=policy
+        legacy_view = (
+            action == "history"
+            and not db.execute(
+                "SELECT 1 FROM runtime_chat_context WHERE turn_id=? AND json_type(context,'$.tool_scope')='object'",
+                (tid,),
+            ).fetchone()
         )
+        if self.tool_protocol_version == GENERAL_TOOL_PROTOCOL and not legacy_view:
+            pinned = tool_scope.pin(db, pid, tid, self.model.route_id)
+            if pinned.demo != self.shared_demo or pinned.route != self.route_id:
+                raise Failure("scope_changed")
+            ctx, verified = tool_scope.checked(
+                db,
+                pinned,
+                action,
+                tool_scope.dependencies(db, tid),
+                policy=policy,
+                web_route=self.web_route,
+            )
+            if blocked := self.dispatch_blocker(
+                pid, verified if verified is not None else ctx["editions"]
+            ):
+                raise Failure(blocked)
+        else:
+            ctx, verified = chat_context.checked_context(
+                db, pid, tid, check_memory=check_memory, policy=policy
+            )
+            if ctx.get("tool_scope"):
+                raise Failure("scope_changed")
         if (
             ctx.get("attachments") or ctx.get("external_conversation")
         ) and pid not in self.private_input_projects:
@@ -313,7 +340,11 @@ class ChatGateway(TurnGateway):
 
     def library_policy(self, db, pid):
         return scope.Policy(
-            bool(self.model_project(pid) and self.model and self.model.enabled),
+            (
+                tool_scope.status(db, pid, self)["enabled"]
+                if self.tool_protocol_version == GENERAL_TOOL_PROTOCOL
+                else bool(self.model_project(pid) and self.model and self.model.enabled)
+            ),
             self.route_id,
             page_vision.identity(db, self.vision),
         )
@@ -331,6 +362,19 @@ class ChatGateway(TurnGateway):
             raise Denied("当前对话模型不支持所选思考档位")
         if req.source and (req.attachment_ids or req.import_id):
             raise Denied("阅读器选段只允许原版原段")
+        if (
+            self.tool_protocol_version == GENERAL_TOOL_PROTOCOL
+            and not tool_scope.status(db, pid, self)["enabled"]
+            and (
+                req.source
+                or req.attachment_ids
+                or req.import_id
+                or req.material_ids
+                or req.question_id
+                or req.parent_run_id
+            )
+        ):
+            raise Denied("请先核对聊天模型接收方并授权私人来源")
         explicit = super().pin(db, pid, req)
         if req.web_requested and (
             not self.web_route or not chat_context.chat_settings.consent(db)[0]
@@ -392,6 +436,17 @@ class ChatGateway(TurnGateway):
         ):
             return False
         try:
+            if self.tool_protocol_version == GENERAL_TOOL_PROTOCOL:
+                authority = tool_scope.pin(db, pid, tid, self.model.route_id)
+                tool_scope.checked(
+                    db,
+                    authority,
+                    "external",
+                    (),
+                    policy=self.library_policy(db, pid),
+                    web_route=self.web_route,
+                )
+                return True
             pin = chat_context.load(db, pid, tid).get("web")
         except Failure:
             return False
@@ -775,6 +830,13 @@ def _stage(
             packet["previous_quotes"] = previous
         if context.get("tool_protocol") == GENERAL_TOOL_PROTOCOL:
             packet = tool_steps.fit_packet(packet, stage)
+
+            def record(db):
+                tool_scope.remember_inputs(
+                    db, execution.tid, step, tool_scope.packet_refs(db, execution.tid, packet)
+                )
+
+            before_send = partial(before_send, record=record)
         if len(encode_context(packet)) > MAX_CONTEXT_CHARS:
             raise Failure("model_input_budget_exhausted")
         try:

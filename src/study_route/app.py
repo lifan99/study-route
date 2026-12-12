@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Annotated, Literal
 
 if TYPE_CHECKING:
@@ -43,6 +44,7 @@ from study_route.activities import (
     quiz,
     reading,
     research,
+    tool_scope,
 )
 from study_route.activities.runtime_bridge import ActivityProjection
 from study_route.activities.turn_tools import TurnGateway
@@ -50,7 +52,7 @@ from study_route.agent import vision
 from study_route.agent.runtime import ModelUnavailable, TutorModel, configured_model
 from study_route.api import schemas
 from study_route.api.activity_views import activity_routes
-from study_route.api.chat_settings import chat_settings_routes, vision_routes
+from study_route.api.chat_settings import chat_settings_routes, recipient_routes, vision_routes
 from study_route.api.material_views import link_issue, material_routes, source_reader
 from study_route.api.organizer_views import organizer_routes
 from study_route.api.path_views import learning_routes
@@ -66,6 +68,7 @@ from study_route.materials import library, ocr
 from study_route.runtime import bridge, contracts, gateway, worker
 from study_route.runtime import store as runtime_store
 from study_route.runtime.service import TurnService
+from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL
 from study_route.source_library import catalog as library_catalog
 from study_route.source_library import folders, management
 from study_route.source_library import selection as library_selection
@@ -138,7 +141,9 @@ def create_app(
     chat_tool_protocol: int | None = None,
     chat_tool_definitions: tuple[ToolDefinition, ...] = (),
 ) -> FastAPI:
-    root = (data_dir or default_data_dir()).resolve()
+    demo = os.getenv("ZHIBU_SHARED_DEMO") == "1"
+    sample = TemporaryDirectory(prefix="zhibu-sample-") if demo else None
+    root = Path(sample.name) if sample else (data_dir or default_data_dir()).resolve()
     root.mkdir(exist_ok=True, parents=True)
     open_db = partial(connect, root)
     with closing(open_db()) as db, db:
@@ -149,7 +154,9 @@ def create_app(
         db.execute("BEGIN IMMEDIATE")
         library.init_db(db)
         service.init_db(db)
-        library_catalog.bootstrap(db)
+        home = library_catalog.bootstrap(db)
+        if demo:
+            db.execute("UPDATE projects SET title='共享样例（只读）' WHERE id=?", (home,))
         library_editions.recover_candidates(db, root)
         management.retry_cleanup(db, root)
         quiz.init_db(db)
@@ -207,14 +214,14 @@ def create_app(
         chat_gateway = replace(chat_gateway, model=ChatModelGateway())
     chat_gateway = replace(
         chat_gateway,
-        vision=chat_gateway.vision or vision.configured(root),
+        vision=vision.Vision(root, False, None)
+        if demo
+        else chat_gateway.vision or vision.configured(root),
         web_provider=web_provider,
         web_accepting=chat_accepting and "chat" in enabled,
+        shared_demo=demo,
     )
-    if chat_accepting:
-        with closing(open_db()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            library_selection.observe_model_policy(db, chat_gateway.library_policy)
+    initial_gateway = chat_gateway
     if chat_gateway.tool_catalog is None:
         catalog = chat_tool_catalog(chat_gateway, web_provider, tuple(chat_tool_definitions))
         chat_gateway = replace(
@@ -222,6 +229,15 @@ def create_app(
         )
     elif chat_tool_definitions or chat_tool_protocol is not None:
         raise ValueError("工具规划协议已经装配，不能二次派生")
+    general = chat_gateway.tool_protocol_version == GENERAL_TOOL_PROTOCOL
+    if chat_accepting:
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if general:
+                tool_scope.observe(db, chat_gateway)
+            library_selection.observe_model_policy(
+                db, (chat_gateway if general else initial_gateway).library_policy
+            )
     chat = gateway.GatewayCapability(
         chat_gateway,
         version=2,
@@ -257,7 +273,9 @@ def create_app(
         capabilities["study"] = study
     runtime = TurnService(
         open_db,
-        ActivityProjection(web_route=chat_gateway.web_route if chat_gateway else None),
+        ActivityProjection(
+            web_route=chat_gateway.web_route, chat_gateway=chat_gateway if general else None
+        ),
         capabilities,
         accepting=runtime_v2,
         activity_admissions=frozenset(activity_admissions - (jobs.TOOLS.keys() - enabled)),
@@ -277,6 +295,10 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if sample:
+            with sample:
+                yield
+            return
         with worker.running(runtime):
             yield
 
@@ -318,6 +340,7 @@ def create_app(
             ),
         )
     )
+    app.include_router(recipient_routes(open_db, chat_gateway))
     app.include_router(organizer_routes(open_db))
     app.include_router(reading_routes(open_db, tutor, enabled, root, runtime))
     app.include_router(learning_routes(open_db, tutor))
@@ -327,6 +350,11 @@ def create_app(
         # Browsers can target loopback from other sites. Only our own page may change it.
         if request.url.hostname not in {"127.0.0.1", "localhost", "::1"}:
             return JSONResponse({"detail": "请从本机地址打开知步"}, status_code=403)
+        if demo and (
+            request.method not in {"GET", "HEAD", "OPTIONS"}
+            or "folders" in request.url.path.split("/")
+        ):
+            return JSONResponse({"detail": "共享样例只读"}, status_code=403)
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             origin = request.headers.get("origin")
             same_origin = f"{request.url.scheme}://{request.url.netloc}"
@@ -395,6 +423,14 @@ def create_app(
 
     @app.get("/api/status", response_model=schemas.ModelStatus)
     def status():
+        if demo:
+            return {
+                "local_folders_enabled": False,
+                "model_configured": False,
+                "chat_model_configured": False,
+                "model": "",
+                "message": "共享样例，只读",
+            }
         return {
             "local_folders_enabled": folders.enabled(),
             "model_configured": getattr(tutor, "configured", True),

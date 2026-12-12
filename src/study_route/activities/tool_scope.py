@@ -1,0 +1,237 @@
+"""Turn-local authority and provenance. Only server projections supply source IDs."""
+
+import hashlib
+import json
+from dataclasses import asdict, dataclass
+
+from study_route.agent.model import endpoint_identity
+from study_route.runtime import ledger
+from study_route.runtime.contracts import Conflict, Denied
+from study_route.runtime.gateway import Failure
+from study_route.turns import store
+
+from . import chat_web
+
+
+def migrate(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS chat_recipients(
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        recipient TEXT NOT NULL, enabled INTEGER NOT NULL, revision INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS chat_model_inputs(
+        turn_id TEXT NOT NULL REFERENCES runtime_chat_context(turn_id),
+        step TEXT NOT NULL, refs TEXT NOT NULL, PRIMARY KEY(turn_id,step))""")
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def observe(db, gateway):
+    """An intervening route change or project withdrawal invalidates outstanding work."""
+    from .chat_turn import tool_execution_route
+
+    current = _digest(gateway.model.route_id)
+    # V2 already recorded the operator route, but had no explicit recipient table.
+    # Do not silently take a different endpoint as the first trusted V3 recipient.
+    legacy = tool_execution_route(gateway.model.route_id, 2)
+    db.execute(
+        """INSERT OR IGNORE INTO chat_recipients
+        SELECT t.project_id, ?, g.route_id = ?, 0 FROM runtime_turns t
+        JOIN runtime_gateway_scopes g ON t.id=g.turn_id
+        WHERE t.capability='chat' AND g.dispatch_blocker IS NULL
+        AND t.rowid=(SELECT max(r.rowid) FROM runtime_turns r
+            JOIN runtime_gateway_scopes s ON s.turn_id=r.id
+            WHERE r.project_id=t.project_id AND r.capability='chat'
+            AND s.dispatch_blocker IS NULL)""",
+        (current, legacy),
+    )
+    for pid, recipient, enabled in db.execute(
+        "SELECT project_id,recipient,enabled FROM chat_recipients"
+    ).fetchall():
+        if current != recipient or (enabled and gateway.dispatch_blocker(pid, {})):
+            db.execute(
+                """UPDATE chat_recipients SET recipient=?, enabled=0,
+                revision=revision+1 WHERE project_id=?""",
+                (current, pid),
+            )
+
+
+def status(db, pid, gateway):
+    store.get_project(db, pid)
+    model = gateway.model
+    target = _digest(model.route_id)
+    row = db.execute(
+        "SELECT recipient,enabled,revision FROM chat_recipients WHERE project_id=?", (pid,)
+    ).fetchone()
+    allowed = not gateway.shared_demo and not gateway.dispatch_blocker(pid, {})
+    endpoint = endpoint_identity(getattr(model, "base_url", ""))
+    display = None
+    if endpoint and allowed:
+        scheme, host, port, path = endpoint
+        host = f"[{host}]" if ":" in host else host
+        display = f"{scheme}://{host}:{port}{path} / {model.model}"
+    return {
+        "enabled": bool(allowed and (not row or (row[0] == target and row[1]))),
+        "recipient": display,
+        "revision": _digest(f"{pid}:{target}:{row[2] if row else 0}"),
+    }
+
+
+def confirm(db, pid, gateway, enabled, revision):
+    before = status(db, pid, gateway)
+    if revision != before["revision"]:
+        raise Conflict("接收方已改变，请重新核对")
+    if gateway.shared_demo or (enabled and gateway.dispatch_blocker(pid, {})):
+        raise Denied("本工作区未开放聊天模型")
+    if before["enabled"] == enabled:
+        return before
+    db.execute(
+        """INSERT INTO chat_recipients VALUES(?,?,?,1)
+        ON CONFLICT(project_id) DO UPDATE SET recipient=excluded.recipient,enabled=excluded.enabled,
+        revision=revision+1""",
+        (pid, _digest(gateway.model.route_id), enabled),
+    )
+    return status(db, pid, gateway)
+
+
+@dataclass(frozen=True)
+class ToolScope:
+    pid: str
+    tid: str
+    recipient: str
+    route: str
+    revision: str
+    private: bool
+    demo: bool
+
+
+def freeze(db, pid, tid, gateway):
+    current = status(db, pid, gateway)
+    recipient = _digest(gateway.model.route_id)
+    if current["enabled"]:
+        db.execute("INSERT OR IGNORE INTO chat_recipients VALUES(?,?,1,0)", (pid, recipient))
+    return asdict(
+        ToolScope(
+            pid,
+            tid,
+            recipient,
+            gateway.route_id,
+            current["revision"],
+            current["enabled"],
+            gateway.shared_demo,
+        )
+    )
+
+
+def pin(db, pid: str, tid: str, recipient: str) -> ToolScope:
+    row = db.execute(
+        """SELECT json_extract(c.context,'$.tool_scope'),g.route_id
+        FROM runtime_chat_context c JOIN runtime_turns t ON t.id=c.turn_id
+        JOIN runtime_gateway_scopes g ON g.turn_id=t.id
+        WHERE c.turn_id=? AND t.project_id=?""",
+        (tid, pid),
+    ).fetchone()
+    if not row or not row[0]:
+        raise Failure("scope_changed")
+    frozen = ToolScope(**json.loads(row[0]))
+    if (pid, tid, _digest(recipient), row[1]) != (
+        frozen.pid,
+        frozen.tid,
+        frozen.recipient,
+        frozen.route,
+    ):
+        raise Failure("scope_changed")
+    return frozen
+
+
+def dependencies(db, tid: str) -> tuple[str, ...]:
+    """Never let an uncited source disappear when a result is saved or republished."""
+    return tuple(
+        row[0]
+        for row in db.execute(
+            """SELECT DISTINCT j.value FROM chat_model_inputs i,
+        json_each(i.refs) j WHERE i.turn_id=? ORDER BY j.value""",
+            (tid,),
+        )
+    )
+
+
+def remember_inputs(db, tid: str, step: str, refs: tuple[str, ...]) -> None:
+    db.execute(
+        "INSERT INTO chat_model_inputs VALUES(?,?,?)", (tid, step, json.dumps(sorted(set(refs))))
+    )
+
+
+def packet_refs(db, tid, packet):
+    """Called after packet fitting. Source contents, credentials and paths stay out of the ledger."""
+    # The gateway already revalidated this context under the same write lock.
+    ctx = json.loads(
+        db.execute("SELECT context FROM runtime_chat_context WHERE turn_id=?", (tid,)).fetchone()[0]
+    )
+    refs = set()
+    if packet.get("selected_materials"):
+        refs.add("editions")
+    if packet.get("goal"):
+        refs.add("goal")
+    if packet.get("question"):
+        refs.add("question")
+    if packet.get("memories"):
+        refs.add("memory")
+    if packet.get("attachments"):
+        refs.update("attachment:" + aid for aid in ctx["attachment_ids"])
+    if packet.get("external_conversation"):
+        refs.add("import:" + ctx["import_id"])
+    if count := len(packet.get("history", ())):
+        refs.update("history:" + tid for tid in ctx["history_ids"][-count:])
+    refs.update("passage:" + p["id"] for p in packet["passages"])
+    for item in packet.get("tool_results", ()):
+        refs.add("slot:" + item["slot"])
+        refs.update("ref:" + item["slot"] + ":" + r for r in item["refs"])
+        if item["tool"] == "kb_files":
+            refs.update("material:" + entry["id"] for entry in item["data"]["files"])
+    if packet.get("web_evidence"):
+        refs.add("slot:" + chat_web.STEP)
+    return tuple(sorted(refs))
+
+
+def checked(db, scope, action, refs, *, policy=None, web_route=None):
+    from . import chat_context
+
+    if action not in {"read", "send", "external", "commit", "publish", "resume", "history"}:
+        raise Failure("scope_changed")
+    if scope.demo and action not in {"read", "history"}:
+        raise Failure("egress_denied")
+    pid, tid = scope.pid, scope.tid
+    purpose = {"commit": "publish", "external": "send", "history": "resume"}.get(action, action)
+    ctx, verified = chat_context.checked_context(db, pid, tid, policy=policy, purpose=purpose)
+    if ctx.get("tool_scope") != asdict(scope):
+        raise Failure("scope_changed")
+    row = db.execute(
+        "SELECT recipient,enabled,revision FROM chat_recipients WHERE project_id=?", (pid,)
+    ).fetchone()
+    if row and (row[0] != scope.recipient or scope.revision != _digest(f"{pid}:{row[0]}:{row[2]}")):
+        raise Failure("scope_changed")
+    if scope.private and (not row or not row[1]):
+        raise Failure("scope_changed")
+    web = ctx.get("web")
+    if action == "external":
+        # Only separately authorized public requests. Never forward private dependencies.
+        if refs or not web:
+            raise Failure("egress_denied")
+    uses_web = any(ref.startswith("slot:external.") for ref in refs)
+    if action == "external" or (uses_web and action != "history"):
+        if not chat_web.has_consent(db, web, web_route if policy else (web or {}).get("route")):
+            raise Failure("scope_changed")
+    return ctx, verified
+
+
+def require(db, scope: ToolScope, action: str, refs: tuple[str, ...]) -> None:
+    saved = ledger.scope(db, scope.tid)
+    if not saved or saved["route_id"] != scope.route or saved["dispatch_blocker"]:
+        raise Failure("scope_changed")
+    seen = dependencies(db, scope.tid)
+    if not set(refs).issubset(seen):
+        raise Failure("scope_changed")
+    # External requests carry only separately authorized public data. For any
+    # derived result, omitted references cannot narrow the server-recorded union.
+    checked(db, scope, action, refs if action == "external" else seen)

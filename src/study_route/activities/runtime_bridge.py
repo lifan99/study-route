@@ -79,7 +79,8 @@ def from_legacy(req: Request, *, structured: bool = False) -> Submission | Activ
 
 
 class ActivityProjection:
-    def __init__(self, *, web_route: str | None = None):
+    def __init__(self, *, web_route: str | None = None, chat_gateway=None):
+        self.chat_gateway = chat_gateway
         self.web_route = web_route
 
     def prior(
@@ -141,7 +142,14 @@ class ActivityProjection:
 
         if submission.capability == "chat":
             chat_context.freeze(
-                db, project_id, turn_id, submission, spec, editions, web_route=self.web_route
+                db,
+                project_id,
+                turn_id,
+                submission,
+                spec,
+                editions,
+                web_route=self.web_route,
+                gateway=self.chat_gateway,
             )
 
     def record_operation(self, db, row):

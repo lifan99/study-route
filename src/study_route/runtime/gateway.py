@@ -17,9 +17,14 @@ StageAuthorization = Callable[[sqlite3.Connection], bool]
 STAGE_SCOPE_CHANGED = "stage_scope_changed"
 
 
-def verified_editions(db, cap, pid, tid, pinned):
+def verified_editions(db, cap, pid, tid, pinned, *, action="read"):
     editions = json.loads(pinned["editions"])
-    verified = cap.guard(db, pid, tid) if cap.guard else None
+    kwargs = (
+        {"action": action}
+        if getattr(cap.ports, "tool_protocol_version", None) == GENERAL_TOOL_PROTOCOL
+        else {}
+    )
+    verified = cap.guard(db, pid, tid, **kwargs) if cap.guard else None
     if verified is not None:
         if verified != editions:
             raise Failure("scope_changed")
@@ -134,13 +139,13 @@ class Execution:
         if not store.owns(store.load(db, self.pid, self.tid), self.generation):
             raise Conflict("回合执行权已失效")
 
-    def _scope(self, db: sqlite3.Connection) -> tuple[dict, Limits, str | None]:
+    def _scope(self, db: sqlite3.Connection, *, action="read") -> tuple[dict, Limits, str | None]:
         # Keep the host-verified edition type through live reads and historical receipts.
         pinned = ledger.scope(db, self.tid)
         if pinned["route_id"] != self.ports.route_id:
             raise Failure("scope_changed")
         limits = ledger.pinned_limits(pinned).restricted_by(self.ports.limits)
-        editions = verified_editions(db, self.capability, self.pid, self.tid, pinned)
+        editions = verified_editions(db, self.capability, self.pid, self.tid, pinned, action=action)
         return editions, limits, pinned["dispatch_blocker"]
 
     def admitted_limits(self) -> Limits:
@@ -411,12 +416,16 @@ class Execution:
             raise Failure("budget_exhausted")
         return cap
 
-    def _send(self, step: str, cap: int, authorized: StageAuthorization | None) -> None:
+    def _send(
+        self, step: str, cap: int, authorized: StageAuthorization | None, *, record=None
+    ) -> None:
         with self.write() as db:
             self._owned(db)
             if authorized and not authorized(db):
                 raise Failure(STAGE_SCOPE_CHANGED)
-            self._passages(db, for_model=True)
+            self._passages(db, for_model=True, checked_scope=self._scope(db, action="send"))
+            if record:
+                record(db)
             if self._cap(db, step, cap) != cap:
                 raise Failure("budget_exhausted")
             self._owned(db)
@@ -486,7 +495,7 @@ class Execution:
         reply = invoke(
             passages,
             max_tokens=cap,
-            before_send=lambda: self._send(step, cap, authorized),
+            before_send=lambda *, record=None: self._send(step, cap, authorized, record=record),
             on_usage=lambda counts: self._usage(step, counts),
         )
         if checkpoint:
@@ -546,7 +555,9 @@ class Execution:
             try:
                 if self.capability.workflow is not None and ledger.sent(db, self.tid):
                     raise Failure("external_result_unknown")
-                passages = self._passages(db, for_model=True)
+                passages = self._passages(
+                    db, for_model=True, checked_scope=self._scope(db, action="publish")
+                )
                 if self.capability.workflow is None:
                     sent = ledger.call(db, self.tid, "answer")
                     if not sent or sent["state"] != "sent" or sent["generation"] != self.generation:

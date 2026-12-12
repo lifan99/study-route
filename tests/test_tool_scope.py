@@ -1,0 +1,224 @@
+"""Protocol 3 admission, live dispatch and history, with disposable offline transports."""
+
+from contextlib import closing
+from dataclasses import replace
+
+import pytest
+from fastapi.testclient import TestClient
+from test_chat_tool_planning import ModelScript, answer_plan, counting_gateway, loopback, setup
+from test_library_revocation import search, setup_library
+from test_runtime_kernel import BASE
+from test_source_library_workflow import finish, submit
+
+from study_route.activities import tool_scope
+from study_route.app import create_app
+from study_route.db import connect
+from study_route.runtime.gateway import Failure
+from study_route.source_library import selection
+
+
+def test_demo_is_read_only(tmp_path, monkeypatch):
+    pid, _, _ = setup(tmp_path, None)
+    monkeypatch.setenv("ZHIBU_SHARED_DEMO", "1")
+    monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "1")
+    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", str(tmp_path))
+    with TestClient(create_app(tmp_path, research_sources={}), base_url=BASE) as api:
+        projects = api.get("/api/projects").raise_for_status().json()
+        assert pid not in str(projects) and "共享样例" in str(projects)
+        status = api.get("/api/status").json()
+        assert not status["local_folders_enabled"] and "只读" in status["message"]
+        for path in (
+            "/api/projects",
+            "/api/chat-settings",
+            f"/api/projects/{pid}/organizer/memories",
+        ):
+            assert api.post(path, json={}).status_code == 403
+
+
+def test_changed_recipient_requires_project_confirmation(tmp_path):
+    pid, lid, doc = setup_library(tmp_path)
+    base = f"/api/projects/{pid}"
+    settings = base + "/chat-recipient"
+    script = ModelScript(search)
+    gate = counting_gateway(pid, [], script, {"local": 0})
+    with loopback(tmp_path, gate, protocol=3) as api:
+        tid = submit(api, base, "first", session_id="s", prompt="PRIVATE-HISTORY")
+        assert doc.material_id in str(finish(api, base, tid))
+        previous = api.get(settings).raise_for_status().json()
+        other = api.post("/api/projects", json={"title": "b", "goal": "b"}).json()["id"]
+    script.packets.clear()
+    changed = replace(
+        gate,
+        model=replace(gate.model, base_url="http://127.0.0.1:9999/v1"),
+        allowed_projects=frozenset({pid, other}),
+    )
+    with loopback(tmp_path, changed, protocol=3) as api:
+        now = api.get(settings).raise_for_status().json()
+        assert not now["enabled"] and "9999" in now["recipient"]
+        assert previous["revision"] != now["revision"]
+        assert (
+            api.put(settings, json={"enabled": True, "revision": previous["revision"]}).status_code
+            == 409
+        )
+        assert not finish(api, base, tid).get("text")
+        assert not script.packets
+        follow = submit(api, base, "next", session_id="s")
+        finish(api, base, follow)
+        assert all(p["selected_materials"] == 0 and not p["history"] for p in script.packets)
+        assert all(
+            x not in str(script.packets)
+            for x in ("PRIVATE-HISTORY", doc.material_id, lid, "REV-TEXT")
+        )
+        api.put(settings, json={"enabled": True, "revision": now["revision"]}).raise_for_status()
+        assert not finish(api, base, tid).get("text")
+        again = submit(api, base, "again", session_id="s")
+        assert doc.material_id in str(finish(api, base, again))
+        assert "PRIVATE-HISTORY" not in str(script.packets)
+
+        with closing(connect(tmp_path)) as db:
+            with pytest.raises(Failure):
+                tool_scope.pin(db, other, again, changed.model.route_id)
+            with pytest.raises(Failure):
+                tool_scope.pin(db, pid, again, gate.model.route_id)
+
+
+def test_recheck_before_publish_even_if_reenabled(tmp_path):
+    pid, lid, doc = setup_library(tmp_path)
+
+    def revoke(packet, script):
+        if packet["searches"]:
+            with closing(connect(tmp_path)) as db, db:
+                selection.set_selection(db, pid, "s", "none", [])
+                selection.set_selection(db, pid, "s", "selected", [lid])
+        return search(packet, script)
+
+    base = f"/api/projects/{pid}"
+    script = ModelScript(revoke)
+    with loopback(tmp_path, counting_gateway(pid, [], script, {"local": 0}), protocol=3) as api:
+        tid = submit(api, base, "first", session_id="s")
+        view = finish(api, base, tid, "failed")
+        assert "REV-TEXT" not in str(view) and script.stages == ["plan", "plan"]
+
+        with closing(connect(tmp_path)) as db:
+            assert any(ref.startswith("passage:") for ref in tool_scope.dependencies(db, tid))
+
+
+def test_only_selected_passage_and_recorded_sources(tmp_path):
+    pid, doc, _ = setup(tmp_path, "Chosen sentence.\n\nOTHER-SECRET " + "abc " * 500)
+    mid = doc["id"]
+    with closing(connect(tmp_path)) as db:
+        rows = db.execute(
+            "SELECT id,page,text FROM material_passages WHERE material_id=? ORDER BY rowid", (mid,)
+        ).fetchall()
+        assert len(rows) > 1 and "OTHER-SECRET" not in rows[0]["text"]
+    script = ModelScript(answer_plan)
+    gate = counting_gateway(pid, [mid], script, {"local": 0})
+    base = f"/api/projects/{pid}"
+    source = {
+        "material_id": mid,
+        "unit": rows[0]["page"],
+        "version": doc["version"],
+        "passage_id": rows[0]["id"],
+    }
+    with loopback(tmp_path, gate, protocol=3) as api:
+        tid = submit(
+            api,
+            base,
+            "selection",
+            material_ids=[mid],
+            editions={mid: doc["version"]},
+            source=source,
+        )
+        finish(api, base, tid)
+        assert "Chosen sentence" in str(script.packets) and "OTHER-SECRET" not in str(
+            script.packets
+        )
+
+        with closing(connect(tmp_path)) as db:
+            pinned = tool_scope.pin(db, pid, tid, gate.model.route_id)
+            refs = tool_scope.dependencies(db, tid)
+            assert "passage:" + rows[0]["id"] in refs and rows[1]["id"] not in str(refs)
+            tool_scope.require(db, pinned, "commit", refs)
+            for action in ("external", "vision", "unknown"):
+                with pytest.raises(Failure):
+                    tool_scope.require(db, pinned, action, refs)
+
+
+def test_check_recipient_after_plan_before_physical_send(tmp_path, monkeypatch):
+    from study_route.agent.chat_model import ChatModelGateway
+
+    pid, _, _ = setup_library(tmp_path)
+    script = ModelScript(search)
+    gate = counting_gateway(pid, [], script, {"local": 0})
+    original = ChatModelGateway.stage
+
+    def intervene(self, stage, packet, **kwargs):
+        if packet["passages"]:
+            with closing(connect(tmp_path)) as db, db:
+                for value in (False, True):
+                    current = tool_scope.status(db, pid, gate)
+                    tool_scope.confirm(db, pid, gate, value, current["revision"])
+        return original(self, stage, packet, **kwargs)
+
+    monkeypatch.setattr(ChatModelGateway, "stage", intervene)
+    with loopback(tmp_path, gate, protocol=3) as api:
+        base = f"/api/projects/{pid}"
+        tid = submit(api, base, "blocked")
+        assert finish(api, base, tid, "failed")["reason"] == "scope_changed"
+        assert script.stages == ["plan"] and "REV-TEXT" not in str(script.packets)
+        with closing(connect(tmp_path)) as db:
+            assert not any(ref.startswith("passage:") for ref in tool_scope.dependencies(db, tid))
+
+
+def test_unmarked_web_derivative_cannot_omit_revoked_dependency(tmp_path):
+    from test_chat_read_tools import request_tool
+    from test_chat_tool_planning import HIT, WEB_PROMPT, WEB_QUERY, set_web
+
+    pid, _, _ = setup(tmp_path, None)
+    base = f"/api/projects/{pid}"
+    script = ModelScript(lambda *_: request_tool("search_web_summaries", query=WEB_QUERY))
+    gate = counting_gateway(pid, [], script, {})
+    with loopback(tmp_path, gate, protocol=3, web=lambda _: [HIT]) as api:
+        set_web(api, True)
+        tid = submit(api, base, "web", prompt=WEB_PROMPT)
+        assert finish(api, base, tid)["external_sources"]
+        set_web(api, False)
+        set_web(api, True)
+        assert finish(api, base, tid)["external_sources"]
+        with closing(connect(tmp_path)) as db:
+            pinned = tool_scope.pin(db, pid, tid, gate.model.route_id)
+            with pytest.raises(Failure):
+                tool_scope.require(db, pinned, "commit", ())
+
+
+def test_previous_protocol_locally_readable_but_not_sent(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    base = f"/api/projects/{pid}"
+    script = ModelScript(answer_plan)
+    gate = counting_gateway(pid, [], script, {})
+    with loopback(tmp_path, gate, protocol=2) as api:
+        tid = submit(api, base, "legacy", session_id="same", prompt="LEGACY-PRIVATE")
+        text = finish(api, base, tid)["text"]
+    script.packets.clear()
+    with loopback(tmp_path, gate, protocol=3) as api:
+        assert finish(api, base, tid)["text"] == text
+        later = submit(api, base, "new", session_id="same")
+        finish(api, base, later)
+        assert "LEGACY-PRIVATE" not in str(script.packets)
+
+
+def test_changed_recipient_at_protocol_upgrade_suppresses_private_defaults(tmp_path):
+    pid, _, doc = setup_library(tmp_path)
+    script = ModelScript(search)
+    gate = counting_gateway(pid, [], script, {"local": 0})
+    base = f"/api/projects/{pid}"
+    with loopback(tmp_path, gate, protocol=2) as api:
+        tid = submit(api, base, "prior")
+        assert doc.material_id in str(finish(api, base, tid))
+    script.packets.clear()
+    changed = replace(gate, model=replace(gate.model, base_url="http://127.0.0.1:8008/v1"))
+    with loopback(tmp_path, changed, protocol=3) as api:
+        later = submit(api, base, "later")
+        finish(api, base, later)
+        assert not api.get(base + "/chat-recipient").json()["enabled"]
+        assert "REV-TEXT" not in str(script.packets)

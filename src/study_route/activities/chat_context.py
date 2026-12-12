@@ -10,13 +10,15 @@ from study_route.runtime.gateway import Failure
 from study_route.source_library import scope, selection
 from study_route.turns import questions, store
 
-from . import chat_settings, jobs, organizer
+from . import chat_settings, jobs, organizer, tool_scope
 
 
 def migrate(db: sqlite3.Connection) -> None:
     db.execute("""CREATE TABLE IF NOT EXISTS runtime_chat_context(
         turn_id TEXT PRIMARY KEY REFERENCES activity_runs(id), parent TEXT,
         memory INTEGER NOT NULL, epoch INTEGER NOT NULL, context TEXT NOT NULL)""")
+
+    tool_scope.migrate(db)
 
 
 def bind_goal(db: sqlite3.Connection, pid: str, spec: jobs.Request) -> jobs.Request:
@@ -152,14 +154,17 @@ def freeze(
     editions: dict[str, str],
     *,
     web_route: str | None = None,
+    gateway=None,
 ) -> None:
     from .chat_turn import CHAT_STAGE_OUTPUT_TOKENS
 
+    authority = tool_scope.freeze(db, pid, tid, gateway) if gateway else None
+    private = not authority or authority["private"]
     selection.touch_session(db, pid, spec.session_id)
     grant = getattr(editions, "pin", None)
     if grant:
         db.execute("INSERT OR REPLACE INTO library_model_routes VALUES(?,?)", (pid, grant.route))
-    parent = _parent(db, pid, spec, editions)
+    parent = _parent(db, pid, spec, editions) if private else None
     # A recent attachment/import is private even if its reply is ineligible for V2
     # history. A goal or ordinary memories alone do not make a query a private binding.
     recent = parent or (
@@ -167,6 +172,7 @@ def freeze(
     )
     private_history = _private_binding(recent)
     epoch = organizer.memory_epoch(db, pid)
+    history_ids = []
     history = []
     previous_quotes = []
     seed = {}
@@ -180,6 +186,14 @@ def freeze(
     budget = 6000
     while parent and len(history) < 4:
         private_history = private_history or _private_binding(parent)
+        if authority:
+            try:
+                prior = tool_scope.pin(db, pid, parent["id"], gateway.model.route_id)
+                if not prior.private or prior.route != gateway.route_id:
+                    break
+                gateway.guard(db, pid, parent["id"], action="resume")
+            except Failure:
+                break
         prior_grant = scope.load_pin(db, pid, parent["id"])
         if prior_grant and prior_grant != grant:
             break
@@ -232,6 +246,7 @@ def freeze(
         size = pair_size + (len(json.dumps(quotes, ensure_ascii=False)) if quotes else 0)
         if size > budget:
             break
+        history_ids.append(parent["id"])
         history.append(pair)
         previous_quotes.extend(quotes)
         budget -= size
@@ -248,9 +263,11 @@ def freeze(
             break
     prefs = (
         organizer.context(db, pid)
-        if req.memory and not editions
+        if private and req.memory and not editions
         else {"memories": [], "style": organizer.settings(db, pid)["style"]}
     )
+    if not private:
+        prefs["style"] = "standard"
     ctx = dict(
         stage_output_cap=CHAT_STAGE_OUTPUT_TOKENS,
         answer_policy="review",
@@ -263,12 +280,21 @@ def freeze(
         library_ids=list(grant.grants) if grant else [],
         library_pin=grant.dump() if grant else None,
         source=spec.source.model_dump(exclude_none=True) if spec.source else None,
-        goal=questions.objective_for(db, store.get_project(db, pid), spec.objective_id)["goal"],
+        goal=questions.objective_for(db, store.get_project(db, pid), spec.objective_id)["goal"]
+        if private
+        else "",
         question=questions.public_card(db, spec.objective_id, spec.question_id)
         if spec.question_id
         else None,
         **prefs,
     )
+    if authority:
+        ctx.update(
+            tool_scope=authority,
+            history_ids=list(reversed(history_ids)),
+            attachment_ids=spec.attachment_ids,
+            import_id=spec.import_id,
+        )
     if spec.attachment_ids:
         ctx["attachments"] = jobs.attachment_text(db, pid, spec)
     if spec.import_id and not editions:
@@ -295,7 +321,7 @@ def freeze(
         raise jobs.Denied("本轮来源或会话范围不允许网页检索")
     db.execute(
         "INSERT INTO runtime_chat_context VALUES(?,?,?,?,?)",
-        (tid, first, req.memory, epoch, json.dumps(ctx, ensure_ascii=False)),
+        (tid, first, private and req.memory, epoch, json.dumps(ctx, ensure_ascii=False)),
     )
     db.execute("INSERT INTO chat_epochs VALUES(?,?)", (tid, epoch))
     if seed:
@@ -307,7 +333,13 @@ def freeze(
 
 
 def checked_context(
-    db: sqlite3.Connection, pid: str, tid: str, *, check_memory: bool = True, policy=None
+    db: sqlite3.Connection,
+    pid: str,
+    tid: str,
+    *,
+    check_memory: bool = True,
+    policy=None,
+    purpose="read",
 ):
     row = db.execute(
         """SELECT c.*,a.editions,a.spec FROM runtime_chat_context c JOIN activity_runs a ON a.id=c.turn_id
@@ -322,7 +354,7 @@ def checked_context(
     editions = json.loads(row["editions"])
     verified = None
     if ctx.get("library_pin"):
-        verified = checked_library_scope(db, pid, tid, "read", policy, ctx=ctx)
+        verified = checked_library_scope(db, pid, tid, purpose, policy, ctx=ctx)
         if verified != editions:
             raise Failure("scope_changed")
         editions = verified
