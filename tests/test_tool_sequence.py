@@ -252,3 +252,55 @@ def test_observation_is_bounded_even_with_multiple_lists():
     )
     assert len(encode_context(observation)) <= 4096 and observation["truncated"]
     assert "secret" not in encode_context(observation)
+
+
+@pytest.mark.parametrize("offset,total", [(0, 31), (12, 24)])
+def test_directory_continuation_follows_visible_files(offset, total):
+    from study_route.activities.tool_steps import fit_packet, observe
+    from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
+    from study_route.tools import BoundTool
+
+    args = {"offset": offset, "name": "课本"}
+    bound = BoundTool("kb_files", "1.0.0", "read", "read.1", args, args)
+    files = [
+        {"id": i, "name": "课本" + "甲" * 240, "relative_directory": "书" * 160}
+        for i in range(offset, offset + 12)
+    ]
+    info = {
+        "files": files,
+        "total": total,
+        "next_offset": offset + 12 if offset + 12 < total else None,
+    }
+    observation = observe(bound, ToolResult("read", information=info))
+    page = observation["data"]
+    assert 0 < len(page["files"]) < 12
+    assert page["next_offset"] == offset + len(page["files"])
+    assert page["name"] == "课本" and page["offset"] == offset
+    assert page["files"] == files[: len(page["files"])]
+    packet = {
+        "prompt": "课本",
+        "tool_results": [observation],
+        "passages": [{"text": "x" * 1500} for _ in range(14)],
+    }
+    fitted = fit_packet(packet, "plan")
+    assert len(encode_context(fitted | {"stage": "plan"})) <= MAX_CONTEXT_CHARS
+    reduced = fitted["tool_results"][0]["data"]
+    assert reduced["name"] == "课本" and reduced["offset"] == offset
+    assert reduced["next_offset"] == offset + len(reduced["files"])
+    assert 0 < len(reduced["files"]) < len(page["files"])
+
+
+def test_repeated_external_after_last_start_keeps_result(tmp_path, monkeypatch):
+    pid, _, _ = setup(tmp_path, None)
+    starts = []
+    monkeypatch.setattr(ChatGateway, "public_web", lambda self, frozen: True)
+    script = ModelScript(lambda *_: request_tool("fixture_external", key="found"))
+    gate = replace(counting_gateway(pid, [], script, {}), max_external=1)
+    with loopback(
+        tmp_path, gate, protocol=3, web=lambda _: [], extra=(fixture_tool("external", starts),)
+    ) as api:
+        set_web(api, True)
+        _, url = submit(api, pid, prompt=WEB_PROMPT)
+        assert observed(api, url, "completed")["text"] == "离线固定回答。"
+    assert starts == ["found"] and script.stages == ["plan", "plan", "answer"]
+    assert script.packets[-1]["tool_results"][0]["refs"] == ["ref-found"]

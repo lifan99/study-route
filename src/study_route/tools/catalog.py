@@ -100,6 +100,7 @@ class BindContext:
     authorized: Callable[[Any], bool] | None = None
     max_actions: int = 12
     max_external: int = 1
+    reuse_reads: bool = False
 
     def __post_init__(self):
         if not isinstance(self.view, TurnView) or not isinstance(self.prompt, str):
@@ -300,6 +301,20 @@ class ToolCatalog:
                 raise ToolInputInvalid("工具计划参数未规范化")
         except (ValidationError, KeyError, IndexError, TypeError):
             raise ToolInputInvalid("工具计划参数无效") from None
+        # Only fresh decisions may resolve to an earlier read. Recovery must still
+        # validate every recorded slot in order, even when the allowance shrank.
+        if (
+            enforce_budget
+            and context.reuse_reads
+            and definition.channel in {"read", "local", "external"}
+        ):
+            for prior in context.prior:
+                if (prior.tool, prior.version, prior.plan_arguments) == (
+                    definition.name,
+                    definition.version,
+                    plan_arguments,
+                ):
+                    return prior
         slot = self._expected_slot(definition, context, enforce_budget=enforce_budget)
         arguments = parsed.model_dump(mode="json")
         return BoundTool(

@@ -486,6 +486,7 @@ class _ToolHost:
             max_local_starts=self.max_local_starts,
             max_actions=self.max_actions,
             max_external=self.max_external,
+            reuse_reads=self.protocol == GENERAL_TOOL_PROTOCOL,
             authorized=self.authorized,
         )
 
@@ -600,11 +601,7 @@ def _normalize_tool_plan(raw: dict, host: _ToolHost) -> dict:
             **bound.plan_fields(),
         }
         if host.protocol == GENERAL_TOOL_PROTOCOL:
-            if bound.channel in {"external", "read", "local"} and any(
-                (old.tool, old.version, old.plan_arguments)
-                == (bound.tool, bound.version, bound.plan_arguments)
-                for old in host.prior
-            ):
+            if bound in host.prior:
                 return _NormalizedToolPlan(
                     action="answer", source_required=final_required, tool_protocol=host.protocol
                 ).model_dump(exclude_none=True)
