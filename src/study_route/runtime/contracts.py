@@ -2,7 +2,7 @@
 
 import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -24,6 +24,14 @@ Action = Literal[
     "answer", "tool-response", "cancel", "retry", "confirm-proposal", "confirm", "retry-partial"
 ]
 ReadScope = Literal["visible", "unavailable", "version_changed"]
+
+
+@dataclass(frozen=True)
+class Publication:
+    text: str
+    sources: list[dict]
+    external_sources: list[dict] = field(default_factory=list)
+    file_sources: list[dict] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -247,6 +255,7 @@ class Snapshot(BaseModel):
     text: str | None
     sources: list[dict] = Field(default_factory=list)
     external_sources: list[dict] = Field(default_factory=list)
+    file_sources: list[dict] = Field(default_factory=list)
     artifact: dict | None = None
     artifact_revision: int | None = None
     allowed_actions: list[Action]

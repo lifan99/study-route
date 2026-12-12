@@ -252,7 +252,7 @@ def create_app(
         version=2,
         workflow=workflow,
         guard=chat_gateway.guard,
-        publish_external=chat_gateway.publish_web,
+        publish_evidence=chat_gateway.publish_evidence,
     )
     capabilities["chat"] = chat
     chat_version = chat.version

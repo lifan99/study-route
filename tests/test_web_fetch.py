@@ -528,3 +528,28 @@ def test_each_user_url_requires_a_read_instruction_in_its_own_clause(tmp_path):
             ) - lookups != int(expected):
                 failures.append(prompt)
         assert not failures
+
+
+def test_matching_link_and_url_cannot_be_submitted_together(tmp_path):
+    base, _ = prepare_chat(tmp_path)
+    transport = Fake(page())
+    steps = iter(
+        [
+            web("FastAPI"),
+            request_tool("web_fetch", link_id="web-1", url=OFFICIAL),
+            {"action": "answer", "source_required": False},
+        ]
+    )
+    script = ModelScript(lambda *_: next(steps))
+    with chat_client(
+        tmp_path,
+        base,
+        script=script,
+        web=lambda q: [{"title": "Docs", "url": OFFICIAL, "text": "Summary"}],
+        chat_tool_protocol=3,
+        chat_web_transport=transport,
+    ) as c:
+        mode(c, "public")
+        run = submit(c, base, spec("exclusive", "请查阅 FastAPI 官方文档"))
+        observed(c, run, "completed")
+        assert transport.resolved == transport.sent == []

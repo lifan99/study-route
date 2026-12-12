@@ -14,7 +14,13 @@ from study_route.agent import vision as page_vision
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.materials import library
-from study_route.runtime.contracts import Denied, ReasoningEffort, StepInput, Submission
+from study_route.runtime.contracts import (
+    Denied,
+    Publication,
+    ReasoningEffort,
+    StepInput,
+    Submission,
+)
 from study_route.runtime.gateway import STAGE_SCOPE_CHANGED, Execution, Failure, Outcome
 from study_route.runtime.tool_budget import CHAT_LIMITS, GENERAL_TOOL_PROTOCOL, stage_cap
 from study_route.source_library import scope
@@ -30,8 +36,8 @@ from study_route.tools import (
 )
 from study_route.tools.interaction_tools import PlanUpdate
 
-from . import chat_context, chat_web, tool_scope, tool_steps
-from .chat_support import SupportReview, answer_claims, supported_claims
+from . import chat_context, chat_evidence, chat_web, tool_scope, tool_steps
+from .chat_support import SupportReview, answer_claims, matches_evidence, supported_claims
 from .research import Provider
 from .turn_tools import TurnGateway
 
@@ -58,6 +64,7 @@ def tool_execution_route(model_route: object, protocol: int) -> str:
     return TOOL_PLAN_ROUTE_PREFIX + hashlib.sha256(identity.encode()).hexdigest()
 
 
+_WEB_NO_EVIDENCE = "本轮未能取得可核对的网页内容。可以换个公开链接或稍后再试。"
 _PAGE_MISSING = "无法读取指定页。请核对文件和页码，或在资料库中打开原件。"
 _PAGE_NO_TEXT = "指定页没有可核对的文字。可以尝试看图或在资料库中打开原件。"
 _MISSING = "当前可核对的依据不足，无法确认所问内容。可以补充原文或缩小问题范围。"
@@ -209,36 +216,30 @@ class _NormalizedToolPlan(_StageData):
         return self
 
 
-class _Citation(_StageData):
-    passage_id: str = Field(min_length=1, max_length=256)
-    quote: str = Field(min_length=1, max_length=1600)
-
-
 class _Draft(_StageData):
     kind: Literal["answer"] = "answer"
     text: str = Field(min_length=1, max_length=2000)
-    citations: list[_Citation] = Field(max_length=5)
+    citations: list[chat_evidence.PassageCitation] = Field(max_length=5)
     partial: bool = False
 
 
-class _WebCitation(_StageData):
-    web_id: str = Field(min_length=1, max_length=64)
-    quote: str = Field(min_length=1, max_length=1200)
+class _WebDraft(_Draft):
+    citations: list[chat_evidence.WebCitation] = Field(max_length=5)
 
 
-class _WebDraft(_StageData):
-    kind: Literal["answer"] = "answer"
-    text: str = Field(min_length=1, max_length=2000)
-    citations: list[_WebCitation] = Field(max_length=5)
-    partial: bool = False
+class _MixedDraft(_Draft):
+    citations: list[chat_evidence.Citation] = Field(max_length=5)
 
 
 def _validated(stage: str, raw: dict, packet: dict) -> dict:
     if stage == "answer" and raw == {"kind": "insufficient"}:
         return raw
+    draft_type = _WebDraft if packet.get("web_evidence") else _Draft
+    if packet.get("tool_protocol") == GENERAL_TOOL_PROTOCOL:
+        draft_type = _MixedDraft
     schema = {
         "plan": _ToolPlan,
-        "answer": _WebDraft if packet.get("web_evidence") else _Draft,
+        "answer": draft_type,
         "verify": SupportReview,
     }[stage]
     try:
@@ -479,16 +480,22 @@ class ChatGateway(TurnGateway):
             return False
         return chat_web.has_consent(db, pin, self.web_route)
 
-    def publish_web(
-        self, db: sqlite3.Connection, pid: str, tid: str, step: str, reply: dict
-    ) -> tuple[str, list[dict]]:
-        if step != chat_web.STEP:
-            raise Failure("model_output_invalid")
-        if not self.web_authorized(db, pid, tid):
-            raise Failure("web_search_revoked")
-        if chat_web.contains_model_link(reply["text"]):
-            raise Failure("model_output_invalid")
-        return reply["text"], chat_web.cited(reply["citations"], chat_web.completed_hits(db, tid))
+    def publish_evidence(self, db, pid, tid, reply, passages) -> Publication:
+        if self.tool_protocol_version == GENERAL_TOOL_PROTOCOL and reply.get("citations"):
+            pinned = tool_scope.pin(db, pid, tid, self.model.route_id)
+            return chat_evidence.publish(db, pinned, reply)
+        if reply.get("citations") and "web_id" in reply["citations"][0]:
+            # Single-summary grants use the original protocol's receipt shape.
+            if passages or chat_web.contains_model_link(reply["text"]):
+                raise Failure("model_output_invalid")
+            if not self.web_authorized(db, pid, tid):
+                raise Failure("web_search_revoked")
+            return Publication(
+                reply["text"],
+                [],
+                chat_web.cited(reply["citations"], chat_web.completed_hits(db, tid)),
+            )
+        return Publication(*self.result(reply, passages))
 
     def result(self, reply: dict, passages: list[dict]) -> tuple[str, list[dict]]:
         # These two server-authored limitations may be published even when a search returned
@@ -500,6 +507,7 @@ class ChatGateway(TurnGateway):
             page_vision.UNAVAILABLE,
             _PAGE_MISSING,
             _PAGE_NO_TEXT,
+            _WEB_NO_EVIDENCE,
         }:
             return reply["text"], []
         # An implicit history may carry a previous source. A general answer chosen for
@@ -525,7 +533,7 @@ def _web_gap(reason: str) -> Outcome:
 
 def _eligible_passages(passages: list[dict], context: dict) -> list[dict]:
     """A click binds to one original paragraph even when other saved references share its edition."""
-    if not context["source_required"]:
+    if not context.get("material_required", context["source_required"]):
         return []
     selected = context["selected_passage"]
     if selected is None:
@@ -938,6 +946,11 @@ def _finish(
     answer_policy: str,
     web_hits: list[dict] | None = None,
 ) -> Outcome:
+    general = execution.ports.tool_protocol_version == GENERAL_TOOL_PROTOCOL
+    material_required = packet["source_required"] and not web_hits
+    public_hits = (
+        list(chat_web.observations(packet)) if general and packet.get("public_web") else []
+    )
     passages = _eligible_passages(execution.passages(), packet)
     observations = [o["data"] for o in packet.get("tool_results", [])]
     if observations:
@@ -953,6 +966,26 @@ def _finish(
         packet = packet | {"source_required": False}
     if packet["source_required"] and not passages and not web_hits:
         return _gap()
+    web_gap = (
+        packet.get("public_web")
+        and not public_hits
+        and any(
+            item["slot"].startswith("external.")
+            and ("reason" in item["data"] or "hits" in item["data"])
+            for item in packet.get("tool_results", ())
+        )
+    )
+    if (
+        web_gap
+        and not passages
+        and not packet.get("attachments")
+        and not packet.get("external_conversation")
+    ):
+        return _gap(_WEB_NO_EVIDENCE)
+    if public_hits:
+        # Keep each body in tool_results once. Pure summary grants keep the
+        # original web_evidence shape and spend exactly one external call.
+        packet = packet | {"source_required": True, "material_required": material_required}
     if (
         execution.ports.tool_protocol_version == GENERAL_TOOL_PROTOCOL
         and execution.checkpoint("answer") is None
@@ -988,8 +1021,23 @@ def _finish(
     # Normalize quotes against the same visible text that the model saw. Publication
     # independently reopens the original rows and rechecks the final reference identities.
     visible = [p | {"text": p["text"][:1600]} for p in passages]
+    checked = None
     try:
-        if web_hits:
+        if general:
+            text = draft["text"]
+            if not draft["citations"] or (
+                (web_hits or public_hits) and chat_web.contains_model_link(text)
+            ):
+                return _gap(_UNSUPPORTED)
+            with closing(execution.open_db()) as db:
+                db.execute("BEGIN")
+                pinned = tool_scope.pin(
+                    db, execution.pid, execution.tid, execution.ports.model.route_id
+                )
+                checked = chat_evidence.verify_refs(db, pinned, draft["citations"], action="send")
+            if material_required and not checked.sources:
+                return _gap(_UNSUPPORTED)
+        elif web_hits:
             text = draft["text"]
             if chat_web.contains_model_link(text):
                 return _gap(_UNSUPPORTED)
@@ -1000,7 +1048,9 @@ def _finish(
         if exc.reason not in {"model_output_invalid", "uncited_answer"}:
             raise
         return _gap(_UNSUPPORTED)
-    if web_hits:
+    if checked is not None:
+        citations = checked.citations
+    elif web_hits:
         citations = [
             {"web_id": citation["web_id"], "quote": checked["quote"]}
             for citation, checked in zip(draft["citations"], verified_refs, strict=True)
@@ -1025,10 +1075,19 @@ def _finish(
         # A received but unusable review is not evidence that the claim was unsupported.
         raise Failure("model_output_invalid")
     supported = supported_claims(review, len(claims), len(citations))
+    if checked is not None:
+        levels = checked.levels()
+        supported = {
+            i: refs
+            for i, refs in supported.items()
+            if matches_evidence(claims[i], {levels[n] for n in refs})
+        }
     if not supported:
         return _gap(_UNSUPPORTED)
     used = {i for indices in supported.values() for i in indices}
-    partial = draft["partial"]
+    if checked is not None and material_required and not any(levels[n] == "material" for n in used):
+        return _gap(_UNSUPPORTED)
+    partial = draft["partial"] or web_gap
     if len(supported) < len(claims):
         text = "\n".join(claim for i, claim in enumerate(claims) if i in supported)
         partial = True
@@ -1038,8 +1097,10 @@ def _finish(
             + text
             + ("\n" + (_WEB_PARTIAL if web_hits else _PARTIAL) if partial else ""),
             "citations": [citation for i, citation in enumerate(citations) if i in used],
+            **(
+                {"indices": sorted(used), "material_required": material_required} if general else {}
+            ),
         },
-        external_step=chat_web.STEP if web_hits else None,
     )
 
 
@@ -1144,12 +1205,20 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
                 "plan",
                 # Explicit material IDs reserve review. A default library or web
                 # grant alone does not require the learner to ask about a source.
-                verify=bool(required or (state.editions and not view.has_library)),
+                verify=bool(
+                    required
+                    or (state.editions and not view.has_library)
+                    or (public_web and any(chat_web.observations(packet)))
+                ),
             )
             if not state.remaining_actions:
                 packet["tools"] = []
             if not plan_cap or (not state.remaining_actions and state.evidence_count):
-                if not state.evidence_count and (required or not observations):
+                if (
+                    not state.evidence_count
+                    and (required or not observations)
+                    and not (public_web and any(chat_web.observations(packet)))
+                ):
                     return _gap()
                 return _finish(
                     execution,

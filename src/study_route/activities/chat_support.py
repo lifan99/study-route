@@ -65,6 +65,29 @@ def supported_claims(
     return {item.claim: item.sources for item in review.checks if item.verdict == "supported"}
 
 
+def matches_evidence(claim: str, levels: set[str]) -> bool:
+    """Explicit attribution cannot promote a matching quote to another source."""
+    if (
+        re.search(r"教材|课本|教科书|讲义|资料库|\btextbook\b", claim, re.I)
+        and "material" not in levels
+    ):
+        return False
+    if (
+        re.search(
+            r"网页正文|网站正文|已读正文|网页全文|页面原文|(?:已|核对|查看|阅读|检查|核实)(?:过|了)?全文|\bfull (?:page|text)\b",
+            claim,
+            re.I,
+        )
+        and "page" not in levels
+    ):
+        return False
+    if re.search(r"网页摘要|搜索摘要|检索摘要", claim) and "summary" not in levels:
+        return False
+    return not re.search(r"官网|网页|网站|\bwebsite\b", claim, re.I) or bool(
+        {"page", "summary"} & levels
+    )
+
+
 def supporting_citations(
     model, question: dict, answer: str, citations: list[dict], passages: dict[str, dict]
 ) -> list[dict]:

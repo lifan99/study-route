@@ -83,7 +83,7 @@ def _same_sources(
     return saved.source == spec.source and json.loads(row["editions"]) == editions
 
 
-def checked_citations(db, pid, editions, sources):
+def checked_citations(db, pid, editions, sources, *, window=None):
     """Resolve only exact published quotes on the current parser and edition."""
     refs = []
     for source in sources:
@@ -102,8 +102,8 @@ def checked_citations(db, pid, editions, sources):
             or source.get("page") != rows[0]["page"]
         ):
             raise Conflict("原引用无法按当前版次回读")
-        quote = original_quote(rows[0]["text"], source.get("quote", ""))
-        if quote is None:
+        quote = original_quote(rows[0]["text"][:window], source.get("quote", ""))
+        if quote is None or (window is not None and original_quote(rows[0]["text"], quote) is None):
             raise Conflict("原引用无法按当前版次回读")
         ref = turn_evidence.reference(rows[0])
         if any(source[key] != ref.get(key) for key in ("locator", "box") if key in source):

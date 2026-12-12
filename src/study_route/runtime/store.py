@@ -35,7 +35,7 @@ def migrate(db: sqlite3.Connection) -> None:
     ):
         db.execute(statement)
     columns = {r[1] for r in db.execute("PRAGMA table_info(runtime_turns)")}
-    for column in ("sources", "external_sources"):
+    for column in ("sources", "external_sources", "file_sources"):
         if column not in columns:
             db.execute(f"ALTER TABLE runtime_turns ADD COLUMN {column} TEXT NOT NULL DEFAULT '[]'")
     if "native_route" not in columns:
@@ -108,6 +108,7 @@ def snapshot(row: sqlite3.Row) -> Snapshot:
         text=row["result"],
         sources=json.loads(row["sources"]),
         external_sources=json.loads(row["external_sources"]),
+        file_sources=json.loads(row["file_sources"]),
         artifact=json.loads(row["artifact"]) if row["artifact"] is not None else None,
         artifact_revision=row["artifact_revision"],
         allowed_actions=actions(row),
@@ -126,6 +127,7 @@ def transition(
     text: str | None = None,
     sources: list[dict] | None = None,
     external_sources: list[dict] | None = None,
+    file_sources: list[dict] | None = None,
 ) -> sqlite3.Row:
     """Commit state, the public event and its legacy cursor in the owner's transaction.
 
@@ -134,7 +136,7 @@ def transition(
     """
     updated = db.execute(
         """UPDATE runtime_turns SET phase=?,reason=?,revision=revision+1,
-            last_seq=last_seq+1,wait_id=?,question=?,result=?,sources=?,external_sources=?,
+            last_seq=last_seq+1,wait_id=?,question=?,result=?,sources=?,external_sources=?,file_sources=?,
             artifact_actions=CASE WHEN ?='running' THEN NULL ELSE artifact_actions END,
             artifact_state=CASE WHEN ?='running' THEN NULL ELSE artifact_state END,
             lease_until=CASE WHEN ?='running' THEN lease_until END
@@ -147,6 +149,7 @@ def transition(
             text,
             json.dumps(sources or [], ensure_ascii=False),
             json.dumps(external_sources or [], ensure_ascii=False),
+            json.dumps(file_sources or [], ensure_ascii=False),
             phase,
             phase,
             phase,

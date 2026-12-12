@@ -319,7 +319,7 @@ def activity_routes(
             and job["activity"] == "chat"
             and job["output"]
             and not runtime.saved_visibility(
-                db, project_id, job["id"], job["output"].get("sources", [])
+                db, project_id, job["id"], job["output"].get("sources", []), output=job["output"]
             ).answer_visible
         ):
             return job | {

@@ -368,8 +368,8 @@ def contains_model_link(text: str) -> bool:
     return bool(_MODEL_LINK.search(text))
 
 
-def cited(citations: list[dict], hits: list[dict]) -> list[dict]:
-    """Resolve only actual adopted quotes against the durable provider summaries."""
+def cited(citations: list[dict], hits: list[dict], *, typed=False) -> list[dict]:
+    """Resolve quotes only against successful provider or page receipts."""
     if not citations:
         raise Failure("uncited_answer")
     refs = []
@@ -389,6 +389,12 @@ def cited(citations: list[dict], hits: list[dict]) -> list[dict]:
         refs.append(
             {
                 "provider": "web",
+                **({"web_id": hit["id"], "kind": hit.get("kind", "summary")} if typed else {}),
+                **(
+                    {k: hit[k] for k in ("date", "truncated")}
+                    if typed and hit.get("kind") == "page"
+                    else {}
+                ),
                 "title": hit["title"],
                 "url": hit["url"],
                 "version": hit["version"],
@@ -399,11 +405,66 @@ def cited(citations: list[dict], hits: list[dict]) -> list[dict]:
 
 
 def completed_hits(db: sqlite3.Connection, tid: str) -> list[dict]:
-    row = ledger.call(db, tid, STEP)
-    if not row or row["state"] != "completed":
-        return []
-    checkpoint = json.loads(row["checkpoint"])
-    return checkpoint["hits"] if checkpoint["status"] == "found" else []
+    hits = []
+    rows = db.execute(
+        """SELECT step,checkpoint FROM runtime_calls WHERE turn_id=?
+        AND state='completed' AND step GLOB 'external.*' ORDER BY rowid""",
+        (tid,),
+    )
+    for step, raw in rows:
+        receipt = json.loads(raw)
+        if receipt.get("status") != "found":
+            continue
+        n = step.split(".")[1]
+        summary = "web-" if step == STEP else f"web-{n}-"
+        for i, hit in enumerate(receipt.get("hits", ()), 1):
+            expected = f"page-{n}" if hit.get("kind") == "page" else f"{summary}{i}"
+            if hit.get("type") == "web" and hit.get("id") == expected:
+                hits.append(hit)
+    return hits
+
+
+def observations(packet):
+    """Only actual displayed results, never unread links or tool parameters."""
+    if packet.get("web_evidence"):
+        yield from packet["web_evidence"]
+        return
+    for item in packet.get("tool_results", ()):
+        if not item["slot"].startswith("external.") or item["status"] != "found":
+            continue
+        data = item["data"]
+        if data.get("kind") == "page":
+            if data.get("text"):
+                yield data
+        else:
+            yield from data.get("hits", ())
+
+
+def _binding(hit):
+    # Include the final URL and the evidence level, not just a text hash.
+    data = json.dumps(hit, sort_keys=True, separators=(",", ":")).encode()
+    return "web:" + hashlib.sha256(data).hexdigest() + ":"
+
+
+def input_refs(db, tid, packet):
+    shown = list(observations(packet))
+    if not shown:
+        return
+    by_id = {hit["id"]: hit for hit in completed_hits(db, tid)}
+    for item in shown:
+        hit = by_id.get(item.get("id"))
+        text = item.get("text")
+        if hit and text and hit["text"].startswith(text):
+            yield _binding(hit) + str(len(text))
+
+
+def visible_hit(hit, refs):
+    """Reopen at most the longest prefix actually present in a sent model packet."""
+    key = _binding(hit)
+    size = max((int(ref[len(key) :]) for ref in refs if ref.startswith(key)), default=0)
+    if not size:
+        raise Failure("model_output_invalid")
+    return hit["text"][:size]
 
 
 def matches_public(refs: list[dict], hits: list[dict]) -> bool:

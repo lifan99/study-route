@@ -82,7 +82,9 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                 editions = job["editions"]
                 output = job["output"]
                 read = (
-                    runtime.saved_visibility(db, project_id, row["id"], output.get("sources", []))
+                    runtime.saved_visibility(
+                        db, project_id, row["id"], output.get("sources", []), output=output
+                    )
                     if row["engine_version"] == 2
                     else PublicVisibility(
                         chat_visibility.editions_visibility(db, project_id, editions)
@@ -135,6 +137,7 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                         "sources": output.get("sources", []) if visible else [],
                         "visual_sources": vision.sources(db, row["id"]) if visible else [],
                         "web_sources": output.get("external_sources", []) if visible else [],
+                        "file_sources": output.get("file_sources", []) if visible else [],
                         "clarifications": [
                             {
                                 "question": c["question"] if show_question else "",

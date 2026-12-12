@@ -9,7 +9,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from . import effects, interactions, ledger, store
-from .contracts import Conflict, Publisher, StepInput, Submission, WaitCard
+from .contracts import Conflict, Publication, Publisher, StepInput, Submission, WaitCard
 from .ledger import Limits
 from .tool_budget import GENERAL_TOOL_PROTOCOL, stage_cap
 
@@ -82,7 +82,6 @@ class Outcome:
     reason: str | None = None
     question: str | None = None
     completion_reason: str | None = None
-    external_step: str | None = None
     wait: dict | None = None
     wait_step: str | None = None
 
@@ -109,8 +108,8 @@ class GatewayCapability:
     replay_safe: bool = True
     workflow: Callable[["Execution", StepInput], Outcome] | None = None
     guard: Callable[[sqlite3.Connection, str, str], dict | None] | None = None
-    publish_external: (
-        Callable[[sqlite3.Connection, str, str, str, dict], tuple[str, list[dict]]] | None
+    publish_evidence: (
+        Callable[[sqlite3.Connection, str, str, dict, list[dict]], Publication] | None
     ) = None
     external_steps: frozenset[str] | None = None
 
@@ -617,7 +616,6 @@ class Execution:
         """Publish only after current scope, original quotes and the lease have been rechecked."""
         reason = result.reason
         publication = None
-        external_sources = None
         question = None
         card = None
         if reason is None and (
@@ -657,15 +655,12 @@ class Execution:
                     if self.generation >= store.MAX_CLAIMS:
                         raise Failure("budget_exhausted")
                     question = result.question
-                elif result.external_step is not None:
-                    if passages or self.capability.publish_external is None:
-                        raise Failure("model_output_invalid")
-                    text, external_sources = self.capability.publish_external(
-                        db, self.pid, self.tid, result.external_step, result.reply
+                elif self.capability.publish_evidence is not None:
+                    publication = self.capability.publish_evidence(
+                        db, self.pid, self.tid, result.reply, passages
                     )
-                    publication = (text, [])
                 else:
-                    publication = self.ports.result(result.reply, passages)
+                    publication = Publication(*self.ports.result(result.reply, passages))
             except Failure as exc:
                 reason = exc.reason
         if not store.owns(row, self.generation):
@@ -688,7 +683,6 @@ class Execution:
             )
             return True
         if publication is not None:
-            text, sources = publication
             if self.capability.workflow is None:
                 db.execute(
                     "UPDATE runtime_calls SET state='completed' WHERE turn_id=? AND step='answer'",
@@ -703,9 +697,10 @@ class Execution:
                 projection,
                 row,
                 "completed",
-                text=text,
-                sources=sources,
-                external_sources=external_sources,
+                text=publication.text,
+                sources=publication.sources,
+                external_sources=publication.external_sources,
+                file_sources=publication.file_sources,
                 reason=result.completion_reason,
             )
             return True

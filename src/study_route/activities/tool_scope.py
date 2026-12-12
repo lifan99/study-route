@@ -192,6 +192,7 @@ def packet_refs(db, tid, packet):
             refs.update("material:" + entry["id"] for entry in item["data"]["files"])
     if packet.get("web_evidence"):
         refs.add("slot:" + chat_web.STEP)
+    refs.update(chat_web.input_refs(db, tid, packet))
     return tuple(sorted(refs))
 
 
@@ -231,7 +232,7 @@ def checked(db, scope, action, refs, *, policy=None, web_route=None, web_fetch=F
     return ctx, verified
 
 
-def require(db, scope: ToolScope, action: str, refs: tuple[str, ...]) -> None:
+def require(db, scope: ToolScope, action: str, refs: tuple[str, ...]):
     saved = ledger.scope(db, scope.tid)
     if not saved or saved["route_id"] != scope.route or saved["dispatch_blocker"]:
         raise Failure("scope_changed")
@@ -240,7 +241,8 @@ def require(db, scope: ToolScope, action: str, refs: tuple[str, ...]) -> None:
         raise Failure("scope_changed")
     # External requests carry only separately authorized public data. For any
     # derived result, omitted references cannot narrow the server-recorded union.
-    checked(db, scope, action, refs if action == "external" else seen)
+    ctx, verified = checked(db, scope, action, refs if action == "external" else seen)
+    return ctx, verified, seen
 
 
 def for_write(db, pid: str, tid: str, recipient: str) -> tuple[ToolScope, tuple[str, ...]]:
@@ -248,6 +250,5 @@ def for_write(db, pid: str, tid: str, recipient: str) -> tuple[ToolScope, tuple[
     scope = pin(db, pid, tid, recipient)
     if not scope.private:
         raise Failure("egress_denied")
-    refs = dependencies(db, tid)
-    require(db, scope, "commit", refs)
+    _, _, refs = require(db, scope, "commit", ())
     return scope, refs

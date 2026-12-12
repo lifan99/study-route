@@ -13,7 +13,11 @@ from study_route.tools import ToolDefinition, ToolRejected, ToolResult
 
 
 class PageRequest(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
+    model_config = ConfigDict(
+        strict=True,
+        extra="forbid",
+        json_schema_extra={"oneOf": [{"required": ["url"]}, {"required": ["link_id"]}]},
+    )
     url: str | None = Field(default=None, min_length=1, max_length=2048)
     link_id: str | None = Field(default=None, min_length=1, max_length=64)
 
@@ -84,6 +88,8 @@ def _destination(source, context):
 
 
 def _normalize(args, context):
+    if len(args.model_fields_set) != 1 or (args.url is None) == (args.link_id is None):
+        raise ToolRejected("web_search_not_allowed")
     source = args.link_id
     if source is None:
         try:
@@ -91,17 +97,17 @@ def _normalize(args, context):
         except ValueError:
             raise ToolRejected("web_search_not_allowed") from None
     raw = _destination(source, context)
-    if args.url is not None and args.url != raw:
-        raise ToolRejected("web_search_not_allowed")
+    # Only the server fills the address for a trusted opaque link. The catalog
+    # executes this validated instance, persisting only origin and digest.
+    args.url = raw
     return {"origin": source, "digest": hashlib.sha256(raw.encode()).hexdigest()}
 
 
 def _restore(plan, context):
     origin = plan["origin"]
-    return {
-        "url": _destination(origin, context),
-        "link_id": origin if isinstance(origin, str) else None,
-    }
+    return (
+        {"link_id": origin} if isinstance(origin, str) else {"url": _destination(origin, context)}
+    )
 
 
 def _receipt(page, slot):

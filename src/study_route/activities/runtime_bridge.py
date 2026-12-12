@@ -211,6 +211,8 @@ class ActivityProjection:
             output = {"kind": kind, "text": text, "sources": json.loads(row["sources"])}
             if external := json.loads(row["external_sources"]):
                 output["external_sources"] = external
+            if files := json.loads(row["file_sources"]):
+                output["file_sources"] = files
             if phase == "completed" and reason == "learning_proposal":
                 # Questions and other tools may precede the actual learning proposal.
                 plan = json.loads(

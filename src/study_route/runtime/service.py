@@ -202,11 +202,20 @@ class TurnService:
         policy = self.public_readers.get(row["capability"])
         return policy(db, row, sources) if policy else PublicVisibility()
 
-    def saved_visibility(self, db, pid: str, tid: str, sources: list[dict]) -> PublicVisibility:
+    def saved_visibility(
+        self, db, pid: str, tid: str, sources: list[dict], *, output: dict | None = None
+    ) -> PublicVisibility:
         """Check a saved projection inside the caller's read transaction."""
         try:
             row = store.load(db, pid, tid)
         except KeyError:
+            return PublicVisibility("unavailable")
+        # The history and activity projections may only return the exact published
+        # references. Never validate the runtime row and display a different URL.
+        if output is not None and any(
+            output.get(key, []) != json.loads(row[key])
+            for key in ("sources", "external_sources", "file_sources")
+        ):
             return PublicVisibility("unavailable")
         return self._public_visibility(db, row, sources)
 
@@ -218,11 +227,13 @@ class TurnService:
             or result.sources
             or result.artifact
             or result.external_sources
+            or result.file_sources
         ) and not (self._public_visibility(db, row, result.sources).answer_visible):
             return result.model_copy(
                 update={
                     "sources": [],
                     "external_sources": [],
+                    "file_sources": [],
                     "text": None,
                     "question": None,
                     "artifact": None,
