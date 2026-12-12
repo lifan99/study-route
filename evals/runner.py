@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+import sqlite3
 import sys
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, contextmanager
@@ -425,10 +426,19 @@ class _Batch:
         if unresolved(snapshot) or select(snapshot):
             return False
         results = verdicts(snapshot)
+        # After a restart only the journal remembers which local ledgers still need review.
+        settled = True
         for key, app in self.apps.items():
-            if not cleanup(app):
-                j.put(key, "attempt:unsettled", dict(reason="instance_pending"))
-                return False
+            try:
+                if cleanup(app):
+                    continue
+                reason = "instance_pending"
+            except (OSError, ValueError, sqlite3.Error):
+                reason = "instance_unavailable"
+            j.put(key, "attempt:unsettled", dict(reason=reason))
+            settled = False
+        if not settled:
+            return False
         if self.suite == "smoke":
             completed = _events(j, keys[0]).get("smoke:result", {}).get("ok", False)
         else:

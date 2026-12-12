@@ -568,3 +568,42 @@ def test_reconciliation_cannot_clear_another_instance(root, bank, digest_matches
     assert unresolved(j.snapshot())
     j.put(key, "reconcile:instance", dict(digest=("a" if digest_matches else "b") * 64))
     assert unresolved(j.snapshot()) is not digest_matches
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_only_one_of_two_stopped_instances_reconciled(root, bank, monkeypatch, locked):
+    from evals import runner
+
+    items = bank[:2]
+    journal, keys, profile = fixed_batch(root, *items)
+    stopped = {}
+
+    def still_running(app):
+        # Both product workers have shut down, but neither local ledger is settled.
+        assert app.client.is_closed
+        stopped[app.key] = app
+        if locked and app.key == keys[0]:
+            raise BlockingIOError("lock unavailable")
+        return False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "cleanup", still_running)
+        assert not runner.execute(journal, profile, items, fixed=fixed)["complete"]
+    calls = journal.snapshot()["calls"]
+    assert calls and not journal.snapshot()["pending"]
+
+    def reconcile(key):
+        assert runner.cleanup(stopped[key])
+        journal.put(key, "reconcile:instance", _events(journal, key)["sandbox:created"])
+
+    reconcile(keys[0])
+    reopened = Journal.open(root, journal.batch)
+    first = runner.execute(reopened, profile, items, fixed=fixed)
+    assert not first["complete"] and not first["sends"]
+    assert "attempt:unsettled" in _events(reopened, keys[1])
+    assert "batch:sample" not in _events(reopened, keys[0])
+    assert stopped[keys[1]].root.exists()
+    reconcile(keys[1])
+    final = runner.execute(Journal.open(root, journal.batch), profile, items, fixed=fixed)
+    assert final["complete"] and not final["sends"]
+    assert journal.snapshot()["calls"] == calls
