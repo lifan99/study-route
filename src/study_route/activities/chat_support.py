@@ -65,6 +65,18 @@ def supported_claims(
     return {item.claim: item.sources for item in review.checks if item.verdict == "supported"}
 
 
+# A textbook can itself discuss websites. Require a web receipt for a
+# reported lookup or an attribution, not for the subject of a statement.
+_WEB_ATTRIBUTION = re.compile(
+    r"(?:根据|据|来自|查阅|核对|查看|阅读|检索|搜索|访问)(?:了|过|该|这个|这份)?(?:官网|网页|网站|互联网|网上)"
+    r"|(?:官网|网页|网站|互联网|网上)(?:上|中)?(?:明确)?(?:指出|显示|写道|称|说|提到|建议|记载|表明)"
+    r"|(?:联网|网上|在线)(?:查询|核对|验证|检索|搜索|查阅)|(?:已经|已|我)联网"
+    r"|\b(?:according to|checked|read|searched|verified) (?:the )?(?:web(?:site|page)?|online|internet)\b"
+    r"|\b(?:web(?:site|page)?|internet) (?:says|suggests|shows|reports)\b",
+    re.I,
+)
+
+
 def matches_evidence(claim: str, levels: set[str]) -> bool:
     """Explicit attribution cannot promote a matching quote to another source."""
     if (
@@ -83,11 +95,7 @@ def matches_evidence(claim: str, levels: set[str]) -> bool:
         return False
     if re.search(r"网页摘要|搜索摘要|检索摘要", claim) and "summary" not in levels:
         return False
-    return not re.search(
-        r"官网|网页|网站|联网|网上|互联网|在线(?:查询|核对|验证|检索|搜索)|\b(?:web(?:site|page)?|online|internet)\b",
-        claim,
-        re.I,
-    ) or bool({"page", "summary"} & levels)
+    return not _WEB_ATTRIBUTION.search(claim) or bool({"page", "summary"} & levels)
 
 
 def supporting_citations(

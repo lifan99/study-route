@@ -397,3 +397,34 @@ def test_failed_page_does_not_authorize_web_prose_or_links_beside_private_result
         assert "我已核对网页正文" not in msg["text"] and "forged" not in msg["text"]
         assert "未能取得" in msg["text"]
         assert bool(msg["sources"]) == (source == "library")
+
+
+def test_internet_topic_is_not_an_attribution_to_a_website(tmp_path):
+    pid, lid, _ = setup_library(tmp_path)
+    base = "/api/projects/" + pid
+    quote = "互联网采用分组交换。网站可以包含多个网页。"
+    with closing(connect(tmp_path)) as db, db:
+        doc = editions.put(db, tmp_path, lid, "网络教材.txt", quote.encode())
+    steps = iter(
+        [
+            request_tool("read_material_page", material_id=doc.material_id, page=1),
+            {"action": "answer", "source_required": True},
+        ]
+    )
+    script = ModelScript(
+        lambda *_: next(steps),
+        answer=lambda packet: {
+            "text": quote + "我已联网搜索。根据官网，结论属实。",
+            "citations": [{"passage_id": packet["passages"][0]["id"], "quote": quote}],
+        },
+    )
+    with chat_client(tmp_path, base, script=script, chat_tool_protocol=3) as c:
+        run = submit(c, base, spec("offline", "根据教材说明计算机网络原理", web_requested=False))
+        observed(c, run, "completed")
+        msg = history(c, base)
+        assert all(
+            sentence in msg["text"]
+            for sentence in ("互联网采用分组交换。", "网站可以包含多个网页。")
+        )
+        assert "已联网" not in msg["text"] and "根据官网" not in msg["text"]
+        assert not msg["web_sources"] and msg["sources"][0]["quote"] == quote
