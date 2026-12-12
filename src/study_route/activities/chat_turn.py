@@ -306,6 +306,12 @@ class ChatGateway(TurnGateway):
         return tool_execution_route(self.model.route_id, 2)
 
     def guard(self, db, pid, tid, *, check_memory=True, action="read"):
+        verified, _ = self.checked_sources(db, pid, tid, check_memory=check_memory, action=action)
+        return verified
+
+    def checked_sources(self, db, pid, tid, *, check_memory=True, action="read"):
+        """Return editions and the persisted authority used to verify this turn."""
+        pinned = None
         policy = self.library_policy(db, pid)
         legacy_view = (
             action == "history"
@@ -354,7 +360,8 @@ class ChatGateway(TurnGateway):
                 ).fetchone()
             ):
                 raise Failure("scope_changed")
-            return verified
+            return verified, pinned
+        return None, pinned
 
     def library_policy(self, db, pid):
         return scope.Policy(
@@ -1013,10 +1020,23 @@ def _finish(
     )
     if draft["kind"] == "insufficient":
         return _gap()
+    if web_gap:
+        # Attachments and imported conversations can be answered without formal
+        # citations. Filter unverified web claims before that path can publish.
+        available = {"material"} if passages else set()
+        retained = [
+            claim
+            for claim in answer_claims(draft["text"])
+            if not chat_web.contains_model_link(claim) and matches_evidence(claim, available)
+        ]
+        if not retained:
+            return _gap(_WEB_NO_EVIDENCE)
+        draft = draft | {"text": "\n".join(retained)}
     if not packet["source_required"]:
         if draft["citations"]:
             return _gap(_UNSUPPORTED)
-        return Outcome(reply={"kind": "general", "text": draft["text"], "citations": []})
+        text = draft["text"] + ("\n" + _WEB_NO_EVIDENCE if web_gap else "")
+        return Outcome(reply={"kind": "general", "text": text, "citations": []})
 
     # Normalize quotes against the same visible text that the model saw. Publication
     # independently reopens the original rows and rechecks the final reference identities.
@@ -1088,6 +1108,7 @@ def _finish(
     if checked is not None and material_required and not any(levels[n] == "material" for n in used):
         return _gap(_UNSUPPORTED)
     partial = draft["partial"] or web_gap
+    limitation = _WEB_NO_EVIDENCE if web_gap else _WEB_PARTIAL if web_hits else _PARTIAL
     if len(supported) < len(claims):
         text = "\n".join(claim for i, claim in enumerate(claims) if i in supported)
         partial = True
@@ -1095,7 +1116,7 @@ def _finish(
         reply={
             "text": ("当前无法看图，以下仅根据可读文字作答。\n" if text_only else "")
             + text
-            + ("\n" + (_WEB_PARTIAL if web_hits else _PARTIAL) if partial else ""),
+            + ("\n" + limitation if partial else ""),
             "citations": [citation for i, citation in enumerate(citations) if i in used],
             **(
                 {"indices": sorted(used), "material_required": material_required} if general else {}

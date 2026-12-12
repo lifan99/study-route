@@ -8,9 +8,8 @@ from study_route.materials import library
 from study_route.runtime import ledger
 from study_route.runtime.contracts import Conflict, PublicVisibility, ReadScope
 from study_route.runtime.gateway import Failure
-from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL
 
-from . import chat_context, chat_evidence, chat_web, tool_scope
+from . import chat_context, chat_evidence, chat_web
 
 if TYPE_CHECKING:
     from .chat_turn import ChatGateway
@@ -42,7 +41,9 @@ def runtime_visibility(
     if chat_gateway is None or (editions and gateway_version != row["capability_version"]):
         return PublicVisibility("unavailable")
     try:
-        verified = chat_gateway.guard(db, pid, tid, check_memory=False, action="history")
+        verified, authority = chat_gateway.checked_sources(
+            db, pid, tid, check_memory=False, action="history"
+        )
     except Failure:
         if editions:
             state = editions_visibility(db, pid, editions)
@@ -62,14 +63,8 @@ def runtime_visibility(
         state = editions_visibility(db, pid, editions)
         if state != "visible":
             return PublicVisibility(state)
-    if (
-        pinned["route_id"] == chat_gateway.route_id
-        and chat_gateway.tool_protocol_version == GENERAL_TOOL_PROTOCOL
-    ):
-        try:
-            authority = tool_scope.pin(db, pid, tid, chat_gateway.model.route_id)
-        except Failure:
-            return PublicVisibility("unavailable")
+    # Use this record's persisted scope, never the current default protocol.
+    if authority is not None:
         return PublicVisibility(citations_valid=chat_evidence.matches_saved(db, authority, row))
     external = json.loads(row["external_sources"])
     if external:

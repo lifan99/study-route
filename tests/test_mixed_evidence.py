@@ -296,3 +296,104 @@ def test_discarding_first_claim_keeps_original_citation_numbers(tmp_path):
             and msg["web_sources"][0]["citation_index"] == 2
         )
         assert msg["web_sources"][0]["kind"] == "page" and "无关内容" not in msg["text"]
+
+
+def test_saved_mixed_sources_survive_search_route_change_but_not_recipient_revocation(tmp_path):
+    from dataclasses import replace
+
+    from fastapi.testclient import TestClient
+    from test_chat_tool_planning import counting_gateway
+    from test_runtime_kernel import BASE
+
+    from study_route.app import create_app
+
+    with mixed(tmp_path) as (c, base, snap, _, script):
+        original = c.get(snap).json()
+        assert original["sources"] and original["external_sources"]
+        previous = c.get(base + "/chat-recipient").json()
+    script.packets.clear()
+    # Search provider removed. The same private receiver can still read the local result.
+    with chat_client(tmp_path, base, script=script, chat_tool_protocol=3) as c:
+        assert c.get(snap).json() == original
+        assert history(c, base)["web_sources"] == original["external_sources"]
+        assert history(c, base)["sources"] == original["sources"]
+    pid = base.rsplit("/", 1)[-1]
+    gate = counting_gateway(pid, [], script, {})
+    changed = replace(gate, model=replace(gate.model, base_url="http://127.0.0.1:9999/v1"))
+    with TestClient(
+        create_app(
+            tmp_path,
+            runtime_v2=True,
+            chat_gateway=changed,
+            chat_tool_protocol=3,
+            research_sources={},
+        ),
+        base_url=BASE,
+    ) as c:
+        now = c.get(base + "/chat-recipient").json()
+        assert not now["enabled"] and now["revision"] != previous["revision"]
+        for regrant in (False, True):
+            if regrant:
+                c.put(
+                    base + "/chat-recipient", json={"enabled": True, "revision": now["revision"]}
+                ).raise_for_status()
+            assert c.get(snap).json()["text"] is None and not c.get(snap).json()["external_sources"]
+            assert history(c, base)["text"] is None and not history(c, base)["web_sources"]
+    assert not script.packets
+
+
+@pytest.mark.parametrize("source", ["attachment", "import", "library"])
+def test_failed_page_does_not_authorize_web_prose_or_links_beside_private_results(tmp_path, source):
+    pid, _, _ = setup_library(tmp_path)
+    base = "/api/projects/" + pid
+    steps = iter(
+        ([request_tool("search_materials", query="quartzsignal")] if source == "library" else [])
+        + [
+            request_tool("web_fetch", url=OFFICIAL),
+            {"action": "answer", "source_required": source == "library"},
+        ]
+    )
+
+    def answer(packet):
+        quotes = []
+        if source == "library":
+            quotes = [{"passage_id": packet["passages"][0]["id"], "quote": "REV-TEXT"}]
+        return {
+            "text": "文件中有 REV-TEXT。我已核对网页正文。https://forged.example.org/lie",
+            "citations": quotes,
+        }
+
+    script = ModelScript(lambda *_: next(steps), answer=answer)
+    with chat_client(
+        tmp_path,
+        base,
+        script=script,
+        private=True,
+        chat_tool_protocol=3,
+        chat_web_transport=Fake(page(b"", "text/plain")),
+    ) as c:
+        mode(c, "public")
+        body = {}
+        if source == "attachment":
+            aid = (
+                c.post(
+                    base + "/attachments?session_id=private-chat",
+                    files={"file": ("notes.txt", b"REV-TEXT")},
+                )
+                .raise_for_status()
+                .json()["id"]
+            )
+            body["attachment_ids"] = [aid]
+        if source == "import":
+            body["import_id"] = (
+                c.post(base + "/organizer/imports", json={"source": "test", "text": "REV-TEXT"})
+                .raise_for_status()
+                .json()["id"]
+            )
+        run = submit(c, base, spec("failed-page-mixed", "请阅读 " + OFFICIAL, **body))
+        observed(c, run, "completed")
+        msg = history(c, base)
+        assert "REV-TEXT" in msg["text"] and not msg["web_sources"]
+        assert "我已核对网页正文" not in msg["text"] and "forged" not in msg["text"]
+        assert "未能取得" in msg["text"]
+        assert bool(msg["sources"]) == (source == "library")

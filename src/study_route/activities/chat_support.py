@@ -83,9 +83,11 @@ def matches_evidence(claim: str, levels: set[str]) -> bool:
         return False
     if re.search(r"网页摘要|搜索摘要|检索摘要", claim) and "summary" not in levels:
         return False
-    return not re.search(r"官网|网页|网站|\bwebsite\b", claim, re.I) or bool(
-        {"page", "summary"} & levels
-    )
+    return not re.search(
+        r"官网|网页|网站|联网|网上|互联网|在线(?:查询|核对|验证|检索|搜索)|\b(?:web(?:site|page)?|online|internet)\b",
+        claim,
+        re.I,
+    ) or bool({"page", "summary"} & levels)
 
 
 def supporting_citations(
