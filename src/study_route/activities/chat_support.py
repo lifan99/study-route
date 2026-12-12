@@ -86,7 +86,7 @@ def matches_evidence(claim: str, levels: set[str]) -> bool:
         return False
     if (
         re.search(
-            r"网页正文|网站正文|已读正文|网页全文|页面原文|(?:已|核对|查看|阅读|检查|核实)(?:过|了)?全文|\bfull (?:page|text)\b",
+            r"(?:官网|网页|网站|页面)的?(?:正文|原文|全文)|已读正文|(?:已|核对|查看|阅读|检查|核实)(?:过|了)?全文|\bfull (?:page|text)\b",
             claim,
             re.I,
         )

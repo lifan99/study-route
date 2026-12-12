@@ -153,7 +153,7 @@ def test_same_text_cannot_replace_missing_book(tmp_path, wrong):
 def test_summary_does_not_claim_body_or_support_textbook(tmp_path):
     def answer(packet):
         return {
-            "text": "网页摘要提到连接池。网页正文提到连接池。教材提到连接池。教材也提及复用。",
+            "text": "网页摘要提到连接池。网页正文提到连接池。教材提到连接池。教材也提及复用。官网正文提到连接池。",
             "citations": [
                 {"web_id": "web-1", "quote": QUOTE},
                 {"passage_id": packet["passages"][0]["id"], "quote": QUOTE},
@@ -161,12 +161,13 @@ def test_summary_does_not_claim_body_or_support_textbook(tmp_path):
         }
 
     with mixed(
-        tmp_path, answer=answer, verify=lambda p: supported([0], [0], [1], [0]), read=False
+        tmp_path, answer=answer, verify=lambda p: supported([0], [0], [1], [0], [0]), read=False
     ) as (c, base, snap, *_):
         result = c.get(snap).json()
         assert result["external_sources"][0]["kind"] == "summary"
         assert "网页摘要提到连接池" in result["text"] and "教材提到连接池" in result["text"]
         assert "网页正文" not in result["text"] and "复用" not in result["text"]
+        assert "官网正文" not in result["text"]
 
 
 def test_draft_write_and_history_verify_original_receipts(tmp_path):
@@ -359,7 +360,7 @@ def test_failed_page_does_not_authorize_web_prose_or_links_beside_private_result
         if source == "library":
             quotes = [{"passage_id": packet["passages"][0]["id"], "quote": "REV-TEXT"}]
         return {
-            "text": "文件中有 REV-TEXT。我已核对网页正文。https://forged.example.org/lie",
+            "text": "文件中有 REV-TEXT。我已核对网页正文。官网正文提到连接池。https://forged.example.org/lie",
             "citations": quotes,
         }
 
@@ -395,6 +396,7 @@ def test_failed_page_does_not_authorize_web_prose_or_links_beside_private_result
         msg = history(c, base)
         assert "REV-TEXT" in msg["text"] and not msg["web_sources"]
         assert "我已核对网页正文" not in msg["text"] and "forged" not in msg["text"]
+        assert "官网正文" not in msg["text"]
         assert "未能取得" in msg["text"]
         assert bool(msg["sources"]) == (source == "library")
 
