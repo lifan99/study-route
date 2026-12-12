@@ -62,6 +62,7 @@ class TurnView:
     may_search_local: bool = False
     may_search_web: bool = False
     may_fetch_web: bool = False
+    may_use_files: bool = False
     web_authorized: bool = False
     clarification: bool = False
     has_prior_web: bool = False
@@ -82,6 +83,7 @@ class TurnView:
             self.may_search_local,
             self.may_search_web,
             self.may_fetch_web,
+            self.may_use_files,
             self.web_authorized,
             self.clarification,
             self.has_prior_web,
@@ -170,6 +172,9 @@ class ToolResult:
 
 class ToolExecution(Protocol):
     """The narrow runtime methods a tool may consume; no project or slot can be supplied."""
+
+    @property
+    def tid(self) -> str: ...
 
     def local(
         self,

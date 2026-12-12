@@ -37,7 +37,13 @@ from study_route.tools import (
 from study_route.tools.interaction_tools import PlanUpdate
 
 from . import chat_context, chat_evidence, chat_web, tool_scope, tool_steps
-from .chat_support import SupportReview, answer_claims, matches_evidence, supported_claims
+from .chat_support import (
+    SupportReview,
+    answer_claims,
+    claims_file_content,
+    matches_evidence,
+    supported_claims,
+)
 from .research import Provider
 from .turn_tools import TurnGateway
 
@@ -626,6 +632,9 @@ def _tool_view(
         searches=tuple(searches),
         remaining_searches=remaining,
         may_search_local=(bool(state.editions) and not frozen.get("source") and remaining > 0),
+        may_use_files=bool(
+            (frozen.get("tool_scope") or {}).get("files") and not frozen.get("source")
+        ),
         may_fetch_web=bool(
             public_web
             and web_authorized
@@ -944,6 +953,13 @@ def _stage(
     return execution.model(step, invoke, max_tokens=max_tokens)
 
 
+def _file_evidence(packet):
+    return any(
+        o["data"].get("kind") == "file" and o["data"].get("text")
+        for o in packet.get("tool_results", ())
+    )
+
+
 def _finish(
     execution: Execution,
     packet: dict,
@@ -973,6 +989,7 @@ def _finish(
         packet = packet | {"source_required": False}
     if packet["source_required"] and not passages and not web_hits:
         return _gap()
+    file_evidence = general and _file_evidence(packet)
     web_gap = (
         packet.get("public_web")
         and not public_hits
@@ -984,12 +1001,13 @@ def _finish(
     )
     if (
         web_gap
+        and not file_evidence
         and not passages
         and not packet.get("attachments")
         and not packet.get("external_conversation")
     ):
         return _gap(_WEB_NO_EVIDENCE)
-    if public_hits:
+    if public_hits or file_evidence:
         # Keep each body in tool_results once. Pure summary grants keep the
         # original web_evidence shape and spend exactly one external call.
         packet = packet | {"source_required": True, "material_required": material_required}
@@ -1024,6 +1042,8 @@ def _finish(
         # Attachments and imported conversations can be answered without formal
         # citations. Filter unverified web claims before that path can publish.
         available = {"material"} if passages else set()
+        if file_evidence:
+            available.add("file")
         retained = [
             claim
             for claim in answer_claims(draft["text"])
@@ -1033,6 +1053,10 @@ def _finish(
             return _gap(_WEB_NO_EVIDENCE)
         draft = draft | {"text": "\n".join(retained)}
     if not packet["source_required"]:
+        if any(o.get("kind") in {"file_list", "file_status", "file"} for o in observations) and any(
+            claims_file_content(claim) for claim in answer_claims(draft["text"])
+        ):
+            return _gap(_UNSUPPORTED)
         if draft["citations"]:
             return _gap(_UNSUPPORTED)
         text = draft["text"] + ("\n" + _WEB_NO_EVIDENCE if web_gap else "")
@@ -1229,6 +1253,7 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
                 verify=bool(
                     required
                     or (state.editions and not view.has_library)
+                    or _file_evidence(packet)
                     or (public_web and any(chat_web.observations(packet)))
                 ),
             )

@@ -10,6 +10,7 @@ from study_route.runtime.contracts import Conflict, Denied
 from study_route.runtime.gateway import Failure
 from study_route.source_library import selection
 from study_route.turns import store
+from study_route.workspace_files import store as file_store
 
 from . import chat_web
 
@@ -104,6 +105,11 @@ class ToolScope:
     revision: str
     private: bool
     demo: bool
+    files: dict | None = None
+    private_inputs: bool = False
+
+    def check_origin(self, db, tid, refs, trail):
+        check_origin(db, self, tid, refs, trail)
 
 
 def freeze(db, pid, tid, gateway):
@@ -120,6 +126,8 @@ def freeze(db, pid, tid, gateway):
             current["revision"],
             current["enabled"],
             gateway.shared_demo,
+            file_store.grant(db, pid) if current["enabled"] and not gateway.shared_demo else None,
+            pid in gateway.private_input_projects,
         )
     )
 
@@ -163,6 +171,57 @@ def remember_inputs(db, tid: str, step: str, refs: tuple[str, ...]) -> None:
     )
 
 
+def check_origin(db, scope, tid, refs, trail):
+    """Revalidate the frozen private inputs of a locally retained file version."""
+    row = db.execute(
+        """SELECT json_extract(c.context,'$.tool_scope') FROM runtime_chat_context c
+           JOIN runtime_turns t ON t.id=c.turn_id WHERE c.turn_id=? AND t.project_id=?""",
+        (tid, scope.pid),
+    ).fetchone()
+    if not row or not row[0]:
+        raise Failure("scope_changed")
+    owner = ToolScope(**json.loads(row[0]))
+    if (
+        not owner.private
+        or owner.pid != scope.pid
+        or owner.tid != tid
+        or owner.recipient != scope.recipient
+        or owner.route != scope.route
+    ):
+        raise Failure("scope_changed")
+    ctx, _ = checked(db, owner, "history", refs, trail=trail, viewer=scope)
+    # Both the original grant and the requesting session have to admit private sources.
+    # Reopening a saved file does not require live web access.
+    if ctx["editions"] or "memory" in refs:
+        current = db.execute(
+            "SELECT context,memory FROM runtime_chat_context WHERE turn_id=?", (scope.tid,)
+        ).fetchone()
+        if not current or ("memory" in refs and not current["memory"]):
+            raise Failure("scope_changed")
+        if not ctx["editions"].items() <= json.loads(current["context"])["editions"].items():
+            raise Failure("scope_changed")
+    if (ctx.get("attachments") or ctx.get("external_conversation")) and not scope.private_inputs:
+        raise Failure("scope_changed")
+
+
+def _file_refs(db, scope, packet):
+    """Only the fitted text window becomes citable. A result ID grants no authority."""
+    refs = set()
+    for item in packet.get("tool_results", ()):
+        data = item["data"]
+        if data.get("kind") == "file_list":
+            for hit in data.get("files", ()):
+                refs.add(f"file:{hit['file_id']}:{hit['version']}")
+        elif data.get("kind") == "file":
+            fid, version = data["file_id"], data["version"]
+            refs.add(f"file:{fid}:{version}")
+            if data.get("text"):
+                refs.add(f"slice:{fid}:{version}:{data['offset']}:{len(data['text'])}")
+    if refs:
+        file_store.check_refs(db, scope, refs)
+    return refs
+
+
 def packet_refs(db, tid, packet):
     """Called after packet fitting. Source contents, credentials and paths stay out of the ledger."""
     # The gateway already revalidated this context under the same write lock.
@@ -183,7 +242,16 @@ def packet_refs(db, tid, packet):
     if packet.get("external_conversation"):
         refs.add("import:" + ctx["import_id"])
     if count := len(packet.get("history", ())):
-        refs.update("history:" + tid for tid in ctx["history_ids"][-count:])
+        for previous in ctx["history_ids"][-count:]:
+            refs.add("history:" + previous)
+            previous_files = tuple(
+                ref for ref in dependencies(db, previous) if ref.startswith("file:")
+            )
+            if previous_files:
+                check_origin(
+                    db, ToolScope(**ctx["tool_scope"]), previous, previous_files, frozenset()
+                )
+                refs.update(previous_files)
     refs.update("passage:" + p["id"] for p in packet["passages"])
     for item in packet.get("tool_results", ()):
         refs.add("slot:" + item["slot"])
@@ -192,11 +260,23 @@ def packet_refs(db, tid, packet):
             refs.update("material:" + entry["id"] for entry in item["data"]["files"])
     if packet.get("web_evidence"):
         refs.add("slot:" + chat_web.STEP)
+    refs.update(_file_refs(db, ToolScope(**ctx["tool_scope"]), packet))
     refs.update(chat_web.input_refs(db, tid, packet))
     return tuple(sorted(refs))
 
 
-def checked(db, scope, action, refs, *, policy=None, web_route=None, web_fetch=False):
+def checked(
+    db,
+    scope,
+    action,
+    refs,
+    *,
+    policy=None,
+    web_route=None,
+    web_fetch=False,
+    trail=frozenset(),
+    viewer=None,
+):
     from . import chat_context
 
     if action not in {"read", "send", "external", "commit", "publish", "resume", "history"}:
@@ -215,6 +295,7 @@ def checked(db, scope, action, refs, *, policy=None, web_route=None, web_fetch=F
         raise Failure("scope_changed")
     if scope.private and (not row or not row[1]):
         raise Failure("scope_changed")
+    file_store.check_refs(db, viewer or scope, refs, trail)
     web = ctx.get("web")
     if action == "external":
         # Only separately authorized public requests. Never forward private dependencies.

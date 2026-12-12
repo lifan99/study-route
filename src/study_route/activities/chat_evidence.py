@@ -9,6 +9,7 @@ from study_route.materials.quotes import original_quote
 from study_route.runtime import ledger
 from study_route.runtime.contracts import Conflict, Publication
 from study_route.runtime.gateway import Failure
+from study_route.workspace_files import store as file_store
 
 from . import chat_context, chat_web, tool_scope
 from .tool_scope import ToolScope
@@ -128,8 +129,8 @@ def verify_refs(
             ref = _web(hits, seen, citation)
             destination = checked.external_sources
         else:
-            # Registered file reads must supply a current version + visible slice.
-            raise Failure("model_output_invalid")
+            ref = file_store.verify_slice(db, scope, seen, citation)
+            destination = checked.file_sources
         destination.append(ref | {"citation_index": i})
         checked.citations.append(citation.model_dump() | {"quote": ref["quote"]})
     if (

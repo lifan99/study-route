@@ -12,6 +12,7 @@ from study_route.tools import (
     ToolRejected,
     ToolResult,
     TurnView,
+    file_tools,
     interaction_tools,
     library_tools,
     web_tools,
@@ -102,6 +103,7 @@ def chat_tool_catalog(
             execute=execute_web,
         ),
         *(interaction_tools.definitions() if protocol == GENERAL_TOOL_PROTOCOL else ()),
+        *(file_tools.definitions(gateway) if protocol == GENERAL_TOOL_PROTOCOL else ()),
         *(
             web_tools.definitions(transport=web_transport)
             if protocol == GENERAL_TOOL_PROTOCOL

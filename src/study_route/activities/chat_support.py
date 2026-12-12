@@ -77,8 +77,19 @@ _WEB_ATTRIBUTION = re.compile(
 )
 
 
+def claims_file_content(claim: str) -> bool:
+    return bool(
+        re.search(
+            r"(?:据|根据|来自)工作区文件(?!目录)|工作区文件(?:中|里)?(?:写道|指出|提到|称|显示)",
+            claim,
+        )
+    )
+
+
 def matches_evidence(claim: str, levels: set[str]) -> bool:
     """Explicit attribution cannot promote a matching quote to another source."""
+    if claims_file_content(claim) and "file" not in levels:
+        return False
     if (
         re.search(r"教材|课本|教科书|讲义|资料库|\btextbook\b", claim, re.I)
         and "material" not in levels

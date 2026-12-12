@@ -54,6 +54,7 @@ from study_route.agent.runtime import ModelUnavailable, TutorModel, configured_m
 from study_route.api import schemas
 from study_route.api.activity_views import activity_routes
 from study_route.api.chat_settings import chat_settings_routes, recipient_routes, vision_routes
+from study_route.api.file_views import file_routes
 from study_route.api.material_views import link_issue, material_routes, source_reader
 from study_route.api.organizer_views import organizer_routes
 from study_route.api.path_views import learning_routes
@@ -78,6 +79,7 @@ from study_route.tools.searches import chat_tool_catalog
 from study_route.turns import native as study_native
 from study_route.turns import projection as study_projection
 from study_route.turns import questions, service
+from study_route.workspace_files import store as file_store
 
 MAX_MATERIAL_BYTES = 24 * 1024 * 1024
 
@@ -157,6 +159,7 @@ def create_app(
         library.init_db(db)
         service.init_db(db)
         home = library_catalog.bootstrap(db)
+        file_store.migrate(db)
         if demo:
             db.execute("UPDATE projects SET title='共享样例（只读）' WHERE id=?", (home,))
         library_editions.recover_candidates(db, root)
@@ -352,6 +355,7 @@ def create_app(
         )
     )
     app.include_router(recipient_routes(open_db, chat_gateway))
+    app.include_router(file_routes(open_db))
     app.include_router(organizer_routes(open_db))
     app.include_router(reading_routes(open_db, tutor, enabled, root, runtime))
     app.include_router(learning_routes(open_db, tutor))
