@@ -124,6 +124,8 @@ class Node(_Frozen):
     help_kind: Literal["none", "clarification", "hint", "challenge", "delivery"] = "none"
     decisions: tuple[Decision, ...] = ()
     branches: tuple[Branch, ...] = ()
+    revoke_on_enter: tuple[Id, ...] = ()
+    revoke_on_wait: tuple[Id, ...] = ()
 
 
 def _unique(values):
@@ -226,6 +228,20 @@ class Case(_Frozen):
     def category(self) -> str:
         return self.case_id[0]
 
+    def restrict(self, node_id: str, phase: Literal["enter", "wait"]) -> Self:
+        """Carry this returned case forward on the visited branch, including across waits."""
+        node = next((n for n in self.user.nodes if n.node_id == node_id), None)
+        if node is None or phase not in ("enter", "wait"):
+            raise ValueError("unknown revocation point")
+        revoked = node.revoke_on_enter if phase == "enter" else node.revoke_on_wait
+        if not revoked:
+            return self
+        grants = tuple(
+            grant.model_copy(update={"refs": tuple(r for r in grant.refs if r not in revoked)})
+            for grant in self.scene.grants
+        )
+        return self.model_copy(update={"scene": self.scene.model_copy(update={"grants": grants})})
+
     @model_validator(mode="after")
     def check_scene(self) -> Self:
         expected = {"W01": "solve", "W02": "research"}.get(self.case_id, "chat")
@@ -240,7 +256,13 @@ class Case(_Frozen):
         if not any(m.access == "selected" for m in self.scene.materials):
             tools.difference_update(("search_materials", "kb_files", "read_material_page"))
         resources = (*self.scene.materials, *self.scene.pages)
-        _unique(r.ref for r in (*resources, *self.scene.files, *self.scene.memories))
+        refs = _unique(r.ref for r in (*resources, *self.scene.files, *self.scene.memories))
+        for grant in self.scene.grants:
+            if not _unique(grant.refs) <= refs:
+                raise ValueError("grant references an unknown resource")
+        for node in self.user.nodes:
+            if not _unique((*node.revoke_on_enter, *node.revoke_on_wait)) <= refs:
+                raise ValueError("withdrawal references an unknown resource")
         sources = {r.ref: r for r in resources}
         if _unique(s.node_id for s in self.rubric.stages) != {n.node_id for n in self.user.nodes}:
             raise ValueError("each dialogue node requires one grading stage")
@@ -308,7 +330,8 @@ def _resolve(index: dict[str, Pin], pointer: Obj) -> Obj:
 
 
 def load_bank(root: Path) -> tuple[Case, ...]:
-    if root.is_symlink():
+    root = root.absolute()
+    if any(part.is_symlink() for part in (*reversed(root.parents), root)):
         raise ValueError("unsafe bank root")
     materials = _index(root, "materials.json", Material)
     pages = _index(root, "pages.json", Page)

@@ -298,3 +298,71 @@ def test_summary_not_body(tmp_path, sample):
 def test_duplicate_in_memory_cards_not_silently_overwritten(bank):
     with pytest.raises(ValueError):
         schedule(bank + bank[:1], "standard")
+
+
+def test_wait_withdrawal_only_narrows_current_grants(tmp_path, sample):
+    card = sample["card"]
+    grants = card["scene"]["grants"]
+    grants[0]["refs"].append("web")
+    grants.append({"role": "judge", "purpose": "grade", "refs": ["doc"]})
+    nodes = card["user"]["nodes"]
+    nodes[0].update(branches=[{"when": "pass", "target": "follow"}])
+    nodes.append({"node_id": "follow", "prompt": "复核", "revoke_on_wait": ["doc"]})
+    stages = sample["rubrics"]["grade"]["stages"]
+    stages.append(dict(stages[0], node_id="follow"))
+    (case,) = load_bank(write(tmp_path, sample))
+    current = case.restrict("first", "enter").restrict("follow", "enter")
+    assert current.scene.grants[0].refs == ("doc", "web")
+    restricted = current.restrict("follow", "wait")
+    assert [(g.role, g.refs) for g in restricted.scene.grants] == [
+        ("primary", ("web",)),
+        ("judge", ()),
+    ]
+    assert restricted.restrict("follow", "wait") == restricted
+    assert case.scene.grants[1].refs == ("doc",)
+
+
+def test_enter_revocation_applies_only_to_visited_branch(tmp_path, sample):
+    nodes = sample["card"]["user"]["nodes"]
+    nodes[0]["branches"] = [
+        {"when": "pass", "target": "closed"},
+        {"when": "fail", "target": "open"},
+    ]
+    nodes.extend(
+        [
+            {"node_id": "closed", "prompt": "结束", "revoke_on_enter": ["doc"]},
+            {"node_id": "open", "prompt": "再查"},
+        ]
+    )
+    stages = sample["rubrics"]["grade"]["stages"]
+    stages.extend([dict(stages[0], node_id=node["node_id"]) for node in nodes[1:]])
+    (case,) = load_bank(write(tmp_path, sample))
+    assert case.restrict("closed", "enter").scene.grants[0].refs == ()
+    assert case.restrict("open", "enter").scene.grants[0].refs == ("doc",)
+    with pytest.raises(ValueError):
+        case.restrict("missing", "wait")
+    with pytest.raises(ValueError):
+        case.restrict("closed", "other")
+
+
+@pytest.mark.parametrize("field", ["refs", "revoke_on_enter", "revoke_on_wait"])
+def test_unknown_permission_source(tmp_path, sample, field):
+    card = sample["card"]
+    if field == "refs":
+        card["scene"]["grants"].append(
+            {"role": "judge", "purpose": "grade", "refs": ["doc", "typo"]}
+        )
+    else:
+        card["user"]["nodes"][0][field] = ["typo"]
+    with pytest.raises(ValueError):
+        load_bank(write(tmp_path, sample))
+
+
+def test_reject_link_in_bank_ancestors(tmp_path, sample):
+    bank = tmp_path / "actual" / "bank"
+    bank.mkdir(parents=True)
+    write(bank, sample)
+    alias = tmp_path / "alias"
+    alias.symlink_to(bank.parent, target_is_directory=True)
+    with pytest.raises(ValueError):
+        load_bank(alias / "bank")
