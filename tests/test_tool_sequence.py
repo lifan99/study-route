@@ -304,3 +304,28 @@ def test_repeated_external_after_last_start_keeps_result(tmp_path, monkeypatch):
         assert observed(api, url, "completed")["text"] == "离线固定回答。"
     assert starts == ["found"] and script.stages == ["plan", "plan", "answer"]
     assert script.packets[-1]["tool_results"][0]["refs"] == ["ref-found"]
+
+
+def test_directory_metadata_only_reports_no_room_instead_of_repeating_cursor():
+    from study_route.activities.tool_steps import fit_packet
+
+    item = {
+        "tool": "kb_files",
+        "status": "ok",
+        "data": {
+            "files": [{"id": "17", "name": "字" * 700}],
+            "total": 18,
+            "offset": 17,
+            "name": "字",
+            "next_offset": None,
+        },
+    }
+    packet = {
+        "prompt": "查目录",
+        "tool_results": [item],
+        "passages": [{"text": "x" * 1540} for _ in range(14)],
+    }
+    reduced = fit_packet(packet, "plan")["tool_results"][0]
+    assert reduced["status"] == "model_input_budget_exhausted"
+    assert reduced["data"]["files"] == [] and reduced["data"]["next_offset"] is None
+    assert reduced["data"]["total"] == 18 and reduced["data"]["offset"] == 17

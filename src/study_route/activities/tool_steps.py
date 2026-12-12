@@ -10,12 +10,19 @@ def _fit_directory(observation: dict, limit: int) -> dict:
     """The next query starts after the last file actually shown to the model."""
     page = observation["data"]
     files = page["files"]
-    for size in reversed(range(len(files))):
+    if not files:
+        return observation
+    for size in reversed(range(1, len(files))):
         data = page | {"files": files[:size], "next_offset": page["offset"] + size}
         candidate = observation | {"data": data, "truncated": True}
-        if size == 0 or len(encode_context(candidate)) <= limit:
+        if len(encode_context(candidate)) <= limit:
             return candidate
-    return observation
+    # No entry fits. Repeating the same offset would immediately hit read reuse.
+    return observation | {
+        "status": "model_input_budget_exhausted",
+        "truncated": True,
+        "data": page | {"files": [], "next_offset": None},
+    }
 
 
 def observe(bound: BoundTool, result: ToolResult) -> dict:
