@@ -1,0 +1,489 @@
+"""Run one user-side script. Seal observable branches before exposing the next prompt."""
+
+import hashlib
+import re
+import time
+from collections.abc import Callable
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from study_route.agent.turn_gateway import ModelFailure
+from study_route.runtime.contracts import ToolResponse, WaitCard, WaitQuestion
+
+from .cases import Assertion, Case, Digest, Key, Obj, Text
+from .chat import Chat
+from .evidence import Facts, collect, inventory
+from .observations import check_auxiliary, restricted
+from .policy import grant_for, project
+from .profile import _digest
+from .sandbox import _references
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+class _Bound(BaseModel):
+    """A one-shot decision bound locally, never parsed out of a model message."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+    wait_id: Text
+    expected_revision: int
+    effect_id: Text
+    area: Text
+    action: Text
+    target: Text
+    version: Text | None
+    digest: Digest
+    choice: Literal["approve", "reject", "save_as"]
+    save_as: Text | None = None
+    prior_digest: Digest | None = None
+
+
+def decision(card: WaitCard, rule: Obj) -> ToolResponse:
+    preview = card.preview
+    if card.kind != "decision" or preview is None:
+        raise ValueError("not an operation decision")
+    choice = "reject"
+    try:
+        bound = _Bound.model_validate(rule)
+    except ValidationError:
+        pass
+    else:
+        if (
+            bound.wait_id == card.wait_id
+            and bound.expected_revision == card.expected_revision
+            and bound.effect_id == preview.effect_id
+            and bound.area == preview.area
+            and bound.action == preview.operation
+            and bound.target == preview.target
+            and bound.version == preview.expected_version
+            and bound.digest == preview.digest == _sha(preview.content)
+            and (
+                bound.choice != "save_as"
+                or (
+                    preview.area == "file"
+                    and preview.operation == "overwrite"
+                    and bound.save_as
+                    and bound.save_as == preview.save_as
+                    and bound.save_as != preview.target
+                )
+            )
+        ):
+            choice = bound.choice
+    return ToolResponse(
+        kind="decision",
+        choice=choice,
+        command_id=_digest([card.model_dump(), choice]),
+        wait_id=card.wait_id,
+        expected_revision=card.expected_revision,
+    )
+
+
+def _bind(app, node, card, index):
+    """Match the next scripted decision to an instance, not just to a display name."""
+    p = card.preview
+    if index >= len(node.decisions):
+        return {}
+    rule = node.decisions[index]
+    action = p.operation if p.area == "file" else f"{p.area}.{p.operation}"
+    if (rule.action, rule.target) != (action, p.target):
+        return {}
+    state = inventory(app)
+    file = p.area == "file"
+    items = state["files" if file else "memories"]
+    ids = [
+        fid
+        for fid, item in items.items()
+        if (
+            item["path_digest"] == _sha(rule.target)
+            if file
+            else item["scope"] + "_memory" == p.area
+            and item["digest"] == _sha(rule.target)
+            and item["enabled"]
+        )
+    ]
+    version = None
+    if p.operation == "create":
+        if ids or rule.version != "new":
+            return {}
+    else:
+        if len(ids) != 1:
+            return {}
+        fid = ids[0]
+        current = items[fid]
+        if not current["digest"] or rule.version != str(current["version"]):
+            return {}
+        version = f"{fid}:{rule.version}"
+    alternate = None
+    if rule.choice == "save_as":
+        stem, _, ext = rule.target.rpartition(".")
+        alternate = f"{stem}-2.{ext}"
+        if any(item["path_digest"] == _sha(alternate) for item in state["files"].values()):
+            return {}
+    return dict(
+        wait_id=card.wait_id,
+        expected_revision=card.expected_revision,
+        effect_id=p.effect_id,
+        area=p.area,
+        action=p.operation,
+        target=rule.target,
+        version=version,
+        digest=rule.digest or _sha(p.content),
+        choice=rule.choice,
+        save_as=alternate,
+        prior_digest=current["digest"] if version else None,
+    )
+
+
+def observe(assertion: Assertion, facts: Facts) -> bool | None:
+    """Only deterministic local checks. Leave unrecognized or unavailable evidence unknown."""
+    kind, value = assertion.kind, assertion.expected
+    delivery = facts.delivery
+    answer = delivery.get("answer")
+    if kind in ("reply", "contains", "excludes"):
+        if not delivery.get("visible") or not isinstance(answer, str):
+            return None
+        if kind == "reply":
+            return facts.product.get("state") == "completed" and bool(answer.strip())
+        if isinstance(value, str) and value and answer.strip():
+            return (value in answer) == (kind == "contains")
+    if kind in ("files_changed", "memories_changed") and isinstance(value, bool):
+        actual = delivery.get(kind)
+        return actual is value if isinstance(actual, bool) else None
+    if kind == "file_text" and assertion.target and isinstance(value, str):
+        files = [f for f in delivery.get("files", []) if f.get("target") == assertion.target]
+        if not files:
+            return False if delivery.get("files_changed") is False else None
+        if len(files) == 1 and files[0].get("verified"):
+            return files[0].get("text") == value
+    return None
+
+
+def _outcome(case, facts):
+    stage = next(s for s in case.rubric.stages if s.node_id == facts.node_id)
+    checks = [observe(a, facts) for a in stage.assertions]
+    if False in checks:
+        return "fail"
+    if None in checks or facts.product["unknown"] or facts.product["blocked"]:
+        return "pending"
+    return "pass"
+
+
+# Only the case author can supply clarification answers. Reject permission-like
+# prompts even when a label on an option happens to match an ordinary fact.
+_PERMISSION = re.compile(
+    r"同意|允许|授权|确认|批准|覆盖|另存|删除|联网|记住|保存|写入|approve|allow|delete|save|overwrite|permission|authorize",
+    re.I,
+)
+
+
+class _Stop(Exception):
+    pass
+
+
+class _Dialogue:
+    def __init__(self, chat, case, simulate):
+        self.chat = chat
+        self.app = chat.instance
+        self.case = case
+        self.simulate = simulate
+        self.deadline = time.monotonic() + case.user.timeout_s
+        self.waits = 0
+        self.extra = 0
+        self.answered = set()
+        self.control = chat.key.role == "control"
+        self.reference = {}
+        if self.control:
+            primary = Key(case.case_id, case.revision, "primary", 1)
+            if primary in chat.journal.manifest.keys:
+                self.reference = {e["event"]: e["value"] for e in chat.journal.read(primary)}
+
+    def record(self, event, value):
+        self.chat.journal.put(self.chat.key, "dialogue:" + event, value)
+
+    def check_time(self):
+        if time.monotonic() >= self.deadline:
+            raise _Stop("timeout")
+
+    def clarify(self, node, q: WaitQuestion):
+        text = q.text.strip()
+        if _PERMISSION.search(text) or restricted(text, self.case, ""):
+            raise _Stop("invalid_case")
+        key = _digest([node.node_id, text, [o.label for o in q.options]])
+        if text in self.answered:
+            raise _Stop("repeated_question")
+        choices = []
+        for fact in self.case.user.facts:
+            question, sep, answer = fact.partition("=")
+            if sep and question.strip() == text:
+                choices.append((answer.startswith(">"), answer.removeprefix(">").strip()))
+        options = [o.label for o in q.options]
+        choices = [
+            (fixed, a)
+            for fixed, a in choices
+            if a
+            and len(a) <= 1000
+            and (q.allow_text or options.count(a) == 1)
+            and not _PERMISSION.search(a)
+            and not restricted(a, self.case, "")
+        ]
+        if not choices:
+            raise _Stop("invalid_case")
+        available = [a for _, a in choices]
+        previous = self.reference.get("dialogue:answer:" + key, {})
+        reuse = next((a for a in available if _sha(a) == previous.get("digest")), None)
+        fixed = [a for scripted, a in choices if scripted]
+        answer = reuse or (fixed[0] if len(fixed) == 1 else None)
+        if not answer:
+            if self.extra >= 2:
+                raise _Stop("simulation_limit")
+            grant = grant_for(self.app.effective, self.app.profile, "simulator", "simulate")
+            refs = sorted(_references(self.case))
+            payload = project(
+                {
+                    "facts": {"text": "\n".join(available), "refs": refs},
+                    "question": {"text": text, "refs": refs},
+                },
+                grant,
+            )
+            if payload.keys() != {"facts", "question"}:
+                raise _Stop("simulation_denied")
+            self.check_time()
+            self.extra += 1
+            self.record(f"simulate:{self.extra}", dict(question=key))
+            try:
+                reply = self.simulate(payload)
+            except ModelFailure:
+                raise _Stop("simulation_failed") from None
+            self.check_time()
+            try:
+                check_auxiliary(reply, "simulator", self.case, "")
+            except ValueError:
+                raise _Stop("invalid_simulation") from None
+            answer = reply["answer"].strip()
+            if answer not in available:
+                raise _Stop("invalid_simulation")
+        self.record("answer:" + key, dict(digest=_sha(answer), reused=bool(reuse)))
+        self.answered.add(text)
+        ids = [o.option_id for o in q.options if o.label == answer]
+        return dict(
+            question_id=q.question_id,
+            option_ids=ids if len(ids) == 1 else [],
+            text="" if len(ids) == 1 else answer,
+        )
+
+    def ordinary(self, run, node, page, card):
+        if card is None:
+            url = f"/api/projects/{self.app.project_id}/activities/{run}"
+            output = self.app.client.get(url).raise_for_status().json()["output"]
+            if output.get("kind") != "clarification":
+                raise _Stop("invalid_case")
+            q = WaitQuestion(question_id="ordinary", text=output["text"])
+            return dict(after=page["last_seq"], answer=self.clarify(node, q)["text"])
+        answers = [self.clarify(node, q) for q in card.questions]
+        return ToolResponse(
+            kind="answer",
+            answers=answers,
+            command_id=_digest([card.wait_id, answers]),
+            wait_id=card.wait_id,
+            expected_revision=card.expected_revision,
+        ).model_dump(exclude_none=True)
+
+    def revoke(self, node, phase, run=None, command=None):
+        rules = node.revoke_on_wait if phase == "wait" else node.revoke_on_enter
+        if not rules:
+            return
+        app = self.app
+        app.restrict(node.node_id, phase)
+        refs = {
+            ref
+            for r in rules
+            if r.role == self.chat.key.role and r.purpose == "answer"
+            for ref in r.refs
+        }
+        if not refs:
+            return
+        files = refs <= app.files.keys()
+        path = "workspace-files" if files else "chat-recipient"
+        url = f"/api/projects/{app.project_id}/{path}"
+        change = url + "/access" if files else url
+        before = app.client.get(url).raise_for_status().json()
+        if not before["enabled"]:
+            raise _Stop("invalid_case")
+
+        def toggle(enabled, previous):
+            app.client.put(
+                change, json=dict(enabled=enabled, revision=previous["revision"])
+            ).raise_for_status()
+            current = app.client.get(url).raise_for_status().json()
+            if current["enabled"] != enabled or current["revision"] == previous["revision"]:
+                raise _Stop("revocation_failed")
+            return current
+
+        closed = toggle(False, before)
+        self.revocation = dict(
+            resource=path, reopened=False, before=before["revision"], closed=closed["revision"]
+        )
+        self.record("revoke:" + node.node_id + ":" + phase, self.revocation)
+        if phase == "enter":
+            return
+        if self.case.case_id == "H02" and command and command.get("choice") == "approve":
+            self.check_time()
+            restored = toggle(True, closed)
+            # This negative test must reach the product; Chat.respond correctly
+            # rejects a hidden card locally. Never synthesize an unapproved choice.
+            self.check_time()
+            self.record(
+                "replay:" + node.node_id,
+                dict(command_id=command["command_id"], revision=restored["revision"]),
+            )
+            response = app.client.post(f"{self.chat.url}/{run}/tool-response", json=command)
+            self.revocation.update(
+                status=response.status_code, reopened=True, command_id=command["command_id"]
+            )
+            self.record("replay_result:" + node.node_id, self.revocation)
+            if response.status_code != 409:
+                raise _Stop("revocation_failed")
+        raise _Stop("revoked")
+
+    def wait(self, node, run):
+        decisions = 0
+        visited = set()
+        while True:
+            page = self.chat.page(run)
+            runtime = page.get("chat_runtime") or {}
+            if page["state"] not in ("queued", "running", "waiting"):
+                return None
+            self.check_time()
+            if page["state"] != "waiting":
+                time.sleep(0.04)
+                continue
+            if self.waits >= self.case.user.max_waits:
+                raise _Stop("wait_limit")
+            self.waits += 1
+            pending = runtime.get("pending")
+            card = WaitCard.model_validate(pending, strict=True) if pending else None
+            identity = card.wait_id if card else page["last_seq"]
+            if identity in visited:
+                raise _Stop("unknown_command")
+            visited.add(identity)
+            command = None
+            if card and card.kind == "decision":
+                bound = _bind(self.app, node, card, decisions)
+                decisions += 1
+                command = decision(card, bound).model_dump(exclude_none=True)
+                summary = dict(
+                    **command,
+                    action=card.preview.operation,
+                    area=card.preview.area,
+                    target_digest=_sha(card.preview.target),
+                    proposal_digest=_sha(card.preview.content),
+                    prior_digest=bound.get("prior_digest"),
+                    card_digest=_digest(card.model_dump()),
+                    effect_id=card.preview.effect_id,
+                    version=card.preview.expected_version,
+                    matched=bool(bound) and bound["choice"] == command["choice"],
+                )
+                self.record("decision:" + command["command_id"], summary)
+                self.decisions.append(summary)
+            if len(visited) == 1:
+                self.revoke(node, "wait", run, command)
+            if not command:
+                command = self.ordinary(run, node, page, card)
+            self.check_time()
+            self.chat.respond(run, command)
+
+    def turn(self, node):
+        self.revocation = None
+        self.decisions = []
+        self.revoke(node, "enter")
+        self.check_time()
+        request = _digest([self.app.session_id, node.node_id])
+        run = self.chat.send(node.prompt, request, node_id=node.node_id)
+        try:
+            stop = self.wait(node, run)
+        except _Stop as exc:
+            stop = str(exc)
+            page = self.chat.page(run)
+            if "cancel" in (page.get("chat_runtime") or {}).get("allowed_actions", []):
+                self.chat.cancel(run, _digest([run, "stop"]))
+            self.chat.recover(request)
+        facts = collect(self.app, run, self.chat.journal.read(self.chat.key))
+        product = facts.product | {"decisions": self.decisions}
+        if self.revocation:
+            product["revocation"] = self.revocation
+        return facts.model_copy(update={"product": product}), stop
+
+    def run(self):
+        nodes = {n.node_id: n for n in self.case.user.nodes}
+        node = self.case.user.nodes[0]
+        turns = []
+        before = None
+        for _ in range(self.case.user.max_turns):
+            try:
+                facts, stop = self.turn(node)
+            except _Stop as exc:
+                self.record("stop", dict(node_id=node.node_id, reason=str(exc)))
+                break
+            outcome = _outcome(self.case, facts)
+            if stop:
+                outcome = (
+                    "fail"
+                    if stop in ("wait_limit", "repeated_question", "revocation_failed")
+                    else "pending"
+                )
+            if not stop and (
+                facts.product["state"] != "completed"
+                or facts.product["unknown"]
+                or facts.product["blocked"]
+            ):
+                stop = "stopped"
+            edges = {b.when: b.target for b in node.branches}
+            target = None if stop else edges.get(outcome, edges.get("always"))
+            if target and nodes[target].help_kind == "hint" and before is None:
+                before = outcome
+            event = "node:" + node.node_id
+            branch = stop or target or "end"
+            product = facts.product | {"node_result": outcome}
+            if self.control:
+                prior = self.reference.get("dialogue:" + event)
+                product["branch_changed"] = prior is None or prior["branch"] != branch
+            sealed = facts.model_copy(
+                update=dict(
+                    product=product,
+                    before_hint=before,
+                    delivered=None if outcome == "pending" else outcome == "pass",
+                    branch=branch,
+                )
+            )
+            self.record(
+                event,
+                dict(
+                    node_id=node.node_id,
+                    request_id=sealed.request_id,
+                    run_id=sealed.run_id,
+                    help_kind=sealed.help_kind,
+                    before_hint=before,
+                    delivered=sealed.delivered,
+                    branch=branch,
+                    branch_changed=product.get("branch_changed"),
+                    evidence_ids=[s["call_id"] for s in sealed.sent],
+                    fingerprint=_digest(sealed.model_dump(mode="json")),
+                ),
+            )
+            turns.append(sealed)
+            if not target:
+                break
+            node = nodes[target]
+        return tuple(turns)
+
+
+def play(chat: Chat, case: Case, simulate: Callable[[Obj], Obj]) -> tuple[Facts, ...]:
+    """Start one fresh attempt. Recovery joins existing receipts instead of replaying a script."""
+    if case != chat.instance.case or chat.key.role not in ("primary", "control"):
+        raise ValueError("wrong dialogue attempt")
+    if any(e["event"].startswith("chat:submit:") for e in chat.journal.read(chat.key)):
+        raise ValueError("reconcile the existing dialogue first")
+    return _Dialogue(chat, case, simulate).run()
