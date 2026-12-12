@@ -192,6 +192,7 @@ class _Dialogue:
         self.deadline = time.monotonic() + case.user.timeout_s
         self.waits = 0
         self.extra = 0
+        self.simulations = 0
         self.answered = set()
         self.control = chat.key.role == "control"
         self.reference = {}
@@ -207,12 +208,12 @@ class _Dialogue:
         if time.monotonic() >= self.deadline:
             raise _Stop("timeout")
 
-    def clarify(self, node, q: WaitQuestion):
+    def clarify(self, node, q: WaitQuestion, staged):
         text = q.text.strip()
         if _PERMISSION.search(text) or restricted(text, self.case, ""):
             raise _Stop("invalid_case")
         key = _digest([node.node_id, text, [o.label for o in q.options]])
-        if text in self.answered:
+        if text in self.answered or text in staged:
             raise _Stop("repeated_question")
         choices = []
         for fact in self.case.user.facts:
@@ -235,10 +236,12 @@ class _Dialogue:
         previous = self.reference.get("dialogue:answer:" + key, {})
         reuse = next((a for a in available if _sha(a) == previous.get("digest")), None)
         fixed = [a for scripted, a in choices if scripted]
-        answer = reuse or (fixed[0] if len(fixed) == 1 else None)
+        scripted = len(fixed) == 1
+        answer = fixed[0] if scripted else reuse
+        pending = sum(a["extra"] for a in staged.values())
+        if not scripted and self.extra + pending >= 2:
+            raise _Stop("simulation_limit")
         if not answer:
-            if self.extra >= 2:
-                raise _Stop("simulation_limit")
             grant = grant_for(self.app.effective, self.app.profile, "simulator", "simulate")
             refs = sorted(_references(self.case))
             payload = project(
@@ -251,8 +254,8 @@ class _Dialogue:
             if payload.keys() != {"facts", "question"}:
                 raise _Stop("simulation_denied")
             self.check_time()
-            self.extra += 1
-            self.record(f"simulate:{self.extra}", dict(question=key))
+            self.simulations += 1
+            self.record(f"simulate:{self.simulations}", dict(question=key))
             try:
                 reply = self.simulate(payload)
             except ModelFailure:
@@ -265,8 +268,12 @@ class _Dialogue:
             answer = reply["answer"].strip()
             if answer not in available:
                 raise _Stop("invalid_simulation")
-        self.record("answer:" + key, dict(digest=_sha(answer), reused=bool(reuse)))
-        self.answered.add(text)
+        staged[text] = dict(
+            question=key,
+            digest=_sha(answer),
+            reused=bool(reuse) and not scripted,
+            extra=not scripted,
+        )
         ids = [o.option_id for o in q.options if o.label == answer]
         return dict(
             question_id=q.question_id,
@@ -274,15 +281,15 @@ class _Dialogue:
             text="" if len(ids) == 1 else answer,
         )
 
-    def ordinary(self, run, node, page, card):
+    def ordinary(self, run, node, page, card, staged):
         if card is None:
             url = f"/api/projects/{self.app.project_id}/activities/{run}"
             output = self.app.client.get(url).raise_for_status().json()["output"]
             if output.get("kind") != "clarification":
                 raise _Stop("invalid_case")
             q = WaitQuestion(question_id="ordinary", text=output["text"])
-            return dict(after=page["last_seq"], answer=self.clarify(node, q)["text"])
-        answers = [self.clarify(node, q) for q in card.questions]
+            return dict(after=page["last_seq"], answer=self.clarify(node, q, staged)["text"])
+        answers = [self.clarify(node, q, staged) for q in card.questions]
         return ToolResponse(
             kind="answer",
             answers=answers,
@@ -390,10 +397,26 @@ class _Dialogue:
                 self.decisions.append(summary)
             if len(visited) == 1:
                 self.revoke(node, "wait", run, command)
+            staged = {}
             if not command:
-                command = self.ordinary(run, node, page, card)
+                command = self.ordinary(run, node, page, card, staged)
+                if "command_id" not in command:
+                    command["command_id"] = _digest([run, command])
             self.check_time()
             self.chat.respond(run, command)
+            # A page can also be returned after a transport failure. Only the
+            # durable HTTP result confirms delivery of the entire answer card.
+            cid = command["command_id"]
+            receipt = f"chat:result:chat:command:{run}:{cid}"
+            if not any(
+                e["event"] == receipt and 200 <= e["value"]["status"] < 300
+                for e in self.chat.journal.read(self.chat.key)
+            ):
+                raise _Stop("unknown_command")
+            for text, answer in staged.items():
+                self.record("answer:" + answer["question"], answer | dict(command_id=cid))
+                self.answered.add(text)
+                self.extra += int(answer["extra"])
 
     def turn(self, node):
         self.revocation = None
@@ -411,7 +434,11 @@ class _Dialogue:
                 self.chat.cancel(run, _digest([run, "stop"]))
             self.chat.recover(request)
         facts = collect(self.app, run, self.chat.journal.read(self.chat.key))
-        product = facts.product | {"decisions": self.decisions}
+        product = facts.product | {
+            "decisions": self.decisions,
+            "extra_answers": self.extra,
+            "simulator_calls": self.simulations,
+        }
         if self.revocation:
             product["revocation"] = self.revocation
         return facts.model_copy(update={"product": product}), stop

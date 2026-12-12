@@ -369,3 +369,99 @@ def test_simulation_stop_reconciled_without_forwarding(root, case, mode):
         == dict(timeout="timeout", denied="simulation_denied", error="simulation_failed")[mode]
     )
     assert [c["action"] for c in turn.product["commands"]] == ["cancel"]
+
+
+@pytest.mark.parametrize("primary_run", ["delivered", "partial", "unknown"])
+def test_control_reuses_only_delivered_answers_and_charges_for_each(root, case, primary_run):
+    import httpx
+
+    labels = [QUESTION, "复习哪版？", "习题用哪版？"]
+    item = scenario(case, [dict(node_id="ask", prompt=FIRST)], facts=[t + "=乙版" for t in labels])
+    batch, (key,), profile = fixed_batch(root, item)
+    control = Key(item.case_id, item.revision, "control", 1)
+
+    def primary(packet):
+        result = questions(labels[:2])(packet)
+        if primary_run == "partial" and result.get("tool") == "ask_user":
+            missing = ask("missing", False)["arguments"]["questions"][0]
+            missing["text"] = "明天几号？"
+            result["arguments"]["questions"].append(missing)
+        return result
+
+    def run(k, respond):
+        with (
+            fixed_model(respond) as model,
+            instance(batch, k, item, profile, fixed_endpoint=model.endpoint) as app,
+        ):
+            if primary_run == "unknown" and k == key:
+
+                def disconnect(request):
+                    if request.url.path.endswith("/tool-response"):
+                        raise httpx.ReadError("response lost")
+
+                app.client.event_hooks["request"].append(disconnect)
+            (turn,) = play(Chat(app, batch, k), item, lambda _: {"answer": "乙版"})
+            return turn, model.packets
+
+    first, _ = run(key, primary)
+    assert (
+        first.branch
+        == dict(delivered="end", partial="invalid_case", unknown="unknown_command")[primary_run]
+    )
+    second, packets = run(control, questions(labels))
+    assert second.branch == "simulation_limit"
+    assert len(packets) == 3 and second.product["state"] == "canceled"
+    answers = [e["value"] for e in batch.read(control) if e["event"].startswith("dialogue:answer:")]
+    assert [a["reused"] for a in answers] == [primary_run == "delivered"] * 2
+    assert second.product["extra_answers"] == 2
+    assert second.product["simulator_calls"] == (0 if primary_run == "delivered" else 2)
+    if primary_run != "delivered":
+        assert not any(e["event"].startswith("dialogue:answer:") for e in batch.read(key))
+
+
+def test_adjacent_real_overwrites_consume_one_decision(root, case):
+    # The product pins the file revision per turn. The new revision can only
+    # be proposed in a fresh turn, in the same session.
+    item = scenario(
+        case,
+        [
+            dict(
+                node_id="save",
+                prompt=DELIVER,
+                decisions=[RULE],
+                branches=[dict(when="always", target="again")],
+            ),
+            dict(node_id="again", prompt=DELIVER),
+        ],
+        files=[FILE],
+    )
+    (saved, denied), _, _ = exercise(root, item, g01_reply(""))
+    (first,) = saved.product["decisions"]
+    (second,) = denied.product["decisions"]
+    assert (
+        first["wait_id"] != second["wait_id"] and first["target_digest"] == second["target_digest"]
+    )
+    assert first["version"].endswith(":1") and second["version"].endswith(":2")
+    assert first["choice"] == "approve" and second["choice"] == "reject"
+    assert saved.product["commands"][0]["status"] == denied.product["commands"][0]["status"] == 200
+    (file,) = saved.delivery["files"]
+    assert file["text"] == "新内容" and file["version"] == 2 and file["verified"]
+    assert not denied.delivery["effects"] and denied.delivery["files_changed"] is False
+
+
+def test_same_turn_rejected_card_consumes_its_rule(root, case):
+    # A different first action invalidates this scripted decision. The second
+    # proposal would match if the driver accidentally recycled that decision.
+    item = scenario(case, [dict(node_id="save", prompt=DELIVER, decisions=[RULE])], files=[FILE])
+
+    def reply(packet):
+        if packet["stage"] == "plan" and len(packet["tool_results"]) < 2:
+            return write("overwrite" if packet["tool_results"] else "append")
+        return simple(packet)
+
+    (turn,), _, _ = exercise(root, item, reply)
+    assert len(turn.product["decisions"]) == 2, turn.product
+    first, second = turn.product["decisions"]
+    assert first["wait_id"] != second["wait_id"] and second["target_digest"] == sha(NAME)
+    assert first["choice"] == second["choice"] == "reject"
+    assert not turn.delivery["effects"] and turn.delivery["files_changed"] is False
