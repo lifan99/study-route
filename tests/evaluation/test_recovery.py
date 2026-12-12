@@ -718,3 +718,43 @@ def test_first_web_setting_verified_before_any_chat(root, cards, monkeypatch, br
         (turn,) = facts(j, key)
         assert [tool["tool"] for tool in turn["tools"]] == ["search_web_summaries", "web_fetch"]
         assert turn["delivery"]["citations"][0]["verified"]
+
+
+@pytest.mark.parametrize("checkpoint", ["before_halt", "after_halt", "timely_node"])
+def test_resume_deadline_preserves_original_result(root, cards, monkeypatch, checkpoint):
+    import time
+
+    from evals import dialogue
+    from evals.chat import Chat
+
+    item = cards["A01"]
+    clock = SimpleNamespace(elapsed=0)
+    monkeypatch.setattr(
+        dialogue,
+        "time",
+        SimpleNamespace(
+            time=lambda: clock.elapsed, monotonic=lambda: clock.elapsed, sleep=time.sleep
+        ),
+    )
+    page = Chat.page
+    timely = checkpoint == "timely_node"
+
+    def observe(self, run):
+        result = page(self, run)
+        if result["state"] == "completed" and not timely:
+            clock.elapsed = max(clock.elapsed, item.user.timeout_s)
+        return result
+
+    monkeypatch.setattr(Chat, "page", observe)
+    with batch(root, item) as (j, key, run, model):
+        event = "dialogue:node:" if timely else "dialogue:halt:"
+        with interrupted(monkeypatch, event, before=checkpoint == "before_halt"):
+            run()
+        clock.elapsed = item.user.timeout_s + 1
+        calls = sum("stage" in p for p in model.packets)
+        repeated(j, run, model, complete=timely)
+        (turn,) = facts(j, key)
+        assert sum("stage" in p for p in model.packets) == calls > 0
+        assert turn["product"]["state"] == "completed" and turn["delivery"]["answer"]
+        assert turn["branch"] == ("end" if timely else "timeout")
+        assert verdicts(j.snapshot())[key].independent == ("pass" if timely else "skipped")

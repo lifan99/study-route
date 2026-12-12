@@ -449,9 +449,9 @@ class _Dialogue:
         visited = set(self.prior_waits)
         while True:
             page = self.chat.page(run)
+            self.check_time()
             if page["state"] not in ("queued", "running", "waiting"):
                 return None
-            self.check_time()
             if page["state"] != "waiting":
                 time.sleep(0.04)
                 continue
@@ -579,7 +579,10 @@ class _Dialogue:
                 raise _Stop(
                     "revoked" if self.revocation.get("status", 409) == 409 else "revocation_failed"
                 )
-            stop = self.wait(node, run)
+            # A saved node already passed its deadline check. A restart between
+            # recording that verdict and sealing its facts must only reread the result.
+            prior = events.get("dialogue:node:" + node.node_id, {})
+            stop = None if prior.get("run_id") == run else self.wait(node, run)
         except _Stop as exc:
             stop = str(exc)
             self.record("halt:" + run, dict(reason=stop))

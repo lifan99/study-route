@@ -238,7 +238,11 @@ def test_awaited_card_and_real_transport_elapsed(root, case, monkeypatch):
     j, (key,), profile = fixed_batch(root, item)
     clock = SimpleNamespace(elapsed=0)
     monkeypatch.setattr(
-        dialogue, "time", SimpleNamespace(monotonic=lambda: clock.elapsed, sleep=time.sleep)
+        dialogue,
+        "time",
+        SimpleNamespace(
+            time=lambda: clock.elapsed, monotonic=lambda: clock.elapsed, sleep=time.sleep
+        ),
     )
 
     def reply(payload):
@@ -272,7 +276,11 @@ def test_receipt_arriving_at_deadline_still_sealed_as_timeout(root, case, monkey
     item = scenario(case, [dict(node_id="ask", prompt="查资料")])
     clock = SimpleNamespace(elapsed=0)
     monkeypatch.setattr(
-        dialogue, "time", SimpleNamespace(monotonic=lambda: clock.elapsed, sleep=time.sleep)
+        dialogue,
+        "time",
+        SimpleNamespace(
+            time=lambda: clock.elapsed, monotonic=lambda: clock.elapsed, sleep=time.sleep
+        ),
     )
     page = Chat.page
 
