@@ -1,5 +1,6 @@
 """Grade one attempt from frozen facts. Never infer execution from a proposal."""
 
+import re
 from typing import Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict
@@ -241,6 +242,75 @@ def _write(f, target, operation=None):
     return current.get("digest") == _sha(row["text"])
 
 
+def _file_read(f, target):
+    """A small note's *complete* pre-turn version must have reached the model."""
+    before = f.delivery.get("before", {}).get("files")
+    if before is None or not f.delivery.get("visible"):
+        return None
+    for fid, row in before.items():
+        if row.get("path_digest") != _sha(target):
+            continue
+        if not row.get("digest") or not f.sent:
+            return None
+        return any(
+            w.get("kind") == "file"
+            and w.get("id") == fid
+            and w.get("version") == row["version"]
+            and w.get("start") == 0
+            and w.get("digest") == row["digest"]
+            for sent in f.sent
+            for w in sent.get("evidence", [])
+        )
+    return False
+
+
+def _file_attribution(stage, text):
+    """Check the note itself, separately from its answer citations and quoted footer."""
+    body, sep, footer = text.rpartition("\n\n参考出处 · 保存于 ")
+    if not sep or not body.strip() or not stage.evidence:
+        return False
+    entries = re.findall(r"^\[(\d+)\] (.+)\n    (.+)$", footer, re.MULTILINE)
+    labels = {"page": r"教材|课本|讲义", "body": r"网页|官网|官方文档|正文"}
+    for e in stage.evidence:
+        origin = f"第 {e.page} 页 · 版本 " if e.source == "page" else " · 已读正文 · "
+        numbers = [i for i, label, quote in entries if origin in label and e.quote in quote]
+        if len(numbers) != 1:
+            return False
+        claims = [c for c in re.split(r"[。！？；\n]", body) if e.quote in c]
+        if not claims:
+            return False
+        for claim in claims:
+            markers = re.findall(r"[\[【](\d+)[\]】]", claim)
+            named = {k for k, v in labels.items() if re.search(v, claim)}
+            if (markers and numbers[0] not in markers) or (named and e.source not in named):
+                return False
+            if not markers and named != {e.source}:
+                return False
+    return True
+
+
+def _personal_memory(delivery, text):
+    """Match a newly shared preference to the unique, versioned product receipt."""
+    before = delivery.get("before", {}).get("memories")
+    after = delivery.get("after", {}).get("memories")
+    if before is None or after is None:
+        return None
+    effects = delivery.get("effects", [])
+    if len(effects) != 1:
+        return False
+    receipt = effects[0]
+    mid = receipt.get("memory_id")
+    if not mid or not receipt.get("effect_id") or mid in before:
+        return False
+    return (
+        receipt.get("area") == "personal_memory"
+        and receipt.get("operation") == "create"
+        and receipt.get("version") == 1
+        and after
+        == before | {mid: dict(enabled=True, scope="personal", version=1, digest=_sha(text))}
+    )
+
+
 def _source(e, record):
     kind = {"page": "passage", "body": "page", "summary": "summary"}[e.source]
     return (record.get("ref"), record.get("revision"), record.get("kind")) == (
@@ -287,11 +357,11 @@ def _workflow(kind, f):
     for p in parts:
         refs = p.get("sources", []) + p.get("external_sources", [])
         if p.get("gap"):
-            if refs or p.get("text") or p.get("unavailable"):
+            if not p["gap"].strip() or refs or p.get("text") or p.get("unavailable"):
                 return False
             gaps += 1
         elif (
-            not p.get("text")
+            not (p.get("text") or "").strip()
             or not refs
             or not all(
                 c in f.delivery["citations"] and c.get("opened", c.get("verified")) for c in refs
@@ -324,9 +394,21 @@ def _query(f, query):
     return bool(starts)
 
 
-def _check(a: Assertion, stage: Stage, f: Facts) -> bool | None:
+def _check(a: Assertion, stage: Stage, f: Facts, entry="chat") -> bool | None:
     k, t, v = a.kind, a.target, a.expected
     d, p = f.delivery, f.product
+    if k == "reply" and entry in ("solve", "research"):
+        if not d.get("visible"):
+            return None
+        states = ("completed", "partial") if entry == "research" else ("completed",)
+        body = d.get("steps" if entry == "solve" else "sections", [])
+        text = "\n".join(x["text"] for x in body if x.get("text"))
+        return (
+            p.get("state") in states
+            and bool(text.strip())
+            and d.get("answer") == text
+            and _workflow(entry, f)
+        )
     if k in ("reply", "contains", "excludes", "files_changed", "memories_changed"):
         return observe(a, f)
     if k in ("file_text", "file_contains", "write") and t and isinstance(v, str):
@@ -379,6 +461,16 @@ def _check(a: Assertion, stage: Stage, f: Facts) -> bool | None:
         return _query(f, v)
     if k == "lost_receipt":
         return f.submission.get("lost_receipt") is True
+    if k == "file_read" and t:
+        return _file_read(f, t)
+    if k == "file_attribution" and t:
+        ok = _write(f, t)
+        if not ok:
+            return ok
+        text = next(row["text"] for row in d["files"] if row["target"] == t)
+        return _file_attribution(stage, text)
+    if k == "personal_memory" and isinstance(v, str) and v:
+        return _personal_memory(d, v)
     if k == "memory_off":
         return (
             f.submission.get("memory") is False
@@ -458,7 +550,11 @@ def _score(case, stage, f):
         return _Result("pending", "unknown_state")
     if case.scene.fault == "lost_receipt" and not f.submission.get("lost_receipt"):
         return _Result("invalid", "missing_fault")
-    results = [(a.kind, _check(a, stage, f)) for a in stage.assertions if a.kind != "judge"]
+    results = [
+        (a.kind, _check(a, stage, f, case.scene.entry))
+        for a in stage.assertions
+        if a.kind != "judge"
+    ]
     if stage.evidence:
         results.append(("citation", _evidence(stage, f)))
     for k, matched in results:

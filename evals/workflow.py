@@ -16,6 +16,25 @@ from .profile import _digest
 from .sandbox import Instance, _database, _events, _references
 
 
+def _inventory(app):
+    """Only the two private collections are relevant to native activity side effects."""
+    try:
+        return evidence._only(evidence.inventory(app), "files", "memories")
+    except httpx.HTTPError:
+        return None
+
+
+def _changes(app, submit):
+    before, after = submit.get("before"), _inventory(app)
+    files_changed = memories_changed = None
+    if before is not None and after is not None:
+        files_changed = evidence._files_changed(before["files"], after["files"])
+        memories_changed = before["memories"] != after["memories"]
+    return dict(
+        before=before, after=after, files_changed=files_changed, memories_changed=memories_changed
+    )
+
+
 def _submit(app, node, events):
     """A lost acceptance has no public lookup by request id outside ordinary chat."""
     url = f"/api/projects/{app.project_id}"
@@ -52,6 +71,7 @@ def _submit(app, node, events):
     submit = dict(
         request_id=body["request_id"],
         fingerprint=_digest(body),
+        before=_inventory(app),
         editions=editions,
         tools=tools,
         deadline=time.time() + app.case.user.timeout_s,
@@ -290,7 +310,7 @@ def _facts(app, node, run, submit, page, job):
             if call["step"].startswith("external.")
         ),
         product=product,
-        delivery=_delivery(app, run, output, visible),
+        delivery=_delivery(app, run, output, visible) | _changes(app, submit),
         permissions=dict(
             granted=sorted(grant.refs),
             enabled=grant.enabled,

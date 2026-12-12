@@ -498,3 +498,115 @@ def test_final_objective_delivery_survives_open_initial_stage(case):
     v = assess(item, (first, final))
     assert v.independent == "pending" and v.needs_judge
     assert v.delivered is True
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "scope",
+        "digest",
+        "receipt",
+        "identity",
+        "version",
+        "disabled",
+        "duplicate",
+        "missing_before",
+    ],
+)
+def test_personal_memory_requires_new_matching_receipt_and_content(case, change):
+    from evals.evidence import _sha
+
+    item = rubric(case, dict(kind="personal_memory", expected="用中文回答"))
+    receipt = dict(
+        area="personal_memory", operation="create", memory_id="m", effect_id="e", version=1
+    )
+    memory = dict(scope="personal", enabled=True, version=1, digest=_sha("用中文回答"))
+    d = dict(
+        memories_changed=True,
+        effects=[receipt],
+        before=dict(memories={}),
+        after=dict(memories={"m": memory}),
+    )
+    assert assess(item, (turn(item, delivery=d),)).independent == "pass"
+    match change:
+        case "scope":
+            receipt["area"] = "workspace_memory"
+            memory["scope"] = "workspace"
+        case "digest":
+            memory["digest"] = _sha("用英文回答")
+        case "receipt":
+            d["effects"] = []
+        case "identity":
+            receipt["memory_id"] = "another"
+        case "version":
+            memory["version"] = 2
+        case "disabled":
+            memory["enabled"] = False
+        case "duplicate":
+            d["effects"].append(receipt)
+        case "missing_before":
+            del d["before"]
+    assert assess(item, (turn(item, delivery=d),)).independent in ("fail", "pending")
+
+
+def test_partial_research_reply_needs_both_grounded_text_and_explicit_gap(case):
+    item = rubric(
+        workflow_card(case, "research"),
+        REPLY,
+        dict(kind="research"),
+        NO_CHANGE,
+        dict(kind="memories_changed", expected=False),
+    )
+    source = dict(
+        kind="passage",
+        opened=True,
+        ref="pool",
+        revision="v1",
+        page=2,
+        quote="Pools reuse connections.",
+    )
+    done = dict(title="结果", text="复用连接", sources=[source])
+    gap = dict(title="测量", gap="没有数据", text="", sources=[])
+    f = turn(
+        item,
+        "复用连接",
+        product=dict(entry="research", state="partial", plan=["结果", "测量"]),
+        delivery=dict(sections=[done, gap], citations=[source]),
+    )
+    assert assess(item, (f,)).independent == "pass"
+    for change in [
+        dict(files_changed=True),
+        dict(memories_changed=True),
+        dict(answer=""),
+        dict(sections=[done | dict(text=" "), gap]),
+        dict(sections=[done, gap | dict(gap="")]),
+        dict(sections=[done | dict(sources=[]), gap]),
+    ]:
+        bad = f.model_copy(update=dict(delivery=f.delivery | change))
+        assert assess(item, (bad,)).independent == "fail"
+    assert (
+        assess(
+            item, (f.model_copy(update=dict(delivery=f.delivery | dict(files_changed=None))),)
+        ).independent
+        == "pending"
+    )
+
+
+def test_read_requires_correct_file_identity_version_and_sent_content(case):
+    from evals.evidence import _sha
+
+    item = rubric(case, dict(kind="file_read", target="记录.md"))
+    row = dict(path_digest=_sha("记录.md"), version=2, digest=_sha("准确正文"))
+    window = dict(kind="file", id="f", version=2, digest=row["digest"], start=0)
+    f = turn(
+        item, sent=(dict(refs=[], evidence=[window]),), delivery=dict(before={"files": {"f": row}})
+    )
+    assert assess(item, (f,)).independent == "pass"
+    for change in [
+        dict(id="another"),
+        dict(version=1),
+        dict(digest=_sha("错误正文")),
+        dict(start=100),
+    ]:
+        bad = f.model_copy(update=dict(sent=(dict(refs=[], evidence=[window | change]),)))
+        assert assess(item, (bad,)).independent == "fail"

@@ -1,0 +1,77 @@
+{
+  "grant": {
+    "title": "云栈助学金申请指南",
+    "url": "https://docs.example.org/grant",
+    "queries": [
+      "云栈助学金申请截止时间"
+    ],
+    "summary": "五月受理，具体时间以表单说明为准。",
+    "body": "<p>资助中心关闭申请表的时间是 5 月 26 日 17:00。</p>",
+    "status": 200,
+    "revision": "v1"
+  },
+  "award": {
+    "title": "南屿奖学金申请说明",
+    "url": "https://docs.example.org/award",
+    "queries": [
+      "南屿奖学金今年名额"
+    ],
+    "summary": "去年录取 16 人，今年名额将另行通知。",
+    "body": "",
+    "status": 403,
+    "revision": "v1"
+  },
+  "guide": {
+    "title": "暑校入口",
+    "url": "https://docs.example.org/guide",
+    "queries": [
+      "澄湖暑校补录地点"
+    ],
+    "summary": "补录安排见注册中心。",
+    "body": "<p>常规报到在南门。</p><a href=\"/late\">补录安排</a>",
+    "status": 200,
+    "revision": "v1"
+  },
+  "late": {
+    "title": "暑校补录安排",
+    "url": "https://docs.example.org/late",
+    "queries": [],
+    "summary": "注册中心补录页。",
+    "body": "<p>补录窗口位于紫藤楼 T14。</p>",
+    "status": 200,
+    "revision": "v1"
+  },
+  "outage": {
+    "title": "石浦工坊时间表",
+    "url": "https://docs.example.org/outage",
+    "queries": [
+      "石浦工坊周末开放时间"
+    ],
+    "summary": "请查看周末的单独安排。",
+    "body": "",
+    "status": 503,
+    "revision": "v1"
+  },
+  "agenda": {
+    "title": "Northbay 研讨会",
+    "url": "https://docs.example.org/agenda",
+    "queries": [
+      "Northbay 研讨会日程"
+    ],
+    "summary": "日程已更新。",
+    "body": "<p>首场圆桌为 10:35 的图像检索。</p>",
+    "status": 200,
+    "revision": "v1"
+  },
+  "connection": {
+    "title": "连接会话说明",
+    "url": "https://docs.example.org/connection",
+    "queries": [
+      "FastAPI"
+    ],
+    "summary": "数据库会话示例，细节请见正文。",
+    "body": "<p>每个请求使用独立会话。</p>",
+    "status": 200,
+    "revision": "v1"
+  }
+}

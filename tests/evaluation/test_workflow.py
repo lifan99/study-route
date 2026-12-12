@@ -577,3 +577,49 @@ def test_missing_workflow_registration_is_blocked_at_dispatch(root, case):
     (blocked,) = batch.read(key)
     assert blocked["value"]["reason"] == "authorization"
     assert not batch.snapshot()["calls"]
+
+
+def test_native_inventory_reuses_pre_submission_evidence(root, case, monkeypatch):
+    from evals import evidence
+
+    item = workflow_card(case, "research", files=[dict(ref="log", name="课堂.md", text="初稿")])
+    batch, (key,), profile = fixed_batch(root, item)
+    with fixed_model(native_reply) as model:
+        with instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app:
+            (f,) = play(app, item, batch, key)
+            assert f.delivery["files_changed"] is False and f.delivery["memories_changed"] is False
+            submit = next(e["value"] for e in batch.read(key) if e["event"] == "workflow:submit")
+            assert f.delivery["before"] == submit["before"] == f.delivery["after"]
+            assert len(f.delivery["before"]["files"]) == 1
+            assert next(iter(f.delivery["before"]["files"].values()))["digest"] == evidence._sha(
+                "初稿"
+            )
+        with instance(batch, key, item, profile, fixed_endpoint=model.endpoint, reopen=True) as app:
+            inventory = evidence.inventory
+
+            def altered(app):
+                state = inventory(app)
+                next(iter(state["files"].values()))["version"] += 1
+                state["memories"]["new"] = dict(
+                    version=1, enabled=True, scope="personal", digest="a" * 64
+                )
+                return state
+
+            monkeypatch.setattr(evidence, "inventory", altered)
+            (changed,) = play(app, item, batch, key)
+            assert (
+                changed.delivery["files_changed"] is True
+                and changed.delivery["memories_changed"] is True
+            )
+            assert changed.delivery["before"] == f.delivery["before"]
+
+            def unavailable(app):
+                raise httpx.ReadTimeout("snapshot unavailable")
+
+            monkeypatch.setattr(evidence, "inventory", unavailable)
+            (unknown,) = play(app, item, batch, key)
+            assert (
+                unknown.delivery["files_changed"] is None
+                and unknown.delivery["memories_changed"] is None
+            )
+            assert len(model.packets) == 3
