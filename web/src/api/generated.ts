@@ -2177,10 +2177,11 @@ export interface components {
         };
         /** ChatWebSettingsUpdate */
         ChatWebSettingsUpdate: {
-            /** Web Search Enabled */
-            web_search_enabled?: boolean | null;
-            /** Web Mode */
-            web_mode?: ("off" | "summary" | "public") | null;
+            /**
+             * Web Mode
+             * @enum {string}
+             */
+            web_mode: "off" | "summary" | "public";
             /** Revision */
             revision: number;
         };
@@ -2394,6 +2395,13 @@ export interface components {
             /** Token */
             token: string;
         };
+        /** LegacyChatWebSettingsUpdate */
+        LegacyChatWebSettingsUpdate: {
+            /** Web Search Enabled */
+            web_search_enabled: boolean;
+            /** Revision */
+            revision: number;
+        };
         /** LessonRequest */
         LessonRequest: {
             /** Path Id */
@@ -2480,6 +2488,8 @@ export interface components {
         };
         /** ModelStatus */
         ModelStatus: {
+            /** Shared Demo */
+            shared_demo?: boolean;
             /**
              * Local Folders Enabled
              * @default false
@@ -2790,11 +2800,8 @@ export interface components {
             source?: components["schemas"]["Pointer"] | null;
             /** Web Requested */
             web_requested?: boolean | null;
-            /**
-             * Memory
-             * @default true
-             */
-            memory: boolean;
+            /** Memory */
+            memory?: boolean;
             /** Import Id */
             import_id?: string | null;
             /** Parent Run Id */
@@ -5272,7 +5279,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ChatWebSettingsUpdate"];
+                "application/json": components["schemas"]["ChatWebSettingsUpdate"] | components["schemas"]["LegacyChatWebSettingsUpdate"];
             };
         };
         responses: {

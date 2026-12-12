@@ -614,3 +614,40 @@ def test_legacy_conflicts_can_be_disabled_independently(tmp_path, older):
             assert script.packets[0]["history"] == []
             assert [p["memory_id"] for p in script.packets[0]["memories"]] == remaining
         assert not any(r["enabled"] for r in entries(c, pid))
+
+
+def test_current_receipt_loses_undo_when_another_project_edits_the_record(tmp_path):
+    a, _, b = setup(tmp_path, None)
+    with two(tmp_path, a, b, plans(proposal("用中文回答", scope="personal"))) as c:
+        run = chat(c, a, "write", "所有工作区都用中文回答")
+        original = get_effect(c, run)
+        assert original["can_undo"] is True
+        link = url(b) + "/" + original["memory_id"]
+        c.patch(link, json={"version": 1, "enabled": False}).raise_for_status()
+        assert get_effect(c, run)["can_undo"] is False
+        assert (
+            c.delete(
+                url(a) + "/" + original["memory_id"],
+                params={"version": 1, "effect_id": original["effect_id"]},
+            ).status_code
+            == 409
+        )
+
+
+def test_omitted_memory_is_optional_but_non_chat_cannot_supply_it(tmp_path):
+    a, _, _ = setup(tmp_path, None)
+    with routine(tmp_path, a, plans()) as c:
+        endpoint = base(a) + "/runs/activity"
+        for value in (False, True, None):
+            response = c.post(
+                endpoint,
+                json={
+                    "activity": "diagram",
+                    "prompt": "图示",
+                    "request_id": "diagram",
+                    "memory": value,
+                },
+            )
+            assert response.status_code == 422
+        assert c.post(endpoint, json=spec("no-null", "说明", memory=None)).status_code == 422
+        observed(c, chat(c, a, "default"), "completed")

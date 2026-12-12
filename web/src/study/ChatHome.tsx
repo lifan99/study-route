@@ -2,12 +2,14 @@ import { useCallback, useEffect, useState } from 'react';
 import { message, post, projectUrl, request } from '../api/client';
 import type { Project } from '../api/client';
 import { chatLink, projectLink, studyLink, type ChatOrigin } from '../learning/navigation';
+import { WorkspaceFiles } from './WorkspaceFiles';
 import { ChatThread } from './ChatThread';
 
 type Session = {session_id: string | null; legacy_id: string | null; title: string};
 type SessionPage = {sessions: Session[]; before: number | null};
 
-export function ChatHome({project, session, anchor, onPosition}: {
+export function ChatHome({project, session, anchor, onPosition, readOnly}: {
+  readOnly?: boolean;
   project: Project; session: string; anchor: string; onPosition: (value: ChatOrigin) => void;
 }) {
   const endpoint = projectUrl(project.id) + '/chats';
@@ -35,13 +37,13 @@ export function ChatHome({project, session, anchor, onPosition}: {
       setList(page);
       setError('');
       if (!session) {
-        const first = page.sessions.find(s => s.session_id)?.session_id || (await newSession()).session_id;
-        if (!signal.signal.aborted) window.location.replace(chatLink(project.id, first));
+        const first = page.sessions.find(s => s.session_id)?.session_id || (!readOnly && (await newSession()).session_id);
+        if (first && !signal.signal.aborted) window.location.replace(chatLink(project.id, first));
       }
     }
     void load().catch(e => { if (!signal.signal.aborted) setError(message(e)); });
     return () => signal.abort();
-  }, [endpoint, generation, project.id, session, newSession]);
+  }, [endpoint, generation, project.id, session, newSession, readOnly]);
   async function create() {
     const address = window.location.hash;
     try {
@@ -77,11 +79,12 @@ export function ChatHome({project, session, anchor, onPosition}: {
           return <option key={value} value={value}>{s.title}{!s.session_id && '（旧活动）'}</option>;
         })}
       </select></label>
-      <button onClick={() => void create()}>新建聊天</button>
+      <button disabled={readOnly} onClick={() => void create()}>新建聊天</button>
       {list.before !== null && <button onClick={() => void more()}>更多会话</button>}
     </div>
     {error && <p role="alert">{error} <button onClick={refreshList}>重新读取</button></p>}
-    {session && <ChatThread key={JSON.stringify([project.id, session, anchor])} project={project.id}
+    {!readOnly && <WorkspaceFiles project={project.id} />}
+    {session && <ChatThread readOnly={readOnly} key={JSON.stringify([project.id, session, anchor])} project={project.id}
       session={session} anchor={anchor} onSent={refreshList} onPosition={updatePosition} />}
   </section>;
 }

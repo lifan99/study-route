@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiError, message, post, projectUrl, request } from '../api/client';
-import type { Material } from '../api/client';
+import type { ActivityDraft, Material } from '../api/client';
 import { chatLink, studyLink, type ChatOrigin } from '../learning/navigation';
 import { ChatLibrarySelection } from '../materials/ChatLibrarySelection';
 import { ChatMessage, type SavedChat } from './ChatMessage';
@@ -13,7 +13,8 @@ import type { RunPage } from './runProgress';
 type History = {messages: SavedChat[]; before: number | null; modern: boolean; can_send: boolean; send_blocker?: string | null};
 type Capability = {name: string; reasoning_efforts?: ReasoningEffort[]};
 
-export function ChatThread({project, session, anchor, onSent, onPosition}: {
+export function ChatThread({project, session, anchor, onSent, onPosition, readOnly}: {
+  readOnly?: boolean;
   project: string; session: string; anchor: string; onSent: () => void; onPosition: (value: ChatOrigin) => void;
 }) {
   const base = projectUrl(project);
@@ -31,6 +32,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition}: {
   const readPending = useCallback(() => listChatSubmissions(sessionStorage, project)
     .find(sent => sent.sessionId === session), [project, session]);
   const [pending, setPending] = useState(readPending);
+  const [memory, setMemory] = useState(true);
   const [error, setError] = useState('');
   const [scopeReady, setScopeReady] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -60,6 +62,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition}: {
           sessionStorage.removeItem(draftKey); setPrompt('');
         }
         setPending(readPending());
+        setMemory(true);
       }
     }
     void load().catch(e => { if (!signal.aborted) setError(message(e)); });
@@ -114,6 +117,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition}: {
         sessionStorage.removeItem(draftKey); setPrompt('');
       }
       setPending(readPending());
+      setMemory(true);
       setGeneration(n => n + 1);
       onSent();
     } catch (e) {
@@ -130,9 +134,9 @@ export function ChatThread({project, session, anchor, onSent, onPosition}: {
   const linked = !serverScope && previous?.can_link && sameEditions && (history?.modern || previous.engine === 1);
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (sending.current || !scopeReady || active || pending || !history?.can_send || archivedPage || !prompt.trim()) return;
+    if (readOnly || sending.current || !scopeReady || active || pending || !history?.can_send || archivedPage || !prompt.trim()) return;
     const effort = supportedReasoning(options, choice);
-    const body = {activity: 'chat', session_id: session, prompt: prompt.trim(), tools: ['materials'],
+    const body: ActivityDraft = {activity: 'chat', ...(memory ? {} : {memory:false}), session_id: session, prompt: prompt.trim(), tools: ['materials'],
       material_ids: selected, editions, ...(linked ? {parent_run_id: previous.id} : {}),
       ...(effort === 'auto' ? {} : {reasoning_effort: effort})};
     try {
@@ -158,6 +162,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition}: {
       if (sessionStorage.getItem(draftKey)?.trim() === sent.body.prompt) sessionStorage.removeItem(draftKey);
       if (signal.aborted) return;
       setPrompt('');
+      setMemory(true);
       const page = await request<History>(endpoint, {signal});
       if (signal.aborted) return;
       setHistory(old => {
@@ -182,18 +187,25 @@ export function ChatThread({project, session, anchor, onSent, onPosition}: {
         {pathId: item.learning_handoff.path_id, handoff: true})}
       isOrigin={anchor === item.id} learnHref={studyLink(project, 'learn', {project, session, message: item.id})} />)}
     {archivedPage && <a href={chatLink(project, session)}>回到最新消息</a>}
-    {pending && <div role="status"> {busy ? '正在确认接收…' : '发送结果待确认。'}
+    {!readOnly && pending && <div role="status"> {busy ? '正在确认接收…' : '发送结果待确认。'}
       <button disabled={busy} onClick={() => void recover()}>按原编号查询</button>
       {!busy && !pending.runId && <button onClick={() => void dispatch(pending)}>按原编号补交</button>}
       {!busy && <button onClick={() => {
         clearChatSubmission(sessionStorage, project, pending); setPending(readPending());
       }}>放弃本地回执</button>}
     </div>}
-    {!archivedPage && history && <form onSubmit={send} className="card">
+    {!readOnly && !archivedPage && history && <form onSubmit={send} className="card">
       <label>消息<textarea value={prompt} maxLength={2000} disabled={busy || !!pending} onChange={e => {
         setPrompt(e.target.value); sessionStorage.setItem(draftKey, e.target.value);
       }} /></label>
       <ChatLibrarySelection project={project} session={session} locked={busy || !!pending} onReady={setScopeReady} />
+      <div className="memory-choice">
+        <label className="settings-checkbox"><input type="checkbox" disabled={busy || !!pending}
+          checked={pending ? pending.body.memory !== false : memory}
+          onChange={event => setMemory(event.target.checked)} />本轮允许使用记忆</label>
+        <a href={studyLink(project, 'organizer', {project, session})}>管理记忆</a>
+        <small>关闭后，本轮不读写个人和工作区记忆。</small>
+      </div>
       {materials.length > 0 && <fieldset><legend>本轮选材</legend>
         {materials.map(m => <label key={m.id}><input type="checkbox" checked={selected.includes(m.id)}
           onChange={e => setSelected(ids => e.target.checked ? [...ids, m.id] : ids.filter(id => id !== m.id))} />{m.name}</label>)}

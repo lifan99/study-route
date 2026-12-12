@@ -89,3 +89,15 @@ def test_available_requires_v2_opt_in_and_does_not_probe_provider(tmp_path):
     assert "Settings" in schema["components"]["schemas"]  # Organizer keeps its existing schema.
     assert "ChatWebSettings" in schema["components"]["schemas"]
     assert "409" in schema["paths"]["/api/chat-settings"]["put"]["responses"]
+
+
+def test_chat_setting_schema_exposes_only_explicit_modes_or_legacy_boolean(tmp_path):
+    schema = create_app(tmp_path, study_v2=True).openapi()
+    body = schema["paths"]["/api/chat-settings"]["put"]["requestBody"]
+    alternatives = body["content"]["application/json"]["schema"]["anyOf"]
+    shapes = [schema["components"]["schemas"][item["$ref"].split("/")[-1]] for item in alternatives]
+    assert {frozenset(item["required"]) for item in shapes} == {
+        frozenset({"web_search_enabled", "revision"}),
+        frozenset({"web_mode", "revision"}),
+    }
+    assert all(item["additionalProperties"] is False for item in shapes)

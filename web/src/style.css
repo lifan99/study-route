@@ -1113,3 +1113,110 @@ fieldset select, fieldset textarea, fieldset input, audio { max-width: 100%; }
   .tool-actions > button { flex: 1 0 auto; }
 }
 .chat-message:has(.tool-progress) > :is(button, a, small) { margin: .6rem .5rem 0 0; }
+
+/* Local files, recipient consent and memory management. */
+.sample-notice {
+  background: var(--tint);
+  border-inline-start: 3px solid var(--accent);
+  padding: .65rem .9rem;
+  margin-bottom: 1rem;
+}
+.workspace-files, .memory-manager, .chat-recipient {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: .92rem;
+}
+.workspace-files {
+  border-block: 1px solid var(--line);
+  scroll-margin-block-start: 9rem;
+}
+.workspace-files > summary {
+  padding: .77rem 0;
+  width: fit-content;
+  cursor: pointer;
+  font-weight: 600;
+}
+.workspace-files > summary svg { margin: 0 .3rem; }
+.file-manager, .file-controls, .memory-manager, .memory-edit, .chat-recipient {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .75rem;
+}
+.file-manager, .memory-manager { padding: .25rem 0 1.2rem; }
+.file-controls { margin: 0; border: none; padding: 0; }
+.file-controls legend { font-weight: 650; padding: 0 0 .5rem; }
+.chat-recipient { gap: .4rem; }
+.file-manager .chat-recipient {
+  padding: .85rem 1rem;
+  border-radius: .65rem;
+  background: var(--tint);
+}
+.chat-recipient .actions, .memory-manager .actions, .memory-row, .memory-choice, .file-line, .file-location {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: .85rem;
+  row-gap: .5rem;
+  margin: 0;
+}
+.memory-manager .actions { justify-content: flex-start; }
+.file-manager small, .memory-manager small, .memory-choice small, .chat-recipient p + p {
+  color: #595e5e;
+  font-size: .87rem;
+  font-weight: 400;
+}
+.file-manager form { display: grid; align-items: end; gap: .65rem; }
+.file-filter { grid-template-columns: minmax(0, 1fr) auto; }
+.file-upload { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+.file-manager form label, .memory-manager label:not(.settings-checkbox) {
+  display: grid;
+  min-width: 0;
+  gap: .22rem;
+  margin: 0;
+  font-weight: 600;
+  font-size: .89rem;
+}
+.file-manager form input, .memory-manager :is(input:not([type=checkbox]), select) {
+  min-width: 0;
+  min-height: 40px;
+  padding: .35rem .65rem;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid #c8cacd;
+  border-radius: .48rem;
+  font: inherit;
+  font-weight: 400;
+}
+.file-manager .upload-control { min-width: 0; min-height: 40px; padding: .35rem .65rem; }
+.file-manager .upload-control > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-manager :is(input, button, a, pre) { scroll-margin-block-start: 9rem; }
+.file-location, .file-line, .memory-row { justify-content: space-between; }
+.file-line > strong, .memory-row > div:first-child { flex: 1 1 15rem; min-width: 0; }
+.file-line a { padding: .4rem; }
+.workspace-list { list-style: none; margin: 0; padding: 0; }
+.workspace-list li { border-top: 1px solid var(--line); padding: .8rem 0; }
+.file-preview pre {
+  max-height: min(42vh, 25rem);
+  overflow: auto;
+  background: var(--rail);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: .9rem;
+  font: inherit;
+}
+.remove-preview { margin-top: .65rem; padding: .8rem; border-radius: .6rem; background: #fff5ed; }
+.remove-preview p { margin-bottom: .6rem; }
+.workspace-list .danger { color: #a32a21; }
+.settings-checkbox input { flex: none; }
+.memory-choice { margin-block: .9rem; font-size: .87rem; }
+.memory-choice .settings-checkbox { display: flex; margin: 0; }
+.memory-choice .settings-checkbox input { padding: 0; }
+.memory-row .settings-checkbox { display: flex; align-items: baseline; }
+.memory-manager { border-bottom: 1px solid var(--line); margin: .6rem 0 1rem; }
+.memory-edit { margin-top: .65rem; }
+@media (max-width: 760px) {
+  .file-upload { grid-template-columns: minmax(0, 1fr); }
+  .chat-recipient .actions { justify-content: flex-start; }
+  .memory-manager .actions button { white-space: normal; }
+  .file-line > strong { flex-basis: 100%; }
+}

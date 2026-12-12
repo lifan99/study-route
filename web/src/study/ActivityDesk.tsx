@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, message, post, projectUrl, request } from '../api/client';
 import type { components } from '../api/generated';
-import type { Citation, Material, Snapshot } from '../api/client';
+import type { ActivityDraft, Citation, Material, Snapshot } from '../api/client';
 import { DeliveryMark, Sources } from './Feedback';
 import { ChatFileSources, ChatWebSources, type ChatFileSource, type ChatWebSource } from './ChatWebSources';
 import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningChoice, type ReasoningEffort } from './ChatReasoningChoice';
@@ -91,7 +91,7 @@ type Job = {
   tools: string[];
 };
 
-function ChatWebChoice({ label, checked, onChange }: {
+function ChatChoice({ label, checked, onChange }: {
   label: string; checked: boolean; onChange: (selected: boolean) => void;
 }) {
   return <label><input type="checkbox" checked={checked} onChange={e => onChange(e.target.checked)} />{label}</label>;
@@ -376,6 +376,9 @@ export function ActivityDesk({
     [jobs, setJobs] = useState<Job[]>([]),
     [job, setJob] = useState<Job | null>(null);
   const [followup, setFollowup] = useState('');
+  const [memory, setMemory] = useState(true);
+  const [followupMemory, setFollowupMemory] = useState(true);
+  const [regenerateMemory, setRegenerateMemory] = useState(true);
   const [followupWeb, setFollowupWeb] = useState(false);
   const [regenerateWeb, setRegenerateWeb] = useState(false);
   const [reasoning, setReasoning] = useState<Record<string, ReasoningChoice>>({});
@@ -431,6 +434,8 @@ export function ActivityDesk({
         setFollowup('');
         setFollowupWeb(false);
         setRegenerateWeb(false);
+        setFollowupMemory(true);
+        setRegenerateMemory(true);
       }
       selectionRef.current={id,revision};
       const base = endpoint + '/activities/' + id;
@@ -589,13 +594,16 @@ export function ActivityDesk({
       && !spec.attachment_ids.length && !('import_id' in spec && spec.import_id)
       && !original?.tools.includes('web')
       ? sessionReasoning(spec.session_id) : 'auto';
-    const body = effort === 'auto' ? spec : {...spec, reasoning_effort: effort};
+    const body: ActivityDraft = effort === 'auto' ? spec : {...spec, reasoning_effort: effort};
     if (spec.activity === 'chat') {
-      const sent = startChatSubmission(sessionStorage, projectId, {...body, web_requested: spec.tools.includes('web')}, session);
+      const useMemory = !original ? memory : nextPrompt ? followupMemory : regenerateMemory;
+      const input: ActivityDraft = {...body, activity:'chat', web_requested:spec.tools.includes('web'),
+        ...(useMemory ? {} : {memory:false})};
+      const sent = startChatSubmission(sessionStorage, projectId, input, session);
       syncPending();
-      if (!original) setExtra([]);
-      else if (nextPrompt) setFollowupWeb(false);
-      else setRegenerateWeb(false);
+      if (!original) { setExtra([]); setMemory(true); }
+      else if (nextPrompt) { setFollowupWeb(false); setFollowupMemory(true); }
+      else { setRegenerateWeb(false); setRegenerateMemory(true); }
       await sendChat(sent);
     } else {
       const created = await repeatablePost<RunPage>(endpoint + '/runs/activity', body);
@@ -727,10 +735,11 @@ export function ActivityDesk({
             </label>
           ))}
         </fieldset>
+        {kind === 'chat' && chat && <ChatChoice label="本轮允许使用记忆" checked={memory} onChange={setMemory} />}
         {kind === 'chat' && chat && (chatWebAvailable ? <>
-          <ChatWebChoice label="本轮允许网页检索" checked={extra.includes('web')}
+          <ChatChoice label="本轮允许网页检索" checked={extra.includes('web')}
             onChange={selected => setExtra(selected ? ['web'] : [])} />
-          <p>允许时，搜索服务只会收到从本轮问题选出的搜索词。</p>
+          <p>按设置中的联网范围，搜索服务会收到公开搜索词，阅读网页时目标网站会收到访问请求。</p>
         </> : <p>当前未配置网页检索，仍可使用本地材料问答。</p>)}
         {kind !== 'chat' && allowed?.tools
           .filter((t) => t !== 'materials')
@@ -833,8 +842,11 @@ export function ActivityDesk({
             )}
 
             <button onClick={() => void run(async()=>{reconnect();await open(job.id,selectionRef.current?.revision);})}>刷新进度</button>
+            {job.activity === 'chat' && !job.source && (
+              <ChatChoice label="重新生成时允许使用记忆" checked={regenerateMemory} onChange={setRegenerateMemory} />
+            )}
             {job.activity === 'chat' && !job.source && chatWebAvailable && (
-              <ChatWebChoice label="重新生成时允许网页检索" checked={regenerateWeb} onChange={setRegenerateWeb} />
+              <ChatChoice label="重新生成时允许网页检索" checked={regenerateWeb} onChange={setRegenerateWeb} />
             )}
             {needsReconciliation && <p>重新生成会发起新请求，可能再次产生用量。</p>}
             <button onClick={() => void run(() => start(job))}>重新生成一份</button>
@@ -844,8 +856,9 @@ export function ActivityDesk({
                   继续追问
                   <input value={followup} onChange={(e) => setFollowup(e.target.value)} />
                 </label>
+                {!job.source && <ChatChoice label="本次追问允许使用记忆" checked={followupMemory} onChange={setFollowupMemory} />}
                 {!job.source && chatWebAvailable && (
-                  <ChatWebChoice label="本次追问允许网页检索" checked={followupWeb} onChange={setFollowupWeb} />
+                  <ChatChoice label="本次追问允许网页检索" checked={followupWeb} onChange={setFollowupWeb} />
                 )}
                 {reasoningEfforts.length > 0 && !job.attachment_ids.length && !job.import_id
                   && !job.tools.includes('web')

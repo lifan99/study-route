@@ -1,9 +1,9 @@
-import { useId, useRef, useState, type ReactElement } from 'react';
-import { ApiError, message, request } from '../api/client';
+import { useId, useRef, useState, type MouseEvent, type ReactElement } from 'react';
+import { ApiError, message, request, workspaceFileUrl } from '../api/client';
 import type { components } from '../api/generated';
 import { SourceLink } from '../materials/SourceLink';
 import { Icon } from '../ui/Icon';
-import { respondToTool, workspaceFileUrl, type ChatRuntimeStatus, type ToolResponse } from './runProgress';
+import { respondToTool, type ChatRuntimeStatus, type ToolResponse } from './runProgress';
 
 type Schemas = components['schemas'];
 type Preview = Schemas['EffectPreview'];
@@ -70,7 +70,7 @@ function Questions({questions, submit}: {questions: Schemas['WaitQuestion'][]; s
   </>;
 }
 
-function Decision({preview, submit}: {preview: Preview; submit: (body: Reply) => void}) {
+function Decision({preview, submit}: {preview: Preview; submit: (body: Reply, event: MouseEvent) => void}) {
   const [showDiff, setShowDiff] = useState(false);
   const diffId = useId();
   const {area, operation, target, diff, content, save_as: alternative} = preview;
@@ -93,10 +93,10 @@ function Decision({preview, submit}: {preview: Preview; submit: (body: Reply) =>
     {alternative && <p>另存为 · {alternative}</p>}
     <div className="tool-actions">
       {alternative && <button type="button" className="quiet"
-        onClick={() => submit({kind:'decision', choice:'save_as'})}>另存一份</button>}
+        onClick={e => submit({kind:'decision', choice:'save_as'}, e)}>另存一份</button>}
       <button type="button" className={remove ? 'quiet danger' : 'primary'}
-        onClick={() => submit({kind:'decision', choice:'approve'})}>{approve}</button>
-      <button type="button" className="quiet" onClick={() => submit({kind:'decision', choice:'reject'})}>
+        onClick={e => submit({kind:'decision', choice:'approve'}, e)}>{approve}</button>
+      <button type="button" className="quiet" onClick={e => submit({kind:'decision', choice:'reject'}, e)}>
         {remove ? '取消删除' : '取消保存'}
       </button>
     </div>
@@ -106,7 +106,7 @@ function Decision({preview, submit}: {preview: Preview; submit: (body: Reply) =>
 // Runtime receipts deliberately retain fewer fields than file management responses.
 type Receipt = Pick<Schemas['FileReceipt'], 'effect_id' | 'version'> & {
   area: Preview['area']; operation: Preview['operation']; target?: string;
-} & ({area:'file'; file_id:string} | {area:'personal_memory' | 'workspace_memory'; memory_id:string; duplicate:boolean});
+} & ({area:'file'; file_id:string} | {area:'personal_memory' | 'workspace_memory'; memory_id:string; duplicate:boolean; can_undo?:boolean});
 
 function isReceipt(data: Record<string, unknown>): data is Receipt {
   const id = data.area === 'file' ? data.file_id : data.memory_id;
@@ -138,7 +138,7 @@ function Applied({base, receipt, undo, result, disabled}: {
   return <div className="tool-receipt">
     <Icon name="notes" /><span>{areas[area]} · {result || (receipt.duplicate
       ? '已记住，无需重复保存' : operation === 'create' ? '已记住' : '已' + operations[operation])}</span>
-    {operation === 'create' && !receipt.duplicate && !result &&
+    {operation === 'create' && !receipt.duplicate && receipt.can_undo !== false && !result &&
       <button type="button" className="quiet" disabled={disabled} onClick={() => undo(url, effect_id)}>撤销</button>}
   </div>;
 }
@@ -148,6 +148,7 @@ export function ToolProgress({base, runId, status, ready, refresh}: ToolProgress
   const [busy, setBusy] = useState(false);
   const [undone, setUndone] = useState<Record<string,string>>({});
   const sending = useRef(false);
+  const lastClick = useRef<{time:number; x:number; y:number} | null>(null);
   const card = status?.phase === 'waiting_input' && status.allowed_actions.includes('tool-response')
     ? status.pending : null;
   const receipts = status?.effects?.filter(isReceipt);
@@ -170,8 +171,18 @@ export function ToolProgress({base, runId, status, ready, refresh}: ToolProgress
       setBusy(false);
     }
   }
-  function submit(response: Reply) {
+  function submit(response: Reply, event?: MouseEvent) {
     if (!card || response.kind !== card.kind) return;
+    if (event?.detail) {
+      // Replacing a card can reset the browser's click count. A second click
+      // at the same point must not sign the next command. Keyboard detail is 0.
+      const previous = lastClick.current;
+      const {clientX:x, clientY:y} = event;
+      const time = Date.now();
+      if (event.detail > 1 || (previous && time - previous.time < 500 &&
+        Math.hypot(x - previous.x, y - previous.y) <= 4)) return;
+      lastClick.current = {time, x, y};
+    }
     void perform(() => respondToTool(base, runId, {
       ...response, command_id:crypto.randomUUID(), wait_id:card.wait_id, expected_revision:card.expected_revision,
     }));

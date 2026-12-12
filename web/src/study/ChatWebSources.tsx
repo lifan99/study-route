@@ -1,5 +1,5 @@
 import { SourceLink } from '../materials/SourceLink';
-import { workspaceFileUrl } from './runProgress';
+import { workspaceFileUrl } from '../api/client';
 
 export type ChatWebSource = {
   title: string;

@@ -270,6 +270,16 @@ def edit(db, pid, rid, body: Edit):
     return new
 
 
+def can_undo(db, pid, receipt):
+    """Project a committed creation in the current read snapshot. DELETE rechecks it."""
+    if receipt["operation"] != "create" or receipt["duplicate"]:
+        return False
+    try:
+        return _get(db, pid, receipt["memory_id"]).version == receipt["version"]
+    except KeyError:
+        return False
+
+
 def remove(db, pid, rid, version, effect_id=None):
     store.get_project(db, pid)
     current = _get(db, pid, rid)

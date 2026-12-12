@@ -26,6 +26,7 @@ def test_demo_is_read_only(tmp_path, monkeypatch):
         projects = api.get("/api/projects").raise_for_status().json()
         assert pid not in str(projects) and "共享样例" in str(projects)
         status = api.get("/api/status").json()
+        assert status["shared_demo"] is True
         assert not status["local_folders_enabled"] and "只读" in status["message"]
         for path in (
             "/api/projects",

@@ -53,7 +53,7 @@ test('网页搜索只在设置中保存，重新打开读取服务器保存的�
   await expect(button).toBeDisabled();
   await expect(page.getByText(/从本条消息选出的简短搜索词/)).toBeVisible();
   await expect(page.getByText(/不会收到所选资料或聊天记录/)).toBeVisible();
-  await expect(page.getByText(/选了资料时不会搜索网页/)).toBeVisible();
+  await expect(page.getByText(/仅搜索摘要/)).toBeVisible();
   await expect(page.getByText(/请不要在要联网的消息里写入密码、密钥/)).toBeVisible();
   await expect(page.getByText(/关闭后，尚未发出的搜索不会开始/)).toBeVisible();
   await expect(page.getByText(/已保存的引用不变/)).toBeVisible();

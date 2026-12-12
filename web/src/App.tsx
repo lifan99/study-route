@@ -234,6 +234,7 @@ export function App() {
             </a>
           )}
         </nav>
+        {status?.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
         {route.view === 'settings' ? (
           <Settings
             key={returnTo?.href}
@@ -274,7 +275,7 @@ export function App() {
               ) : route.view === 'learn' && project && status ? (
                 <StudyHome key={route.handoff ? route.href : JSON.stringify([project.id, route.pathId])} handoff={route.handoff} path={route.pathId} project={project} modelStatus={status} origin={origin} />
               ) : route.view === 'chat' && project ? (
-                <ChatHome key={project.id} project={project} session={route.params.get('session') || ''}
+                <ChatHome key={project.id} readOnly={status?.shared_demo} project={project} session={route.params.get('session') || ''}
                   anchor={route.params.get('message') || ''} onPosition={setChatPosition} />
               ) : route.view === 'libraries' && project ? (
                 <LibraryPage key={project.id} project={project.id} localFolders={!!status?.local_folders_enabled} />

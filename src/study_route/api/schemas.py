@@ -21,6 +21,7 @@ class ApiError(ResponseModel):
 
 
 class ModelStatus(ResponseModel):
+    shared_demo: bool = Field(default_factory=bool)
     local_folders_enabled: bool = False
     model_configured: bool
     chat_model_configured: bool

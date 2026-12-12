@@ -10,7 +10,7 @@ const archive = {
   ] },
 };
 test('问答逐轮选择网页；送达不明的同一请求重用编号，成功后清除选择', async ({page}) => {
-  const sent: {tools: string[]; web_requested: boolean; request_id: string; parent_run_id?: string}[] = [];
+  const sent: {tools: string[]; memory?: boolean; web_requested: boolean; request_id: string; parent_run_id?: string}[] = [];
   const webOnly = {...archive, id:'webOnly', prompt:'历史纯网页回合', tools:['web']};
   const projects = ['p', 'q'].map(id => ({id, title: id, goal: '核对来源'}));
   await page.route('/api/**', async route => {
@@ -37,6 +37,9 @@ test('问答逐轮选择网页；送达不明的同一请求重用编号，成�
   await page.goto('/#/projects/p/activities');
   const create = page.getByRole('checkbox', {name:'本轮允许网页检索'});
   await expect(create).not.toBeChecked();
+  const memory = page.getByRole('checkbox', {name:'本轮允许使用记忆'});
+  await expect(memory).toBeChecked();
+  await memory.uncheck();
   await create.check();
   await page.getByLabel('学习任务').fill('公开问题');
   const send = page.getByRole('button', {name:'创建活动', exact:true});
@@ -53,6 +56,9 @@ test('问答逐轮选择网页；送达不明的同一请求重用编号，成�
   await expect(create).not.toBeChecked();
   expect(sent[1].tools).toEqual(['materials','web']);
   expect(sent[1].web_requested).toBe(true);
+  expect(sent[1].memory).toBe(false);
+  expect(sent[0].memory).toBe(false);
+  await expect(memory).toBeChecked();
   expect(sent[1].request_id).toBe(sent[0].request_id);
   await page.getByLabel('继续追问').fill('本地问题');
   await page.getByRole('button', {name:'提交追问'}).click();
@@ -60,14 +66,19 @@ test('问答逐轮选择网页；送达不明的同一请求重用编号，成�
   expect(sent[2].tools).toEqual(['materials']);
   expect(sent[2].web_requested).toBe(false);
   expect(sent[2].parent_run_id).toBe('saved');
+  expect(sent[2].memory).toBeUndefined();
+  await page.getByRole('checkbox', {name:'本次追问允许使用记忆'}).uncheck();
   await follow.check();
   await page.getByLabel('继续追问').fill('新的公开问题');
   await page.getByRole('button', {name:'提交追问'}).click();
   await expect.poll(() => sent.length).toBe(4);
   expect(sent[3].tools).toEqual(['materials','web']);
+  expect(sent[3].memory).toBe(false);
   await expect(follow).not.toBeChecked();
+  await page.getByRole('checkbox', {name:'重新生成时允许使用记忆'}).uncheck();
   await page.getByRole('button', {name:'重新生成一份'}).click();
   await expect.poll(() => sent.length).toBe(5);
+  expect(sent[4].memory).toBe(false);
   expect(sent[4].tools).toEqual(['materials']);
   await page.getByLabel('已保存活动').selectOption('webOnly');
   await page.getByLabel('继续追问').fill('保留原范围');

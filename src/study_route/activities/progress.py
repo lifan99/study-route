@@ -106,7 +106,13 @@ def interaction_visible(db, runtime, pid, tid, *, read=None) -> bool:
 
 
 def chat_status(db, turn, *, visible: bool, output: dict | None = None) -> ChatRuntimeStatus:
+    from . import memory
+
     snapshot = runtime_store.snapshot(turn)
+    receipts = effects.receipts(db, snapshot.turn_id, local_only=not visible)
+    for receipt in receipts or ():
+        if "memory_id" in receipt:
+            receipt["can_undo"] = memory.can_undo(db, turn["project_id"], receipt)
     return ChatRuntimeStatus(
         phase=snapshot.phase,
         allowed_actions=[
@@ -118,7 +124,7 @@ def chat_status(db, turn, *, visible: bool, output: dict | None = None) -> ChatR
         if visible
         else None,
         pending=interactions.pending(db, snapshot) if visible else None,
-        effects=effects.receipts(db, snapshot.turn_id, local_only=not visible),
+        effects=receipts,
     )
 
 

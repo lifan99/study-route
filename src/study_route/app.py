@@ -444,6 +444,7 @@ def create_app(
     def status():
         if demo:
             return {
+                "shared_demo": True,
                 "local_folders_enabled": False,
                 "model_configured": False,
                 "chat_model_configured": False,

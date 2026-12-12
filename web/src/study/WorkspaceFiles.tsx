@@ -1,0 +1,235 @@
+import { useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
+import { ApiError, checkedResponse, message, projectUrl, request, workspaceFileUrl } from '../api/client';
+import type { components } from '../api/generated';
+import { ChatRecipient } from '../settings/Settings';
+import { Icon } from '../ui/Icon';
+import { useActivityView } from './activitySession';
+
+type Schemas = components['schemas'];
+type Entry = Schemas['FileEntry'];
+type Page = Schemas['Files'];
+type Review = {file:Entry} & ({text:string} | {approval:string});
+type Directory = {folder:string; cursors:string[]};
+const root: Directory = {folder:'', cursors:[]};
+
+export function WorkspaceFiles({project}: {project:string}): ReactElement {
+  const [open, setOpen] = useState(false);
+  return <details className="workspace-files" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary><Icon name="folder" size={18} /> 工作区文件</summary>
+    {open && <FileManager key={project} project={project} />}
+  </details>;
+}
+
+function FileManager({project}: {project:string}) {
+  const base = projectUrl(project);
+  const endpoint = base + '/workspace-files';
+  const view = useActivityView();
+  const [page, setPage] = useState<Page>();
+  const [directory, setDirectory] = useState(root);
+  const [filter, setFilter] = useState('');
+  const [review, setReview] = useState<Review>();
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const chooser = useRef<HTMLInputElement>(null);
+  const [path, setPath] = useState('');
+  const [selected, setSelected] = useState('');
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const {signal} = controller;
+    const params = new URLSearchParams();
+    const cursor = directory.cursors.at(-1);
+    if (cursor) params.set('cursor', cursor);
+    if (directory.folder) params.set('folder', directory.folder);
+    void request<Page>(endpoint + (params.size ? '?' + params : ''), {signal}).then(result => {
+      if (!signal.aborted) setPage(result);
+    }).catch(e => {
+      if (!signal.aborted) setError(message(e));
+    });
+    return () => controller.abort();
+  }, [endpoint, directory]);
+
+  function show(next: Directory) {
+    setPage(undefined);
+    setReview(undefined);
+    setDirectory({...next});
+    setFilter(next.folder);
+  }
+
+  function navigate(next: Directory) {
+    setError('');
+    setNotice('');
+    show(next);
+  }
+
+  async function perform(work: (signal:AbortSignal) => Promise<void>) {
+    const signal = view.current;
+    if (busy || signal.aborted || !page) return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    setReview(undefined);
+    try { await work(signal); }
+    catch (error) {
+      if (signal.aborted) return;
+      setError(message(error));
+      if (error instanceof ApiError && [404,409].includes(error.status)) {
+        show({folder:directory.folder, cursors:[]});
+      }
+    } finally { if (!signal.aborted) setBusy(false); }
+  }
+
+  function toggle(enabled:boolean) {
+    if (!page) return;
+    const body: Schemas['AccessChoice'] = {enabled, revision:page.revision};
+    void perform(async signal => {
+      const access = await request<Schemas['FileAccess']>(endpoint + '/access', {
+        method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal,
+      });
+      if (!signal.aborted) setPage({...page, ...access});
+    });
+  }
+
+  function completed(receipt:Schemas['FileReceipt']) {
+    if (receipt.status !== 'applied') throw new Error('操作结果待核对，请刷新目录。');
+    const deleted = receipt.operation === 'delete';
+    setNotice((deleted ? '已删除' : '已上传') + ' · ' + receipt.path + ' · 版本 ' + receipt.version);
+    const folder = deleted ? directory.folder : receipt.path.split('/').slice(0,-1).join('/');
+    show({folder, cursors:[]});
+  }
+
+  function upload(event:FormEvent) {
+    event.preventDefault();
+    const file = chooser.current?.files?.[0];
+    if (!file) return;
+    void perform(async signal => {
+      if (file.size > 1024 * 1024) throw new Error('请选择不超过 1 MiB 的文本文件。');
+      const body = new FormData();
+      body.append('file', file);
+      if (path.trim()) body.append('path', path.trim());
+      const receipt = await request<Schemas['FileReceipt']>(endpoint, {method:'POST', body, signal});
+      if (signal.aborted) return;
+      completed(receipt);
+      if (chooser.current) chooser.current.value = '';
+      setSelected('');
+      setPath('');
+    });
+  }
+
+  function open(file:Entry) {
+    void perform(async signal => {
+      const response = await checkedResponse(workspaceFileUrl(base, file.file_id, file.version), {signal});
+      const text = await response.text();
+      if (!signal.aborted) setReview({file, text});
+    });
+  }
+
+  function deletion(file:Entry) {
+    void perform(async signal => {
+      const preview = await request<Schemas['EffectPreview']>(
+        endpoint + '/' + encodeURIComponent(file.file_id) + '/delete-preview', {
+          signal, method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({version:file.version} satisfies Schemas['FileVersion']),
+        });
+      if (signal.aborted) return;
+      if (preview.area !== 'file' || preview.operation !== 'delete' || preview.target !== file.path ||
+          preview.expected_version !== file.file_id + ':' + file.version) {
+        throw new Error('文件与预览不一致，请刷新后核对。');
+      }
+      setReview({file, approval:preview.effect_id});
+    });
+  }
+
+  function remove() {
+    if (!review || !('approval' in review)) return;
+    const {file, approval} = review;
+    void perform(async signal => {
+      const query = new URLSearchParams({version:String(file.version), approval});
+      const receipt = await request<Schemas['FileReceipt']>(
+        endpoint + '/' + encodeURIComponent(file.file_id) + '?' + query, {method:'DELETE', signal});
+      if (!signal.aborted) completed(receipt);
+    });
+  }
+
+  return <section className="file-manager" aria-label="管理工作区文件" aria-busy={busy}>
+    <p>放入这里的文件可由当前工作区的 Agent 按需读取。必要的文件名和片段会交给当前聊天模型。这里的文件与资料库原件和临时附件分开保存。</p>
+    <ChatRecipient project={project} />
+    {notice && <p role="status">{notice}</p>}
+    {error && <p className="error" role="alert">{error} {!page && <button type="button" className="quiet"
+      disabled={busy} onClick={() => navigate({folder:directory.folder, cursors:[]})}>刷新目录</button>}</p>}
+    {!page && !error && <p role="status">正在读取文件目录…</p>}
+    {page?.notice && <p role="note">{page.notice}</p>}
+    <fieldset className="file-controls" disabled={!page || busy}>
+      <legend>访问与上传</legend>
+      <label className="settings-checkbox"><input type="checkbox" disabled={!page?.available && !page?.enabled}
+        checked={!!page?.enabled} onChange={e => toggle(e.target.checked)} />允许 Agent 使用本区文件</label>
+      {page && !page.enabled && <p>已停用 Agent 文件访问。你仍可手动管理本区文件。</p>}
+      <form onSubmit={upload} className="file-upload">
+        <label>本地文件<span className="upload-control">
+          <Icon name="upload" size={16} /><span>{selected || '选择文本文件'}</span>
+          <input aria-label="选择文本文件" type="file" ref={chooser} accept=".txt,.md,.csv,.json"
+            disabled={page?.available === false} onChange={e => {
+              const file = e.target.files?.[0];
+              setSelected(file?.name || '');
+              setPath(file ? (directory.folder ? directory.folder + '/' : '') + file.name : '');
+            }} /></span></label>
+        <label>保存路径<input value={path} disabled={!selected}
+          onChange={e => setPath(e.target.value)} placeholder="例如 课堂/笔记.md" /></label>
+        <button type="submit" className="primary" disabled={!selected || !path.trim() || !page?.available}>上传</button>
+      </form>
+      <small>仅新建，不覆盖同名文件。支持 UTF-8 编码的 TXT、Markdown、CSV、JSON，每份不超过 1 MiB。</small>
+    </fieldset>
+    <form className="file-filter" onSubmit={e => {
+      e.preventDefault();
+      if (!busy) navigate({folder:filter.trim(), cursors:[]});
+    }}>
+      <label>筛选目录<input placeholder="留空查看全部文件" value={filter} disabled={busy}
+        onChange={e => setFilter(e.target.value)} /></label>
+      <button className="quiet" disabled={busy}>查看目录</button>
+    </form>
+    {page && <>
+      <div className="file-location">
+        <strong>{directory.folder || '全部文件'}</strong>
+        <button type="button" className="quiet" disabled={busy} onClick={() => navigate(directory)}>刷新目录</button>
+      </div>
+      {!page.files.length && <p className="muted">此目录下还没有文件。</p>}
+      <ul className="workspace-list">
+        {page.files.map(file => {
+          const focused = review?.file.file_id === file.file_id && review.file.version === file.version;
+          const href = workspaceFileUrl(base, file.file_id, file.version);
+          return <li key={file.file_id}>
+            <div className="file-line">
+              <strong>{file.path}</strong><small>版本 {file.version}</small>
+              <div className="actions">
+                <button type="button" className="quiet" disabled={busy || !page.available}
+                  onClick={() => open(file)}>打开</button>
+                {page.available && <a href={href + '?download=true'} download>下载</a>}
+                <button type="button" className="quiet danger" disabled={busy || !page.available}
+                  onClick={() => deletion(file)}>删除</button>
+              </div>
+            </div>
+            {focused && ('text' in review ? <div className="file-preview">
+              <pre className="verbatim" tabIndex={0}>{review.text}</pre>
+              <button type="button" className="quiet" onClick={() => setReview(undefined)}>关闭预览</button>
+            </div> : <div className="remove-preview" role="group" aria-label="核对删除目标">
+              <p>确认删除「{file.path}」版本 {file.version}？删除后，原文件链接将失效。</p>
+              <div className="actions">
+                <button type="button" className="quiet" onClick={() => setReview(undefined)}>取消</button>
+                <button type="button" className="quiet danger" disabled={busy}
+                  onClick={e => { if (e.detail < 2) remove(); }}>确认删除</button>
+              </div>
+            </div>)}
+          </li>;
+        })}
+      </ul>
+      {(directory.cursors.length > 0 || page.next_cursor) && <nav aria-label="文件分页" className="actions">
+        <button className="quiet" disabled={busy || !directory.cursors.length} onClick={() =>
+          navigate({...directory, cursors:directory.cursors.slice(0,-1)})}>上一页</button>
+        <span>第 {directory.cursors.length + 1} 页</span>
+        <button className="quiet" disabled={busy || !page.next_cursor} onClick={() => page.next_cursor &&
+          navigate({...directory, cursors:[...directory.cursors, page.next_cursor]})}>下一页</button>
+      </nav>}
+    </>}
+  </section>;
+}

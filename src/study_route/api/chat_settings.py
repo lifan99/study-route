@@ -3,31 +3,23 @@
 from contextlib import closing
 
 from fastapi import APIRouter
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from study_route.activities import chat_settings
 from study_route.api.schemas import ApiError
 from study_route.runtime.contracts import Conflict, Denied
 
 
-class ChatWebSettingsUpdate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    web_search_enabled: bool | None = Field(default=None, strict=True)
-    web_mode: chat_settings.WebMode | None = None
-    revision: int = Field(ge=0, strict=True)
+class LegacyChatWebSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    web_search_enabled: bool
+    revision: int = Field(ge=0)
 
-    @model_validator(mode="after")
-    def check_choice(self):
-        if (
-            self.web_search_enabled is None
-            and self.web_mode is None
-            or any(getattr(self, name) is None for name in self.model_fields_set)
-            or self.web_mode is not None
-            and self.web_search_enabled is not None
-            and self.web_search_enabled != (self.web_mode != "off")
-        ):
-            raise ValueError("请选择一致的联网权限")
-        return self
+
+class ChatWebSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    web_mode: chat_settings.WebMode
+    revision: int = Field(ge=0)
 
 
 class ChatWebSettings(BaseModel):
@@ -60,14 +52,20 @@ def chat_settings_routes(
             return view(chat_settings.web_grant(db))
 
     @router.put("", response_model=ChatWebSettings, responses={409: {"model": ApiError}})
-    def put(request: ChatWebSettingsUpdate) -> ChatWebSettings:
+    def put(request: ChatWebSettingsUpdate | LegacyChatWebSettingsUpdate) -> ChatWebSettings:
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             current = chat_settings.web_grant(db)
             if request.revision != current.revision:
                 raise Conflict("聊天设置已改变，请刷新后再试")
             # Old clients can only opt in to summaries, never to reading pages.
-            mode = request.web_mode or ("summary" if request.web_search_enabled else "off")
+            mode = (
+                request.web_mode
+                if isinstance(request, ChatWebSettingsUpdate)
+                else "summary"
+                if request.web_search_enabled
+                else "off"
+            )
             if current.mode == mode:
                 return view(current)
             if (

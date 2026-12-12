@@ -1,18 +1,88 @@
 import {useEffect, useState} from 'react';
-import {message, projectUrl, request} from '../api/client';
+import {ApiError, message, projectUrl, request, type ActivityDraft} from '../api/client';
+import type {components} from '../api/generated';
 import {projectLink} from '../learning/navigation';
 import {repeatablePost, sessionFor, useActivityView} from './activitySession';
 import {rememberActivity} from './activitySelection';
 
+type Memory = components['schemas']['Record'];
+type MemoryChange = components['schemas']['study_route__activities__memory__Edit'];
 type Source = {id:string; source:string; text:string; enabled:boolean};
 type Entry = {id:string; title:string; note?:string; day?:string; kind:string; state:string; url?:string; activity_id?:string; revision?:number};
 type Settings = {style:string; week_start:number};
-type Board = {references:{id:string;source:string;original_json:string;item:{title:string;DOI?:string}}[];entries:Entry[];memories:Source[];imports:Source[];settings:Settings};
+type Board = {references:{id:string;source:string;original_json:string;item:{title:string;DOI?:string}}[];entries:Entry[];memories:Memory[];imports:Source[];settings:Settings};
 type Ops = {usage:Record<string,number>;turns:Record<string,number>;modules:string[];version:{source_sha256:string;web_sha256:string|null}};
 function jsonBody(method:string, value:unknown) {
   return {method,headers:{'Content-Type':'application/json'},body:JSON.stringify(value)};
 }
-export function Organizer({projectId}:{projectId:string}) {
+function MemoryScope({scope, change, creating}: {
+  scope:Memory['scope']; change:(value:Memory['scope']) => void; creating?:boolean;
+}) {
+  return <label>{creating ? '新增记忆范围' : '调整记忆范围'}
+    <select value={scope} onChange={e => change(e.target.value === 'personal' ? 'personal' : 'workspace')}>
+      <option value="workspace">本工作区</option>
+      <option value="personal">个人记忆</option>
+    </select>
+    {scope === 'personal' && <small>所有工作区将共享这条偏好。请勿包含私有资料或对话。</small>}
+  </label>;
+}
+
+function MemoryRow({record, base, act}: {
+  record:Memory; base:string; act:(work:()=>Promise<unknown>)=>Promise<void>;
+}) {
+  const [mode, setMode] = useState<'view'|'edit'|'delete'>('view');
+  const [text, setText] = useState(record.text);
+  const [scope, setScope] = useState(record.scope);
+  const endpoint = base + '/memories/' + encodeURIComponent(record.id);
+  const owner = record.scope === 'personal' ? '个人记忆' : '本工作区';
+  const version = record.version;
+  function patch(change:MemoryChange) {
+    setMode('view');
+    void act(() => request<Memory>(endpoint, jsonBody('PATCH', change)));
+  }
+  return <li>
+    <div className="memory-row">
+      <div>
+        <small>{owner} · {record.source} · 版本 {version}</small>
+        <label className="settings-checkbox">
+          <input type="checkbox" disabled={mode !== 'view'} checked={record.enabled}
+            onChange={e => patch({version, enabled:e.target.checked})} />
+          <span>{record.text}</span>
+        </label>
+      </div>
+      {mode === 'view' && <div className="actions">
+        <button className="quiet" onClick={() => {
+          setText(record.text);
+          setScope(record.scope);
+          setMode('edit');
+        }}>编辑记忆</button>
+        <button className="quiet danger" onClick={() => setMode('delete')}>清除这条记忆</button>
+      </div>}
+    </div>
+    {mode === 'edit' && <div className="memory-edit">
+      <label>编辑记忆内容<textarea value={text} onChange={e => setText(e.target.value)} maxLength={4000} /></label>
+      <MemoryScope scope={scope} change={setScope} />
+      <div className="actions">
+        <button className="quiet" onClick={() => setMode('view')}>取消</button>
+        <button className="primary" disabled={!text.trim() || (text.trim() === record.text && scope === record.scope)}
+          onClick={() => patch({version, text:text.trim(), scope})}>保存更改</button>
+      </div>
+    </div>}
+    {mode === 'delete' && <div className="remove-preview" role="group" aria-label="核对要删除的记忆">
+      <p>确认删除这条{owner}记录？{record.scope === 'personal' && '所有工作区都将停止使用它。'}</p>
+      <div className="actions">
+        <button className="quiet" onClick={() => setMode('view')}>取消</button>
+        <button className="quiet danger" onClick={e => {
+          if (e.detail > 1) return;
+          setMode('view');
+          void act(() => request(endpoint + '?version=' + version, {method:'DELETE'}));
+        }}>确认删除</button>
+      </div>
+    </div>}
+  </li>;
+}
+
+export function Organizer({projectId, readOnly}:{projectId:string; readOnly?:boolean}) {
   const project=projectUrl(projectId), base=project+'/organizer';
   const view = useActivityView();
   const [board,setBoard]=useState<Board|null>(null);
@@ -24,18 +94,42 @@ export function Organizer({projectId}:{projectId:string}) {
   const [note,setNote]=useState("");
   const [title,setTitle]=useState(''),[day,setDay]=useState(''),[kind,setKind]=useState('task');
   const [source,setSource]=useState(''),[text,setText]=useState(''),[prompt,setPrompt]=useState('');
+  const [scope,setScope]=useState<Memory['scope']>('workspace');
+  const [memory,setMemory]=useState(true);
   const [month,setMonth]=useState(()=>new Date().toISOString().slice(0,7));
   useEffect(()=>{
-    let live=true;
-    Promise.all([request<Board>(base),request<Ops>(project+'/operations'),request<typeof products>(project+'/activities')]).then(([b,o,items])=>{
-      if(live){setBoard(b);setOps(o);setProducts(items.filter(item=>item.state==="completed"));}
-    }).catch(e=>{if(live)setError(message(e));});
-    return ()=>{live=false};
-  },[base,project]);
+    const signal=view.current;
+    Promise.all([request<Board>(base,{signal}),request<Ops>(project+'/operations',{signal}),request<typeof products>(project+'/activities',{signal})]).then(([b,o,items])=>{
+      if(!signal.aborted){setBoard(b);setOps(o);setProducts(items.filter(item=>item.state==="completed"));}
+    }).catch(e=>{if(!signal.aborted)setError(message(e));});
+  },[base,project,view]);
   async function act(work:()=>Promise<unknown>) {
-    setBusy(true);setError('');
-    try {await work();setBoard(await request<Board>(base));}
-    catch(e){setError(message(e));}finally{setBusy(false);}
+    const signal=view.current;
+    if (readOnly || busy || signal.aborted) return;
+    setBusy(true);
+    setError('');
+    try {
+      try { await work(); }
+      catch (e) {
+        if (!(e instanceof ApiError) || ![404,409].includes(e.status)) throw e;
+        if (!signal.aborted) setError(message(e) + ' 请核对当前记录。');
+      }
+      if (signal.aborted) return;
+      const next = await request<Board>(base, {signal});
+      if (!signal.aborted) setBoard(next);
+    } catch (e) {
+      if (!signal.aborted) setError(message(e));
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
+  }
+  async function remember() {
+    const body:components['schemas']['Memory'] = {
+      source:scope === 'personal' ? '本人' : source.trim() || '本人', text:text.trim(), enabled:false, scope,
+    };
+    await repeatablePost(base+'/memories',body);
+    setScope('workspace');
+    setText('');
   }
   async function addEntry() {
     if(product) {
@@ -50,7 +144,10 @@ export function Organizer({projectId}:{projectId:string}) {
   }
   async function continueChat(id:string) {
     const signal = view.current;
-    const run=await repeatablePost<{run_id:string}>(project+'/runs/activity',{activity:'chat',prompt,import_id:id,session_id:sessionFor(projectId,null)});
+    const body: ActivityDraft = {activity:'chat', prompt, import_id:id, session_id:sessionFor(projectId,null),
+      ...(memory ? {} : {memory:false})};
+    const run=await repeatablePost<{run_id:string}>(project+'/runs/activity',body);
+    setMemory(true);
     if (rememberActivity(projectId, { id: run.run_id }, signal))
       window.location.hash=projectLink(projectId,'activities');
   }
@@ -58,8 +155,33 @@ export function Organizer({projectId}:{projectId:string}) {
   const days=new Date(first.getFullYear(),first.getMonth()+1,0).getDate();
   const offset=(first.getDay()-(board?.settings.week_start||1)+7)%7;
   return <section><h2>学习组织</h2>{error && <p role="alert">{error}</p>}
-    {board && <fieldset disabled={busy}>
+    {board && <fieldset disabled={busy || readOnly}>
       <legend>项目看板与交接</legend>
+      <section className="memory-manager" aria-label="记忆管理">
+        <h3>个人与工作区记忆</h3>
+        <p>勾选后，聊天模型可按需使用这条记忆。个人记忆在此实例的所有工作区共享，本工作区的记忆仅在这里生效。</p>
+        <ul className="workspace-list">
+          {board.memories.map(record => <MemoryRow key={record.id + ':' + record.version}
+            record={record} base={base} act={act} />)}
+        </ul>
+        <h3>添加记忆或导入对话</h3>
+        <label>来源<input value={source} maxLength={160} placeholder="记忆默认为本人，导入对话时必填"
+          onChange={e=>setSource(e.target.value)}/></label>
+        <label>内容<textarea value={text} maxLength={4000} onChange={e=>setText(e.target.value)}/></label>
+        <MemoryScope scope={scope} change={setScope} creating />
+        <div className="actions">
+          <button className="primary" disabled={!text.trim()} onClick={()=>void act(remember)}>保存为待启用记忆</button>
+          <button className="quiet" disabled={!text.trim()||!source.trim()}
+            onClick={()=>void act(()=>repeatablePost(base+'/imports',{source,text}))}>导入对话</button>
+        </div>
+        <label>续聊问题<input value={prompt} onChange={e=>setPrompt(e.target.value)}/></label>
+        {!!board.imports.length && <label className="settings-checkbox">
+          <input type="checkbox" checked={memory} onChange={e=>setMemory(e.target.checked)}/>续聊时允许使用记忆
+        </label>}
+        {board.imports.map(i=><details key={i.id}><summary>{i.source}</summary><p>{i.text}</p>
+          <button disabled={!prompt.trim()} onClick={()=>void act(()=>continueChat(i.id))}>用这份对话续聊</button>
+        </details>)}
+      </section>
       <label>类别<select value={kind} onChange={e=>setKind(e.target.value)}>
         <option value="task">任务</option><option value="favorite">收藏</option><option value="log">学习交接</option>
       </select></label>
@@ -100,15 +222,6 @@ export function Organizer({projectId}:{projectId:string}) {
         });
       }}/></label>
       {board.references.map(r=><details key={r.id}><summary>{r.item.title}</summary><p>来源库 {r.source}</p><pre>{r.original_json}</pre></details>)}
-      <h3>外部对话与项目记忆</h3>
-      <label>来源<input value={source} maxLength={160} onChange={e=>setSource(e.target.value)}/></label>
-      <label>内容<textarea value={text} maxLength={4000} onChange={e=>setText(e.target.value)}/></label>
-      <button disabled={!text.trim()||!source.trim()} onClick={()=>void act(()=>repeatablePost(base+'/imports',{source,text}))}>导入对话</button>
-      <button disabled={!text.trim()||!source.trim()} onClick={()=>void act(()=>repeatablePost(base+'/memories',{source,text,enabled:false}))}>保存为待启用记忆</button>
-      <label>续聊问题<input value={prompt} onChange={e=>setPrompt(e.target.value)}/></label>
-      {board.imports.map(i=><details key={i.id}><summary>{i.source}</summary><p>{i.text}</p><button disabled={!prompt.trim()} onClick={()=>void act(()=>continueChat(i.id))}>用这份对话续聊</button></details>)}
-      {board.memories.map(m=><div key={m.id}><label><input type="checkbox" checked={m.enabled} onChange={e=>void act(()=>request(base+'/memories/'+m.id,jsonBody('PATCH',{enabled:e.target.checked})))}/>{m.source} · {m.text}</label>
-        <button onClick={()=>void act(()=>request(base+'/memories/'+m.id,{method:'DELETE'}))}>清除这条记忆</button></div>)}
       <h3>项目设置</h3>
       <label>教学风格<select value={board.settings.style} onChange={e=>void act(()=>request(base+'/settings',jsonBody('PUT',{...board.settings,style:e.target.value})))}>
         <option value="standard">标准</option><option value="questions">多提问</option><option value="examples">多举例</option>

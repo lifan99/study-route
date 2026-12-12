@@ -435,7 +435,7 @@ export function SelectedWorkspace({
               selection={selection}
             />
           ) : view === 'organizer' ? (
-            <Organizer key={project.id} projectId={project.id}/>
+            <Organizer key={project.id} projectId={project.id} readOnly={modelStatus.shared_demo}/>
           ) : view === 'activities' ? (
             <ActivityDesk
               projectId={project.id}

@@ -35,10 +35,6 @@ export function respondToTool(base: string, runId: string, body: ToolResponse): 
   return post<RunPage>(runUrl(base, 'activity', runId) + '/tool-response', body);
 }
 
-export function workspaceFileUrl(base: string, fileId: string, version: number) {
-  return base + '/workspace-files/' + encodeURIComponent(fileId) + '/versions/' + version;
-}
-
 export function consumeEvents(position: RunPosition, incoming: RunPage['events']): RunPosition {
   const events = [...position.events, ...incoming].slice(-12).map(({seq, state}) => ({seq, state}));
   return {cursor: events.at(-1)?.seq ?? position.cursor, events};

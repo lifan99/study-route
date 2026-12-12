@@ -182,7 +182,7 @@ test('撤权无新事件时清空旧内容，等待中仍能停止并从历史�
   expect(api.commands).toEqual([]);
   await page.reload();
   await expect(page.getByRole('link',{name:'打开'})).toHaveAttribute('href','/api/projects/p/workspace-files/result/versions/3');
-  await expect(page.getByText(/工作区文件/)).toBeVisible();
+  await expect(page.getByRole('region',{name:'任务进度与操作'}).getByText(/工作区文件/)).toBeVisible();
 });
 
 test('结果未知的步骤不显示为成功，不能恢复或重复保存', async ({page}) => {
@@ -362,3 +362,41 @@ for (const next of ['新问题', '最终答复']) {
     expect(api.commands.map(c => [c.wait_id, c.choice])).toEqual([['file', 'reject']]);
   });
 }
+
+for (const clickCount of [2, 1]) {
+  test('同一位置的连续点击不能顺带确认下一份文件，键盘仍可明确批准 · ' + clickCount, async ({page}) => {
+    const api = await scenario(page, confirm);
+    api.response = () => {
+      api.events++;
+      api.runtime = api.commands.length === 1
+        ? {...confirm, pending:{...confirm.pending!, wait_id:'other', expected_revision:134,
+          preview:{...confirm.pending!.preview!, effect_id:'second', target:'笔记/课程安排.md'}}}
+        : complete;
+      return 200;
+    };
+    await page.goto(chat);
+    await page.clock.setFixedTime(new Date('2026-12-12T12:00:00Z'));
+    const agree = button(page, '确认覆盖这一版');
+    await agree.click();
+    await expect(page.getByText('笔记/课程安排.md')).toBeVisible();
+    await expect(agree).toBeEnabled();
+    // A fast reply can replace the DOM node before click 2 at the same coordinates.
+    await page.mouse.down({clickCount});
+    await page.mouse.up({clickCount});
+    await expect(agree).toBeEnabled({timeout:1500});
+    await agree.focus();
+    await page.keyboard.press('Enter');
+    await expect(agree).toHaveCount(0);
+    expect(api.commands.map(command => [command.wait_id, command.choice])).toEqual([
+      ['file', 'approve'], ['other', 'approve'],
+    ]);
+  });
+}
+
+test('重新打开历史时不再提供失效版本的撤销按钮', async ({page}) => {
+  await scenario(page, {...complete, effects:[{area:'personal_memory', operation:'create',
+    memory_id:'old', version:1, effect_id:'prior', duplicate:false, can_undo:false}]});
+  await page.goto(chat);
+  await expect(page.getByText(/个人记忆/)).toBeVisible();
+  await expect(button(page, '撤销')).toHaveCount(0);
+});

@@ -44,7 +44,9 @@ class Request(BaseModel):
     editions: dict[Identifier, Identifier] | None = Field(default=None, max_length=32)
     source: reading.Pointer | None = None
     web_requested: bool | None = Field(default=None, strict=True)
-    memory: bool = Field(default=True, strict=True, exclude_if=lambda value: value)
+    # A literal OpenAPI default makes this required in generated clients even for
+    # non-chat requests, which must omit it. Keep the default on the server.
+    memory: bool = Field(default_factory=lambda: True, strict=True, exclude_if=lambda value: value)
     import_id: Identifier | None = None
     parent_run_id: Identifier | None = None
     attachment_ids: list[Identifier] = Field(default_factory=list, max_length=5)
