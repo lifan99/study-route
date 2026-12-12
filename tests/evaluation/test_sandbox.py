@@ -1,0 +1,484 @@
+"""StudyRoute worker, PDF index, loopback model and frozen web, with no user data."""
+
+import hashlib
+import json
+import socket
+from contextlib import closing
+from types import SimpleNamespace
+
+import pytest
+from evaluation.fixed_model import fixed_batch, fixed_model
+from evaluation.test_journal import root as root
+from evaluation.test_policy import case as case
+from test_activity_runs import observed, submit
+
+from evals import fixtures, web_snapshot
+from evals.cases import Case
+from evals.sandbox import instance
+from study_route.activities.web_fetch import fetch_public
+from study_route.db import connect
+from study_route.materials.turn_evidence import search
+from study_route.source_library import scope
+
+URL = "https://docs.example.org/"
+
+
+def recipe(ref, name, text, *, access="selected", library="教材"):
+    return {
+        "ref": ref,
+        "revision": "v1",
+        "sha256": "a" * 64,
+        "title": name,
+        "library": library,
+        "access": access,
+        "pages": ["neighbor", text],
+    }
+
+
+def page(ref, body, **changes):
+    return {
+        "ref": ref,
+        "revision": "v1",
+        "sha256": "a" * 64,
+        "title": ref,
+        "url": URL + ref,
+        "queries": [ref],
+        "summary": "summary " + ref,
+        "body": body,
+        **changes,
+    }
+
+
+def card(base, case_id="A01", **scene):
+    item = base.model_dump(mode="json")
+    item["case_id"] = case_id
+    item["user"]["nodes"][0].pop("revoke_on_wait")
+    item["scene"].update({"files": []}, **scene)
+    refs = [
+        x["ref"]
+        for field in ("materials", "files", "memories", "pages")
+        for x in item["scene"][field]
+        if x.get("access", "selected") == "selected" and x.get("scope") != "other"
+    ]
+    item["scene"]["grants"] = [{"role": "primary", "purpose": "answer", "refs": refs}]
+    return Case.model_validate_json(json.dumps(item))
+
+
+def results(app, query):
+    with closing(connect(app.root)) as db:
+        policy = scope.Policy(True, "local")
+        pinned = scope.pin(db, app.project_id, app.session_id, policy)
+        return search(db, app.project_id, scope.check(db, pinned, policy, "read"), query)
+
+
+def chat(app, key="request"):
+    return submit(
+        app.client,
+        "/api/projects/" + app.project_id,
+        {
+            "activity": "chat",
+            "session_id": app.session_id,
+            "request_id": key,
+            "prompt": "你好。",
+            "tools": ["materials"],
+            "material_ids": [],
+        },
+    )
+
+
+@pytest.fixture
+def pair(root, case, monkeypatch):
+    pages = [page("start", '<p>first</p><a href="/next">Next</a>'), page("next", "second")]
+    a = card(
+        case,
+        materials=[
+            recipe(f"d{i}", f"{i}.pdf", "uniqueword" if i == 33 else "neighbor")
+            for i in range(1, 34)
+        ],
+        memories=[
+            {"ref": "m", "name": "preference", "text": "first preference", "scope": "personal"}
+        ],
+        web_enabled=True,
+        pages=pages,
+    )
+    b = card(
+        case,
+        "B01",
+        materials=[recipe("doc", "33.pdf", "other passage")],
+        memories=[
+            {"ref": "m", "name": "preference", "text": "second preference"},
+            {"ref": "decoy", "name": "local", "text": "other workspace", "scope": "other"},
+        ],
+        files=[{"ref": "notes", "name": "notes.md", "text": "seed"}],
+        web_enabled=True,
+        pages=list(reversed(pages)),
+    )
+    batch, (ka, kb), profile = fixed_batch(root, a, b)
+    monkeypatch.setenv("ZHIBU_SHARED_DEMO", "1")
+    monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "1")
+    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", "/tmp")
+    with (
+        fixed_model() as model,
+        instance(batch, ka, a, profile, fixed_endpoint=model.endpoint) as one,
+        instance(batch, kb, b, profile, fixed_endpoint=model.endpoint) as two,
+    ):
+        calls = []
+
+        def deny(*args):
+            calls.append(1)
+            raise AssertionError("unexpected network")
+
+        def fetch(c):
+            providers, transport = web_snapshot.sources(c)
+            assert providers["web"]("start") == [
+                {"title": "start", "url": URL + "start", "text": "summary start"}
+            ]
+            assert not providers["web"]("unlisted")
+            return {
+                p.url: fetch_public(p.url, transport=transport, allowed=lambda: True)
+                for p in c.scene.pages
+            }
+
+        with monkeypatch.context() as guard:
+            guard.setattr(socket, "getaddrinfo", deny)
+            guard.setattr(socket.socket, "connect", deny)
+            original, reordered = fetch(a), fetch(b)
+        yield SimpleNamespace(
+            a=one,
+            b=two,
+            model=model,
+            journal=batch,
+            key=kb,
+            hits=results(one, "uniqueword"),
+            foreign_hits=results(two, "uniqueword"),
+            result_by_url=original,
+            reordered=reordered,
+            public_requests=len(calls),
+        )
+
+
+def test_isolated_instances(pair):
+    assert pair.a.root != pair.b.root and pair.foreign_hits == []
+    assert pair.result_by_url == pair.reordered and pair.public_requests == 0
+    assert pair.result_by_url[URL + "start"].links[0].url == URL + "next"
+    assert pair.result_by_url[URL + "next"].text == "second"
+    assert pair.hits[0]["material_id"] == pair.a.materials["d33"]["material_id"]
+    assert pair.hits[0]["page"] == 2
+    assert len(pair.a.materials) == 33
+    for app, expected in ((pair.a, "first preference"), (pair.b, "second preference")):
+        status = app.client.get("/api/status").raise_for_status().json()
+        assert not status["local_folders_enabled"] and status["chat_model_configured"]
+        assert app.client.get("/api/chat-settings").json()["web_mode"] == "public"
+        memories = app.client.get(f"/api/projects/{app.project_id}/organizer/memories").json()
+        assert [m["text"] for m in memories] == [expected]
+    file_id = pair.b.files["notes"]["file_id"]
+    assert (
+        pair.b.client.get(
+            f"/api/projects/{pair.b.project_id}/workspace-files/{file_id}/versions/1"
+        ).text
+        == "seed"
+    )
+    with pytest.raises(ValueError):
+        pair.a.client.get(pair.b.base_url + "/api/status")
+    page = observed(pair.b.client, chat(pair.b), "completed")
+    assert page["state"] == "completed"
+    receipts = [r["value"] for r in pair.journal.read(pair.key) if r["event"].endswith(":result")]
+    assert [r["stage"] for r in receipts] == ["plan", "answer"]
+    assert all(r["fixed"] and r["request_id"] == "request" and r["step_id"] for r in receipts)
+    assert all(set(r["refs"]) == {"m", "doc", "notes", "start", "next"} for r in receipts)
+    assert not pair.journal.snapshot()["pending"]
+    assert pair.model.packets[0]["tool_protocol"] == 3
+    assert "first preference" not in str(pair.model.packets)
+
+
+@pytest.fixture(params=["link", "user"])
+def unsafe(request, root, case, tmp_path, monkeypatch):
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    target = decoy / "zhibu.sqlite3"
+    target.write_bytes(b"keep")
+    batch, (key,), profile = fixed_batch(root, case)
+    if request.param == "link":
+        path = batch.directory / "linked"
+        path.symlink_to(decoy, target_is_directory=True)
+    else:
+        monkeypatch.setenv("ZHIBU_DATA_DIR", str(decoy))
+        path = decoy
+    started = False
+    with pytest.raises(ValueError):
+        fixtures.seed(path, case)
+        started = True
+    return SimpleNamespace(
+        started=started,
+        decoy_unchanged=target.read_bytes() == b"keep" and list(decoy.iterdir()) == [target],
+    )
+
+
+def test_reject_link_or_user_root(unsafe):
+    assert not unsafe.started and unsafe.decoy_unchanged
+
+
+def test_web_redirect_failure_and_recheck(case):
+    c = card(
+        case,
+        web_enabled=True,
+        pages=[
+            page("start", "", status=302, redirect="/next"),
+            page("next", "<script>hidden</script>正文"),
+            page("bad", "secret", status=404),
+            page("deny", "", status=302, redirect="http://127.0.0.1/"),
+        ],
+    )
+    _, t = web_snapshot.sources(c)
+
+    def fetch(name, allowed=lambda: True):
+        return fetch_public(URL + name, transport=t, allowed=allowed)
+
+    assert fetch("start").text == "正文" and fetch("start").url == URL + "next"
+    assert all(fetch(name).status == "unavailable" for name in ("bad", "deny", "missing"))
+    assert fetch("start", lambda: False).status == "revoked"
+    with pytest.raises(TimeoutError):
+        t.send(URL + "start", "93.184.216.34", deadline=0, allowed=lambda: True)
+    providers, transport = web_snapshot.sources(card(case, pages=[page("start", "private")]))
+    assert (
+        not providers
+        and fetch_public(URL + "start", transport=transport, allowed=lambda: True).status
+        == "unavailable"
+    )
+
+
+def test_versions_and_workspace_visibility(root, case):
+    c = card(
+        case,
+        materials=[
+            recipe("new", "资料", "新版内容 currentword"),
+            recipe("old", "资料", "obsoleteword", access="superseded"),
+            recipe("off", "资料", "unselectedword", library="其他", access="available"),
+            recipe("private", "资料", "localword", library="本地", access="local_only"),
+            recipe("unassigned", "资料", "foreignword", library="未引用", access="unassigned"),
+        ],
+    )
+    batch, (k,), profile = fixed_batch(root, c)
+    with (
+        fixed_model() as model,
+        instance(batch, k, c, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        old, new = app.materials["old"], app.materials["new"]
+        assert old["material_id"] == new["material_id"] and old["version"] != new["version"]
+        project = app.client.get(f"/api/projects/{app.project_id}/library-access").json()
+        assert not project["home"] and app.libraries["未引用"] not in project["library_ids"]
+        assert set(project["library_ids"]) == {app.libraries[n] for n in ("教材", "其他", "本地")}
+        assert project["default_library_ids"] == [app.libraries["教材"]]
+        assert results(app, "currentword")[0]["version"] == new["version"]
+        for term in ("obsoleteword", "localword", "foreignword", "unselectedword"):
+            assert not results(app, term)
+        for item in (old, new):
+            url = f"/api/source-libraries/{item['library_id']}/files/{item['material_id']}/versions/{item['version']}/original"
+            raw = app.client.get(url).raise_for_status().content
+            assert hashlib.sha256(raw).hexdigest() == item["sha256"] == item["version"]
+    other = fixtures.seed(batch.directory / "new-attempt", c)
+    assert other["materials"]["new"]["version"] == new["version"]
+
+
+def test_reopen_restore_without_reseeding_and_cleanup(root, case):
+    c = card(case, files=[{"ref": "a", "name": "original.md", "text": "test"}])
+    batch, (k,), profile = fixed_batch(root, c)
+    with fixed_model() as model:
+
+        def run(**flags):
+            return instance(batch, k, c, profile, fixed_endpoint=model.endpoint, **flags)
+
+        with run() as first:
+            url = f"/api/projects/{first.project_id}/workspace-files"
+            first.client.post(url, files={"file": ("extra.md", b"text")}).raise_for_status()
+            with pytest.raises(ValueError), run(reopen=True):
+                pytest.fail("duplicate process")
+        assert first.root.exists()
+        with pytest.raises(ValueError), run():
+            pytest.fail("reseed")
+        with (
+            fixed_model() as wrong,
+            pytest.raises(ValueError),
+            instance(batch, k, c, profile, fixed_endpoint=wrong.endpoint, reopen=True),
+        ):
+            pytest.fail("changed route")
+        with run(reopen=True) as resumed:
+            assert resumed.project_id == first.project_id and resumed.session_id == first.session_id
+            assert {f["path"] for f in resumed.client.get(url).json()["files"]} == {
+                "original.md",
+                "extra.md",
+            }
+            resumed.reconciled()
+        assert not first.root.exists()
+        with pytest.raises(ValueError), run(reopen=True):
+            pytest.fail("lost instance")
+        with pytest.raises(ValueError), run():
+            pytest.fail("discarded attempt reused")
+
+
+def test_pending_and_linked_copies_are_untouched(root, case, tmp_path):
+    c = card(case)
+    batch, (k,), profile = fixed_batch(root, c)
+    with fixed_model() as model:
+        with instance(batch, k, c, profile, fixed_endpoint=model.endpoint) as app:
+            assert batch.reserve("x", 0, key=k) and batch.mark_sent("x")
+            app.reconciled()
+        assert app.root.exists()
+        decoy = tmp_path / "external"
+        decoy.write_text("outside")
+        (app.root / "nested").symlink_to(decoy)
+        with (
+            pytest.raises(ValueError),
+            instance(batch, k, c, profile, fixed_endpoint=model.endpoint, reopen=True),
+        ):
+            pytest.fail("followed foreign path")
+        assert decoy.read_text() == "outside"
+
+
+def test_wait_restriction_reaches_worker_and_survives_reopen(root, case):
+    c = card(case, files=[{"ref": "a", "name": "original.md", "text": "only local"}])
+    c = Case.model_validate_json(
+        json.dumps(
+            c.model_dump(mode="json")
+            | {
+                "user": case.user.model_dump(mode="json")
+                | {
+                    "nodes": [
+                        {
+                            "node_id": "n",
+                            "prompt": "hello",
+                            "revoke_on_wait": [
+                                {"role": "primary", "purpose": "answer", "refs": ["a"]}
+                            ],
+                        }
+                    ]
+                }
+            }
+        )
+    )
+    batch, (k,), profile = fixed_batch(root, c)
+    with fixed_model() as model:
+        with instance(batch, k, c, profile, fixed_endpoint=model.endpoint) as app:
+            app.restrict("n", "wait")
+        with instance(batch, k, c, profile, fixed_endpoint=model.endpoint, reopen=True) as app:
+            run = chat(app)
+            observed(app.client, run, "failed")
+        assert not model.packets
+        blocked = [r["value"] for r in batch.read(k) if r["event"].endswith(":blocked")]
+        assert blocked == [{"reason": "authorization"}]
+
+
+def test_missing_or_live_injection_rejected_before_seed(root, case):
+    from evals.journal import Journal
+    from evals.profile import freeze
+
+    c = card(case)
+    batch, (k,), profile = fixed_batch(root, c)
+    live = profile.model_copy(update={"mode": "live"})
+    live_batch = Journal.create(root, freeze(live, (c,), (k,), True), 1)
+    for journal, p, endpoint in [
+        (batch, profile, None),
+        (batch, profile, "https://example.invalid"),
+        (live_batch, live, "http://127.0.0.1:1/v1"),
+    ]:
+        with pytest.raises(ValueError), instance(journal, k, c, p, fixed_endpoint=endpoint):
+            pytest.fail("unexpected service")
+        assert not journal.read(k)
+
+
+def test_hidden_memory_and_private_library_fail_closed_even_if_driver_misconfigured(root, case):
+    c = card(
+        case,
+        memory_enabled=False,
+        memories=[
+            {"ref": "memory", "name": "profile", "text": "Do not send this.", "scope": "personal"}
+        ],
+        materials=[recipe("private", "forbidden", "private details", access="local_only")],
+    )
+    batch, (k,), profile = fixed_batch(root, c)
+    with (
+        fixed_model() as model,
+        instance(batch, k, c, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        project = f"/api/projects/{app.project_id}"
+        url = project + "/runs/activity"
+        # A client forgetting the per-turn opt-out must never promote the seeded preference.
+        observed(app.client, chat(app), "failed")
+        assert model.packets == []
+        app.client.put(
+            project + "/chat-library-selection/" + app.session_id,
+            json={"mode": "selected", "library_ids": [app.libraries["教材"]]},
+        ).raise_for_status()
+        spec = dict(
+            activity="chat",
+            prompt="help",
+            request_id="private",
+            session_id=app.session_id,
+            memory=False,
+            tools=["materials"],
+        )
+        observed(app.client, submit(app.client, project, spec), "failed")
+        assert model.packets == []
+        assert len([r for r in batch.read(k) if r["event"].endswith(":blocked")]) == 2
+        assert (
+            app.client.post("/api/v2/projects/" + app.project_id + "/turns", json={}).status_code
+            == 403
+        )
+        assert (
+            app.client.post(
+                url, json=spec | {"request_id": "other", "session_id": "elsewhere"}
+            ).status_code
+            == 403
+        )
+
+
+def test_unavailable_fixed_endpoint_requires_explicit_recovery(root, case):
+    c = card(case)
+    batch, (k,), profile = fixed_batch(root, c)
+    with (
+        fixed_model() as model,
+        instance(batch, k, c, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        assert app.root.is_dir()
+    with (
+        pytest.raises(ValueError, match="unavailable"),
+        instance(batch, k, c, profile, fixed_endpoint=model.endpoint, reopen=True),
+    ):
+        pytest.fail("changed fixed model route")
+    assert app.root.is_dir()
+
+
+def test_unregistered_child_traffic_is_blocked_at_loopback(case):
+    import subprocess
+    import sys
+
+    with fixed_model() as model:
+        script = """
+import socket, sys
+from urllib.parse import urlsplit
+from evals.sandbox import _limit_egress
+endpoint = sys.argv[1]
+target = ("127.0.0.1", urlsplit(endpoint).port)
+_limit_egress(endpoint)
+for operation in (lambda: socket.getaddrinfo(*target), lambda: socket.socket().connect(target)):
+    try:
+        operation()
+    except PermissionError:
+        continue
+    raise AssertionError("unguarded traffic")
+"""
+        subprocess.run([sys.executable, "-c", script, model.endpoint], timeout=20, check=True)
+
+
+@pytest.mark.parametrize("name,entry", [("W01", "solve"), ("W02", "research")])
+def test_workflow_uses_pinnable_project_editions(root, case, name, entry):
+    from study_route.materials.turn_evidence import pin_scope
+
+    c = card(case, name, entry=entry, materials=[recipe("manual", "manual", "item contents")])
+    batch, _, _ = fixed_batch(root, c)
+    location = batch.directory / "workflow"
+    data = fixtures.seed(location, c)
+    material = data["materials"]["manual"]
+    with closing(connect(location)) as db:
+        actual = pin_scope(db, data["project_id"], [material["material_id"]], None)
+    assert actual == {material["material_id"]: material["version"]}

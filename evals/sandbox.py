@@ -1,0 +1,503 @@
+"""One local StudyRoute process per attempt. Only the selected model has a network route."""
+
+import asyncio
+import fcntl
+import json
+import os
+import select
+import shutil
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
+
+import httpx
+import uvicorn
+from fastapi.responses import JSONResponse
+
+from study_route.activities.chat_turn import ChatGateway
+from study_route.agent.chat_model import ChatModelGateway
+from study_route.agent.runtime import OpenAICompatibleModel
+from study_route.agent.turn_gateway import ModelFailure
+from study_route.agent.vision import Vision
+from study_route.app import create_app
+from study_route.db import default_data_dir
+
+from . import fixtures, web_snapshot
+from .cases import Case, Key, Obj, _dump
+from .journal import Journal, _private
+from .observations import CallContext
+from .policy import grant_for
+from .profile import Profile, _digest
+from .transport import direct, guarded, offline_guarded
+
+_MARKER = ".studyroute-attempt.json"
+_TERMINAL = "phase NOT IN ('completed','failed','canceled')"
+
+
+def _events(journal, key):
+    return {event["event"]: event["value"] for event in journal.read(key)}
+
+
+def _effective(case, events):
+    for name, change in events.items():
+        if name.startswith("sandbox:restrict:"):
+            case = case.restrict(change["node_id"], change["phase"])
+    return case
+
+
+def _database(root):
+    return closing(sqlite3.connect((root / "zhibu.sqlite3").as_uri() + "?mode=ro", uri=True))
+
+
+def _references(case):
+    # Conservative dependency union across the whole conversation, including derivatives.
+    s = case.scene
+    refs = {m.ref for m in s.materials if m.access == "selected"}
+    refs.update(f.ref for f in s.files if f.scope == "workspace")
+    if s.memory_enabled:
+        refs.update(m.ref for m in s.memories if m.scope != "other")
+    if s.web_enabled:
+        refs.update(p.ref for p in s.pages)
+    return frozenset(refs)
+
+
+def _context(journal, key, case, root, data):
+    # before_send in the product commits this unique claim before HTTPX can call us.
+    with _database(root) as db:
+        rows = db.execute(
+            """SELECT r.request_id,c.step,c.turn_id,
+                    r.editions, coalesce(json_extract(r.spec,'$.memory'),1)
+                FROM runtime_calls c JOIN activity_runs r ON r.id=c.turn_id
+                WHERE c.state='sent' AND r.project_id=?""",
+            (data["project_id"],),
+        ).fetchall()
+    if len(rows) != 1:
+        raise ModelFailure("evaluation_ambiguous_call")
+    request, step, turn, editions, memory = rows[0]
+    effective = _effective(case, _events(journal, key))
+    purpose = "verify" if key.role == "probe" else "answer"
+    grant = grant_for(effective, journal.manifest.profile, key.role, purpose)
+    refs = _references(case)
+    selected = {
+        (m["material_id"], m["version"]) for ref, m in data["materials"].items() if ref in refs
+    }
+    # Validate the actual frozen scope even when an HTTP client deviates from the card.
+    if not set(json.loads(editions).items()) <= selected or (
+        memory and not case.scene.memory_enabled
+    ):
+        grant = replace(grant, enabled=False)
+    return CallContext(
+        key,
+        key.role,
+        case.scene.entry,
+        _digest([turn, step]),
+        refs,
+        grant,
+        effective=effective,
+        request_id=request,
+        step_id=step,
+    )
+
+
+_allowed = ContextVar("registered_model", default=False)
+
+
+class _ModelOnly(httpx.BaseTransport):
+    def __init__(self, transport):
+        self.transport = transport
+
+    def handle_request(self, request):
+        token = _allowed.set(True)
+        try:
+            return self.transport.handle_request(request)
+        finally:
+            _allowed.reset(token)
+
+    def close(self):
+        self.transport.close()
+
+
+def _limit_egress(endpoint):
+    """Child-only. Deny DNS and connections outside the synchronous guarded transport."""
+    addr = urlsplit(endpoint)
+    target = (addr.hostname, addr.port or (443 if addr.scheme == "https" else 80))
+    resolved = set()
+    resolve = socket.getaddrinfo
+
+    def lookup(host, port, *args, **kw):
+        if not _allowed.get() or (host, port) != target:
+            raise PermissionError("unregistered resolution")
+        answers = resolve(host, port, *args, **kw)
+        resolved.update(row[4][:2] for row in answers)
+        return answers
+
+    def audit(event, args):
+        if event == "socket.getaddrinfo" and _allowed.get() and args[:2] == target:
+            return
+        if event == "socket.connect" and _allowed.get() and args[1][:2] in resolved:
+            return
+        if event in {
+            "socket.getaddrinfo",
+            "socket.gethostbyname",
+            "socket.gethostbyaddr",
+            "socket.getnameinfo",
+            "socket.connect",
+            "socket.sendto",
+            "socket.sendmsg",
+            "subprocess.Popen",
+            "os.system",
+            "os.exec",
+            "os.posix_spawn",
+        }:
+            raise PermissionError("unregistered traffic")
+
+    socket.getaddrinfo = lookup
+    sys.addaudithook(audit)
+
+
+def _validate(journal, key, case, profile, fixed_endpoint):
+    if (
+        journal != Journal.open(journal.directory.parent, journal.batch)
+        or profile != journal.manifest.profile
+        or key.case_id != case.case_id
+        or key.revision != case.revision
+        or not any(c.card == _digest(case.model_dump(mode="json")) for c in journal.manifest.cards)
+    ):
+        raise ValueError("attempt outside frozen batch")
+    journal.read(key)
+    route = profile.route(key.role)
+    if not route.model or not route.endpoint:
+        raise ValueError("missing evaluation model")
+    if profile.mode == "offline":
+        if not fixed_endpoint:
+            raise ValueError("explicit fixed model required")
+        # Reuse the transport's sole accepted endpoint grammar before creating any files.
+        offline_guarded(fixed_endpoint, journal, profile, case, lambda: None).close()
+    elif (
+        fixed_endpoint is not None
+        or not route.key_env
+        or route.key_env.startswith(("ZHIBU_", "PYTHON", "LD_", "STUDYROUTE_"))
+        or route.key_env in {"HOME", "PATH", "LANG", "TMPDIR"}
+        or not os.getenv(route.key_env)
+    ):
+        raise ValueError("invalid live model configuration")
+    root = journal.directory / ("attempt-" + _digest(asdict(key)))
+    if default_data_dir().absolute().is_relative_to(root):
+        raise ValueError("unsafe instance root")
+    return root
+
+
+def _check_tree(root):
+    _private(root, directory=True)
+    for path in root.rglob("*"):
+        info = path.lstat()
+        if info.st_uid != os.getuid() or not (
+            stat.S_ISDIR(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        ):
+            raise ValueError("unsafe instance contents")
+
+
+def _restore(root, journal, key, endpoint):
+    _check_tree(root)
+    marker = root / _MARKER
+    _private(marker)
+    _private(root / "zhibu.sqlite3")
+    data = json.loads(marker.read_text(encoding="utf8"))
+    identity = {"digest": _digest([journal.manifest.fingerprint, asdict(key), endpoint, data])}
+    if _events(journal, key).get("sandbox:created") != identity:
+        raise ValueError("changed instance identity")
+    return data
+
+
+def _disabled_voice(*args, **kwargs):
+    raise PermissionError("voice unavailable in evaluation")
+
+
+def _application(root, journal, key, case, data, endpoint):
+    profile = journal.manifest.profile
+    route = profile.route(key.role)
+
+    def context():
+        return _context(journal, key, case, root, data)
+
+    transport = (
+        offline_guarded(endpoint, journal, profile, case, context)
+        if endpoint
+        else guarded(direct(), journal, profile, case, context)
+    )
+    pid = data["project_id"]
+    model = ChatModelGateway(
+        enabled=True,
+        base_url=endpoint or route.endpoint,
+        model=route.model,
+        api_key="" if endpoint else os.environ[route.key_env],
+        transport=_ModelOnly(transport),
+    )
+    materials = frozenset(
+        m["material_id"] for m in data["materials"].values() if m["access"] == "selected"
+    )
+    gateway = ChatGateway(
+        model=model,
+        allowed_projects=frozenset({pid}),
+        model_materials={pid: materials},
+        vision=Vision(root, False, None),
+    )
+    sources, pages = web_snapshot.sources(case)
+    app = create_app(
+        root,
+        model=OpenAICompatibleModel(base_url="", model=""),
+        runtime_v2=True,
+        enabled_activities={"chat"},
+        chat_gateway=gateway,
+        chat_tool_protocol=3,
+        research_sources=sources,
+        chat_web_transport=pages,
+        voice_renderer=_disabled_voice,
+    )
+    admission = asyncio.Lock()
+
+    @app.middleware("http")
+    async def serial(request, call_next):
+        path = request.url.path.rstrip("/")
+        if request.method == "POST" and path.endswith(("/runs/activity", "/activities", "/turns")):
+            if path != f"/api/projects/{pid}/runs/activity":
+                return JSONResponse({}, status_code=403)
+            try:
+                body = await request.json()
+            except ValueError:
+                return JSONResponse({}, status_code=422)
+            if (
+                not isinstance(body, dict)
+                or body.get("activity") != case.scene.entry
+                or (case.scene.entry == "chat" and body.get("session_id") != data["session_id"])
+            ):
+                return JSONResponse({}, status_code=403)
+            async with admission:
+                with _database(root) as db:
+                    if db.execute("SELECT 1 FROM runtime_turns WHERE " + _TERMINAL).fetchone():
+                        return JSONResponse({}, status_code=409)
+                return await call_next(request)
+        return await call_next(request)
+
+    return app
+
+
+def _serve():
+    os.umask(0o077)
+    start = json.load(sys.stdin)
+    key = Key(**start["key"])
+    case = Case.model_validate_json(_dump(start["case"]))
+    journal = Journal.open(Path(os.environ["STUDYROUTE_EVAL_HOME"]), start["batch"])
+    profile = journal.manifest.profile
+    endpoint = start["fixed_endpoint"]
+    root = _validate(journal, key, case, profile, endpoint)
+    _limit_egress(endpoint or profile.route(key.role).endpoint)
+    if start["reopen"]:
+        data = _restore(root, journal, key, endpoint)
+    else:
+        data = fixtures.seed(root, case)
+        (root / _MARKER).write_text(_dump(data), encoding="utf8")
+        journal.put(
+            key,
+            "sandbox:created",
+            {"digest": _digest([journal.manifest.fingerprint, asdict(key), endpoint, data])},
+        )
+    app = _application(root, journal, key, case, data, endpoint)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                access_log=False,
+                log_level="critical",
+                ws="none",
+                proxy_headers=False,
+                lifespan="on",
+            )
+        )
+        print(sock.getsockname()[1], flush=True)
+        server.run(sockets=[sock])
+
+
+class _Loopback(httpx.HTTPTransport):
+    def __init__(self, base_url):
+        super().__init__(trust_env=False, retries=0)
+        self.origin = httpx.URL(base_url)
+
+    def handle_request(self, request):
+        if (
+            request.url.scheme != self.origin.scheme
+            or request.url.netloc != self.origin.netloc
+            or request.url.userinfo
+            or request.headers["host"] != self.origin.netloc.decode()
+            or request.extensions.keys() - {"timeout"}
+        ):
+            raise ValueError("outside evaluation instance")
+        return super().handle_request(request)
+
+
+@dataclass
+class Instance:
+    client: httpx.Client
+    base_url: str
+    root: Path
+    case: Case
+    profile: Profile
+    journal: Journal
+    key: Key
+    project_id: str
+    other_project_id: str
+    session_id: str
+    materials: Obj
+    libraries: Obj
+    files: Obj
+    memories: Obj
+    _release: bool = False
+
+    @property
+    def effective(self):
+        return _effective(self.case, _events(self.journal, self.key))
+
+    def restrict(self, node_id, phase):
+        """Tighten evaluation permissions. The driver separately revokes product grants."""
+        changed = self.effective.restrict(node_id, phase)
+        self.journal.put(
+            self.key, f"sandbox:restrict:{node_id}:{phase}", dict(node_id=node_id, phase=phase)
+        )
+        return changed
+
+    def reconciled(self):
+        """Driver opts in only after collecting evidence and finishing diagnosis."""
+        self._release = True
+
+
+def _settled(app):
+    snapshot = app.journal.snapshot()
+    if snapshot["paused"] or any(
+        snapshot["calls"][c]["key"] in (None, asdict(app.key)) for c in snapshot["pending"]
+    ):
+        return False
+    with _database(app.root) as db:
+        return not (
+            db.execute("SELECT 1 FROM runtime_turns WHERE " + _TERMINAL).fetchone()
+            or db.execute(
+                "SELECT 1 FROM runtime_calls WHERE state IN ('sent','unknown','prepared')"
+            ).fetchone()
+        )
+
+
+@contextmanager
+def _worker(journal, key, case, profile, endpoint, reopen):
+    env = {
+        "LANG": "C.UTF-8",
+        "STUDYROUTE_EVAL_HOME": str(journal.directory.parent),
+        "PATH": "/usr/bin:/bin",
+    }
+    if profile.mode == "live":
+        name = profile.route(key.role).key_env
+        env[name] = os.environ[name]
+    with (
+        TemporaryDirectory(dir=journal.directory) as scratch,
+        subprocess.Popen(
+            [sys.executable, "-m", "evals.sandbox"],
+            env=env | dict(HOME=scratch, TMPDIR=scratch),
+            cwd=Path(__file__).resolve().parents[1],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ) as child,
+    ):
+        try:
+            json.dump(
+                dict(
+                    batch=journal.batch,
+                    key=asdict(key),
+                    case=case.model_dump(mode="json"),
+                    fixed_endpoint=endpoint,
+                    reopen=reopen,
+                ),
+                child.stdin,
+            )
+            child.stdin.close()
+            if not select.select([child.stdout], [], [], 60)[0]:
+                raise TimeoutError("instance startup")
+            port = child.stdout.readline().strip()
+            if not port.isdigit():
+                raise ValueError("instance startup failed")
+            yield "http://127.0.0.1:" + port
+        finally:
+            child.terminate()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+                raise RuntimeError("instance shutdown timed out") from None
+
+
+@contextmanager
+def instance(
+    journal: Journal,
+    key: Key,
+    case: Case,
+    profile: Profile,
+    *,
+    reopen: bool = False,
+    fixed_endpoint: str | None = None,
+):
+    root = _validate(journal, key, case, profile, fixed_endpoint)
+    lock = root.with_suffix(".lock")
+    with os.fdopen(os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+") as file:
+        _private(lock)
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("attempt is already running") from None
+        if reopen:
+            if not root.is_dir():
+                raise ValueError("missing instance")
+            _restore(root, journal, key, fixed_endpoint)
+            if fixed_endpoint:
+                try:
+                    with socket.create_connection(
+                        ("127.0.0.1", urlsplit(fixed_endpoint).port), timeout=1
+                    ):
+                        pass
+                except OSError:
+                    raise ValueError("fixed model unavailable on original route") from None
+        elif "sandbox:created" in _events(journal, key) or root.is_symlink() or root.exists():
+            raise ValueError("instance already created")
+        with _worker(journal, key, case, profile, fixed_endpoint, reopen) as base:
+            data = _restore(root, journal, key, fixed_endpoint)
+            with httpx.Client(
+                base_url=base,
+                transport=_Loopback(base),
+                trust_env=False,
+                follow_redirects=False,
+                timeout=15,
+            ) as client:
+                client.get("/api/status").raise_for_status()
+                if not reopen and case.scene.web_enabled:
+                    client.put(
+                        "/api/chat-settings", json={"web_mode": "public", "revision": 0}
+                    ).raise_for_status()
+                app = Instance(client, base, root, case, profile, journal, key, **data)
+                yield app
+        if app._release:
+            _restore(root, journal, key, fixed_endpoint)
+            if _settled(app):
+                shutil.rmtree(root)
+
+
+if __name__ == "__main__":
+    _serve()
