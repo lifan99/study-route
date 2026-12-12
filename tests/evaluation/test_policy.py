@@ -363,3 +363,30 @@ def test_price_and_bounds_round_trip_in_manifest(case, profile):
     manifest = freeze(p, (case,), (Key("A01", "v1", "primary", 1),), False)
     saved = Manifest.model_validate_json(manifest.model_dump_json()).profile.primary
     assert saved.price.cached_input == "0.50" and saved.bounds.output == 2000
+
+
+@pytest.mark.parametrize("link", ["prompt.py", "agent", "src"])
+def test_freeze_rejects_external_prompt_before_open(case, profile, tmp_path, monkeypatch, link):
+    from pathlib import Path
+
+    import evals.profile as config
+
+    root = tmp_path / "tree"
+    agent = root / "src/study_route/agent"
+    agent.mkdir(parents=True)
+    for name in ("chat_model.py", "prompt.py", "turn_gateway.py"):
+        (agent / name).write_text("synthetic")
+    source = {"prompt.py": agent / "prompt.py", "agent": agent, "src": root / "src"}[link]
+    outside = tmp_path / "outside"
+    source.rename(outside)
+    source.symlink_to(outside, target_is_directory=outside.is_dir())
+    monkeypatch.setattr(config, "_ROOT", root)
+    original = Path.open
+
+    def checked_open(path, *args, **kwargs):
+        assert path.resolve().is_relative_to(root), "read outside the worktree"
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", checked_open)
+    with pytest.raises(ValueError):
+        freeze(profile, (case,), (Key("A01", "v1", "primary", 1),), False)

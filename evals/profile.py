@@ -185,6 +185,18 @@ def _git(*args: str) -> bytes:
     )
 
 
+def _worktree_file(path: Path) -> Path:
+    # Reject links from the top down, before looking inside any linked directory.
+    if (
+        not path.is_relative_to(_ROOT)
+        or ".." in path.parts
+        or any(part.is_symlink() for part in (*reversed(path.parents), path))
+        or not path.is_file()
+    ):
+        raise ValueError("unsafe evaluation worktree file")
+    return path
+
+
 def _worktree() -> str:
     # Include staged and unstaged changes. Hash new source files without following links.
     digest = hashlib.sha256(
@@ -195,9 +207,7 @@ def _worktree() -> str:
             continue
         path = _ROOT / name.decode()
         digest.update(name + b"\0")
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("unsupported untracked path")
-        with path.open("rb") as file:
+        with _worktree_file(path).open("rb") as file:
             digest.update(hashlib.file_digest(file, "sha256").digest())
     return digest.hexdigest()
 
@@ -230,7 +240,7 @@ def freeze(profile: Profile, bank: tuple[Case, ...], keys: tuple[Key, ...], live
         )
     agent = _ROOT / "src/study_route/agent"
     prompts = {
-        name: hashlib.sha256((agent / name).read_bytes()).hexdigest()
+        name: hashlib.sha256(_worktree_file(agent / name).read_bytes()).hexdigest()
         for name in ("chat_model.py", "prompt.py", "turn_gateway.py")
     }
     manifest = _Batch(
