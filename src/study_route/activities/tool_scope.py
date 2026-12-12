@@ -204,7 +204,7 @@ def check_origin(db, scope, tid, refs, trail):
         raise Failure("scope_changed")
 
 
-def _file_refs(db, scope, packet):
+def _file_refs(db, scope, packet, trail):
     """Only the fitted text window becomes citable. A result ID grants no authority."""
     refs = set()
     for item in packet.get("tool_results", ()):
@@ -218,7 +218,7 @@ def _file_refs(db, scope, packet):
             if data.get("text"):
                 refs.add(f"slice:{fid}:{version}:{data['offset']}:{len(data['text'])}")
     if refs:
-        file_store.check_refs(db, scope, refs)
+        file_store.check_refs(db, scope, refs, trail)
     return refs
 
 
@@ -228,6 +228,8 @@ def packet_refs(db, tid, packet):
     ctx = json.loads(
         db.execute("SELECT context FROM runtime_chat_context WHERE turn_id=?", (tid,)).fetchone()[0]
     )
+    viewer = ToolScope(**ctx["tool_scope"])
+    trail = file_store.Validation(viewer)
     refs = set()
     if packet.get("selected_materials"):
         refs.add("editions")
@@ -248,9 +250,7 @@ def packet_refs(db, tid, packet):
                 ref for ref in dependencies(db, previous) if ref.startswith("file:")
             )
             if previous_files:
-                check_origin(
-                    db, ToolScope(**ctx["tool_scope"]), previous, previous_files, frozenset()
-                )
+                check_origin(db, viewer, previous, previous_files, trail)
                 refs.update(previous_files)
     refs.update("passage:" + p["id"] for p in packet["passages"])
     for item in packet.get("tool_results", ()):
@@ -260,7 +260,7 @@ def packet_refs(db, tid, packet):
             refs.update("material:" + entry["id"] for entry in item["data"]["files"])
     if packet.get("web_evidence"):
         refs.add("slot:" + chat_web.STEP)
-    refs.update(_file_refs(db, ToolScope(**ctx["tool_scope"]), packet))
+    refs.update(_file_refs(db, viewer, packet, trail))
     refs.update(chat_web.input_refs(db, tid, packet))
     return tuple(sorted(refs))
 
@@ -274,7 +274,7 @@ def checked(
     policy=None,
     web_route=None,
     web_fetch=False,
-    trail=frozenset(),
+    trail=None,
     viewer=None,
 ):
     from . import chat_context
@@ -286,7 +286,13 @@ def checked(
     pid, tid = scope.pid, scope.tid
     purpose = {"commit": "publish", "external": "send", "history": "resume"}.get(action, action)
     ctx, verified = chat_context.checked_context(db, pid, tid, policy=policy, purpose=purpose)
-    if ctx.get("tool_scope") != asdict(scope):
+    # Normalize older protocol-3 receipts using the dataclass defaults. An absent
+    # grant stays absent even if file access has since been enabled.
+    try:
+        stored = ToolScope(**ctx["tool_scope"])
+    except (KeyError, TypeError):
+        raise Failure("scope_changed") from None
+    if stored != scope:
         raise Failure("scope_changed")
     row = db.execute(
         "SELECT recipient,enabled,revision FROM chat_recipients WHERE project_id=?", (pid,)

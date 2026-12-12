@@ -142,15 +142,52 @@ def download(db, pid, file_id, version):
     return row["path"], _read(db, row)
 
 
-def _visible_text(db, scope, row, trail):
-    if row["seq"] > scope.files["through"] or row["file_id"] in trail or len(trail) >= 32:
-        raise FileNotFoundError
-    try:
-        for tid, refs in json.loads(row["origins"]).items():
-            scope.check_origin(db, tid, refs, trail | {row["file_id"]})
-    except Failure:
-        raise FileNotFoundError from None
-    return _read(db, row)
+class Validation:
+    """One viewer and one operation. Retain proof depths, never the file bodies."""
+
+    def __init__(self, viewer):
+        self.viewer = viewer
+        self.active = set()
+        self.depths = []
+        self.verified = {}
+
+    def _account(self, height):
+        # A cached suffix still counts against the depth limit of this path.
+        if len(self.depths) + height > 32:
+            raise FileNotFoundError
+        if self.depths:
+            self.depths[-1] = max(self.depths[-1], height + 1)
+
+    def verify(self, db, file_id, version, *, row=None, want_text=False):
+        key = (file_id, version)
+        if key in self.active or len(self.depths) >= 32:
+            raise FileNotFoundError
+        if key in self.verified:
+            self._account(self.verified[key])
+            if not want_text:
+                return
+            return _read(db, row)
+        if row is None:
+            row = _current(db, self.viewer.pid, file_id, version)
+        if row["seq"] > self.viewer.files["through"]:
+            raise FileNotFoundError
+        self.active.add(key)
+        self.depths.append(1)
+        try:
+            for tid, refs in json.loads(row["origins"]).items():
+                self.viewer.check_origin(db, tid, refs, self)
+            text = _read(db, row)
+        except Failure:
+            raise FileNotFoundError from None
+        finally:
+            self.active.remove(key)
+            height = self.depths.pop()
+        self._account(height)
+        self.verified[key] = height
+        return text if want_text else None
+
+    def text(self, db, row, *, required=True):
+        return self.verify(db, row["file_id"], row["version"], row=row, want_text=required)
 
 
 @dataclass(frozen=True)
@@ -171,6 +208,7 @@ def _page(db, pid, scope, folder, query, cursor):
     paths.relative(folder, folder=True)
     if scope:
         require_access(db, scope)
+    validation = Validation(scope) if scope else None
     prefix = folder + "/" if folder else ""
     identity = json.dumps([pid, scope.files if scope else None, folder, query])
     files = []
@@ -180,7 +218,7 @@ def _page(db, pid, scope, folder, query, cursor):
         if not row["path"].startswith(prefix):
             continue
         try:
-            text = _visible_text(db, scope, row, set()) if scope else _read(db, row)
+            text = validation.text(db, row, required=bool(query)) if validation else _read(db, row)
         except FileNotFoundError:
             continue
         offset = None
@@ -232,21 +270,26 @@ def read_file(db, scope, file_id, version, offset=0, limit=1600):
     if offset < 0 or not 1 <= limit <= 1600:
         raise ValueError("读取范围无效")
     row = _current(db, scope.pid, file_id, version)
-    body = _visible_text(db, scope, row, set())
+    body = Validation(scope).text(db, row)
     text = body[offset : offset + limit]
     end = offset + len(text)
     return FileSlice(file_id, row["path"], version, offset, text, end if end < len(body) else None)
 
 
-def check_refs(db, scope, refs, trail=frozenset()):
+def check_refs(db, scope, refs, trail=None):
+    validation = trail or Validation(scope)
+    if validation.viewer is not scope:
+        raise Failure("scope_changed")
+    checked_access = False
     for ref in refs:
         if not ref.startswith("file:"):
             continue
-        require_access(db, scope)
+        if not checked_access:
+            require_access(db, scope)
+            checked_access = True
         try:
             _, fid, version = ref.split(":")
-            row = _current(db, scope.pid, fid, int(version))
-            _visible_text(db, scope, row, trail)
+            validation.verify(db, fid, int(version))
         except (FileNotFoundError, ValueError):
             raise Failure("scope_changed") from None
 

@@ -430,3 +430,75 @@ def test_file_access_changed_during_a_model_call_prevents_read(tmp_path):
 def test_unsupported_content_is_rejected(raw):
     with pytest.raises(ValueError):
         paths.decode(raw)
+
+
+def test_prior_protocol_three_receipt_stays_readable_without_file_grant(tmp_path):
+    from study_route.runtime.gateway import Failure
+
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid)
+    with chat_client(
+        tmp_path, base(pid), script=ModelScript(answer_plan), chat_tool_protocol=3
+    ) as c:
+        tid = submit(c, base(pid), "before-files")
+        before = finish(c, base(pid), tid)
+        with closing(connect(tmp_path)) as db, db:
+            db.execute(
+                """UPDATE runtime_chat_context SET context=json_remove(context,
+                '$.tool_scope.files','$.tool_scope.private_inputs') WHERE turn_id=?""",
+                (tid,),
+            )
+        assert before["text"] and finish(c, base(pid), tid) == before
+        with closing(connect(tmp_path)) as db:
+            row = db.execute(
+                "SELECT json_extract(context,'$.tool_scope') FROM runtime_chat_context WHERE turn_id=?",
+                (tid,),
+            ).fetchone()
+            scope = tool_scope.ToolScope(**json.loads(row[0]))
+            assert scope.files is None and not scope.private_inputs
+            with pytest.raises(Failure, match="scope_changed"):
+                store.list_files(db, scope)
+
+
+def test_shared_file_ancestors_checked_once_per_validation(tmp_path, monkeypatch):
+    from study_route.runtime.gateway import Failure
+
+    pid, _, _ = setup(tmp_path, None)
+    script = ModelScript(
+        lambda p, s: answer_plan(p, s) if p["tool_results"] else request_tool("list_files")
+    )
+    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3) as c:
+        fids = [seed(tmp_path, pid, "0.txt")]
+        for i in range(1, 7):
+            tid = submit(c, base(pid), f"round-{i}")
+            finish(c, base(pid), tid)
+            if i < 6:
+                fids.append(seed(tmp_path, pid, f"{i}.txt", origins=(tid,)))
+        opened = []
+        read = store._read
+
+        def counted(db, row):
+            opened.append(row["file_id"])
+            return read(db, row)
+
+        monkeypatch.setattr(store, "_read", counted)
+        with closing(connect(tmp_path)) as db, db:
+            row = db.execute(
+                "SELECT json_extract(context,'$.tool_scope') FROM runtime_chat_context WHERE turn_id=?",
+                (tid,),
+            ).fetchone()
+            scope = tool_scope.ToolScope(**json.loads(row[0]))
+            refs = tool_scope.dependencies(db, tid)
+            assert len([r for r in refs if r.startswith("file:")]) == len(fids)
+            store.check_refs(db, scope, refs)
+            assert sorted(opened) == sorted(fids)
+            opened.clear()
+            assert [f.file_id for f in store.list_files(db, scope).files] == fids
+            assert sorted(opened) == sorted(fids)
+            db.execute(
+                "UPDATE workspace_files SET origins=? WHERE file_id=?",
+                (json.dumps({tid: [f"file:{fids[-1]}:1"]}), fids[0]),
+            )
+            with pytest.raises(Failure, match="scope_changed"):
+                store.check_refs(db, scope, refs)
+            assert not store.list_files(db, scope).files
