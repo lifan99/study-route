@@ -560,3 +560,70 @@ with instance(batch,batch.manifest.keys[0],card,batch.manifest.profile,fixed_end
         finally:
             driver.stdin.close()
             driver.wait(timeout=15)
+
+
+def test_large_workspace_download_matches_original_bytes(root, case):
+    body = "0123456789abcdef" * 65536
+    c = card(case, files=[dict(ref="large", name="large.txt", text=body)])
+    batch, (key,), profile = fixed_batch(root, c)
+    with (
+        fixed_model() as model,
+        instance(batch, key, c, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        fid = app.files["large"]["file_id"]
+        url = f"/api/projects/{app.project_id}/workspace-files/{fid}/versions/1"
+        response = app.client.get(url, params={"download": "true"}).raise_for_status()
+        assert response.content == body.encode()
+        assert not model.packets
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_sendmsg_only_replies_to_this_workers_accepted_tcp_stream(registered):
+    # Audit hooks cannot be removed. Exercise real sockets in a disposable child.
+    import subprocess
+    import sys
+
+    script = """
+import socket, sys
+from pytest import raises
+from evals.sandbox import _limit_egress
+
+def pair():
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    client = socket.create_connection(listener.getsockname(), timeout=3)
+    accepted, _ = listener.accept()
+    return listener, client, accepted
+
+listener, client, response = pair()
+other, peer, unrelated = pair()
+target = listener.getsockname()
+datagram = socket.socket(type=socket.SOCK_DGRAM)
+datagram.connect(target)
+local, local_peer = socket.socketpair()
+endpoint = "http://127.0.0.1:" + str(target[1])
+if sys.argv[1] == "True":
+    _limit_egress(endpoint, listener)
+    assert response.sendmsg([b"re", b"ply"]) == 5
+    assert client.recv(5) == b"reply"
+else:
+    _limit_egress(endpoint)
+    with raises(PermissionError):
+        response.sendmsg([b"x"])
+for sock in (client, unrelated, listener, datagram, local):
+    with raises(PermissionError):
+        sock.sendmsg([b"x"])
+with raises(PermissionError):
+    response.sendmsg([b"x"], [], 0, client.getsockname())
+with raises(PermissionError):
+    socket.getaddrinfo(*target)
+with raises(PermissionError):
+    socket.socket().connect(target)
+with raises(PermissionError):
+    datagram.sendto(b"x", target)
+listener.close()
+with raises(PermissionError):
+    response.sendmsg([b"x"])
+"""
+    subprocess.run([sys.executable, "-c", script, str(registered)], timeout=20, check=True)

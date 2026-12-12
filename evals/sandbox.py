@@ -180,7 +180,27 @@ class _ModelOnly(httpx.BaseTransport):
         self.transport.close()
 
 
-def _limit_egress(endpoint):
+def _worker_reply(listener, connection, destination):
+    # asyncio uses sendmsg to flush buffered HTTP responses. Never allow a new
+    # destination or treat a client connection to a loopback model as a reply.
+    if listener is None or destination is not None:
+        return False
+    try:
+        local = listener.getsockname()
+        return (
+            listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+            and local[0] == "127.0.0.1"
+            and connection.family == socket.AF_INET
+            and connection.type == socket.SOCK_STREAM
+            and connection.getsockopt(socket.SOL_SOCKET, socket.SO_PROTOCOL) == socket.IPPROTO_TCP
+            and connection.getsockname() == local
+            and connection.getpeername()[0] == "127.0.0.1"
+        )
+    except OSError:
+        return False
+
+
+def _limit_egress(endpoint, listener=None):
     """Child-only. Deny DNS and connections outside the synchronous guarded transport."""
     addr = urlsplit(endpoint)
     target = (addr.hostname, addr.port or (443 if addr.scheme == "https" else 80))
@@ -195,6 +215,8 @@ def _limit_egress(endpoint):
         return answers
 
     def audit(event, args):
+        if event == "socket.sendmsg" and _worker_reply(listener, *args):
+            return
         if event == "socket.getaddrinfo" and _allowed.get() and args[:2] == target:
             return
         if event == "socket.connect" and _allowed.get() and args[1][:2] in resolved:
@@ -410,21 +432,21 @@ def _serve():
     profile = journal.manifest.profile
     endpoint = start["fixed_endpoint"]
     root = _validate(journal, key, case, profile, endpoint)
-    _limit_egress(endpoint or profile.route(key.role).endpoint)
-    if start["reopen"]:
-        data = _restore(root, journal, key, endpoint)
-    else:
-        if endpoint:
-            journal.put(key, "sandbox:loopback", dict(endpoint=endpoint))
-        data = fixtures.seed(root, case)
-        (root / _MARKER).write_text(_dump(data), encoding="utf8")
-        journal.put(
-            key,
-            "sandbox:created",
-            {"digest": _digest([journal.manifest.fingerprint, asdict(key), endpoint, data])},
-        )
-    app = _application(root, journal, key, case, data, endpoint)
     with socket.socket() as sock:
+        _limit_egress(endpoint or profile.route(key.role).endpoint, sock)
+        if start["reopen"]:
+            data = _restore(root, journal, key, endpoint)
+        else:
+            if endpoint:
+                journal.put(key, "sandbox:loopback", dict(endpoint=endpoint))
+            data = fixtures.seed(root, case)
+            (root / _MARKER).write_text(_dump(data), encoding="utf8")
+            journal.put(
+                key,
+                "sandbox:created",
+                {"digest": _digest([journal.manifest.fingerprint, asdict(key), endpoint, data])},
+            )
+        app = _application(root, journal, key, case, data, endpoint)
         sock.bind(("127.0.0.1", 0))
         sock.listen()
         server = uvicorn.Server(
