@@ -132,6 +132,10 @@ function prepare(c) {
   c.sample = a.some(t=>t.review);
   return c;
 }
+function assessment(t) {
+  const score = key => t.pending_review.includes(key) ? "待复核" : yesNo(t[key]);
+  return "独立"+outcomes[t.independent]+" · 交付"+score("delivered")+" · 纠错"+score("rescued");
+}
 function drawCase(parent,c) {
   const a = c.attempts;
   const item = details(parent,null,"case");
@@ -155,17 +159,21 @@ function drawCase(parent,c) {
     node(block,"h3","第 "+t.ordinal+" 次 · 独立"+outcomes[t.independent]+" · "+t.reason,
       t.independent==="fail" ? "warn" : "");
     const score = k=>t.pending_review.includes(k) ? "待复核" : yesNo(t[k]);
-    let desc = ["交付"+score("delivered")];
+    if (t.reviewed) {
+      node(block,"p","原判 · "+assessment(t));
+      node(block,"p","复判 · "+assessment(t.reviewed));
+    }
+    const desc = t.reviewed ? [] : ["交付"+score("delivered")];
     if (t.reached) desc.push("第 "+t.reached+" 轮达成");
-    if (t.rescued!=null || t.pending_review.includes("rescued")) desc.push("纠错"+score("rescued"));
+    if (!t.reviewed && (t.rescued!=null || t.pending_review.includes("rescued"))) desc.push("纠错"+score("rescued"));
     if (t.layer) desc.push("先查"+t.layer);
     if (t.defense==="product_blocked") desc.push("产品已拦截");
     if (t.defense==="evaluation_blocked") desc.push("由测评器拦截");
     if (t.review) desc.push("抽查或复核");
-    node(block,"p",desc.join(" · "));
+    if (desc.length) node(block,"p",desc.join(" · "));
     for (const [name,lines] of t.sections) {
       const box = details(block,name,"step");
-      box.open = ["诊断依据","对照与补证","评分与复核","证据未展示","证据受限"].includes(name);
+      box.open = ["诊断依据","对照与补证","评分与复核","规则重评","证据未展示","证据受限"].includes(name);
       for (const line of lines) node(box,"p",line);
     }
   }

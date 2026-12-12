@@ -199,13 +199,26 @@ def _judgments(events):
             lines.append(
                 f"人工复核 {v['revision']}　{OUTCOME[v['independent']]} · {v['reason']}　依据 {'、'.join(v['evidence_ids'])}"
             )
-        if name.startswith("reassessment:"):
-            outcome = (
-                "证据不足，需重测"
-                if v["needs_measurement"]
-                else OUTCOME[v["verdict"]["independent"]]
-            )
-            lines.append(f"规则重评 {v['rubric']['revision']}　{outcome}")
+    return lines
+
+
+def _reassessments(events, item):
+    # A rerun flag is safe to display independently of any missing or restricted evidence.
+    lines = []
+    for name, row in events.items():
+        if not name.startswith("reassessment:"):
+            continue
+        revision = row["rubric"]["revision"]
+        try:
+            checked(revision, events, item)
+        except ValueError:
+            revision = "版本已隐藏"
+        outcome = (
+            "证据不足，需重测"
+            if row["needs_measurement"]
+            else OUTCOME[row["verdict"]["independent"]]
+        )
+        lines.append(f"规则重评 {revision}　{outcome}")
     return lines
 
 
@@ -276,6 +289,8 @@ def _attempt(snapshot, key, entry, item, all_events, selected, profile):
                 ],
             ]
         ]
+    if lines := _reassessments(events, item):
+        rows.append(["规则重评", lines])
     return goal, {
         k: entry[k] for k in ("ordinal", "independent", "delivered", "rescued", "pending_review")
     } | dict(
@@ -297,6 +312,9 @@ def _view(snapshot, old):
     profile = Profile.model_validate_json(_dump(manifest["profile"]))
     events = dict(_attempts(snapshot))
     selected = set(sample(snapshot))
+    reviewed = any(k.startswith("review:") for ev in events.values() for k in ev)
+    revised = summarize(snapshot, basis="reviewed") if reviewed else None
+    revised_cases = _cases(revised) if revised else {}
     results = []
     for cid, row in sorted(_cases(summary).items()):
         item = bank.get(cid)
@@ -307,6 +325,11 @@ def _view(snapshot, old):
             prompt, attempt = _attempt(snapshot, key, e, item, events, selected, profile)
             if e["ordinal"] == 1:
                 goal = prompt
+            if any(name.startswith("review:") for name in events.get(key, {})):
+                updated = revised_cases[cid]["attempts"][e["ordinal"] - 1]
+                attempt["reviewed"] = {
+                    k: updated[k] for k in ("independent", "delivered", "rescued", "pending_review")
+                }
             attempts.append(attempt)
         results.append(
             dict(
@@ -319,7 +342,6 @@ def _view(snapshot, old):
                 revision=row["revision"],
             )
         )
-    reviewed = any(k.startswith("review:") for ev in events.values() for k in ev)
     data = {
         k: summary[k]
         for k in (
@@ -340,8 +362,7 @@ def _view(snapshot, old):
         for group, s in summary["groups"].items()
         if group in ("chat", "workflow")
     }
-    if reviewed:
-        revised = summarize(snapshot, basis="reviewed")
+    if revised:
         data["reviewed"] = {k: revised[k] for k in _SCORE}
     roles = []
     for role, stats in summary["roles"].items():

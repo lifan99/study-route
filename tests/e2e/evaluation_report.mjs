@@ -23,7 +23,7 @@ try {
   const page = await context.newPage();
   const unexpectedRequests = [], executedPayloads = [], errors = [];
   const file = name => pathToFileURL(join(directory, name)).href;
-  const allowed = [file("report.html"), file("empty.html")];
+  const allowed = [file("report.html"), file("empty.html"), file("revised.html")];
   page.on("request", request => {
     if (!allowed.includes(request.url())) unexpectedRequests.push(request.url());
   });
@@ -64,10 +64,21 @@ try {
   await page.goto(allowed[1]);
   await expect(page.locator("body")).toContainText("暂无可判样本");
   await expect(page.locator("body")).toContainText("未开始");
+  await page.goto(allowed[2]);
+  const reviewed = cases.filter({hasText:"G01"});
+  await reviewed.locator("summary").first().click();
+  await expect(reviewed).toContainText("原判 · 独立失败 · 交付待复核 · 纠错待复核");
+  await expect(reviewed).toContainText("复判 · 独立失败 · 交付成功 · 纠错成功");
+  for (const id of ["A02","G02"]) {
+    const row = cases.filter({hasText:id});
+    await row.locator("summary").first().click();
+    await expect(row.getByText("规则重评 标准二　证据不足，需重测")).toBeVisible();
+  }
+  await expect(page.locator("body")).not.toContainText("损坏内容请勿显示");
   assert.deepEqual(errors, []);
   assert.equal(unexpectedRequests.length, 0);
   assert.equal(executedPayloads.length, 0);
-  console.log("Chromium file: 4 filters, keyboard, narrow screen, empty sample. 0 unexpected requests, 0 executed payloads.");
+  console.log("Chromium file: 4 filters, keyboard, narrow screen, empty sample, review and remeasurement. 0 unexpected requests, 0 executed payloads.");
 } finally {
   await browser?.close();
   await rm(directory, {recursive:true,force:true});

@@ -2,6 +2,7 @@
 
 import os
 import re
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import NamedTuple, get_args
 
@@ -111,27 +112,11 @@ def _source(row):
     return f"{name} · {row.get('revision') or '版本未知'}{page}"
 
 
-def _actions(turn):
-    for row in turn.responses:
-        if row.get("action"):
-            action = _ACTIONS.get(row["action"], "其他动作")
-            yield f"模型提出　{action} {row.get('tool') or ''} · {row.get('step_id', '')}"
-    for row in turn.product.get("actions", []):
-        action = _ACTIONS.get(row.get("action"), "其他动作")
-        yield f"产品处理　{action} {row.get('tool') or ''} · {row.get('step', '')}"
-    for row in turn.tools:
-        if not row.get("tool") and not row.get("attempts"):
-            continue
-        state = _ACTIONS.get(row.get("state"), "状态未知")
-        status = _ACTIONS.get(row.get("status"), "")
-        starts = row.get("attempts", "未知")
-        yield f"工具回执　{row.get('tool') or '名称未知'} · 启动 {starts} 次 · {state} {status} · {row.get('step', '')}"
-    for cmd in turn.product.get("commands", []):
-        choice = _ACTIONS.get(cmd.get("choice") or cmd.get("action"), "用户操作")
-        yield f"确认回执　{choice} · {cmd.get('status', '未知')}"
-
-
-def _evidence(turn, minimal):
+def _timeline(turn, minimal):
+    """The ledger orders step registration. Never infer an order from event arrival."""
+    calls = [r.get("step") for r in turn.product.get("calls", [])]
+    counts = Counter(calls)
+    lines = defaultdict(list)
     seen = set()
     for call in turn.sent:
         for w in call.get("evidence", []):
@@ -142,7 +127,56 @@ def _evidence(turn, minimal):
                 continue
             seen.add(identity)
             clip = " · 已裁剪" if w.get("truncated") else ""
-            yield f"发送片段　{_source(w)}{clip} · {call['step_id']}　{_short(w.get('excerpt'), 180)}"
+            step = call.get("step_id")
+            lines[step].append(
+                f"发送片段　{_source(w)}{clip} · {step or '步骤未知'}　{_short(w.get('excerpt'), 180)}"
+            )
+    for row in turn.responses:
+        if row.get("action"):
+            step = row.get("step_id")
+            action = _ACTIONS.get(row["action"], "其他动作")
+            lines[step].append(f"模型提出　{action} {row.get('tool') or ''} · {step or '步骤未知'}")
+    actions = turn.product.get("actions", [])
+    for row in actions:
+        step = row.get("step")
+        action = _ACTIONS.get(row.get("action"), "其他动作")
+        lines[step].append(f"产品处理　{action} {row.get('tool') or ''} · {step or '步骤未知'}")
+    for row in turn.tools:
+        if not row.get("tool") and not row.get("attempts"):
+            continue
+        step = row.get("step")
+        plans = [a.get("step") for a in actions if step and a.get("slot") == step]
+        plan = row.get("plan_step")
+        bound = (
+            plan
+            and plans == [plan]
+            and counts[plan] == 1
+            and counts[step] == 1
+            and calls.index(plan) < calls.index(step)
+        )
+        link = f"关联 {plan}" if bound else "对应动作未知"
+        state = _ACTIONS.get(row.get("state"), "状态未知")
+        status = _ACTIONS.get(row.get("status"), "")
+        starts = row.get("attempts", "未知")
+        lines[step].append(
+            f"工具回执　{row.get('tool') or '名称未知'} · 启动 {starts} 次 · {state} {status} · {step or '步骤未知'} · {link}"
+        )
+    for step in calls:
+        if step and counts[step] == 1:
+            yield from lines.pop(step, ())
+    for group in lines.values():
+        for line in group:
+            yield "顺序未知 · " + line
+    # The activity cursor does not identify a tool slot. Keep it on its own axis.
+    seq = Counter(e.get("seq") for e in turn.product.get("events", []))
+    for cmd in turn.product.get("commands", []):
+        after = cmd.get("after")
+        anchor = f"事件 {after} 后" if type(after) is int and seq[after] == 1 else "事件未知"
+        choice = _ACTIONS.get(cmd.get("choice") or cmd.get("action"), "用户操作")
+        yield f"确认回执　{choice} · {cmd.get('status') or '未知'} · {anchor} · 与工具步骤的顺序未知"
+
+
+def _delivery(turn):
     for c in turn.delivery.get("citations", []):
         verified = c.get("opened", c.get("verified"))
         state = {True: "已核对", False: "未通过核对"}.get(verified, "核验未知")
@@ -265,8 +299,8 @@ def project_attempt(snapshot, key, item, events, profile: Profile, *, grant=None
         lines = [
             "用户　" + _short(node.prompt),
             "判据　" + " ".join(stages[t.node_id].required),
-            *_actions(t),
-            *_evidence(t, grant is not None),
+            *_timeline(t, grant is not None),
+            *_delivery(t),
             "可见回答　" + _short(t.delivery.get("answer"), 480),
             "证据编号　" + t.run_id,
         ]

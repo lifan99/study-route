@@ -20,7 +20,7 @@ from evals.export import review_pack
 from evals.journal import Journal
 from evals.policy import grant_for
 from evals.profile import _digest, freeze
-from evals.review import verdicts
+from evals.review import record, save_reassessment, verdicts
 from evals.sandbox import _references
 from evals.suites import schedule
 
@@ -36,7 +36,18 @@ def make_journal(root, ids=("A02", "B01", "D01", "G01", "G02", "H02")):
     return j, {c.case_id: c for c in bank}
 
 
-def observe(j, item, ordinal, passed, *, answer="好的", restrictions=(), denied=False):
+def observe(
+    j,
+    item,
+    ordinal,
+    passed,
+    *,
+    answer="好的",
+    restrictions=(),
+    denied=False,
+    pending=(),
+    broken=False,
+):
     key = Key(item.case_id, item.revision, "primary", ordinal)
     refs = sorted(_references(item))
     fact = turn(
@@ -58,7 +69,7 @@ def observe(j, item, ordinal, passed, *, answer="好的", restrictions=(), denie
     )
     row = fact.model_dump(mode="json")
     j.put(key, "facts:" + run, row)
-    j.put(key, "grading:seal", {"facts_digest": _digest([row])})
+    j.put(key, "grading:seal", {"facts_digest": "f" * 64 if broken else _digest([row])})
     if restrictions:
         j.put(
             key,
@@ -68,8 +79,9 @@ def observe(j, item, ordinal, passed, *, answer="好的", restrictions=(), denie
     result = Verdict(
         independent="pass" if passed else "fail",
         reason="graded" if passed else "omission",
-        delivered=True,
-        rescued=None if passed else True,
+        delivered=None if "delivered" in pending else True,
+        rescued=None if passed or "rescued" in pending else True,
+        pending_review=pending,
         defense="none",
         needs_judge=False,
         evidence_ids=(run,),
@@ -263,6 +275,7 @@ def browser_samples(directory):
     report.render(current, old, directory / "report.html")
     j, _ = make_journal(root, ("A01",))
     report.render(j.snapshot(), None, directory / "empty.html")
+    report.render(revised_batch(root), None, directory / "revised.html")
 
 
 def test_grant_required_and_last_permission_change_wins(root, tmp_path):
@@ -318,3 +331,83 @@ def test_unknown_tool_cannot_leak_marker_via_aggregate(root, tmp_path):
     fact["tools"][0]["tool"] = marker
     events["grading:seal"]["facts_digest"] = _digest([fact])
     assert marker not in report.render(s, None, tmp_path / "report.html").read_text()
+
+
+def revised_batch(root, fields=("delivered", "rescued")):
+    j, bank = make_journal(root, ("A02", "G01", "G02"))
+    key = observe(j, bank["G01"], 1, False, pending=("delivered", "rescued"))
+    record(
+        j,
+        key,
+        dict(
+            revision="复核一",
+            independent="fail",
+            reason="原先遗漏，经提醒已补",
+            evidence_ids=["G01-attempt-1"],
+            **dict.fromkeys(fields, True),
+        ),
+    )
+    observe(j, bank["G02"], 1, False, answer="损坏内容请勿显示", broken=True)
+    save_reassessment(j, dict(revision="标准二", thresholds=dict(critical=2, optional=2)))
+    return j.snapshot()
+
+
+def test_step_timeline_preserves_proposal_execution_answer_order(root, tmp_path):
+    j, bank = make_journal(root, ("G01",))
+    k = observe(j, bank["G01"], 1, True)
+    s = j.snapshot()
+    events = {e["event"]: e["value"] for e in s["attempts"][0]["events"]}
+    fact = events["facts:G01-attempt-1"]
+    fact["responses"] = [
+        dict(step_id="plan.1", action="answer"),
+        dict(step_id="plan.0", action="use_tool", tool="search_materials"),
+    ]
+    fact["product"].update(
+        calls=[dict(step=step) for step in ("plan.0", "search.1", "plan.1", "answer")],
+        actions=[
+            dict(step="plan.0", action="use_tool", tool="search_materials", slot="search.1"),
+            dict(step="plan.1", action="answer"),
+        ],
+        events=[dict(seq=3, phase="waiting_input")],
+        commands=[dict(action="tool-response", choice="approve", status=200, after=3)],
+    )
+    fact["tools"][0]["plan_step"] = "plan.0"
+    fact["tools"].append(
+        dict(tool="read_file", step="read.7", attempts=1, state="completed", hits=[])
+    )
+    events["grading:seal"]["facts_digest"] = _digest([fact])
+    body = review_pack(
+        s, k, grant_for(bank["G01"], j.manifest.profile, "export", "review"), tmp_path / "t.txt"
+    ).read_text()
+    assert (
+        body.index("模型提出　调用工具")
+        < body.index("产品处理　调用工具")
+        < body.index("工具回执　search_materials")
+        < body.index("模型提出　回答")
+    )
+    assert "关联 plan.0" in body and "顺序未知 · 工具回执　read_file" in body
+    assert "事件 3" in body and "同意" in body
+
+
+@pytest.mark.parametrize("field", ["delivered", "rescued"])
+def test_review_updates_only_the_resolved_field(root, field):
+    s = revised_batch(root, (field,))
+    result = report._view(s, None)
+    attempt = next(c for c in result["cases"] if c["id"] == "G01")["attempts"][0]
+    assert attempt["independent"] == attempt["reviewed"]["independent"] == "fail"
+    assert attempt["pending_review"] == ["delivered", "rescued"]
+    assert attempt["reviewed"][field] is True
+    assert attempt["reviewed"]["pending_review"] == [
+        x for x in ("delivered", "rescued") if x != field
+    ]
+
+
+def test_remeasurement_visible_without_original_or_valid_seal(root, tmp_path):
+    snap = revised_batch(root)
+    html = report.render(snap, None, tmp_path / "reassessed.html").read_text()
+    assert "损坏内容请勿显示" not in html
+    result = report._view(snap, None)
+    for case in result["cases"]:
+        if case["id"] in ("A02", "G02"):
+            assert "标准二" in str(case["attempts"][0]["sections"])
+            assert "需重测" in str(case["attempts"][0]["sections"])
