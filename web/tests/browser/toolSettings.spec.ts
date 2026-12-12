@@ -420,3 +420,108 @@ test('文件版本冲突清除旧批准，保留新版本且不自动重删', as
   await expect(page.getByText(/文件版本已改变/)).toBeVisible();
   expect(deletions).toBe(1);
 });
+
+for (const failRead of [false, true]) {
+  const outcome = failRead ? '核对失败显示未知，手动刷新仅重读' : '以重新读取的授权为准';
+
+  test('联网开启后丢失响应，' + outcome, async ({page}) => {
+    const api = await fixture(page);
+    const puts:SettingChange[] = [];
+    let checks = 0;
+    await page.route('/api/chat-settings', route => {
+      if (route.request().method() === 'PUT') {
+        puts.push(route.request().postDataJSON());
+        return route.abort('connectionreset');
+      }
+      if (puts.length && ++checks === 1 && failRead) return route.fulfill({status:503});
+      return route.fulfill({json:{...api.grant, revision:puts.length ? 8 : 7,
+        web_mode:puts.length ? 'public' : 'off', web_search_enabled:!!puts.length}});
+    });
+    await page.goto(settings);
+    const browse = page.getByRole('checkbox', {name:'允许搜索并阅读公开网页'});
+    await expect(page.getByText('当前已关闭联网')).toBeVisible();
+    await browse.check();
+    await button(page,'保存').click();
+    if (failRead) {
+      await expect(page.getByRole('alert').filter({hasText:'联网权限状态未知'})).toBeVisible();
+      await expect(page.getByText('当前已关闭联网')).toHaveCount(0);
+      await expect(browse).toHaveCount(0);
+      await button(page,'重新读取联网设置').click();
+    }
+    await expect(page.getByText('当前允许搜索并阅读公开网页')).toBeVisible();
+    await expect(browse).toBeChecked();
+    await expect(button(page,'保存')).toBeDisabled();
+    expect(checks).toBe(failRead ? 2 : 1);
+    expect(puts).toEqual([{web_mode:'public', revision:7}]);
+  });
+
+  test('文件访问开启后丢失响应，' + outcome, async ({page}) => {
+    await fixture(page);
+    const puts:Schemas['AccessChoice'][] = [];
+    let checks = 0;
+    await page.route('**/workspace-files/access', route => {
+      puts.push(route.request().postDataJSON());
+      return route.abort('connectionreset');
+    });
+    await page.route('**/workspace-files', route => {
+      if (puts.length && ++checks === 1 && failRead) return route.fulfill({status:503});
+      return route.fulfill({json:{...access, enabled:!!puts.length, revision:puts.length ? 5 : 4,
+        files:[fileOne], next_cursor:null}});
+    });
+    await page.goto(chat);
+    await files(page).click();
+    const control = page.getByRole('checkbox', {name:'允许 Agent 使用本区文件'});
+    await expect(page.getByText(/已停用 Agent 文件访问/)).toBeVisible();
+    await page.getByLabel('选择文本文件').setInputFiles({
+      name:'尚未上传.md', mimeType:'text/markdown', buffer:Buffer.from('尚未授权发送的内容'),
+    });
+    await expect(button(page,'上传')).toBeEnabled();
+    await control.click();
+    if (failRead) {
+      await expect(page.getByRole('alert').filter({hasText:'文件访问状态未知'})).toBeVisible();
+      await expect(page.getByText(/已停用 Agent 文件访问/)).toHaveCount(0);
+      await expect(control).toHaveCount(0);
+      await expect(button(page,'上传')).toBeDisabled();
+      await button(page,'刷新目录').click();
+    }
+    await expect(control).toBeChecked();
+    await expect(page.getByText(/已停用 Agent 文件访问/)).toHaveCount(0);
+    await expect(button(page,'上传')).toBeEnabled();
+    expect(checks).toBe(failRead ? 2 : 1);
+    expect(puts).toEqual([{enabled:true, revision:4}]);
+  });
+}
+
+test('丢失响应后核对权限的旧请求不能覆盖乙区目录或访问状态', async ({page}) => {
+  await fixture(page);
+  const path = '/api/projects/p/workspace-files';
+  let changed = false;
+  let release!: () => void;
+  const pause = new Promise<void>(resolve => { release = resolve; });
+  await page.route(path + '/access', route => {
+    changed = true;
+    return route.abort('connectionreset');
+  });
+  await page.route(path, async route => {
+    if (changed) await pause;
+    await route.fulfill({json:{...access, enabled:!changed, revision:changed ? 5 : 4,
+      files:[fileOne], next_cursor:null}});
+  });
+  await page.goto(chat);
+  await files(page).click();
+  const control = page.getByRole('checkbox', {name:'允许 Agent 使用本区文件'});
+  await expect(control).toBeChecked();
+  const canceled = page.waitForEvent('requestfailed', {predicate:r => r.url().endsWith(path)});
+  const checking = page.waitForRequest(r => r.url().endsWith(path));
+  await control.click();
+  await checking;
+  await expect(button(page,'上传')).toBeDisabled();
+  await page.evaluate(() => { location.hash = '/projects/q/chat?session=s'; });
+  await expect(page.getByRole('heading',{name:'乙区'})).toBeVisible();
+  await files(page).click();
+  await expect(page.getByText('乙区文件.md')).toBeVisible();
+  release();
+  await canceled;
+  await expect(control).toBeChecked();
+  await expect(page.getByText(/甲区独有/)).toHaveCount(0);
+});

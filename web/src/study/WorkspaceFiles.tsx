@@ -12,6 +12,13 @@ type Review = {file:Entry} & ({text:string} | {approval:string});
 type Directory = {folder:string; cursors:string[]};
 const root: Directory = {folder:'', cursors:[]};
 
+function checkAccess(value: Schemas['FileAccess']) {
+  if (typeof value?.enabled !== 'boolean' || typeof value.available !== 'boolean' ||
+      !Number.isSafeInteger(value.revision) || value.revision < 0) {
+    throw new Error('无法识别文件访问设置。');
+  }
+}
+
 export function WorkspaceFiles({project}: {project:string}): ReactElement {
   const [open, setOpen] = useState(false);
   return <details className="workspace-files" onToggle={event => setOpen(event.currentTarget.open)}>
@@ -43,9 +50,11 @@ function FileManager({project}: {project:string}) {
     if (cursor) params.set('cursor', cursor);
     if (directory.folder) params.set('folder', directory.folder);
     void request<Page>(endpoint + (params.size ? '?' + params : ''), {signal}).then(result => {
-      if (!signal.aborted) setPage(result);
+      if (signal.aborted) return;
+      checkAccess(result);
+      setPage(result);
     }).catch(e => {
-      if (!signal.aborted) setError(message(e));
+      if (!signal.aborted) setError('文件访问状态未知。' + message(e));
     });
     return () => controller.abort();
   }, [endpoint, directory]);
@@ -84,10 +93,22 @@ function FileManager({project}: {project:string}) {
     if (!page) return;
     const body: Schemas['AccessChoice'] = {enabled, revision:page.revision};
     void perform(async signal => {
-      const access = await request<Schemas['FileAccess']>(endpoint + '/access', {
-        method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal,
-      });
-      if (!signal.aborted) setPage({...page, ...access});
+      setPage(undefined);
+      try {
+        const access = await request<Schemas['FileAccess']>(endpoint + '/access', {
+          method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal,
+        });
+        if (signal.aborted) return;
+        checkAccess(access);
+        setPage({...page, ...access});
+      } catch (error) {
+        if (signal.aborted) return;
+        // The directory GET also reads access in the same snapshot. Never resend the choice.
+        setNotice(error instanceof ApiError && error.status === 409
+          ? '文件权限已在别处更改，请核对最新设置。'
+          : '未能确认保存结果，请核对重新读取的文件权限。');
+        show({folder:directory.folder, cursors:[]});
+      }
     });
   }
 
@@ -162,8 +183,8 @@ function FileManager({project}: {project:string}) {
     {page?.notice && <p role="note">{page.notice}</p>}
     <fieldset className="file-controls" disabled={!page || busy}>
       <legend>访问与上传</legend>
-      <label className="settings-checkbox"><input type="checkbox" disabled={!page?.available && !page?.enabled}
-        checked={!!page?.enabled} onChange={e => toggle(e.target.checked)} />允许 Agent 使用本区文件</label>
+      {page && <label className="settings-checkbox"><input type="checkbox" disabled={!page.available && !page.enabled}
+        checked={page.enabled} onChange={e => toggle(e.target.checked)} />允许 Agent 使用本区文件</label>}
       {page && !page.enabled && <p>已停用 Agent 文件访问。你仍可手动管理本区文件。</p>}
       <form onSubmit={upload} className="file-upload">
         <label>本地文件<span className="upload-control">

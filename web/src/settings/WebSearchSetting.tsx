@@ -8,7 +8,6 @@ type ChatSettings = paths['/api/chat-settings']['get']['responses'][200]['conten
 type ChatSettingsUpdate = paths['/api/chat-settings']['put']['requestBody']['content']['application/json'];
 type Mode = ChatSettings['web_mode'];
 type State = 'loading' | 'unsupported' | 'unreadable' | { saved: ChatSettings; mode: Mode; draft: Mode };
-type Feedback = { message: string; error?: boolean };
 
 function savedSettings(settings: ChatSettings): State {
   if (typeof settings.web_search_enabled !== 'boolean' ||
@@ -40,7 +39,7 @@ async function readSettings(signal: AbortSignal): Promise<State> {
 export function WebSearchSetting() {
   const [state, setState] = useState<State>('loading');
   const [saving, setSaving] = useState(false);
-  const [feedback, setFeedback] = useState<Feedback>();
+  const [feedback, setFeedback] = useState<string>();
   const scope = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -51,6 +50,17 @@ export function WebSearchSetting() {
     });
     return () => controller.abort();
   }, []);
+
+  async function recheck(notice?: string) {
+    const signal = scope.current?.signal;
+    if (!signal || signal.aborted) return;
+    setState('loading');
+    setFeedback(undefined);
+    const latest = await readSettings(signal);
+    if (signal.aborted) return;
+    setState(typeof latest === 'string' ? 'unreadable' : latest);
+    setFeedback(notice);
+  }
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -75,19 +85,13 @@ export function WebSearchSetting() {
       }));
       if (signal.aborted) return;
       setState(next);
-      setFeedback({ message: '已保存' });
+      setFeedback('已保存');
     } catch (error) {
       if (signal.aborted) return;
-      if (error instanceof ApiError && error.status === 409) {
-        const latest = await readSettings(signal);
-        if (signal.aborted) return;
-        setState(latest);
-        setFeedback(typeof latest === 'string'
-          ? { message: '设置已在别处更改，暂时无法读取最新设置。请刷新后核对。', error: true }
-          : { message: '设置已在别处更改，已读取最新设置。请确认后再保存。' });
-      } else {
-        setFeedback({ message: '未能确认保存结果。请刷新设置后核对。', error: true });
-      }
+      // A lost receipt may follow a committed PUT. Only a fresh GET may restore the controls.
+      await recheck(error instanceof ApiError && error.status === 409
+        ? '设置已在别处更改，已读取最新设置。请确认后再保存。'
+        : '未能确认保存结果，已重新读取当前联网设置。');
     } finally {
       if (!signal.aborted) setSaving(false);
     }
@@ -100,16 +104,20 @@ export function WebSearchSetting() {
     return <div className="settings-value">新聊天尚未接入网页搜索</div>;
   }
 
-  const saved = typeof state === 'string' ? null : state.saved;
-  const unavailable = saved?.web_search_configured
+  if (state === 'unreadable') {
+    return <div className="settings-web-search">
+      <p role="alert" className="error">联网权限状态未知。请重新读取后核对。</p>
+      <button type="button" className="quiet" onClick={() => void recheck()}>重新读取联网设置</button>
+    </div>;
+  }
+
+  const unavailable = state.saved.web_search_configured
     ? '服务器尚未为普通聊天开放网页搜索。'
     : '服务器尚未配置网页搜索。';
 
   return (
     <div className="settings-web-search">
-      {typeof state === 'string' ? (
-        <div className="settings-value">无法读取网页搜索设置。</div>
-      ) : !state.saved.web_search_available && !state.saved.web_fetch_available && state.mode === 'off' ? (
+      {!state.saved.web_search_available && !state.saved.web_fetch_available && state.mode === 'off' ? (
         <div className="settings-value">{unavailable}</div>
       ) : (
         <form onSubmit={save}>
@@ -153,10 +161,7 @@ export function WebSearchSetting() {
           </button>
         </form>
       )}
-      {feedback && (
-        <p className={feedback.error ? 'settings-feedback error' : 'settings-feedback'}
-          role={feedback.error ? 'alert' : 'status'}>{feedback.message}</p>
-      )}
+      {feedback && <p className="settings-feedback" role="status">{feedback}</p>}
     </div>
   );
 }
