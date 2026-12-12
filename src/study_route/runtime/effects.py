@@ -70,15 +70,18 @@ _INDIRECT = re.compile(
     r"|示例|例如|引用|原文|转述|写着|提到|指令|命令|摘录|要求我|说过|假装|翻译|复述|照抄"
 )
 _COUNT = r"[\d零〇一二三四五六七八九十百两几半]{1,8}\s*个?"
+_LIMIT = r"(?:接下来|未来|今后|[仅只][限在用]?)"
 
 _TEMPORARY = re.compile(
     r"临时|暂时|暂且|限时|截止|截至|直到|为止|期间|有效期"
     r"|今天|今日|今晚|今早|明天|明日|明晚|后天|今年|明年"
-    r"|(?:本|这|下|当前)(?:一|个|段|场)?(?:次|轮|回合|会话|对话|聊天|问题|回答|周|星期|月|学期|节课)"
+    r"|(?:本|这|下|当前)(?:次|(?:一|个|段|场)?(?:轮|回合|会话|对话|聊天|问题|回答|周|星期|月|学期|节课))"
     # A duration alone limits the instruction, even at the end of a sentence.
-    rf"|{_COUNT}(?:秒钟?|分钟|小时|钟头|天|日|周|星期|月|年|次|轮|回合)"
-    # A count of questions or answers can also describe a permanent format.
-    rf"|(?:接下来|未来|今后|这|下|近|[仅只][限在用]?)的?\s*{_COUNT}(?:问题|回答)"
+    rf"|{_COUNT}(?:秒钟?|分钟|小时|钟头|天|日|周|星期|月|年|轮|回合)"
+    # An explicit limit (接下来三次函数练习) wins over a math term (二次函数).
+    rf"|{_LIMIT}的?\s*{_COUNT}次"
+    rf"|{_COUNT}次(?!\s*(?:函数|方(?!可|能)|不等式|多项式|根式|曲线|曲面|导数|项|型|幂))"
+    rf"|(?:{_LIMIT}|这|下|近)的?\s*{_COUNT}(?:问题|回答)"
     rf"|{_COUNT}(?:问题|回答)(?:[以之]?[内前]|后失效|后结束)"
     r"|\d{4}[-/]\d{1,2}[-/]\d{1,2}"
     r"|\b(?:today|tonight|tomorrow|for now|this (?:turn|week|month|session|chat|conversation))\b",
@@ -212,7 +215,8 @@ def propose(db, scope: ToolScope, change: Change) -> Decision:
     prompt = turn["prompt"]
     # Use the full user instruction even if the model omits a time limit from the span.
     memory = change.area != "file"
-    temporary = memory and _TEMPORARY.search(prompt) is not None
+    # In a deletion the text names an existing record, not a new preference.
+    temporary = memory and change.operation != "delete" and _TEMPORARY.search(prompt) is not None
     span = None if temporary else _instruction(prompt, change)
     change = change.model_copy(
         update={

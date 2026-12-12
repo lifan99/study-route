@@ -181,6 +181,25 @@ def test_library_and_preference_can_coexist_and_switch_off(tmp_path):
     "prompt,text,command,expected",
     [
         ("以后都用中文回答", "用中文回答", None, "workspace"),
+        ("记住讲二次函数时先画图", "讲二次函数时先画图", None, "workspace"),
+        ("记住讲一元二次方程时先配方", "讲一元二次方程时先配方", None, "workspace"),
+        pytest.param(
+            "记住演示一下二次函数时先画图",
+            "演示一下二次函数时先画图",
+            None,
+            "workspace",
+            id="math_demo",
+        ),
+        pytest.param(
+            "记住讲一下一次函数时先画图",
+            "讲一下一次函数时先画图",
+            None,
+            "workspace",
+            id="math_linear",
+        ),
+        pytest.param(
+            "记住讲二次方时先举例", "讲二次方时先举例", None, "workspace", id="math_power"
+        ),
         ("所有工作区都用中文回答", "用中文回答", None, "personal"),
         ("我喜欢先看例子", "先看例子", "approve", "workspace"),
         ("我喜欢先看例子", "先看例子", "reject", None),
@@ -480,15 +499,18 @@ def test_receipt_and_record_roll_back_together(tmp_path, monkeypatch):
         assert len(entries(c, a)) == 1
 
 
-def test_delete_memory_requires_explicit_name_and_second_decision(tmp_path):
+@pytest.mark.parametrize("text", ["使用小步提示", "讲二次函数时先画图", "今天练习语法"])
+def test_delete_memory_requires_explicit_name_and_second_decision(tmp_path, text):
     a, _, _ = setup(tmp_path, None)
     with routine(tmp_path, a, plans()) as c:
-        record = create(c, a, "使用小步提示")
+        record = create(c, a, text)
     action = proposal("", operation="delete", memory_id=record["id"], version=1)
     with routine(tmp_path, a, plans(action)) as c:
         run = chat(c, a, "not-delete", "看一下记忆")
         assert not observed(c, run, "completed")["chat_runtime"].get("effects")
-        run = chat(c, a, "explicit-delete", "删除工作区记忆使用小步提示")
+        run = chat(c, a, "wrong-target", "删除工作区记忆另一条")
+        assert not observed(c, run, "completed")["chat_runtime"].get("effects")
+        run = chat(c, a, "explicit-delete", "删除工作区记忆" + text)
         card = observed(c, run, "waiting")["chat_runtime"]["pending"]
         assert card["preview"]["operation"] == "delete"
         assert entries(c, a) == [record]
@@ -544,6 +566,9 @@ def test_ownerless_legacy_record_is_not_a_shared_preference(tmp_path):
         ("记住用中文回答 12 小时！", "用中文回答"),
         ("记住先给提示两个回合。谢谢", "先给提示"),
         ("记住用中文回答半个月吧。", "用中文回答"),
+        ("记住讲二次函数时先画图三次", "讲二次函数时先画图三次"),
+        ("记住接下来三次讲二次函数时先画图", "讲二次函数时先画图"),
+        pytest.param("记住接下来三次函数练习先给提示", "函数练习先给提示", id="math_sessions"),
     ],
 )
 def test_time_bound_instructions_never_persist(tmp_path, prompt, text):

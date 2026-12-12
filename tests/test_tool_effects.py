@@ -172,6 +172,18 @@ def choice(card, action="approve"):
         ("以后都用汉语回答", propose(content="回答", area="personal_memory"), "preview"),
         ("本次用汉语回答", propose(content="用汉语回答", area="workspace_memory"), "deny"),
         ("以后都用汉语回答", propose("overwrite", "旧.md", area="personal_memory"), "confirm"),
+        pytest.param(
+            "记住讲二次函数时先画图",
+            propose("overwrite", "旧.md", content="讲二次函数时先画图", area="workspace_memory"),
+            "confirm",
+            id="math_overwrite",
+        ),
+        pytest.param(
+            "记住只在今天讲二次函数时先画图",
+            propose("overwrite", "旧.md", content="讲二次函数时先画图", area="workspace_memory"),
+            "deny",
+            id="temporary_math_overwrite",
+        ),
     ],
 )
 def test_authority_is_bound_to_operation(tmp_path, prompt, action, expected):
