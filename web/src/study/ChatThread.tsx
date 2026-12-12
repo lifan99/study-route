@@ -76,9 +76,15 @@ export function ChatThread({project, session, anchor, onSent, onPosition}: {
     if (anchored) document.getElementById('chat-message-' + anchor)?.focus();
   }, [anchor, anchored]);
 
+  const refreshes = useRef(new Map<string, symbol>());
   const refresh = useCallback(async (id: string) => {
     const signal = view.current;
+    // A late history read must not replace a newer redaction or a resolved decision.
+    const ticket = Symbol();
+    refreshes.current.set(id, ticket);
     const page = await request<History>(endpoint + '?through=' + encodeURIComponent(id), {signal});
+    if (refreshes.current.get(id) !== ticket) return;
+    refreshes.current.delete(id);
     const item = page.messages.at(-1);
     if (item?.id === id && !signal.aborted) setHistory(old => old && ({
       ...old, messages: old.messages.map(m => m.id === id ? item : m),

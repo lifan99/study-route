@@ -4,7 +4,7 @@ import { consumeEvents, readRunUpdates, restorePosition, runUrl, type RunKind, t
 
 export function useRunProgress(project: string, kind: RunKind, id: string | null) {
   const key = id ? 'zhibu.run.cursor.' + runUrl(project, kind, id) : '';
-  const [observed, setObserved] = useState<{key: string; page: RunPage; events: RunPage['events']} | null>(null);
+  const [observed, setObserved] = useState<{key: string; generation: number; page: RunPage; events: RunPage['events']} | null>(null);
   const [failure, setFailure] = useState<{key: string; text: string} | null>(null);
   const [generation, setGeneration] = useState(0);
   const reconnect = useCallback(() => setGeneration(n => n + 1), []);
@@ -20,7 +20,7 @@ export function useRunProgress(project: string, kind: RunKind, id: string | null
         const page = await readRunUpdates(project, kind, runId, position.cursor, signal, next => {
           position = consumeEvents(position, next.events);
           sessionStorage.setItem(key, JSON.stringify(position));
-          setObserved({key, page: next, events: position.events});
+          setObserved({key, generation, page: next, events: position.events});
           setFailure(null);
         }, (url, s) => request<RunPage>(url, {signal: s}));
         if (['completed', 'partial', 'canceled'].includes(page.state)) return;
@@ -41,9 +41,11 @@ export function useRunProgress(project: string, kind: RunKind, id: string | null
     return () => { controller.abort(); clearTimeout(timer); };
   }, [key, id, kind, project, generation]);
 
+  // A response or conflict starts a new read. Never re-enable the preceding card.
+  const current = observed?.key === key && observed.generation === generation ? observed : null;
   return {
-    page: observed?.key === key ? observed.page : null,
-    events: observed?.key === key ? observed.events : [],
+    page: current?.page ?? null,
+    events: current?.events ?? [],
     error: failure?.key === key ? failure.text : '',
     reconnect,
   };

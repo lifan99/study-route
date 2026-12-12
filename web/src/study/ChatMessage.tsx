@@ -3,14 +3,16 @@ import { SourceLink } from '../materials/SourceLink';
 import { editionUrl, message, post, projectUrl } from '../api/client';
 import type { Citation } from '../api/client';
 import { ChatRetrieval, type RetrievalTrace } from './ChatRetrieval';
-import { ChatWebSources, type ChatWebSource } from './ChatWebSources';
+import { ChatFileSources, ChatWebSources, type ChatFileSource, type ChatWebSource } from './ChatWebSources';
 import { Sources } from './Feedback';
 import { RunStatus } from './RunStatus';
-import { runStates, runUrl, type RunState } from './runProgress';
+import { ToolProgress } from './ToolProgress';
+import { runStates, runUrl, type ChatRuntimeStatus, type RunState } from './runProgress';
 import { useRunProgress } from './useRunProgress';
 
 export type SavedChat = {
   id: string; request_id: string; prompt: string; state: RunState; text: string | null;
+  chat_runtime?: ChatRuntimeStatus | null; file_sources?: ChatFileSource[];
   visual_sources?: {material_id: string; version: string; page: number}[];
   sources: Citation[]; web_sources: ChatWebSource[]; notice: string;
   clarifications: {question: string; answer: string}[];
@@ -18,6 +20,14 @@ export type SavedChat = {
   learning_handoff?: {mode: 'resume' | 'new'; goal: string; path_name: string; path_id: string};
   retrieval?: RetrievalTrace; reason?: string | null;
 };
+
+// No question, file name or answer goes into the persisted event position.
+function interactionVersion(status?: ChatRuntimeStatus | null) {
+  return JSON.stringify([
+    status?.pending?.wait_id, status?.pending?.expected_revision, status?.plan?.revision,
+    status?.effects?.map(effect => [effect.effect_id, !!effect.target]),
+  ]);
+}
 
 export function ChatMessage({project, item, refresh, learnHref, handoffHref, isOrigin}: {
   handoffHref?: string; isOrigin: boolean; learnHref: string; project: string; item: SavedChat; refresh: (id: string) => Promise<void>;
@@ -28,16 +38,20 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
   const [problem, setProblem] = useState('');
   const [busy, setBusy] = useState(false);
   const [answer, setAnswer] = useState('');
-  const revision = page && !page.has_more ? page.last_seq : null;
+  const controls = terminal ? item.chat_runtime : page?.chat_runtime;
+  const pending = controls?.pending;
+  // Revocation can remove a card without adding an event. Re-read the history projection too.
+  const version = interactionVersion(controls);
+  const revision = page && !page.has_more ? page.last_seq + ':' + version : null;
+  const synced = terminal || (revision !== null && version === interactionVersion(item.chat_runtime));
   useEffect(() => {
     if (revision !== null) void refresh(item.id).catch(e => setProblem(message(e)));
   }, [item.id, refresh, revision]);
 
-  const controls = page?.chat_runtime;
   const unknown = controls?.phase === 'reconciliation_required'
     || page?.reason === 'external_result_unknown' || page?.reason === 'capability_changed';
   const ready = !!page && !page.has_more && !error && !busy;
-  const waiting = ready && page.state === 'waiting' && page.reason === 'clarification_required'
+  const waiting = ready && !pending && page.state === 'waiting' && page.reason === 'clarification_required'
     && (!controls || controls.allowed_actions.includes('answer'));
   const cancel = ready && (controls ? controls.allowed_actions.includes('cancel')
     : ['running', 'queued', 'waiting', 'interrupted'].includes(page.state));
@@ -64,7 +78,7 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
   return <article className="card chat-message" id={'chat-message-' + item.id} tabIndex={-1}>
     {isOrigin && <small>从学习返回的位置</small>}
     <h3 className="verbatim">{item.prompt}</h3>
-    {item.clarifications.map((c, i) => <div key={i}>
+    {(synced || !item.chat_runtime) && item.clarifications.map((c, i) => <div key={i}>
       {c.question && <p>{c.question}</p>}<p>我的补充 · {c.answer}</p>
     </div>)}
     {item.notice && <p>{item.notice}</p>}
@@ -74,12 +88,15 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
       <p>{item.learning_handoff.path_name} · {item.learning_handoff.goal}</p>
       <a href={handoffHref}>查看学习建议</a>
     </aside>}
+    <ToolProgress base={base} runId={item.id} status={synced ? controls : null} ready={terminal || (ready && synced)}
+      refresh={() => terminal ? refresh(item.id) : reconnect()} />
     <Sources projectId={project} turnId={item.id} sources={item.sources} />
     {item.visual_sources?.map((ref, i) => <SourceLink key={i} title={'图像解读 · 第 ' + ref.page + ' 页'}
       href={editionUrl(project, ref) + '/pages/' + ref.page + '/image?turn_id=' + encodeURIComponent(item.id)}>
       图像解读 · 第 {ref.page} 页
     </SourceLink>)}
     <ChatWebSources sources={item.web_sources} />
+    <ChatFileSources base={base} sources={item.file_sources} />
     <ChatRetrieval turnId={item.id} project={project} trace={item.retrieval} state={item.state} reason={item.reason}
       editions={item.editions} onOpen={() => void refresh(item.id).catch(e => setProblem(message(e)))} />
     {page ? <RunStatus page={page} events={events} error={error}
@@ -90,7 +107,7 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
       <button disabled={!answer.trim()} onClick={() => void command('answer')}>继续本次问答</button>
     </label>}
     {retry && <button onClick={() => void command('retry')}>从已存步骤恢复</button>}
-    {cancel && <button onClick={() => void command('cancel')}>停止本轮</button>}
+    {cancel && <button className="quiet" onClick={() => void command('cancel')}>停止本轮</button>}
     <a className="quiet" href={learnHref}>从这条消息去学习</a>
     {problem && <p role="alert">{problem}</p>}
   </article>;

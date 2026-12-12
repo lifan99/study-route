@@ -680,12 +680,12 @@ def test_chat_progress_keeps_actions_and_events_on_one_read_snapshot(tmp_path, s
 
     original = progress.page
 
-    def pause_before_progress(db, row, after):
+    def pause_before_progress(db, row, after, **kwargs):
         if armed.is_set():
             armed.clear()
             reader_snapshot.set()
             assert resume_reader.wait(8)
-        return original(db, row, after)
+        return original(db, row, after, **kwargs)
 
     monkeypatch.setattr(progress, "page", pause_before_progress)
     gate = ChatGateway(

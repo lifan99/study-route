@@ -5,7 +5,7 @@ export type Project = Schemas['Project'];
 export type MaterialFormats = Schemas['MaterialFormats'];
 export type MaterialPreview = MaterialFormats['previews'][string];
 export type Material = Schemas['Material'];
-export type Citation = Schemas['Citation'];
+export type Citation = Schemas['Citation'] & {citation_index?: number};
 export type PageIssue = Schemas['PageIssue'];
 export type QualityReport = Schemas['QualityReport'];
 export type OcrPreview = Schemas['OcrPreview'];
@@ -54,7 +54,8 @@ export function imageToolUrl(edition: string, tool: 'view' | 'ocr', box?: Citati
 }
 
 export class ApiError extends Error {
-  constructor(public status: number, detail: string) { super(detail); }
+  readonly status: number;
+  constructor(status: number, detail: string) { super(detail); this.status = status; }
 }
 
 export async function request<T>(url: string, options?: RequestInit): Promise<T> {

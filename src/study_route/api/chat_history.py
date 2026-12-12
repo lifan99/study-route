@@ -106,6 +106,7 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                 )
                 status = {}
                 structured = row["engine_version"] == 2 and interactions.present(db, row["id"])
+                show_status = not structured
                 if structured:
                     show_status = show_question and progress.interaction_visible(
                         db, runtime, project_id, row["id"], read=read
@@ -116,8 +117,8 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                         visible=show_status,
                         output=output,
                     )
-                    if show_status or details.effects:
-                        status = {"chat_runtime": details}
+                    # Keep safe controls (including cancel) without reviving earlier answers.
+                    status = {"chat_runtime": details}
                 history.append(
                     {
                         "id": row["id"],
@@ -143,7 +144,7 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                                 "answer": c["answer"],
                             }
                             for c in jobs._clarifications(db, row["id"])
-                            if not structured or status
+                            if show_status
                         ],
                         "notice": "本轮资料权限或版本已变更，原答复暂不可展示。"
                         if not visible

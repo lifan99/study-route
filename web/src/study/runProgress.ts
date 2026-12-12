@@ -1,6 +1,9 @@
+import { post } from '../api/client.ts';
 import type { components } from '../api/generated';
 
 export type RunPage = components['schemas']['RunPage'];
+export type ChatRuntimeStatus = components['schemas']['ChatRuntimeStatus'];
+export type ToolResponse = components['schemas']['ToolResponse'];
 export type RunKind = RunPage['kind'];
 export type RunState = RunPage['state'];
 export type RunPosition = Pick<RunPage, 'cursor' | 'events'>;
@@ -26,6 +29,14 @@ export const runReasons: Record<string, string> = {
 
 export function runUrl(project: string, kind: RunKind, id: string) {
   return project + '/runs/' + kind + '/' + encodeURIComponent(id);
+}
+
+export function respondToTool(base: string, runId: string, body: ToolResponse): Promise<RunPage> {
+  return post<RunPage>(runUrl(base, 'activity', runId) + '/tool-response', body);
+}
+
+export function workspaceFileUrl(base: string, fileId: string, version: number) {
+  return base + '/workspace-files/' + encodeURIComponent(fileId) + '/versions/' + version;
 }
 
 export function consumeEvents(position: RunPosition, incoming: RunPage['events']): RunPosition {

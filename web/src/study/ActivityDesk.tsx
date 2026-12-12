@@ -3,7 +3,7 @@ import { ApiError, message, post, projectUrl, request } from '../api/client';
 import type { components } from '../api/generated';
 import type { Citation, Material, Snapshot } from '../api/client';
 import { DeliveryMark, Sources } from './Feedback';
-import { ChatWebSources, type ChatWebSource } from './ChatWebSources';
+import { ChatFileSources, ChatWebSources, type ChatFileSource, type ChatWebSource } from './ChatWebSources';
 import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningChoice, type ReasoningEffort } from './ChatReasoningChoice';
 import { useVisibleReceipt } from './useVisibleReceipt';
 import { chapterQuiz, repeatablePost, sessionFor, useActivityView } from './activitySession';
@@ -14,6 +14,7 @@ import {
 import type { StudySelection } from './LearningPaths';
 
 import {useRunProgress} from './useRunProgress';
+import { ToolProgress } from './ToolProgress';
 import {RunStatus} from './RunStatus';
 import {runStates,runUrl,type RunPage} from './runProgress';
 
@@ -52,6 +53,7 @@ type Output = {
   text?: string;
   sources?: Citation[];
   external_sources?: ChatWebSource[];
+  file_sources?: ChatFileSource[];
   web_notice?: string;
   plan?: string[];
   unresolved?: string;
@@ -149,6 +151,8 @@ function JobOutput({
 }) {
   const endpoint = projectUrl(projectId) + '/activities/' + job.id,
     o = job.output;
+  const chatTurn = job.activity === 'chat' && o.sources?.some(source => source.citation_index !== undefined)
+    ? job.id : undefined;
   const parts = o.steps || o.lines || o.nodes || o.chapters || o.sections || emptyParts;
   const chatHelp = job.activity === 'chat' && o.kind === 'answer' && !!job.objective_id;
   const track = chatHelp || (!!job.objective_id && ['solve', 'audio', 'diagram', 'book'].includes(job.activity));
@@ -224,7 +228,7 @@ function JobOutput({
       {o.text && !chatHelp && (
         <>
           <p>{o.text}</p>
-          <Sources projectId={projectId} sources={o.sources || []} />
+          <Sources projectId={projectId} sources={o.sources || []} turnId={chatTurn} />
         </>
       )}
       {placeError && <p role="alert">{placeError}</p>}
@@ -278,11 +282,14 @@ function JobOutput({
           {chatHelp && (
             <>
               <p><DeliveryMark />{o.text}<DeliveryMark /></p>
-              <Sources projectId={projectId} sources={o.sources || []} />
+              <Sources projectId={projectId} sources={o.sources || []} turnId={chatTurn} />
             </>
           )}
           {job.activity === 'chat' && o.web_notice && <p>{o.web_notice}</p>}
-          {job.activity === 'chat' && <ChatWebSources sources={o.external_sources} />}
+          {job.activity === 'chat' && <>
+            <ChatWebSources sources={o.external_sources} />
+            <ChatFileSources base={projectUrl(projectId)} sources={o.file_sources} />
+          </>}
           {o.file_type === 'image/png' && (
             <>
               <DeliveryMark />
@@ -657,7 +664,7 @@ export function ActivityDesk({
   const canCancel = isChat || actions
     ? actionsReady && (actions ? actions.includes('cancel') : oldCanCancel)
     : oldCanCancel;
-  const canAnswer = actionsReady && (!controls || controls.allowed_actions.includes('answer'));
+  const canAnswer = actionsReady && !controls?.pending && (!controls || controls.allowed_actions.includes('answer'));
   return (
     <section>
       <h2>学习活动与作品</h2>
@@ -803,6 +810,8 @@ export function ActivityDesk({
                 : isChat && progress?.reason === 'external_result_unknown' ? '请求可能已被处理，系统不会自动重发'
                 : isChat && progress?.reason === 'capability_changed' ? '当前服务无法继续这次执行'
                 : undefined} />
+            {isChat && <ToolProgress key={job.id} base={endpoint} runId={job.id} status={progress?.has_more ? null : controls}
+              ready={!!actionsReady && !busy && !canceling} refresh={reconnect} />}
             {isChat && progress?.state === 'canceled' && (
               <p>取消后不会显示迟到的回答。已发出的模型请求仍可能产生用量，可刷新进度核对回执。</p>
             )}

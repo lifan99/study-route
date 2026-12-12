@@ -1,0 +1,202 @@
+import { useId, useRef, useState, type ReactElement } from 'react';
+import { ApiError, message, request } from '../api/client';
+import type { components } from '../api/generated';
+import { SourceLink } from '../materials/SourceLink';
+import { Icon } from '../ui/Icon';
+import { respondToTool, workspaceFileUrl, type ChatRuntimeStatus, type ToolResponse } from './runProgress';
+
+type Schemas = components['schemas'];
+type Preview = Schemas['EffectPreview'];
+type Answer = Schemas['ToolAnswer'];
+type Choice = NonNullable<ToolResponse['choice']>;
+type Reply = {kind: 'decision'; choice: Choice} | {kind: 'answer'; answers: Answer[]};
+type ToolProgressProps = {
+  base: string;
+  runId: string;
+  status?: ChatRuntimeStatus | null;
+  ready: boolean;
+  refresh: () => void | Promise<void>;
+};
+
+const stepLabels: Record<Schemas['ProgressStep']['status'], string> = {
+  pending:'待处理', running:'进行中', completed:'已完成', failed:'未完成', unknown:'结果待核对',
+};
+const areas = {file:'工作区文件', workspace_memory:'工作区记忆', personal_memory:'个人记忆'};
+const operations = {create:'新建', append:'追加', overwrite:'覆盖', delete:'删除'};
+
+function Plan({plan, stopped}: {plan: Schemas['PlanProgress']; stopped: boolean}) {
+  const done = plan.steps.filter(step => step.status === 'completed').length;
+  return <details className="tool-plan" open>
+    <summary>本轮计划 <span aria-live="polite">已完成 {done}/{plan.steps.length} 项</span></summary>
+    {plan.reason && <p>调整原因 · {plan.reason}</p>}
+    <ol>
+      {plan.steps.map(({status, text}, index) => <li key={index} data-state={status}
+        aria-current={status === 'running' ? 'step' : undefined}>
+        <span>{stopped && status === 'pending' ? '未完成' : stepLabels[status]}</span>
+        {text}
+      </li>)}
+    </ol>
+  </details>;
+}
+
+function Questions({questions, submit}: {questions: Schemas['WaitQuestion'][]; submit: (body: Reply) => void}) {
+  const group = useId();
+  const [answers, setAnswers] = useState<Answer[]>(() =>
+    questions.map(q => ({question_id:q.question_id, option_ids:[], text:''})));
+  function update(index: number, patch: Partial<Answer>) {
+    setAnswers(previous => previous.map((a, i) => i === index ? {...a, ...patch} : a));
+  }
+  const answered = answers.every(a => a.option_ids?.length || a.text.trim());
+  return <>
+    {questions.map((q, index) => {
+      const selected = answers[index].option_ids ?? [];
+      return <fieldset key={q.question_id}>
+        <legend>{q.text}{q.multiple && <small> 可多选</small>}</legend>
+        {q.options?.map(option => <label className="tool-option" key={option.option_id}>
+          <input type={q.multiple ? 'checkbox' : 'radio'} name={group + index}
+            checked={selected.includes(option.option_id)}
+            onChange={event => update(index, {option_ids: !q.multiple ? [option.option_id] : event.target.checked
+              ? [...selected, option.option_id] : selected.filter(id => id !== option.option_id)})} />
+          <span>{option.label}{option.recommendation && <small>推荐理由 · {option.recommendation}</small>}</span>
+        </label>)}
+        {q.allow_text && <label>补充回答
+          <textarea rows={2} maxLength={1000} value={answers[index].text}
+            onChange={event => update(index, {text:event.target.value})} />
+        </label>}
+      </fieldset>;
+    })}
+    <button type="button" className="primary" disabled={!answered}
+      onClick={() => submit({kind:'answer', answers:answers.map(a => ({...a, text:a.text.trim()}))})}>提交回答</button>
+  </>;
+}
+
+function Decision({preview, submit}: {preview: Preview; submit: (body: Reply) => void}) {
+  const [showDiff, setShowDiff] = useState(false);
+  const diffId = useId();
+  const {area, operation, target, diff, content, save_as: alternative} = preview;
+  const remove = operation === 'delete';
+  const overwrite = operation === 'overwrite';
+  const version = preview.expected_version?.match(/(?:^|:)(\d+)$/)?.[1];
+  const approve = remove ? '确认删除' : overwrite ? '确认覆盖这一版' : operation === 'append' ? '确认追加' : '确认保存';
+  return <>
+    <p><strong>{areas[area]} · {operations[operation]}</strong>{version && ' · 当前版本 ' + version}</p>
+    <p className="verbatim">{target}</p>
+    {diff && <>
+      <button type="button" className="quiet" aria-expanded={showDiff} aria-controls={diffId}
+        onClick={() => setShowDiff(!showDiff)}>{showDiff ? '收起差异' : '查看差异'}</button>
+      <pre className="verbatim" tabIndex={0} id={diffId} hidden={!showDiff}>{diff}</pre>
+    </>}
+    {!remove && (area === 'file' || content !== target) && <details open={!diff}>
+      <summary>待保存内容</summary>
+      <pre tabIndex={0} className="verbatim">{content}</pre>
+    </details>}
+    {alternative && <p>另存为 · {alternative}</p>}
+    <div className="tool-actions">
+      {alternative && <button type="button" className="quiet"
+        onClick={() => submit({kind:'decision', choice:'save_as'})}>另存一份</button>}
+      <button type="button" className={remove ? 'quiet danger' : 'primary'}
+        onClick={() => submit({kind:'decision', choice:'approve'})}>{approve}</button>
+      <button type="button" className="quiet" onClick={() => submit({kind:'decision', choice:'reject'})}>
+        {remove ? '取消删除' : '取消保存'}
+      </button>
+    </div>
+  </>;
+}
+
+// Runtime receipts deliberately retain fewer fields than file management responses.
+type Receipt = Pick<Schemas['FileReceipt'], 'effect_id' | 'version'> & {
+  area: Preview['area']; operation: Preview['operation']; target?: string;
+} & ({area:'file'; file_id:string} | {area:'personal_memory' | 'workspace_memory'; memory_id:string; duplicate:boolean});
+
+function isReceipt(data: Record<string, unknown>): data is Receipt {
+  const id = data.area === 'file' ? data.file_id : data.memory_id;
+  return typeof data.area === 'string' && Object.hasOwn(areas, data.area)
+    && typeof data.operation === 'string' && Object.hasOwn(operations, data.operation)
+    && typeof data.effect_id === 'string' && !!data.effect_id && typeof id === 'string' && !!id
+    && typeof data.version === 'number' && Number.isSafeInteger(data.version) && data.version > 0
+    && (data.target === undefined || typeof data.target === 'string')
+    && (data.area === 'file' || typeof data.duplicate === 'boolean');
+}
+
+function Applied({base, receipt, undo, result, disabled}: {
+  base: string; receipt: Receipt; undo: (url: string, id: string) => void; result?: string; disabled: boolean;
+}) {
+  const {area, operation, version, effect_id} = receipt;
+  if (area === 'file') {
+    const url = workspaceFileUrl(base, receipt.file_id, version);
+    const title = receipt.target || areas.file;
+    return <div className="tool-receipt">
+      <Icon name="file" /><span>{operation === 'create' ? '已保存' : '已' + operations[operation]} · {title} · 版本 {version}</span>
+      {operation !== 'delete' && <>
+        <SourceLink title={title} href={url}>打开</SourceLink>
+        <a href={url + '?download=true'} download><Icon name="download" size={14} /> 下载</a>
+      </>}
+    </div>;
+  }
+  const url = base + '/organizer/memories/' + encodeURIComponent(receipt.memory_id)
+    + '?' + new URLSearchParams({version:String(version), effect_id});
+  return <div className="tool-receipt">
+    <Icon name="notes" /><span>{areas[area]} · {result || (receipt.duplicate
+      ? '已记住，无需重复保存' : operation === 'create' ? '已记住' : '已' + operations[operation])}</span>
+    {operation === 'create' && !receipt.duplicate && !result &&
+      <button type="button" className="quiet" disabled={disabled} onClick={() => undo(url, effect_id)}>撤销</button>}
+  </div>;
+}
+
+export function ToolProgress({base, runId, status, ready, refresh}: ToolProgressProps): ReactElement | null {
+  const [problem, setProblem] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [undone, setUndone] = useState<Record<string,string>>({});
+  const sending = useRef(false);
+  const card = status?.phase === 'waiting_input' && status.allowed_actions.includes('tool-response')
+    ? status.pending : null;
+  const receipts = status?.effects?.filter(isReceipt);
+  if (!status?.plan && !card && !receipts?.length && !problem) return null;
+
+  async function perform(send: () => Promise<unknown>) {
+    if (sending.current || !ready) return;
+    sending.current = true;
+    setBusy(true);
+    setProblem('');
+    try {
+      await send();
+    } catch (error) {
+      setProblem(error instanceof ApiError && error.status === 409
+        ? '操作已过期，请核对最新状态。' : message(error));
+    } finally {
+      // Re-read the live state even on a lost response. Never replay an approval.
+      try { await refresh(); } catch (error) { setProblem(message(error)); }
+      sending.current = false;
+      setBusy(false);
+    }
+  }
+  function submit(response: Reply) {
+    if (!card || response.kind !== card.kind) return;
+    void perform(() => respondToTool(base, runId, {
+      ...response, command_id:crypto.randomUUID(), wait_id:card.wait_id, expected_revision:card.expected_revision,
+    }));
+  }
+  function undo(url: string, id: string) {
+    void perform(async () => {
+      try {
+        await request<void>(url, {method:'DELETE'});
+        setUndone(old => ({...old, [id]:'已撤销'}));
+      } catch (error) {
+        if (!(error instanceof ApiError) || ![404,409].includes(error.status)) throw error;
+        setUndone(old => ({...old, [id]:'记录已变更或移除，无法撤销'}));
+      }
+    });
+  }
+
+  return <section className="tool-progress" aria-label="任务进度与操作" aria-busy={busy}>
+    {status?.plan && <Plan plan={status.plan} stopped={!['queued','running','waiting_input'].includes(status.phase)} />}
+    {problem && <p role="alert" className="error">{problem}</p>}
+    {card && <fieldset key={card.wait_id + ':' + card.expected_revision} disabled={busy || !ready} className="tool-card">
+      <legend>{card.kind === 'answer' ? '请补充信息' : card.preview?.kind === 'confirm' ? '请确认变更' : '保存预览'}</legend>
+      {card.kind === 'answer' && card.questions && <Questions questions={card.questions} submit={submit} />}
+      {card.kind === 'decision' && card.preview && <Decision preview={card.preview} submit={submit} />}
+    </fieldset>}
+    {receipts?.map(receipt => <Applied key={receipt.effect_id} base={base} receipt={receipt}
+      undo={undo} result={undone[receipt.effect_id]} disabled={busy || !ready} />)}
+  </section>;
+}

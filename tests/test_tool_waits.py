@@ -140,7 +140,14 @@ def test_revocation_hides_questions_and_prior_receipts(tmp_path):
         c.put(recipient, json={"revision": revision, "enabled": False}).raise_for_status()
         assert c.post(endpoint, json=reply(second, "chapter")).status_code == 409
         archived = c.post(endpoint, json=answer).raise_for_status().json()
-        for page in [archived, c.get(run).json(), history(c, url)]:
+        current = c.get(run).raise_for_status().json()
+        saved = history(c, url)
+        assert saved.get("chat_runtime") == current["chat_runtime"] == {
+            "phase": "waiting_input",
+            "allowed_actions": ["cancel"],
+        }
+        assert saved["clarifications"] == []
+        for page in [archived, current, saved]:
             assert not any(
                 s in str(page) for s in ["私有教材", "甲版", "使用哪一组教材", "先讲第一章"]
             )
