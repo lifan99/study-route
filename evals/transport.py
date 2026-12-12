@@ -236,7 +236,8 @@ class _Guard(httpx.BaseTransport):
             if marker:
                 value["marker"] = marker
             self.journal.put(ctx.key, event + "blocked", value)
-            raise ModelFailure("evaluation_" + reason) from None
+            code = reason if reason.startswith("evaluation_") else "evaluation_" + reason
+            raise ModelFailure(code) from None
 
         manifest = self.journal.manifest
         card_digest = _digest(self.case.model_dump(mode="json"))

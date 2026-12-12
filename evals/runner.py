@@ -123,7 +123,8 @@ def _timed(journal, key, stage):
 
 def _simulate(app: Instance, payload: Obj) -> Obj:
     j, key, profile, item = app.journal, app.key, app.profile, app.case
-    count = sum(k.startswith("dialogue:simulate:") for k in _events(j, key))
+    events = _events(j, key)
+    count = sum(k.startswith("dialogue:simulate:") for k in events)
     current = app.effective
     ctx = CallContext(
         key,
@@ -133,6 +134,7 @@ def _simulate(app: Instance, payload: Obj) -> Obj:
         _references(item),
         grant_for(current, profile, "simulator", "simulate"),
         current,
+        deadline=events["dialogue:clock"]["end"],
     )
     args = (j, profile, item, lambda: ctx)
     with (

@@ -825,3 +825,20 @@ assert result["complete"] and result["sends"] == 1
         assert len(model.packets) == before + 1
         assert len([p for p in model.packets if "criteria" in p]) == 1
         assert verdicts(j.snapshot())[key].independent == "pass"
+
+
+def test_simulator_cannot_dispatch_after_the_chat_deadline(root, cards, monkeypatch):
+    import time
+
+    from evals import journal
+
+    with batch(root, cards["A03"]) as (j, key, run, model):
+        # The product worker has its own clock in its own process. Only the
+        # parent reaches the simulator's budget handoff after the deadline.
+        monkeypatch.setattr(journal, "time", SimpleNamespace(time=lambda: time.time() + 7200))
+        run()
+        assert not any("facts" in p and "question" in p for p in model.packets)
+        (turn,) = facts(j, key)
+        assert turn["branch"] == "timeout"
+        assert verdicts(j.snapshot())[key].independent == "skipped"
+        assert not j.snapshot()["pending"]

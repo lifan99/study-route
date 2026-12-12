@@ -345,7 +345,9 @@ class _Dialogue:
             self.record(f"simulate:{self.simulations}", dict(question=key))
             try:
                 reply = self.simulate(payload)
-            except ModelFailure:
+            except ModelFailure as error:
+                if error.reason == "evaluation_deadline":
+                    raise _Stop("timeout") from None
                 raise _Stop("simulation_failed") from None
             self.check_time()
             try:

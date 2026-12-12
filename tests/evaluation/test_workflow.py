@@ -660,3 +660,29 @@ def test_first_terminal_workflow_observation_survives_restart(root, case, monkey
         with instance(batch, key, item, profile, fixed_endpoint=model.endpoint, reopen=True) as app:
             assert play(app, item, batch, key) == (turn,)
         assert len(model.packets) == calls > 0
+
+
+def test_no_cancel_action_still_persists_initial_timeout(root, case, monkeypatch):
+    from evals import workflow
+
+    item = workflow_card(case, "solve")
+    batch, (key,), _ = fixed_batch(root, item)
+    now = SimpleNamespace(value=5)
+    monkeypatch.setattr(workflow, "time", SimpleNamespace(time=lambda: now.value))
+    reply = dict(run_id="run", engine_version=2, state="running", allowed_actions=[])
+
+    def progress(request):
+        assert request.method == "GET"
+        return httpx.Response(200, json=reply)
+
+    with httpx.Client(
+        base_url="http://127.0.0.1", transport=httpx.MockTransport(progress)
+    ) as client:
+        app = SimpleNamespace(client=client, project_id="pid", key=key, journal=batch)
+        assert workflow._progress(app, "run", dict(deadline=5))["state"] == "running"
+        first = batch.read(key)
+        assert first and any(e["value"].get("timed_out") is True for e in first)
+        now.value = 4
+        reply["state"] = "completed"
+        assert workflow._progress(app, "run", dict(deadline=5))["state"] == "completed"
+        assert batch.read(key) == first
