@@ -290,6 +290,22 @@ def _application(root, journal, key, case, data, endpoint):
     return app
 
 
+async def _run_server(server, sock, owner_fd):
+    """The driver is the only pipe writer. EOF also arrives on abrupt driver death."""
+    loop = asyncio.get_running_loop()
+
+    def stop():
+        loop.remove_reader(owner_fd)
+        server.should_exit = True
+
+    loop.add_reader(owner_fd, stop)
+    try:
+        await server.serve(sockets=[sock])
+    finally:
+        loop.remove_reader(owner_fd)
+        os.close(owner_fd)
+
+
 def _serve():
     os.umask(0o077)
     start = json.load(sys.stdin)
@@ -322,10 +338,11 @@ def _serve():
                 ws="none",
                 proxy_headers=False,
                 lifespan="on",
+                timeout_graceful_shutdown=8,
             )
         )
         print(sock.getsockname()[1], flush=True)
-        server.run(sockets=[sock])
+        asyncio.run(_run_server(server, sock, start["owner_fd"]))
 
 
 class _Loopback(httpx.HTTPTransport):
@@ -396,7 +413,7 @@ def _settled(app):
 
 
 @contextmanager
-def _worker(journal, key, case, profile, endpoint, reopen):
+def _worker(journal, key, case, profile, endpoint, reopen, lock_fd):
     env = {
         "LANG": "C.UTF-8",
         "STUDYROUTE_EVAL_HOME": str(journal.directory.parent),
@@ -405,21 +422,28 @@ def _worker(journal, key, case, profile, endpoint, reopen):
     if profile.mode == "live":
         name = profile.route(key.role).key_env
         env[name] = os.environ[name]
+    reader, writer = os.pipe()
     with (
+        os.fdopen(reader, "rb") as service_end,
+        os.fdopen(writer, "wb") as owner,
         TemporaryDirectory(dir=journal.directory) as scratch,
         subprocess.Popen(
             [sys.executable, "-m", "evals.sandbox"],
             env=env | dict(HOME=scratch, TMPDIR=scratch),
             cwd=Path(__file__).resolve().parents[1],
+            # Keep the same flock until both processes exit, including a graceful drain.
+            pass_fds=(lock_fd, reader),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
         ) as child,
     ):
+        service_end.close()
         try:
             json.dump(
                 dict(
+                    owner_fd=reader,
                     batch=journal.batch,
                     key=asdict(key),
                     case=case.model_dump(mode="json"),
@@ -436,7 +460,7 @@ def _worker(journal, key, case, profile, endpoint, reopen):
                 raise ValueError("instance startup failed")
             yield "http://127.0.0.1:" + port
         finally:
-            child.terminate()
+            owner.close()
             try:
                 child.wait(timeout=10)
             except subprocess.TimeoutExpired:
@@ -477,7 +501,7 @@ def instance(
                     raise ValueError("fixed model unavailable on original route") from None
         elif "sandbox:created" in _events(journal, key) or root.is_symlink() or root.exists():
             raise ValueError("instance already created")
-        with _worker(journal, key, case, profile, fixed_endpoint, reopen) as base:
+        with _worker(journal, key, case, profile, fixed_endpoint, reopen, file.fileno()) as base:
             data = _restore(root, journal, key, fixed_endpoint)
             with httpx.Client(
                 base_url=base,

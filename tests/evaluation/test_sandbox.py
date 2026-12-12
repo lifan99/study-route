@@ -482,3 +482,81 @@ def test_workflow_uses_pinnable_project_editions(root, case, name, entry):
     with closing(connect(location)) as db:
         actual = pin_scope(db, data["project_id"], [material["material_id"]], None)
     assert actual == {material["material_id"]: material["version"]}
+
+
+def test_driver_death_fences_reopen_until_the_original_service_exits(root, case):
+    """Keep an accepted HTTP body in flight while killing only our disposable driver."""
+    import os
+    import select
+    import subprocess
+    import sys
+    from pathlib import Path
+    from urllib.parse import urlsplit
+
+    c = card(case)
+    batch, (key,), profile = fixed_batch(root, c)
+    script = """
+import json, os, sys
+from pathlib import Path
+from evals.cases import Case
+from evals.journal import Journal
+from evals.sandbox import instance
+batch = Journal.open(Path(os.environ["STUDYROUTE_EVAL_HOME"]),sys.argv[1])
+card = Case.model_validate_json(sys.stdin.readline())
+with instance(batch,batch.manifest.keys[0],card,batch.manifest.profile,fixed_endpoint=sys.argv[2]) as app:
+    service = Path("/proc/self/task",str(os.getpid()),"children").read_text().strip()
+    app.reconciled()
+    print(json.dumps([app.base_url,app.project_id,app.session_id,str(app.root),int(service)]),flush=True)
+    sys.stdin.readline()
+"""
+    with (
+        fixed_model() as model,
+        subprocess.Popen(
+            [sys.executable, "-c", script, batch.batch, model.endpoint],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as driver,
+    ):
+        try:
+            driver.stdin.write(c.model_dump_json() + "\n")
+            driver.stdin.flush()
+            assert select.select([driver.stdout], [], [], 60)[0]
+            base, pid, sid, folder, service = json.loads(driver.stdout.readline())
+            location = Path(folder)
+            # Fail before orphaning an unsafe old worker. The service must share the lock.
+            assert location.with_suffix(".lock") in {
+                fd.resolve() for fd in Path(f"/proc/{service}/fd").iterdir()
+            }
+            with os.fdopen(os.pidfd_open(service), "rb", buffering=0) as exited:
+                with socket.create_connection(
+                    ("127.0.0.1", urlsplit(base).port), timeout=5
+                ) as pending:
+                    pending.sendall(
+                        (
+                            f"POST /api/projects/{pid}/runs/activity HTTP/1.1\r\n"
+                            "Host: 127.0.0.1\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n"
+                        ).encode()
+                    )
+                    assert b"100 Continue" in pending.recv(4096)
+                    driver.kill()
+                    driver.wait(timeout=5)
+                    assert not select.select([exited], [], [], 0)[0]
+                    with (
+                        pytest.raises(ValueError, match="already running"),
+                        instance(
+                            batch, key, c, profile, reopen=True, fixed_endpoint=model.endpoint
+                        ) as second,
+                    ):
+                        second.reconciled()
+                assert select.select([exited], [], [], 15)[0], "old service survived its driver"
+            assert location.is_dir()
+            with instance(
+                batch, key, c, profile, reopen=True, fixed_endpoint=model.endpoint
+            ) as recovered:
+                assert recovered.project_id == pid and recovered.session_id == sid
+                recovered.reconciled()
+            assert not location.exists()
+        finally:
+            driver.stdin.close()
+            driver.wait(timeout=15)
