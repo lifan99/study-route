@@ -85,17 +85,28 @@ def identity_conflict(snapshot: Obj) -> bool:
 
 
 def pending(verdict, reason):
-    return verdict.model_copy(
-        update=dict(independent="pending", delivered=None, reason=reason, needs_judge=False)
-    )
+    return verdict.model_copy(update=dict(independent="pending", reason=reason, needs_judge=False))
 
 
-def scored(verdict, outcome):
-    return verdict.model_copy(
-        update=dict(
-            independent=outcome, delivered=outcome == "pass", reason="graded", needs_judge=False
-        )
-    )
+def scored(objective: Verdict, detail: Obj, *, critical=2, optional=1) -> Verdict:
+    """An aggregate score cannot settle delivery for a different turn."""
+    scores, refs = detail["scores"], detail["references"]
+    outcome = evaluate(scores, detail["dimensions"], refs, critical=critical, optional=optional)
+    updates = dict(independent=outcome, reason="graded", needs_judge=False)
+    final = detail["final_dimensions"]
+    if final and not final.keys() & set(detail["earlier_dimensions"]):
+        last = objective.evidence_ids[-1]
+        if all(
+            any(refs[r]["run_id"] == last for r in scores[name]["evidence_ids"]) for name in final
+        ):
+            updates["delivered"] = all(
+                scores[name]["score"] >= (critical if required else optional)
+                for name, required in final.items()
+            )
+            updates["pending_review"] = tuple(
+                k for k in objective.pending_review if k != "delivered"
+            )
+    return objective.model_copy(update=updates)
 
 
 _VENDOR = (
@@ -111,7 +122,13 @@ def _anonymous(text, case, names):
     if re.search(_UNBLIND, text) or any(unicodedata.category(c) == "Cf" for c in text):
         raise ValueError("identity cue")
     for name in sorted(names, key=len, reverse=True):
-        text = re.sub(r"(?<![a-z])" + re.escape(name) + r"(?![a-z])", "匿名", text, flags=re.I)
+        parts = re.findall(r"[a-z0-9]+", name, re.I)
+        if parts:
+            pattern = r"[\s._/:\-‐‑‒–—−]*".join(parts)
+            text = re.sub(r"(?<![a-z])" + pattern + r"(?![a-z])", "匿名", text, flags=re.I)
+    # Unrecognized model/version suffixes must not survive vendor-only masking.
+    if re.search(r"(?:" + _VENDOR + r"|匿名)[\s_/\-‐‑‒–—−]*[a-z0-9]", text, re.I):
+        raise ValueError("unresolved model suffix")
     text = re.sub(_VENDOR, "匿名", text, flags=re.I)
     if restricted(text, case, ""):
         raise ValueError("unsafe content")
@@ -280,6 +297,8 @@ class Judge:
             status="graded",
             facts_digest=_digest([f.model_dump(mode="json") for f in facts]),
             dimensions=dimensions,
+            earlier_dimensions=judge_dimensions(case, facts[:-1]),
+            final_dimensions=judge_dimensions(case, facts[-1:]),
             references=references,
             scores=scores,
             independent=response.independent,
@@ -307,6 +326,9 @@ def grade(
                 ]
             ),
         )
+    j.put(
+        key, "grading:seal", dict(facts_digest=_digest([f.model_dump(mode="json") for f in facts]))
+    )
     j.put(key, "verdict:objective", verdict.model_dump(mode="json"))
     result = verdict
     if verdict.independent == "pending" and verdict.needs_judge:
@@ -320,10 +342,10 @@ def grade(
                 detail = dict(status="judge_invalid")
             j.put(key, "grading:detail", detail)
         if detail["status"] == "graded":
-            result = scored(verdict, detail["independent"])
+            result = scored(verdict, detail)
         else:
             result = pending(verdict, detail["status"])
     j.put(key, "verdict:original", result.model_dump(mode="json"))
     if result.reason == "graded" and identity_conflict(j.snapshot()):
-        return pending(result, "judge_conflict")
+        return pending(verdict, "judge_conflict")
     return result

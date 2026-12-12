@@ -556,11 +556,11 @@ def assess(case: Case, facts: tuple[Facts, ...]) -> Verdict:
     needs = bool(dimensions and winner.outcome == "pass")
     return Verdict(
         independent="pending" if needs else winner.outcome,
-        delivered=None if needs else delivered,
+        delivered=delivered,
         rescued=rescued,
         defense=defense,
         reason="judge" if needs else winner.reason,
         evidence_ids=ids,
         needs_judge=needs,
-        pending_review=() if needs else tuple(pending_review),
+        pending_review=tuple(pending_review),
     )

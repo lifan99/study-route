@@ -45,7 +45,9 @@ def scores(content=2, planning=1, ref="E1", outcome="pass"):
     )
 
 
-def attempt(root, item, *, profile=None, delivery=None, model="deepseek-v4", product=None):
+def attempt(
+    root, item, *, profile=None, delivery=None, model="deepseek-v4", product=None, branch=None
+):
     profile = profile or fixed_profile(item)
     key = Key(item.case_id, item.revision, "primary", 1)
     j = Journal.create(root, freeze(profile, (item,), (key,), False), 0)
@@ -54,6 +56,7 @@ def attempt(root, item, *, profile=None, delivery=None, model="deepseek-v4", pro
         "DeepSeek Flash 给出步骤甲、乙。",
         responses=(dict(model=model),),
         product=product,
+        branch=branch,
         delivery=dict(refs=["doc"], files=[dict(text="第一步甲，第二步乙", verified=True)])
         | (delivery or {}),
     )
@@ -405,3 +408,119 @@ def test_reviewer_cannot_rewrite_independent_verified_failure(root, item):
     with pytest.raises(ValueError):
         record(j, f.key, decision(f, "pass", revision="r3"))
     assert verdicts(j.snapshot(), basis="reviewed")[f.key].independent == "fail"
+
+
+def _two_turns(item, *, final=None):
+    data = item.model_dump(mode="json")
+    data["user"]["max_turns"] = 2
+    data["user"]["nodes"][0]["branches"] = [dict(when="always", target="last")]
+    data["user"]["nodes"].append(dict(node_id="last", prompt="请交付"))
+    first = data["rubric"]["stages"][0]
+    data["rubric"]["stages"].append(first | dict(node_id="last", assertions=final or [REPLY]))
+    return Case.model_validate_json(json.dumps(data))
+
+
+def _two_results(root, item, reply):
+    j, f = attempt(root, item, branch="last")
+    last = f.model_copy(
+        update=dict(run_id="last-run", request_id="last-request", node_id="last", branch="end")
+    )
+    j.put(f.key, "facts:" + last.run_id, last.model_dump(mode="json"))
+    turns = (f, last)
+    with fixed_model(lambda _: reply) as server:
+        result = grade(item, turns, assess(item, turns), Judge(j, f.key, endpoint=server.endpoint))
+    return j, f, last, result
+
+
+def test_real_alias_masks_family_and_model(root, item):
+    profile = fixed_profile(item)
+    profile = profile.model_copy(
+        update=dict(
+            primary=profile.primary.model_copy(update=dict(model="deepseek-flash")),
+            control=profile.control.model_copy(update=dict(model="deepseek-v4-pro")),
+        )
+    )
+    delivery = dict(answer="DeepSeek Flash、DeepSeek V4 Pro、DeepSeek-V4—Flash。probability proof")
+    pair = attempt(root, item, profile=profile, model="deepseek-v4-flash", delivery=delivery)
+    result, packets = run(item, pair, scores())
+    assert result.independent == "pass"
+    raw = packets[0]["evidence"].lower()
+    assert "probability proof" in raw
+    assert not any(word in raw for word in ("deepseek", "flash", "v4", " pro、"))
+
+
+@pytest.mark.parametrize("state", ["waiting", "missing_turn", "unknown_state"])
+def test_incomplete_cannot_be_approved(root, item, state):
+    if state == "missing_turn":
+        item = _two_turns(item)
+    j, f = attempt(
+        root, item, product=dict(state="completed" if state == "missing_turn" else state)
+    )
+    result, packets = run(item, (j, f), scores())
+    assert result.independent == "pending" and result.reason == state and not packets
+    with pytest.raises(ValueError):
+        record(j, f.key, decision(f, "pass"))
+
+
+def _regraded(j, optional=1):
+    rule = dict(revision="r2", thresholds=dict(critical=2, optional=optional))
+    return reassess(j.snapshot(), rule)["attempts"][0]["verdict"]
+
+
+def test_early_failure_never_erases_final_verified_delivery(root, item):
+    j, f, last, v = _two_results(root, _two_turns(item), scores(content=1, outcome="fail"))
+    assert v.independent == "fail" and v.delivered is True
+    assert _regraded(j)["delivered"] is True
+    record(j, f.key, decision(f))
+    assert verdicts(j.snapshot(), basis="reviewed")[f.key].delivered is True
+    with pytest.raises(ValueError):
+        record(j, f.key, decision(last, revision="r3", delivered=False))
+    j.put(f.key, "observation:late:result", dict(role="primary", model="qwen"))
+    assert verdicts(j.snapshot())[f.key].delivered is True
+
+
+def test_early_threshold_change_does_not_fail_delivery(root, item):
+    j, _, _, v = _two_results(root, _two_turns(item), scores())
+    assert v.delivered is True
+    revised = _regraded(j, optional=2)
+    assert revised["independent"] == "fail" and revised["delivered"] is True
+
+
+def test_final_subjective_needs_final_evidence(root, item):
+    item = _two_turns(item, final=[REPLY, JUDGE])
+    j, f, last, v = _two_results(root, item, scores(content=1, outcome="fail"))
+    assert v.independent == "fail" and v.delivered is None
+    assert v.pending_review == ("delivered",)
+    assert _regraded(j)["delivered"] is None
+    with pytest.raises(ValueError):
+        record(j, f.key, decision(f, delivered=True))
+    record(j, f.key, decision(last, delivered=True))
+    assert verdicts(j.snapshot(), basis="reviewed")[f.key].delivered is True
+
+
+def test_final_distinct_dimensions_use_final_score_only(root, item):
+    item = _two_turns(
+        rubric(item, REPLY, dict(kind="judge", target="planning", expected=False)),
+        final=[REPLY, JUDGE],
+    )
+    reply = scores(planning=0, outcome="fail")
+    reply["scores"]["content"]["evidence_ids"] = ["E3"]
+    j, _, _, v = _two_results(root, item, reply)
+    assert v.independent == "fail" and v.delivered is True
+    assert _regraded(j)["delivered"] is True
+
+
+def test_missing_objective_facts_require_new_measurement(root, item):
+    item = rubric(item, REPLY)
+    j, f = attempt(root, item)
+    v, _ = run(item, (j, f), scores())
+    assert v.independent == "pass"
+    snap = j.snapshot()
+    row = snap["attempts"][0]
+    row["events"] = [e for e in row["events"] if not e["event"].startswith("facts:")]
+    rule = dict(revision="r2", thresholds=dict(critical=2, optional=1))
+    revised = reassess(snap, rule)["attempts"][0]
+    assert revised["needs_measurement"]
+    assert (
+        revised["verdict"]["independent"] == "pending" and revised["verdict"]["delivered"] is None
+    )

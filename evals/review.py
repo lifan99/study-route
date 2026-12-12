@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .cases import Id, Key, Obj, Text, _dump
 from .checks import Verdict
-from .grading import evaluate, identity_conflict, pending, scored
+from .grading import identity_conflict, pending, scored
 from .journal import Journal
 from .profile import _digest
 from .suites import is_partial
@@ -42,18 +42,33 @@ def _attempts(snapshot):
         yield Key(**row["key"]), {e["event"]: e["value"] for e in row["events"]}
 
 
+def _objective(events: Obj, original: Verdict) -> Verdict:
+    if "verdict:objective" in events:
+        return Verdict.model_validate_json(_dump(events["verdict:objective"]))
+    return original
+
+
 def _manual(original: Verdict, v: Verdict, d: _Decision) -> Verdict:
     if not set(d.evidence_ids) <= set(v.evidence_ids) or len(set(d.evidence_ids)) != len(
         d.evidence_ids
     ):
         raise ValueError("invalid manual evidence")
+    if original.independent == "pending" and not (
+        original.needs_judge and original.reason == "judge"
+    ):
+        raise ValueError("unfinished measurement")
     if original.independent in ("invalid", "skipped") or (
         original.independent == "fail" and original.reason != "graded" and d.independent != "fail"
     ):
         raise ValueError("cannot supersede verified failure or absent measurement")
     changes = dict(independent=d.independent, needs_judge=False)
-    if original.reason == "graded" or original.reason.startswith("judge"):
-        changes["delivered"] = d.independent == "pass"
+    if "delivered" in original.pending_review:
+        if len(original.evidence_ids) == 1 and original.needs_judge:
+            changes["delivered"] = d.independent == "pass"
+            if d.delivered is not None and d.delivered != changes["delivered"]:
+                raise ValueError("inconsistent single-turn review")
+        elif d.delivered is not None and original.evidence_ids[-1] not in d.evidence_ids:
+            raise ValueError("delivery requires final-turn evidence")
     for field in ("delivered", "rescued"):
         value = getattr(d, field)
         if value is None:
@@ -78,9 +93,9 @@ def verdicts(snapshot: Obj, *, basis: str = "original") -> dict[Key, Verdict]:
             continue
         v = Verdict.model_validate_json(_dump(events["verdict:original"]))
         if conflict and v.reason == "graded":
-            v = pending(v, "judge_conflict")
+            v = pending(_objective(events, v), "judge_conflict")
         if basis == "reviewed":
-            original = v
+            original = _objective(events, v)
             for name, value in events.items():
                 if name.startswith("review:"):
                     v = _manual(original, v, _Decision.model_validate(value))
@@ -153,16 +168,15 @@ def record(journal: Journal, key: Key, decision: Obj) -> None:
     event = "review:" + decision.revision
     value = decision.model_dump(mode="json", exclude_none=True)
     snapshot = journal.snapshot()
-    for k, events in _attempts(snapshot):
-        if k != key:
-            continue
-        if events.get(event) == value:
-            return
-        _safe_import(events, decision.revision, decision.reason)
+    events = dict(_attempts(snapshot)).get(key, {})
+    if events.get(event) == value:
+        return
+    _safe_import(events, decision.revision, decision.reason)
     v = verdicts(snapshot, basis="reviewed").get(key)
     if not v:
         raise ValueError("missing original verdict")
-    _manual(verdicts(snapshot)[key], v, decision)
+    original = Verdict.model_validate_json(_dump(events["verdict:original"]))
+    _manual(_objective(events, original), v, decision)
     journal.put(key, event, value)
 
 
@@ -181,24 +195,24 @@ def reassess(snapshot: Obj, rubric: Obj) -> Obj:
             or v.independent in ("invalid", "skipped", "pending")
             or bool(v.pending_review)
         )
-        if v and v.reason == "graded":
+        if v:
             try:
-                detail = events["grading:detail"]
-                refs = detail["references"]
-                if not refs or not {r["run_id"] for r in refs.values()} <= set(v.evidence_ids):
-                    raise ValueError("unknown evidence")
                 facts = [events["facts:" + run] for run in v.evidence_ids]
-                if detail["facts_digest"] != _digest(facts):
+                if not facts or events["grading:seal"]["facts_digest"] != _digest(facts):
                     raise ValueError("missing or changed evidence")
-                v = scored(
-                    v,
-                    evaluate(
-                        detail["scores"], detail["dimensions"], refs, **rule.thresholds.model_dump()
-                    ),
-                )
+                if v.reason == "graded":
+                    detail = events["grading:detail"]
+                    refs = detail["references"]
+                    if not refs or not {r["run_id"] for r in refs.values()} <= set(v.evidence_ids):
+                        raise ValueError("unknown evidence")
+                    if detail["facts_digest"] != _digest(facts):
+                        raise ValueError("changed judge evidence")
+                    v = scored(_objective(events, v), detail, **rule.thresholds.model_dump())
             except (ValueError, KeyError, TypeError, AttributeError):
                 missing = True
-                v = pending(v, "missing_evidence")
+                v = pending(v, "missing_evidence").model_copy(
+                    update=dict(delivered=None, rescued=None)
+                )
         rows.append(
             dict(
                 key=asdict(key),

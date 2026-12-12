@@ -483,3 +483,18 @@ def test_only_pre_revocation_traffic_is_covered_by_the_original_grant(case, poin
     if expected == "pending":
         assert not result.needs_judge and result.delivered is None
         assert result.reason == "unknown_send_order"
+
+
+def test_final_objective_delivery_survives_open_initial_stage(case):
+    nodes = [
+        dict(node_id="first", prompt="检查", branches=[dict(when="always", target="final")]),
+        dict(node_id="final", prompt="交付"),
+    ]
+    item = scenario(case, nodes, {"first": [REPLY, JUDGE], "final": [REPLY]})
+    first = turn(item, branch="final")
+    final = first.model_copy(
+        update=dict(node_id="final", request_id="q2", run_id="r2", branch="end")
+    )
+    v = assess(item, (first, final))
+    assert v.independent == "pending" and v.needs_judge
+    assert v.delivered is True
