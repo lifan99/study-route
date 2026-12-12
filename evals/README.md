@@ -38,8 +38,8 @@ printf '%s\n' "$STUDYROUTE_EVAL_HOME"
 
 该目录首次创建批次时写入标记。目录权限 0700，账本及导出为 0600。把模板另存到仓库外的私有配置文件，令 `PROFILE` 指向它。凭据只放在指定环境变量中。以下字段见 [profile.py](profile.py) 与 [preflight.py](preflight.py)。
 
-- 明确授权实测后才设置 `mode=live`。分别配置 `primary`、`simulator`、`control`、`judge` 的渠道、服务基址、模型别名、已知的实际型号、能力和 `key_env`。保留原服务的基址路径。聊天需要 `json_object`，专项的主力与对照需要 `json_schema`。首版拟用 Flash 主测和独立模拟、Pro 条件对照、Qwen 盲评。别名或实际身份冲突不能作独立盲评。
-- 在每条路线的 `bounds` 写明可核查的 `source` 及单次可计费 `input`、`output` 最大值。价格 `price` 需要单独的版本、来源、带时区的有效期、币种、兑人民币汇率。每百万 Token 的输入、输出、缓存输入和高峰价分别填 `input`、`output`、`cached_input`、`peak_input`、`peak_output`，每次附加费填 `extra`。费率和 `fx_cny` 用十进制字符串，人民币汇率填 `"1"`。不猜费率和上界。
+- 明确授权实测后才设置 `mode=live`。分别配置 `primary`、`simulator`、`control`、`judge` 的渠道、服务基址、模型别名、已知的实际型号、能力和 `key_env`。保留原服务的基址路径。聊天需要 `json_object`，专项的主力与对照需要 `json_schema`。首版拟用 Flash 主测和独立模拟、Pro 条件对照、Qwen 盲评。别名或实际身份冲突不能作独立盲评。聊天主力、对照和补证受产品 `endpoint_identity` 约束，仅可使用产品接受的 DeepSeek 官方服务或回环地址，路径为空或 `/v1`。专项、独立评委和模拟用户各自校验。预检列出每个角色的配置值和实际单次请求时限。聊天、专项和补证固定 60 秒，评委与模拟用户采用 `timeout_s`。每题总时限独立计算。
+- 在每条路线的 `bounds` 写明可核查的 `source` 及单次可计费 `input`、`output` 最大值。价格 `price` 需要单独的版本、来源、带时区的有效期、币种、兑人民币汇率。每百万 Token 的输入、输出、缓存输入和高峰价分别填 `input`、`output`、`cached_input`、`peak_input`、`peak_output`，每次附加费填 `extra`。费率和 `fx_cny` 用十进制字符串，人民币汇率填 `"1"`。若峰谷价格不同，当前用量回执缺少可验证的计价时段，预检会列出 `unsupported_peak_price`，发送前也会拦截。不可将分时渠道改填成平价。
 - 每条 `grants` 记录题号 `case_id`、修订 `revision`、角色 `role`、用途 `purpose`、允许的来源数组 `refs`、接收方摘要 `recipient`。从预检的角色项核对接收方。也可用 `load_profile(Path(...)).recipient(role)` 在本机计算，包含仅供本地导出的 `export`。角色和用途配对为 `primary/answer`、`control/answer`、`simulator/simulate`、`judge/grade`、`probe/verify`、`export/review`。补证使用主力路线且另需许可。连接例也需要单独的 `SMOKE`、`v1`、`primary/answer`、空来源数组和接收方摘要。
 - 题卡和私有配置共同限制每次发送。派生内容继承全部依赖，模型、路径或接收方改变后须重新核对授权。可选角色缺授权时相应检查可能待核或跳过，需逐项看 `blocked`。模型只能用合成场景，不提供真实资料、原始私聊或完整请求日志。
 

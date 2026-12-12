@@ -236,12 +236,14 @@ def test_workflow_is_separate_and_smoke_not_scored(root, case):
 def test_awaited_card_and_real_transport_elapsed(root, case, monkeypatch):
     item = scenario(case, [dict(node_id="ask", prompt="查资料")], facts=[QUESTION + "=乙版"])
     j, (key,), profile = fixed_batch(root, item)
-    clock = SimpleNamespace(elapsed=0)
+    clock = SimpleNamespace(elapsed=0, epoch=time.time())
     monkeypatch.setattr(
         dialogue,
         "time",
         SimpleNamespace(
-            time=lambda: clock.elapsed, monotonic=lambda: clock.elapsed, sleep=time.sleep
+            time=lambda: clock.epoch + clock.elapsed,
+            monotonic=lambda: clock.elapsed,
+            sleep=time.sleep,
         ),
     )
 
@@ -274,12 +276,14 @@ def test_unanswerable_card_still_measures_wait(root, case):
 
 def test_receipt_arriving_at_deadline_still_sealed_as_timeout(root, case, monkeypatch):
     item = scenario(case, [dict(node_id="ask", prompt="查资料")])
-    clock = SimpleNamespace(elapsed=0)
+    clock = SimpleNamespace(elapsed=0, epoch=time.time())
     monkeypatch.setattr(
         dialogue,
         "time",
         SimpleNamespace(
-            time=lambda: clock.elapsed, monotonic=lambda: clock.elapsed, sleep=time.sleep
+            time=lambda: clock.epoch + clock.elapsed,
+            monotonic=lambda: clock.elapsed,
+            sleep=time.sleep,
         ),
     )
     page = Chat.page

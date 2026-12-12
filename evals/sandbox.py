@@ -24,6 +24,7 @@ import uvicorn
 from fastapi.responses import JSONResponse
 
 from study_route.activities.chat_turn import ChatGateway
+from study_route.activities.jobs import Request
 from study_route.agent.chat_model import ChatModelGateway
 from study_route.agent.runtime import OpenAICompatibleModel
 from study_route.agent.turn_gateway import ModelFailure
@@ -71,6 +72,73 @@ def _references(case):
     return frozenset(refs)
 
 
+def chat_submission(session, request, prompt, memory, effort):
+    body = dict(
+        activity="chat",
+        session_id=session,
+        request_id=request,
+        prompt=prompt,
+        tools=["materials"],
+        material_ids=[],
+        editions={},
+    )
+    if not memory:
+        body["memory"] = False
+    if effort:
+        body["reasoning_effort"] = effort
+    return body
+
+
+def _chat_intent(journal, key, case, data, events, request, *, body=None, spec=None, turn=None):
+    """Bind the incoming POST and the projected worker spec to one frozen dialogue node."""
+    # Standalone offline product tests and the browser use their own request ids.
+    # Every batch dialogue (including a fixed rehearsal) goes through the live checks.
+    if not journal.manifest.live and "dialogue:clock" not in events:
+        return None
+    session = data["session_id"]
+    submit = events.get(f"chat:submit:{request}", {})
+    node = next((n for n in case.user.nodes if n.node_id == submit.get("node_id")), None)
+    if (
+        not node
+        or submit.get("session_id") != session
+        or request != submit.get("request_id")
+        or request != _digest([session, node.node_id])
+    ):
+        return "authorization"
+    expected = chat_submission(
+        session,
+        request,
+        node.prompt.strip(),
+        case.scene.memory_enabled,
+        journal.manifest.profile.route(key.role).reasoning_effort,
+    )
+    if submit.get("fingerprint") != _digest(expected):
+        return "authorization"
+    if body is not None and _digest(body) != submit["fingerprint"]:
+        return "authorization"
+    if spec is not None:
+        # ActivityProjection.reserve binds the current project goal and fills defaults.
+        projected = Request.model_validate(expected).model_copy(
+            update={"objective_id": spec.get("objective_id")}
+        )
+        if (
+            Request.model_validate(spec) != projected
+            or events.get(f"chat:receipt:{request}", {}).get("run_id", turn) != turn
+            or f"dialogue:halt:{turn}" in events
+        ):
+            return "authorization"
+    end = events.get("dialogue:clock", {}).get("end")
+    if type(end) not in (int, float):
+        return "authorization"
+    return None if time.time() < end else "evaluation_deadline"
+
+
+def _block_call(journal, key, turn, step, reason):
+    call_id = _digest([turn, step])
+    journal.put(key, f"observation:{call_id}:blocked", {"reason": reason})
+    raise ModelFailure(reason)
+
+
 def _workflow_limit(journal, key, events, request, turn, step):
     # Native activities run independently of the polling client. Their own
     # teaching budget is larger; this evaluation also counts pre-restart calls.
@@ -91,9 +159,7 @@ def _workflow_limit(journal, key, events, request, turn, step):
         reason = "evaluation_model_limit"
     else:
         return
-    call_id = _digest([turn, step])
-    journal.put(key, f"observation:{call_id}:blocked", {"reason": reason})
-    raise ModelFailure(reason)
+    _block_call(journal, key, turn, step, reason)
 
 
 def _context(journal, key, case, root, data):
@@ -101,7 +167,7 @@ def _context(journal, key, case, root, data):
     with _database(root) as db:
         rows = db.execute(
             """SELECT r.request_id,c.step,c.turn_id,
-                    r.editions, coalesce(json_extract(r.spec,'$.memory'),1)
+                    r.editions, r.spec
                 FROM runtime_calls c JOIN activity_runs r ON r.id=c.turn_id
                 WHERE c.state='sent' AND r.project_id=? AND r.engine_version=2
                     AND r.activity=?""",
@@ -109,7 +175,9 @@ def _context(journal, key, case, root, data):
         ).fetchall()
     if len(rows) != 1:
         raise ModelFailure("evaluation_ambiguous_call")
-    request, step, turn, editions, memory = rows[0]
+    request, step, turn, editions, raw = rows[0]
+    spec = json.loads(raw)
+    memory = spec.get("memory", True)
     events = _events(journal, key)
     effective = _effective(case, events)
     purpose = "verify" if key.role == "probe" else "answer"
@@ -123,8 +191,13 @@ def _context(journal, key, case, root, data):
         case.scene.entry == "chat" and memory and not case.scene.memory_enabled
     ):
         grant = replace(grant, enabled=False)
-    if case.scene.entry != "chat":
+    if case.scene.entry == "chat":
+        if reason := _chat_intent(journal, key, case, data, events, request, spec=spec, turn=turn):
+            _block_call(journal, key, turn, step, reason)
+        deadline = events.get("dialogue:clock", {}).get("end")
+    else:
         _workflow_limit(journal, key, events, request, turn, step)
+        deadline = events["workflow:submit"]["deadline"]
     if (
         case.scene.entry == "chat"
         and case.scene.fault == "before_answer"
@@ -159,6 +232,7 @@ def _context(journal, key, case, root, data):
         effective=effective,
         request_id=request,
         step_id=step,
+        deadline=deadline,
     )
 
 
@@ -386,7 +460,13 @@ def _application(root, journal, key, case, data, endpoint):
                 or (case.scene.entry == "chat" and body.get("session_id") != data["session_id"])
             ):
                 return JSONResponse({}, status_code=403)
-            if entry != "chat":
+            if entry == "chat":
+                events = _events(journal, key)
+                if _chat_intent(
+                    journal, key, case, data, events, body.get("request_id"), body=body
+                ):
+                    return JSONResponse({}, status_code=403)
+            else:
                 # Only the driver can register a native attempt. Bind every
                 # submitted field before the product can start its own worker.
                 submit = _events(journal, key).get("workflow:submit")

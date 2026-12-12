@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import stat
+import time
 from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -259,7 +260,7 @@ class Journal:
                 )
             )
 
-    def mark_sent(self, call: str) -> bool:
+    def mark_sent(self, call: str, *, deadline: float | None = None) -> bool:
         """Claim the single handoff to transport. A crash after this point is pending."""
         _id(call)
         with self._transaction(write=True) as db:
@@ -267,12 +268,16 @@ class Journal:
             spent, held, paused = _balance(db)
             if paused or spent + held > self.cap:
                 return False
-            return (
-                db.execute(
-                    "UPDATE calls SET state='pending' WHERE id=? AND state='registered'", (call,)
-                ).rowcount
-                == 1
-            )
+            # Acquiring the SQLite writer lock can itself cross the deadline.
+            expired = deadline is not None and time.time() >= deadline
+            changed = db.execute(
+                "UPDATE calls SET state=? WHERE id=? AND state='registered'",
+                ("not_sent" if expired else "pending", call),
+            ).rowcount
+        if changed and expired:
+            # Commit the released hold before reporting the block to the observer.
+            raise TimeoutError("evaluation deadline")
+        return changed == 1
 
     def settle(self, call: str, actual: int | None, *, failed: bool = False) -> None:
         """Record a transport receipt. Unknown usage cannot cancel a hold or a known receipt."""

@@ -60,6 +60,19 @@ def quote(price: Obj, bounds: Obj) -> int:
     return _charge(rates, limit.input, limit.output, 0, None)
 
 
+def differential_rates(rates: Price) -> bool:
+    return Decimal(rates.input) != Decimal(rates.peak_input) or Decimal(rates.output) != Decimal(
+        rates.peak_output
+    )
+
+
+def dispatch_quote(rates: Price, bounds: Bounds) -> int:
+    """Only reserve for rates our transport can settle from provider usage."""
+    if differential_rates(rates):
+        raise ValueError("no verified peak period in model receipt")
+    return quote(rates.model_dump(mode="json"), bounds.model_dump(mode="json"))
+
+
 def actual_cost(price: Obj, usage: Obj) -> int | None:
     """Use the rate frozen at send time, even if reconciliation happens after expiry."""
     rates = _price(price)
@@ -68,10 +81,7 @@ def actual_cost(price: Obj, usage: Obj) -> int | None:
         return None
     if data.cached_input is not None and data.cached_input > data.input:
         raise ValueError("cache count exceeds input")
-    distinct = Decimal(rates.input) != Decimal(rates.peak_input) or Decimal(
-        rates.output
-    ) != Decimal(rates.peak_output)
-    if distinct and data.peak is None:
+    if differential_rates(rates) and data.peak is None:
         return None
     if data.cached_input is None and Decimal(rates.cached_input) != Decimal(
         rates.peak_input if data.peak else rates.input

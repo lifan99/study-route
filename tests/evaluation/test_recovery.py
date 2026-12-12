@@ -208,10 +208,10 @@ def test_judge_cut_preserves_one_reservation(root, cards, monkeypatch, stage):
                 raise KeyboardInterrupt()
             return ok
 
-        def sent(self, call):
+        def sent(self, call, **kwargs):
             if stage == "dispatched":
                 raise KeyboardInterrupt()
-            ok = mark(self, call)
+            ok = mark(self, call, **kwargs)
             if call == cid:
                 raise KeyboardInterrupt()
             return ok
@@ -562,10 +562,10 @@ def test_simulator_cut_before_receiving_decision(root, cards, monkeypatch, mode)
         cid = _digest(["simulate", asdict(key), 1])
         mark = Journal.mark_sent
 
-        def cut(self, call):
+        def cut(self, call, **kwargs):
             if cid == call:
                 raise KeyboardInterrupt()
-            return mark(self, call)
+            return mark(self, call, **kwargs)
 
         if mode == "registered":
             with monkeypatch.context() as p:
@@ -728,12 +728,14 @@ def test_resume_deadline_preserves_original_result(root, cards, monkeypatch, che
     from evals.chat import Chat
 
     item = cards["A01"]
-    clock = SimpleNamespace(elapsed=0)
+    clock = SimpleNamespace(elapsed=0, epoch=time.time())
     monkeypatch.setattr(
         dialogue,
         "time",
         SimpleNamespace(
-            time=lambda: clock.elapsed, monotonic=lambda: clock.elapsed, sleep=time.sleep
+            time=lambda: clock.epoch + clock.elapsed,
+            monotonic=lambda: clock.elapsed,
+            sleep=time.sleep,
         ),
     )
     page = Chat.page

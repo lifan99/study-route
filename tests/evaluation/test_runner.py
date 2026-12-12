@@ -100,11 +100,11 @@ def test_filter_and_full_workflow_limits(cli):
     assert info["requests"]["primary"] == 40
 
 
-def configured(item):
+def configured(item, endpoint="http://127.0.0.1:1/v1"):
     route = dict(
         channel="test",
         model="flash",
-        endpoint="https://example.invalid/v1",
+        endpoint=endpoint,
         capabilities=["json_object"],
         key_env="ONLY_FOR_TEST",
         price=dict(
@@ -607,3 +607,105 @@ def test_only_one_of_two_stopped_instances_reconciled(root, bank, monkeypatch, l
     final = runner.execute(Journal.open(root, journal.batch), profile, items, fixed=fixed)
     assert final["complete"] and not final["sends"]
     assert journal.snapshot()["calls"] == calls
+
+
+def test_preflight_enforces_chat_identity_only_on_product_chat_routes(bank, monkeypatch):
+    from evals.preflight import inspect, issues
+
+    item = bank[0]
+    p = configured(item, endpoint="https://example.invalid/v1")
+    monkeypatch.setenv("ONLY_FOR_TEST", "dummy")
+    info = inspect((item,), p, schedule((item,), "quick"), True, 1000000)
+    assert not info["live_ready"] and info["sends"] == 0
+
+    def blocked(card, role):
+        return issues(card, p, role, fixed=False)
+
+    for role in ("primary", "probe", "control"):
+        assert "chat_endpoint" in blocked(item, role)
+    workflow = next(c for c in bank if c.case_id == "W01")
+    for role in ("primary", "control"):
+        assert "chat_endpoint" not in blocked(workflow, role)
+    for role in ("judge", "simulator"):
+        assert "chat_endpoint" not in blocked(item, role)
+
+
+@pytest.mark.parametrize("field", ["peak_input", "peak_output"])
+def test_preflight_blocks_unverifiable_peak_rates_and_reports_effective_timeout(
+    bank, monkeypatch, field
+):
+    from evals.preflight import inspect
+
+    item = bank[0]
+    p = configured(item)
+    monkeypatch.setenv("ONLY_FOR_TEST", "dummy")
+    keys = schedule((item,), "quick")
+
+    def report(value):
+        price = p.primary.price.model_copy(update={field: value})
+        route = p.primary.model_copy(update={"price": price, "timeout_s": 300})
+        options = p.model_copy(
+            update={"primary": route, "judge": p.judge.model_copy(update={"timeout_s": 25})}
+        )
+        return inspect((item,), options, keys, True, 1000000)
+
+    invalid = report("2")
+    assert not invalid["live_ready"] and invalid["sends"] == 0
+    assert "unsupported_peak_price" in invalid["roles"]["primary"]["blocked"]["A01"]
+    assert invalid["roles"]["primary"]["per_request_micro_cny"] is None
+    valid = report("1.00")
+    assert valid["live_ready"]
+    assert valid["roles"]["primary"]["configured_timeout_s"] == 300
+    for role in ("primary", "control", "probe"):
+        assert valid["roles"][role]["effective_timeout_s"] == 60
+    assert valid["roles"]["judge"]["effective_timeout_s"] == 25
+
+
+def test_live_admission_without_registration_has_no_call_even_before_clock(root, monkeypatch):
+    from evaluation.test_workflow import instrument_child
+
+    from evals.chat import Chat
+    from evals.dialogue import play
+    from evals.runner import smoke
+
+    item = smoke()
+    profile = configured(item)
+    key = Key("SMOKE", "v1", "primary", 1)
+    batch = Journal.create(root, freeze(profile, (item,), (key,), True), 1000000)
+    monkeypatch.setenv("ONLY_FOR_TEST", "SYNTHETIC")
+    instrument_child(
+        monkeypatch,
+        """
+import json
+import httpx
+from evals.transport import _Direct
+
+def fixed(self, request):
+    packet = json.loads(json.loads(request.content)["messages"][-1]["content"])
+    payload = (dict(action="answer", source_required=False) if packet["stage"] == "plan"
+               else dict(text="你好。", citations=[]))
+    return httpx.Response(200, json=dict(
+        model="flash",
+        usage=dict(prompt_tokens=7, completion_tokens=3),
+        choices=[dict(finish_reason="stop", message=dict(content=json.dumps(payload)))],
+    ))
+_Direct.handle_request = fixed
+""",
+    )
+    with instance(batch, key, item, profile) as app:
+        chat = Chat(app, batch, key)
+        bad = dict(
+            activity="chat",
+            prompt=item.user.nodes[0].prompt,
+            tools=["materials"],
+            material_ids=[],
+            editions={},
+            memory=False,
+            request_id="unregistered",
+            session_id=app.session_id,
+        )
+        assert app.client.post(chat.url, json=bad).status_code == 403
+        assert not batch.snapshot()["calls"]
+        (turn,) = play(chat, item, None)
+        assert turn.product["state"] == "completed" and turn.delivery["answer"] == "你好。"
+        assert len(turn.sent) == 2 and batch.snapshot()["spent"] == 20

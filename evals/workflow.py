@@ -90,19 +90,31 @@ def _submit(app, node, events):
 
 def _progress(app, run, submit):
     url = f"/api/projects/{app.project_id}/runs/activity/{run}"
+    events = _events(app.journal, app.key)
+    phase = "retry" if "workflow:command:retry" in events else "initial"
+    observed = f"workflow:progress:{phase}"
+    prior = events.get(observed)
     while True:
         page = app.client.get(url).raise_for_status().json()
         if page["run_id"] != run or page.get("engine_version") != 2:
             raise ValueError("unsupported activity engine")
         # Only a lost worker with no unknown dispatch is automatically reclaimable.
-        if page["state"] not in {"queued", "running"} and not (
+        terminal = page["state"] not in {"queued", "running"} and not (
             page["state"] == "interrupted" and page["reason"] == "worker_lost"
-        ):
+        )
+        late = prior["timed_out"] if prior else time.time() >= submit["deadline"]
+        if terminal or late:
+            # Record the first terminal observation, or the first timeout even
+            # if cancellation isn't available. A restart must not regrade either.
+            app.journal.put(app.key, observed, dict(run_id=run, timed_out=late))
+            if late and not terminal and "cancel" in page["allowed_actions"]:
+                try:
+                    _command(app, page, "cancel")
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code != 409:
+                        raise
+                return app.client.get(url).raise_for_status().json()
             return page
-        if time.time() >= submit["deadline"]:
-            if "cancel" in page["allowed_actions"]:
-                _command(app, page, "cancel")
-            return app.client.get(url).raise_for_status().json()
         time.sleep(0.04)
 
 
@@ -133,6 +145,7 @@ def _may_retry(app, node, page, job, submit):
         and job["id"] == page["run_id"]
         and job["editions"] == submit["editions"]
         and time.time() < submit["deadline"]
+        and not _events(app.journal, app.key)["workflow:progress:initial"]["timed_out"]
         and "workflow:command:retry" not in _events(app.journal, app.key)
         and any(s["unavailable"] and not s["text"].strip() for s in job["output"]["sections"])
     ):
@@ -267,7 +280,8 @@ def _facts(app, node, run, submit, page, job):
             (b["reason"] for b in blocked if b["reason"] == "evaluation_model_limit"), None
         ),
         timed_out=any(b["reason"] == "evaluation_deadline" for b in blocked)
-        or "workflow:command:cancel" in events,
+        or "workflow:command:cancel" in events
+        or any(v["timed_out"] for k, v in events.items() if k.startswith("workflow:progress:")),
         entry=job["activity"],
         engine=page["engine_version"],
         state=page["state"],

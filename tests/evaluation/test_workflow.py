@@ -623,3 +623,40 @@ def test_native_inventory_reuses_pre_submission_evidence(root, case, monkeypatch
                 and unknown.delivery["memories_changed"] is None
             )
             assert len(model.packets) == 3
+
+
+@pytest.mark.parametrize("late", [True, False])
+def test_first_terminal_workflow_observation_survives_restart(root, case, monkeypatch, late):
+    import time
+
+    from evals import workflow
+    from evals.checks import assess
+
+    item = workflow_card(case, "solve")
+    batch, (key,), profile = fixed_batch(root, item)
+    clock = SimpleNamespace(now=time.time())
+    monkeypatch.setattr(workflow, "time", SimpleNamespace(time=lambda: clock.now, sleep=time.sleep))
+    with fixed_model(native_reply) as model:
+        with instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app:
+
+            def observe(response):
+                if (
+                    response.request.method == "GET"
+                    and "/runs/activity/" in response.request.url.path
+                ):
+                    response.read()
+                    if response.json()["state"] == "completed" and late:
+                        clock.now += item.user.timeout_s
+
+            app.client.event_hooks["response"].append(observe)
+            (turn,) = play(app, item, batch, key)
+            assert turn.product["timed_out"] is late
+            assert turn.product["state"] == "completed" and turn.delivery["answer"]
+            assert not turn.product["commands"]
+            if late:
+                assert assess(item, (turn,)).independent == "skipped"
+        calls = len(model.packets)
+        clock.now += item.user.timeout_s
+        with instance(batch, key, item, profile, fixed_endpoint=model.endpoint, reopen=True) as app:
+            assert play(app, item, batch, key) == (turn,)
+        assert len(model.packets) == calls > 0

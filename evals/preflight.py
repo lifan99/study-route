@@ -6,10 +6,11 @@ from dataclasses import asdict
 from pathlib import Path
 
 from study_route.activities.durable import Inputs
+from study_route.agent.model import endpoint_identity
 from study_route.runtime.tool_budget import CHAT_LIMITS, GENERAL_TOOL_PROTOCOL
 
 from .cases import Case, Key, Obj, load_bank
-from .cost import quote
+from .cost import differential_rates, dispatch_quote
 from .journal import _money
 from .policy import allowed
 from .profile import Profile, Route, freeze
@@ -23,9 +24,7 @@ _PURPOSE = dict(
 def _price(route: Route) -> int | None:
     if route.price and route.bounds:
         try:
-            amount = quote(
-                route.price.model_dump(mode="json"), route.bounds.model_dump(mode="json")
-            )
+            amount = dispatch_quote(route.price, route.bounds)
             _money(amount)
             return amount
         except (ValueError, ArithmeticError):
@@ -44,6 +43,13 @@ def issues(item: Case, profile: Profile, role: str, *, fixed: bool) -> list[str]
     if fixed:
         return out
     workflow = item.scene.entry != "chat" and role in ("primary", "control")
+    if (
+        not workflow
+        and role in ("primary", "control", "probe")
+        and route.endpoint
+        and endpoint_identity(route.endpoint) is None
+    ):
+        out.append("chat_endpoint")
     capability = "json_schema" if workflow else "json_object"
     if capability not in route.capabilities:
         out.append(capability)
@@ -60,7 +66,9 @@ def issues(item: Case, profile: Profile, role: str, *, fixed: bool) -> list[str]
     required = (Inputs.limits if workflow else CHAT_LIMITS).stage_output_tokens
     if not route.bounds or (role not in ("simulator", "judge") and route.bounds.output < required):
         out.append("bounds")
-    if not route.price or (route.bounds and _price(route) is None):
+    if route.price and differential_rates(route.price):
+        out.append("unsupported_peak_price")
+    elif not route.price or (route.bounds and _price(route) is None):
         out.append("price")
     return out
 
@@ -82,6 +90,10 @@ def inspect(
     roles = {
         role: dict(
             recipient=profile.recipient(role),
+            configured_timeout_s=profile.route(role).timeout_s,
+            effective_timeout_s=profile.route(role).timeout_s
+            if role in ("judge", "simulator")
+            else 60,
             blocked={},
             cases=[],
             per_request_micro_cny=_price(profile.route(role)),
@@ -145,7 +157,7 @@ def inspect(
         cost_micro_cny=[0, upper],
         cap_micro_cny=cap,
         covers_worst_case=cap >= upper if cap is not None and upper is not None else None,
-        assumptions="暂无实测样本。下限按未发请求，上限按每题最长对话、每轮最多 8 次主模型调用，含必要模拟与盲评、每题至多一次对照与一次补证。按各渠道输入输出上限和最高适用价估算，缺项为未知。专项另受测评 8 次调用上限约束，先触及按跳过处理。金额单位为微元。",
+        assumptions="暂无实测样本。下限按未发请求，上限按每题最长对话、每轮最多 8 次主模型调用，含必要模拟与盲评、每题至多一次对照与一次补证。按各渠道输入输出上限和最高适用价估算，缺项为未知。专项另受测评 8 次调用上限约束，先触及按跳过处理。金额单位为微元。聊天、专项及补证沿用产品单次请求 60 秒时限，只有评委与模拟用户使用配置的 timeout_s。",
         limits=asdict(manifest.limits),
         workflow_limits=asdict(Inputs.limits),
         engine=manifest.engine,

@@ -233,7 +233,7 @@ def blocked(request, setup, monkeypatch):
                 grant=grant_for(env.card.restrict("n", "wait"), env.profile, "primary", "answer"),
             )
     if name == "claim":
-        monkeypatch.setattr(Journal, "mark_sent", lambda *_: False)
+        monkeypatch.setattr(Journal, "mark_sent", lambda *_, **kw: False)
     if name == "late":
         price = env.profile.primary.price.model_copy(update={"input": "0"})
         env.profile = env.profile.model_copy(
@@ -614,3 +614,40 @@ def test_auxiliary_escaped_marker_blocks_delivery_and_bills_failed_once(setup):
     snap = env.journal.snapshot()
     assert snap["calls"]["call-1"]["state"] == "failed" and snap["spent"] == 23
     assert "marker" not in str(env.journal.read(KEY))
+
+
+def test_expiry_while_claiming_budget_never_sends_or_keeps_hold(setup, monkeypatch):
+    import time
+
+    from evals import journal
+
+    env = setup()
+    clock = SimpleNamespace(now=time.time())
+    env.ctx = replace(env.ctx, deadline=clock.now + 1)
+    monkeypatch.setattr(journal, "time", SimpleNamespace(time=lambda: clock.now))
+    reserve = Journal.reserve
+
+    def delayed(*args, **kwargs):
+        ok = reserve(*args, **kwargs)
+        clock.now += 2
+        return ok
+
+    monkeypatch.setattr(Journal, "reserve", delayed)
+    with pytest.raises(ModelFailure):
+        stage(wrap(env, lambda _: pytest.fail("expired handoff")))
+    snap = env.journal.snapshot()
+    assert snap["held"] == snap["spent"] == 0
+    assert snap["calls"][env.ctx.call_id]["state"] == "not_sent"
+    assert any(
+        e["value"].get("reason") == "evaluation_deadline" for e in env.journal.read(env.ctx.key)
+    )
+
+
+@pytest.mark.parametrize("field", ["peak_input", "peak_output"])
+def test_differential_rate_blocked_before_transport_reserves(setup, field):
+    price = setup().profile.primary.price.model_copy(update={field: "12"})
+    env = setup(change={"price": price}, cap=1000000)
+    with pytest.raises(ModelFailure, match="evaluation_price"):
+        stage(wrap(env, lambda _: pytest.fail("unsettleable charge sent")))
+    assert not env.journal.snapshot()["calls"]
+    assert env.journal.read(KEY)[0]["value"] == {"reason": "price"}

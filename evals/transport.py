@@ -15,7 +15,7 @@ from study_route.agent.model import ModelUnavailable, complete
 from study_route.agent.turn_gateway import ModelFailure
 
 from .cases import Case, Obj, _dump, _object
-from .cost import actual_cost, quote
+from .cost import actual_cost, dispatch_quote
 from .journal import Journal
 from .observations import (
     WORKFLOW_SCHEMAS,
@@ -286,9 +286,7 @@ class _Guard(httpx.BaseTransport):
             if not route.price or not route.bounds or body.max_tokens > route.bounds.output:
                 block("bounds")
             try:
-                amount = quote(
-                    route.price.model_dump(mode="json"), route.bounds.model_dump(mode="json")
-                )
+                amount = dispatch_quote(route.price, route.bounds)
                 if amount >= 2**63:
                     block("price")
             except (ValueError, ArithmeticError):
@@ -298,8 +296,11 @@ class _Guard(httpx.BaseTransport):
         ) and not self.journal.registered(ctx.call_id, ctx.key, ctx.role, ctx.phase, amount):
             block("budget_or_duplicate")
         self.journal.put(ctx.key, event + "dispatch", intent.model_dump(mode="json"))
-        if not self.journal.mark_sent(ctx.call_id):
-            block("claim")
+        try:
+            if not self.journal.mark_sent(ctx.call_id, deadline=ctx.deadline):
+                block("claim")
+        except TimeoutError:
+            block("evaluation_deadline")
 
         start = time.monotonic()
         settled = False

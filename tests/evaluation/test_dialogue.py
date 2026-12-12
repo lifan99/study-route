@@ -539,3 +539,82 @@ def test_omission_distinguishes_definition_from_usage(case, text, expected):
     from evals.dialogue import observe
 
     assert observe(Assertion(kind="omission", expected="avgdl"), turn(case, text)) is expected
+
+
+def test_batched_chat_admits_only_registered_intent(root, case, monkeypatch):
+    item = scenario(case, [dict(node_id="initial", prompt=FIRST)])
+    batch, (key,), profile = fixed_batch(root, item)
+    with (
+        fixed_model() as model,
+        instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        post = app.client.post
+        rejected = []
+
+        def intercepted(url, *, json):
+            for change in (
+                {"request_id": "unregistered"},
+                {"prompt": "换个问题"},
+                {"memory": False},
+                {"tools": []},
+                {"attachment_ids": []},
+            ):
+                res = post(url, json=json | change)
+                assert res.status_code == 403, change
+                rejected.append(change)
+            assert not model.packets and not batch.snapshot()["calls"]
+            return post(url, json=json)
+
+        monkeypatch.setattr(app.client, "post", intercepted)
+        (turn,) = play(Chat(app, batch, key), item, None)
+        assert len(rejected) == 5 and turn.product["state"] == "completed"
+        assert [p["stage"] for p in model.packets] == ["plan", "answer"]
+
+
+@pytest.mark.parametrize(
+    ("change", "reason", "stages"),
+    [
+        ("events.pop(name)", "authorization", []),
+        ('events[name]["node_id"]="other"', "authorization", []),
+        ('events[name]["fingerprint"]="wrong"', "authorization", []),
+        ('events[name]["session_id"]="other"', "authorization", []),
+        ('events["dialogue:clock"]["end"]=0', "evaluation_deadline", ["plan"]),
+    ],
+)
+def test_worker_rechecks_chat_authorization_at_each_dispatch(
+    root, case, monkeypatch, change, reason, stages
+):
+    from evaluation.test_workflow import instrument_child
+
+    item = scenario(case, [dict(node_id="initial", prompt=FIRST)])
+    batch, (key,), profile = fixed_batch(root, item)
+    # The product has accepted the correct request. Simulate a lost or inconsistent
+    # journal read at the worker boundary, independent of the HTTP admission check.
+    instrument_child(
+        monkeypatch,
+        f"""
+read_events = sandbox._events
+context = sandbox._context
+def changed(*args):
+    events = read_events(*args)
+    name = next(n for n in events if n.startswith('chat:submit:'))
+    if not {bool(stages)} or any(e.endswith(':result') for e in events):
+        {change}
+    return events
+def dispatch(*args):
+    sandbox._events = changed
+    try:
+        return context(*args)
+    finally:
+        sandbox._events = read_events
+sandbox._context = dispatch
+""",
+    )
+    with (
+        fixed_model() as model,
+        instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        (turn,) = play(Chat(app, batch, key), item, None)
+    assert [p["stage"] for p in model.packets] == stages
+    assert [b["reason"] for b in turn.product["blocked"]] == [reason]
+    assert len(turn.sent) == len(stages)

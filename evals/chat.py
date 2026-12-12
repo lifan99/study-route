@@ -13,7 +13,7 @@ from .evidence import inventory
 from .journal import Journal
 from .observations import restricted
 from .profile import _digest
-from .sandbox import Instance
+from .sandbox import Instance, chat_submission
 
 
 def _id(value: str) -> str:
@@ -71,19 +71,13 @@ class Chat:
         if node_id is not None and not nodes:
             raise ValueError("unknown dialogue node")
         node_id = nodes[0].node_id if len(nodes) == 1 else None
-        body = dict(
-            activity="chat",
-            session_id=app.session_id,
-            prompt=prompt,
-            tools=["materials"],
-            material_ids=[],
-            editions={},
-            request_id=request_id,
+        body = chat_submission(
+            app.session_id,
+            request_id,
+            prompt,
+            app.case.scene.memory_enabled,
+            app.profile.route(self.key.role).reasoning_effort,
         )
-        if not app.case.scene.memory_enabled:
-            body["memory"] = False
-        if effort := app.profile.route(self.key.role).reasoning_effort:
-            body["reasoning_effort"] = effort
         name = "chat:submit:" + request_id
         fingerprint = _digest(body)
         if prior := self._event(name):

@@ -39,6 +39,7 @@ class CallContext:
     effective: Case | None = None
     request_id: Text | None = None
     step_id: Text | None = None
+    deadline: float | None = None
 
 
 class Window(BaseModel):
