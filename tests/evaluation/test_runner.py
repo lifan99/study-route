@@ -446,3 +446,125 @@ def test_live_profile_cannot_enable_itself(root, bank, monkeypatch):
     with pytest.raises(ValueError):
         execute(j, p, (item,), suite="quick", fixed=fixed, live=True)
     assert not j.snapshot()["calls"]
+
+
+@contextmanager
+def retrieval_miss(item, key):
+    with fixed_model(miss) as model:
+        yield model.endpoint
+
+
+def test_unsettled_probe_preserves_the_control_after_reconciliation(root, case, monkeypatch):
+    from evals.runner import execute
+
+    item = book(case)
+    j, (key,), p = fixed_batch(root, item)
+    slot = Key(key.case_id, key.revision, "control", 1)
+    pending = []
+    settle = Journal.settle
+
+    def lost_cost(self, call, actual, **kwargs):
+        if self.snapshot()["calls"][call]["role"] == "probe":
+            pending.append(call)
+            actual = None
+        return settle(self, call, actual, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Journal, "settle", lost_cost)
+        assert not execute(j, p, (item,), fixed=retrieval_miss)["complete"]
+    assert len(pending) == 1 and j.snapshot()["pending"] == pending
+    assert "diagnosis:final" not in _events(j, key)
+    assert not _events(j, slot)
+    resumed = Journal.open(root, j.batch)
+    resumed.settle(pending[0], 0)
+    assert execute(resumed, p, (item,), fixed=retrieval_miss)["complete"]
+    assert _events(j, key)["diagnosis:final"]["control"]["outcome"] == "fail"
+    assert _events(j, slot)["diagnosis:claim"]["ordinal"] == 1
+    assert sum(c["role"] == "probe" for c in j.snapshot()["calls"].values()) == 1
+
+
+@pytest.mark.parametrize("role", ["probe", "control"])
+def test_interrupted_claim_waits_for_its_owner(root, case, monkeypatch, role):
+    from evals.runner import _Batch, execute
+
+    item = book(case)
+    j, (key,), p = fixed_batch(root, item)
+    slot = Key(key.case_id, key.revision, role, 1)
+    extra = _Batch.extra
+
+    def stop_after_claim(self, claimed, source, free):
+        if claimed == slot:
+            raise KeyboardInterrupt()
+        return extra(self, claimed, source, free)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_Batch, "extra", stop_after_claim)
+        with pytest.raises(KeyboardInterrupt):
+            execute(j, p, (item,), fixed=retrieval_miss)
+    token = _events(j, slot)["diagnosis:claim"]["token"]
+    resumed = Journal.open(root, j.batch)
+    before = j.snapshot()["calls"]
+    assert not execute(resumed, p, (item,), fixed=retrieval_miss)["complete"]
+    assert "diagnosis:final" not in _events(j, key)
+    assert j.snapshot()["calls"] == before
+    assert _events(j, slot)["diagnosis:claim"]["token"] == token
+    # The owner has now verified that it stopped before submission.
+    j.put(slot, "attempt:skipped", dict(reason="interrupted_before_dispatch"))
+    assert execute(resumed, p, (item,), fixed=retrieval_miss)["complete"]
+    assert "diagnosis:final" in _events(j, key)
+    assert not any(c["role"] == role for c in j.snapshot()["calls"].values())
+
+
+@pytest.mark.parametrize("lost", ["command", "call"])
+def test_reopen_cannot_erase_an_unknown_turn(root, bank, monkeypatch, lost):
+    from evals import dialogue
+    from evals.profile import _digest
+    from evals.runner import execute, unresolved
+
+    item = bank[0]
+    j, (key,), p = fixed_batch(root, item)
+    collect = dialogue.collect
+    wait = dialogue._Dialogue.wait
+
+    def lose_call(*args):
+        fact = collect(*args)
+        return fact.model_copy(update={"product": fact.product | dict(unknown=["plan.0"])})
+
+    def lose_confirmation(*args):
+        wait(*args)
+        return "unknown_command"
+
+    with monkeypatch.context() as patch:
+        if lost == "command":
+            patch.setattr(dialogue._Dialogue, "wait", lose_confirmation)
+        else:
+            patch.setattr(dialogue, "collect", lose_call)
+        assert not execute(j, p, (item,), fixed=fixed, suite="quick")["complete"]
+    snap = j.snapshot()
+    assert verdicts(snap)[key].independent == "pending"
+    assert snap["calls"] and not snap["pending"]
+    for _ in range(2):
+        result = execute(Journal.open(root, j.batch), p, (item,), fixed=fixed, suite="quick")
+        assert not result["complete"] and not result["sends"]
+        assert j.snapshot()["calls"] == snap["calls"]
+        assert "batch:sample" not in _events(j, key)
+    fact = next(e["value"] for e in j.read(key) if e["event"].startswith("facts:"))
+    confirmation = dict(facts_digest=_digest(fact))
+    j.put(key, "reconcile:turn:wrong_run", confirmation)
+    assert unresolved(j.snapshot())
+    j.put(key, "reconcile:turn:" + fact["run_id"], confirmation)
+    assert not unresolved(j.snapshot())
+    assert execute(j, p, (item,), fixed=fixed, suite="quick")["complete"]
+    assert j.snapshot()["calls"] == snap["calls"]
+
+
+@pytest.mark.parametrize("digest_matches", [True, False])
+def test_reconciliation_cannot_clear_another_instance(root, bank, digest_matches):
+    from evals.runner import unresolved
+
+    j, (key,), _ = fixed_batch(root, bank[0])
+    j.put(key, "sandbox:created", dict(digest="a" * 64))
+    j.put(key, "attempt:unsettled", dict(reason="instance_pending"))
+    assert unresolved(j.snapshot())
+    j.put(key, "reconcile:instance", dict(digest=("a" if digest_matches else "b") * 64))
+    assert unresolved(j.snapshot()) is not digest_matches

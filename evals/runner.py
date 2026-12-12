@@ -24,7 +24,7 @@ from .preflight import _price, inspect, issues
 from .probes import ProbeSender, search_pair, supplement
 from .profile import Profile, _digest, freeze
 from .review import sample, verdicts
-from .sandbox import Instance, _events, _references, cleanup, instance
+from .sandbox import Instance, _events, _references, cleanup, instance, receipts_complete
 from .suites import is_partial, schedule
 from .transport import ask, direct, guarded, offline_guarded
 
@@ -142,6 +142,38 @@ def _simulate(app: Instance, payload: Obj) -> Obj:
 
 def _paused(snapshot):
     return bool(snapshot["pending"] or snapshot["paused"])
+
+
+def unresolved(snapshot: Obj) -> bool:
+    """Hold the batch until original effects, fees and owned slots are accounted for."""
+    if _paused(snapshot):
+        return True
+    for row in snapshot["attempts"]:
+        events = {r["event"]: r["value"] for r in row["events"]}
+        if not receipts_complete(events):
+            return True
+        if "attempt:unsettled" in events:
+            identity = events.get("sandbox:created", {}).get("digest")
+            if not identity or events.get("reconcile:instance", {}).get("digest") != identity:
+                return True
+        for name, fact in events.items():
+            if not name.startswith("facts:"):
+                continue
+            if fact["product"].get("unknown") or fact["branch"] == "unknown_command":
+                receipt = events.get("reconcile:turn:" + fact["run_id"], {})
+                if receipt.get("facts_digest") != _digest(fact):
+                    return True
+        role = row["key"]["role"]
+        if role == "primary" or "attempt:skipped" in events:
+            continue
+        if role == "control" and "verdict:original" not in events:
+            return True
+        if role == "probe" and events.get("diagnosis:result", {}).get("status") not in {
+            "observed",
+            "skipped",
+        }:
+            return True
+    return False
 
 
 def _facts(rows):
@@ -297,7 +329,10 @@ class _Batch:
             if skipped and "diagnosis:skipped" not in rows:
                 j.put(key, "diagnosis:skipped", skipped)
         for slot in select(j.snapshot()):
-            if slot not in select(j.snapshot()):
+            current = j.snapshot()
+            if unresolved(current):
+                return
+            if slot not in select(current):
                 continue
             source = next(
                 (
@@ -310,6 +345,11 @@ class _Batch:
             if source and claim(j, slot, source.ordinal):
                 with _timed(j, slot, "diagnosis"):
                     self.extra(slot, source, failures[source])
+        # A claimed slot disappears from select before its owner has a result.
+        # Keep the primary's free diagnosis available through any interruption.
+        current = j.snapshot()
+        if unresolved(current) or select(current):
+            return
         for key in failures:
             self.finish_diagnosis(key)
 
@@ -374,28 +414,25 @@ class _Batch:
         j = self.journal
         keys = j.manifest.keys
         for key in keys:
-            if _paused(j.snapshot()):
+            if unresolved(j.snapshot()):
                 return False
             self.attempt(key)
-        if _paused(j.snapshot()):
+        if unresolved(j.snapshot()):
             return False
         if self.suite != "smoke":
             self.diagnose()
         snapshot = j.snapshot()
-        if _paused(snapshot):
+        if unresolved(snapshot) or select(snapshot):
             return False
         results = verdicts(snapshot)
-        settled = True
         for key, app in self.apps.items():
-            if any(
-                f.product.get("unknown") or f.branch == "unknown_command"
-                for f in _facts(_events(j, key))
-            ) or not cleanup(app):
-                settled = False
+            if not cleanup(app):
+                j.put(key, "attempt:unsettled", dict(reason="instance_pending"))
+                return False
         if self.suite == "smoke":
             completed = _events(j, keys[0]).get("smoke:result", {}).get("ok", False)
         else:
-            completed = settled and all(
+            completed = all(
                 k in results and results[k].independent not in ("skipped", "invalid") for k in keys
             )
             if (
@@ -408,7 +445,7 @@ class _Batch:
             else:
                 j.put(keys[0], "batch:calibration", dict(first=False))
             j.put(keys[0], "batch:sample", dict(keys=[asdict(k) for k in sample(j.snapshot())]))
-        return completed and settled
+        return completed
 
 
 def execute(

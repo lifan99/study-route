@@ -493,8 +493,8 @@ class Instance:
         self._release = True
 
 
-def _settled(app):
-    events = _events(app.journal, app.key)
+def receipts_complete(events: Obj) -> bool:
+    """Consult durable receipts, even when no worker remains in this process."""
     for name in events:
         if (
             name.startswith("chat:submit:")
@@ -514,6 +514,12 @@ def _settled(app):
         k.startswith("workflow:command:") and "workflow:accepted:" + v["action"] not in events
         for k, v in events.items()
     ):
+        return False
+    return True
+
+
+def _settled(app):
+    if not receipts_complete(_events(app.journal, app.key)):
         return False
     snapshot = app.journal.snapshot()
     if snapshot["paused"] or any(
