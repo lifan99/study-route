@@ -154,12 +154,27 @@ class Questions(WireModel):
         return self
 
 
+class EffectPreview(BaseModel):
+    # Whitespace in content and diffs is significant.
+    model_config = ConfigDict(extra="forbid")
+    effect_id: Identifier
+    kind: Literal["preview", "confirm"]
+    area: Literal["file", "workspace_memory", "personal_memory"]
+    operation: Literal["create", "append", "overwrite", "delete"]
+    target: str
+    expected_version: str | None
+    digest: str
+    content: str
+    diff: str | None
+    save_as: str | None
+
+
 class WaitCard(WireModel):
     wait_id: Identifier
     expected_revision: int = Field(ge=1, strict=True)
     kind: Literal["answer", "decision"]
     questions: list[WaitQuestion] | None = None
-    preview: dict | None = None
+    preview: EffectPreview | None = None
 
     @model_validator(mode="after")
     def payload(self):

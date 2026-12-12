@@ -21,8 +21,9 @@ def present(db, tid: str) -> bool:
     return bool(
         db.execute(
             """SELECT EXISTS(SELECT 1 FROM runtime_plans WHERE turn_id=?)
-        OR EXISTS(SELECT 1 FROM runtime_waits WHERE turn_id=?)""",
-            (tid, tid),
+        OR EXISTS(SELECT 1 FROM runtime_waits WHERE turn_id=?)
+        OR EXISTS(SELECT 1 FROM runtime_effects WHERE turn_id=?)""",
+            (tid, tid, tid),
         ).fetchone()[0]
     )
 
@@ -85,7 +86,7 @@ def pending(db, snapshot: Snapshot) -> WaitCard | None:
     return card
 
 
-def accept(db, snapshot: Snapshot, cmd: ToolResponse) -> str:
+def accept(db, snapshot: Snapshot, cmd: ToolResponse, *, ports=None) -> str:
     card = pending(db, snapshot)
     if not card or (card.wait_id, card.kind, card.expected_revision) != (
         cmd.wait_id,
@@ -94,7 +95,16 @@ def accept(db, snapshot: Snapshot, cmd: ToolResponse) -> str:
     ):
         raise Conflict("等待位置、类型或版本已改变")
     if cmd.kind == "decision":
-        raise Conflict("此回合没有可执行的操作决定")
+        from . import effects
+
+        decision = effects.decide(db, snapshot.turn_id, card.wait_id, cmd, ports=ports)
+        return json.dumps(
+            {
+                "kind": cmd.kind,
+                "choice": cmd.choice,
+                "approval_digest": decision.change.approval_digest(),
+            }
+        )
     questions = {q.question_id: q for q in card.questions}
     if len(questions) != len(cmd.answers) or questions.keys() != {
         a.question_id for a in cmd.answers
@@ -158,7 +168,7 @@ def _status(row, snapshot):
         if isinstance(data, dict):
             if data.get("status") == "unknown":
                 return "unknown"
-            if data.get("status") in {"failed", "revoked", "unavailable"}:
+            if data.get("status") in {"failed", "revoked", "unavailable", "denied", "rejected"}:
                 return "failed"
         return "completed"
     if state == "completed" and snapshot.phase == "completed":

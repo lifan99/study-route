@@ -11,6 +11,8 @@ MAX_CLAIMS = 64
 
 
 def migrate(db: sqlite3.Connection) -> None:
+    from . import effects
+
     for statement in (
         """CREATE TABLE IF NOT EXISTS runtime_turns(
             id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), capability TEXT NOT NULL,
@@ -52,6 +54,7 @@ def migrate(db: sqlite3.Connection) -> None:
         db.execute("ALTER TABLE runtime_events ADD COLUMN artifact_revision INTEGER")
     ledger.migrate(db)
     interactions.migrate(db)
+    effects.migrate(db)
 
 
 def load(db: sqlite3.Connection, project_id: str, turn_id: str) -> sqlite3.Row:

@@ -2158,6 +2158,38 @@ export interface components {
             /** Note Revision */
             note_revision?: number | null;
         };
+        /** EffectPreview */
+        EffectPreview: {
+            /** Effect Id */
+            effect_id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "preview" | "confirm";
+            /**
+             * Area
+             * @enum {string}
+             */
+            area: "file" | "workspace_memory" | "personal_memory";
+            /**
+             * Operation
+             * @enum {string}
+             */
+            operation: "create" | "append" | "overwrite" | "delete";
+            /** Target */
+            target: string;
+            /** Expected Version */
+            expected_version: string | null;
+            /** Digest */
+            digest: string;
+            /** Content */
+            content: string;
+            /** Diff */
+            diff: string | null;
+            /** Save As */
+            save_as: string | null;
+        };
         /** Enabled */
         Enabled: {
             /** Enabled */
@@ -2917,10 +2949,7 @@ export interface components {
             kind: "answer" | "decision";
             /** Questions */
             questions?: components["schemas"]["WaitQuestion"][] | null;
-            /** Preview */
-            preview?: {
-                [key: string]: unknown;
-            } | null;
+            preview?: components["schemas"]["EffectPreview"] | null;
         };
         /** WaitOption */
         WaitOption: {

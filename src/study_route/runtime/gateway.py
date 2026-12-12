@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Protocol
 from uuid import uuid4
 
-from . import interactions, ledger, store
+from . import effects, interactions, ledger, store
 from .contracts import Conflict, Publisher, StepInput, Submission, WaitCard
 from .ledger import Limits
 from .tool_budget import GENERAL_TOOL_PROTOCOL, stage_cap
@@ -346,6 +346,14 @@ class Execution:
             )
             return result
 
+    def mutate(self, bound) -> dict:
+        if getattr(self.ports, "tool_protocol_version", None) != GENERAL_TOOL_PROTOCOL:
+            raise Failure("model_output_invalid")
+        try:
+            return effects.execute(self, bound)
+        except Conflict:
+            raise Failure("scope_changed") from None
+
     def read_tool(self, step: str, start: Callable) -> dict:
         """Read a bounded observation and verified references under one ownership fence."""
         if not step.startswith("read."):
@@ -617,12 +625,17 @@ class Execution:
                 if result.wait is not None:
                     if self.generation >= store.MAX_CLAIMS:
                         raise Failure("budget_exhausted")
-                    if not result.wait_step or result.wait.get("kind") != "answer":
+                    if not result.wait_step:
+                        raise Failure("model_output_invalid")
+                    payload = result.wait
+                    if result.wait_step.startswith("write."):
+                        payload = effects.preview(db, self.tid, result.wait_step)
+                    elif payload.get("kind") != "answer":
                         raise Failure("model_output_invalid")
                     card = WaitCard(
                         wait_id=uuid4().hex,
                         expected_revision=store.snapshot(row).revision + 1,
-                        **result.wait,
+                        **payload,
                     )
                 elif result.question is not None:
                     if (

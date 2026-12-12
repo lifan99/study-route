@@ -389,9 +389,9 @@ class TurnService:
                 raise Conflict("聊天权限已改变")
             try:
                 gateway.verified_editions(db, cap, row["project_id"], tid, scope, action="resume")
+                answer = interactions.accept(db, store.snapshot(row), cmd, ports=cap.ports)
             except gateway.Failure:
                 raise Conflict("聊天权限已改变") from None
-            answer = interactions.accept(db, store.snapshot(row), cmd)
         if isinstance(cmd, Answer):
             answer = cmd.answer
             if cmd.wait_id != row["wait_id"]:

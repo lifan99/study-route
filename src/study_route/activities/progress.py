@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 from study_route.agent.model import before_model_call, model_usage
-from study_route.runtime import interactions
+from study_route.runtime import effects, interactions
 from study_route.runtime import store as runtime_store
 from study_route.runtime.gateway import Failure, GatewayCapability
 from study_route.turns.questions import SubmissionConflict
@@ -116,6 +116,7 @@ def chat_status(db, turn, *, visible: bool, output: dict | None = None) -> ChatR
         if visible
         else None,
         pending=interactions.pending(db, snapshot) if visible else None,
+        effects=effects.receipts(db, snapshot.turn_id) if visible else None,
     )
 
 

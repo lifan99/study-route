@@ -167,6 +167,8 @@ class ToolExecution(Protocol):
         start: Callable[[Any, str, Mapping[str, str]], list[dict]],
     ) -> list[dict]: ...
 
+    def mutate(self, bound: BoundTool) -> dict: ...
+
     def read_tool(self, step: str, start: Callable) -> dict: ...
 
     def external(
@@ -179,6 +181,21 @@ class ToolExecution(Protocol):
 
 
 @dataclass(frozen=True)
+class WriteTool:
+    """Trusted domain ports. Only the host can select a target version or call apply.
+
+    scope returns the current (ToolScope, dependencies). draft and version must be
+    read-only. stage may reserve a durable file intent before atomic publication.
+    """
+
+    scope: Callable
+    draft: Callable
+    version: Callable
+    apply: Callable
+    stage: Callable | None = None
+
+
+@dataclass(frozen=True)
 class ToolDefinition:
     name: str
     version: str
@@ -188,7 +205,7 @@ class ToolDefinition:
     visible: Callable[[TurnView], bool]
     normalize: Callable[[BaseModel, BindContext], dict[str, Any]]
     restore: Callable[[dict[str, Any], BindContext], dict[str, Any]]
-    execute: Callable[[BoundTool, ToolExecution], ToolResult]
+    execute: Callable[[BoundTool, ToolExecution], ToolResult] | WriteTool
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not _NAME.fullmatch(self.name):
@@ -201,7 +218,15 @@ class ToolDefinition:
             raise ToolConfigurationError("工具参数必须是严格的模型")
         if self.channel not in _CHANNELS:
             raise ToolConfigurationError("工具通道无效")
-        for callback in (self.visible, self.normalize, self.restore, self.execute):
+        callbacks = (self.execute,)
+        if isinstance(self.execute, WriteTool):
+            if self.channel != "write":
+                raise ToolConfigurationError("写入服务只能绑定到写入工具")
+            writer = self.execute
+            callbacks = (writer.scope, writer.draft, writer.version, writer.apply)
+            if writer.stage is not None:
+                callbacks += (writer.stage,)
+        for callback in (self.visible, self.normalize, self.restore, *callbacks):
             if not callable(callback):
                 raise ToolConfigurationError("工具定义缺少受信回调")
         schema = self.parameters.model_json_schema()
@@ -346,10 +371,26 @@ class ToolCatalog:
             raise ToolInputInvalid("工具计划槽与绑定不符")
         return bound
 
+    def writer(self, name: str, version: str) -> WriteTool | None:
+        definition = self.get(name)
+        if (
+            definition
+            and definition.version == version
+            and isinstance(definition.execute, WriteTool)
+        ):
+            return definition.execute
+        return None
+
     def execute(self, bound: BoundTool, execution: ToolExecution) -> ToolResult:
         definition = self.get(bound.tool)
         if definition is None or definition.version != bound.version:
             raise ToolConfigurationError("工具定义在执行时已改变")
+        if definition.channel != bound.channel:
+            raise ToolConfigurationError("工具通道已改变")
+        if bound.channel == "write":
+            if not self.writer(bound.tool, bound.version):
+                raise ToolConfigurationError("写入工具缺少受控写入服务")
+            return ToolResult("write", **execution.mutate(bound))
         result = definition.execute(bound, execution)
         if not isinstance(result, ToolResult) or result.channel != bound.channel:
             raise ToolConfigurationError("工具执行结果与通道不符")

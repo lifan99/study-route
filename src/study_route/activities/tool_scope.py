@@ -236,3 +236,13 @@ def require(db, scope: ToolScope, action: str, refs: tuple[str, ...]) -> None:
     # External requests carry only separately authorized public data. For any
     # derived result, omitted references cannot narrow the server-recorded union.
     checked(db, scope, action, refs if action == "external" else seen)
+
+
+def for_write(db, pid: str, tid: str, recipient: str) -> tuple[ToolScope, tuple[str, ...]]:
+    """A writer inherits every source seen by the planner, even without citations."""
+    scope = pin(db, pid, tid, recipient)
+    if not scope.private:
+        raise Failure("egress_denied")
+    refs = dependencies(db, tid)
+    require(db, scope, "commit", refs)
+    return scope, refs
