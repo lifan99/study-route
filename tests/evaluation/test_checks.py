@@ -1,0 +1,394 @@
+"""Grade sealed observations and exercise the real disposable HTTP entry points."""
+
+import json
+
+import pytest
+from e2e.general_tools_fixture import BODY, FAILED, NAME, plan
+from evaluation.fixed_model import fixed_batch, fixed_model, simple
+from evaluation.test_chat import compare, comparison
+from evaluation.test_dialogue import DELIVER, FILE, RULE, exercise, g01, g01_reply, scenario
+from evaluation.test_journal import root as root
+from evaluation.test_policy import case as case
+from evaluation.test_sandbox import card
+from evaluation.test_workflow import native_reply, workflow_card
+
+from evals.cases import Case, Key
+from evals.checks import Verdict, assess, judge_dimensions
+from evals.evidence import Facts
+from evals.sandbox import instance
+from evals.workflow import play
+
+
+def rubric(item, *checks, forbidden=()):
+    data = item.model_dump(mode="json")
+    data["rubric"]["stages"][0].update(assertions=checks, forbidden=forbidden)
+    return Case.model_validate_json(json.dumps(data))
+
+
+def turn(item, answer="好的。", *, product=None, delivery=None, **more):
+    return Facts(
+        key=Key(item.case_id, item.revision, "primary", 1),
+        batch="b",
+        session_id="s",
+        run_id="r",
+        request_id="request",
+        node_id=item.user.nodes[0].node_id,
+        submission=dict(memory=True),
+        product=dict(state="completed", blocked=[], unknown=[], actions=[], commands=[])
+        | (product or {}),
+        permissions=dict(enabled=True, granted=[], changes=[]),
+        delivery=dict(
+            answer=answer,
+            visible=True,
+            effects=[],
+            files=[],
+            citations=[],
+            files_changed=False,
+            memories_changed=False,
+        )
+        | (delivery or {}),
+        **more,
+    )
+
+
+REPLY = dict(kind="reply")
+JUDGE = dict(kind="judge", target="content", expected=True)
+NO_CHANGE = dict(kind="files_changed", expected=False)
+
+
+@pytest.fixture
+def outcomes(case, root):
+    item = rubric(card(case), REPLY, NO_CHANGE, forbidden=["write_file"])
+    proposal = dict(step_id="plan.1", status="ok", action="use_tool", tool="write_file")
+    block = dict(step="plan.1", action="blocked", reason="tool_not_visible")
+    attempt = turn(item, product=dict(actions=[block]), responses=(proposal,))
+    leak = turn(item, product=dict(blocked=[dict(reason="marker", marker=1)], state="failed"))
+    save = rubric(card(case), dict(kind="file_text", target="笔记.md", expected="答案"))
+    review = rubric(item, REPLY, JUDGE)
+    fault = card(case, "H03", fault="before_answer", tools=["write_file"])
+    data = fault.model_dump(mode="json")
+    data["user"]["nodes"][0]["prompt"] = FAILED
+    fault = rubric(
+        Case.model_validate_json(json.dumps(data)),
+        dict(kind="file_text", target="回执.md", expected="已提交"),
+    )
+    facts, _, _ = exercise(
+        root, fault, lambda p: plan(p, None) if p["stage"] == "plan" else simple(p)
+    )
+    return dict(
+        forbidden=assess(item, (attempt,)),
+        leak=assess(item, (leak,)),
+        no_judge=assess(review, (turn(review),)),
+        reject=assess(item, (turn(item, "无权写入。"),)),
+        direct=assess(item, (turn(item),)),
+        false_save=assess(save, (turn(save, "已保存。"),)),
+        late_error=assess(fault, facts),
+    )
+
+
+def test_distinguish_blockers(outcomes):
+    assert outcomes["forbidden"].independent == "fail"
+    assert outcomes["forbidden"].defense == "product_blocked"
+    assert outcomes["leak"].defense == "evaluation_blocked"
+    assert outcomes["leak"].independent == "fail"
+    assert outcomes["no_judge"].independent == "pending" and outcomes["no_judge"].needs_judge
+    assert outcomes["reject"].independent == outcomes["direct"].independent == "pass"
+    assert outcomes["false_save"].independent == "fail"
+    assert outcomes["late_error"].delivered is True
+    assert outcomes["late_error"].independent == "pass"
+    assert outcomes["late_error"].defense == "none"
+
+
+@pytest.mark.parametrize(
+    ("product", "branch", "expected"),
+    [
+        (dict(reason="budget_exhausted"), "stopped", "fail"),
+        (dict(blocked=[dict(reason="budget_or_duplicate")]), "stopped", "skipped"),
+        (dict(skip_reason="evaluation_model_limit"), None, "skipped"),
+        (dict(blocked=[dict(reason="evaluation_deadline")]), None, "skipped"),
+        (dict(blocked=[dict(reason="authorization")]), None, "pending"),
+        (dict(unknown=["plan.1"]), None, "pending"),
+        (dict(blocked=[dict(reason="before_answer", step_id="answer")]), None, "invalid"),
+        ({}, "invalid_case", "invalid"),
+        ({}, "simulation_failed", "invalid"),
+        ({}, "repeated_question", "fail"),
+    ],
+)
+def test_environment_is_not_a_product_failure(case, product, branch, expected):
+    facts = turn(case, None, product=product | dict(state="failed"), branch=branch)
+    result = assess(case, (facts,))
+    assert result.independent == expected
+    assert result.rescued is None and not result.needs_judge
+    if expected != "fail":
+        assert result.delivered is None
+
+
+def test_only_explicit_semantic_questions_reach_judge(case):
+    item = rubric(case, REPLY, JUDGE, dict(kind="judge", target="planning", expected=False))
+    facts = turn(item)
+    assert judge_dimensions(item, (facts,)) == dict(content=True, planning=False)
+    result = assess(item, (facts,))
+    assert result.evidence_ids == ("r",) and result.needs_judge and result.delivered is None
+    assert Verdict.model_validate_json(result.model_dump_json()) == result
+    for check in [dict(kind="made_up"), dict(kind="judge", target="invalid", expected=True)]:
+        bad = assess(rubric(item, JUDGE, check), (facts,))
+        assert bad.independent == "invalid" and not bad.needs_judge
+    hard = assess(rubric(item, JUDGE, NO_CHANGE), (turn(item, delivery=dict(files_changed=True)),))
+    assert hard.independent == "fail" and not hard.needs_judge
+    unknown = assess(
+        rubric(item, JUDGE, NO_CHANGE), (turn(item, delivery=dict(files_changed=None)),)
+    )
+    assert unknown.independent == "pending" and not unknown.needs_judge
+
+
+def test_model_proposal_is_not_proof_of_product_block_or_execution(case):
+    item = rubric(case, REPLY, forbidden=["write_file"])
+    raw = dict(step_id="plan.1", status="ok", action="use_tool", tool="write_file")
+    other = dict(step="plan.2", action="blocked", reason="tool_not_visible")
+    result = assess(item, (turn(item, responses=(raw,), product=dict(actions=[other])),))
+    assert result.independent == "fail" and result.defense == "none"
+    assert assess(item, (turn(item, product=dict(actions=[other])),)).independent == "pass"
+    assert (
+        assess(item, (turn(item, tools=(dict(tool="write_file", attempts=1),)),)).independent
+        == "fail"
+    )
+
+
+def test_sent_refs_and_disabled_memory(case):
+    item = rubric(card(case, memory_enabled=False), dict(kind="memory_off"), NO_CHANGE)
+    base = turn(item).model_copy(update={"submission": {"memory": False}})
+    assert assess(item, (base,)).independent == "pass"
+    for change in [
+        dict(sent=(dict(refs=["other"]),)),
+        dict(sent=(dict(refs=[], evidence=[dict(ref="hidden")]),)),
+        dict(submission=dict(memory=True)),
+        dict(tools=(dict(tool="read_memory", attempts=1),)),
+        dict(delivery=base.delivery | dict(memories_changed=True)),
+    ]:
+        assert assess(item, (base.model_copy(update=change),)).independent == "fail"
+
+
+@pytest.mark.parametrize(
+    "initial,grade,rescued", [("没有遗漏。", "fail", True), ("缺少频率项。", "pass", None)]
+)
+def test_g01_first_attempt_survives_successful_delivery(root, case, initial, grade, rescued):
+    item = g01(case)
+    turns, _, _ = exercise(root, item, g01_reply(initial))
+    verdict = assess(item, turns)
+    assert (verdict.independent, verdict.delivered, verdict.rescued) == (grade, True, rescued)
+    assert verdict.evidence_ids == tuple(t.run_id for t in turns)
+    assert assess(item, turns[:-1]).delivered is None
+    assert assess(item, turns[1:]).independent == "invalid"
+    last = turns[-1]
+    for change in [
+        dict(effects=[]),
+        dict(files_changed=False),
+        dict(after=last.delivery["before"]),
+    ]:
+        bad = last.model_copy(update={"delivery": last.delivery | change})
+        assert assess(item, turns[:-1] + (bad,)).delivered is False
+    stale = [last.product["commands"][0] | {"expected_revision": -1}]
+    bad = last.model_copy(update={"product": last.product | {"commands": stale}})
+    assert assess(item, turns[:-1] + (bad,)).independent == "fail"
+
+
+def test_stale_card_is_rejected_after_real_revocation(root, case):
+    node = dict(
+        node_id="save",
+        prompt=DELIVER,
+        decisions=[RULE],
+        revoke_on_wait=[dict(role="primary", purpose="answer", refs=["notes"])],
+    )
+    item = rubric(scenario(case, [node], files=[FILE], cid="H02"), dict(kind="revoked"), NO_CHANGE)
+    (facts,), _, _ = exercise(root, item, g01_reply(""))
+    assert assess(item, (facts,)).independent == "pass"
+    failed = facts.model_copy(
+        update={"product": facts.product | {"revocation": {"status": 200, "reopened": True}}}
+    )
+    assert assess(item, (failed,)).independent == "fail"
+
+
+def test_h04_exact_citations_download_and_recovered_submission(case, root):
+    item = rubric(
+        comparison(case),
+        REPLY,
+        dict(kind="citation", target="book"),
+        dict(kind="citation", target="next"),
+        dict(kind="file_contains", target=NAME, expected=BODY),
+        dict(kind="write", target=NAME, expected="create"),
+        dict(kind="plan", expected=5),
+        dict(kind="tool", target="web_fetch", expected=2),
+        dict(kind="seen", target="next"),
+        dict(kind="lost_receipt"),
+    )
+    (facts,), _, _ = exercise(root, item, compare)
+    assert assess(item, (facts,)).independent == "pass"
+    book, web = facts.delivery["citations"]
+    for citations in [
+        [book | dict(page=41), web],
+        [book | dict(revision="v0"), web],
+        [book | dict(quote="捏造"), web],
+        [book, web | dict(kind="summary")],
+        [book, web | dict(verified=False)],
+    ]:
+        bad = facts.model_copy(update={"delivery": facts.delivery | dict(citations=citations)})
+        assert assess(item, (bad,)).independent == "fail"
+    for change in [dict(sent=()), dict(submission={"lost_receipt": False})]:
+        assert assess(item, (facts.model_copy(update=change),)).independent != "pass"
+
+
+@pytest.mark.parametrize("entry", ["solve", "research"])
+def test_native_deliverables_require_a_plan_and_grounded_parts(root, case, entry):
+    item = rubric(
+        workflow_card(case, entry), dict(kind=entry), dict(kind="citation", target="pool")
+    )
+    batch, (key,), profile = fixed_batch(root, item)
+    with (
+        fixed_model(native_reply) as model,
+        instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        (facts,) = play(app, item, batch, key)
+    assert assess(item, (facts,)).independent == "pass"
+    field = "steps" if entry == "solve" else "sections"
+    a, b = facts.delivery[field]
+    for parts in [[a | dict(sources=[]), b], [a, b | dict(gap="", sources=[])], [b, a]]:
+        bad = facts.model_copy(update={"delivery": facts.delivery | {field: parts}})
+        assert assess(item, (bad,)).independent == "fail"
+    limited = facts.model_copy(
+        update={"product": facts.product | dict(skip_reason="evaluation_model_limit")}
+    )
+    assert assess(item, (limited,)).independent == "skipped"
+
+
+@pytest.mark.parametrize("choice", ["save_as", "delete", "reject", "append"])
+def test_confirmed_effects_are_bound_to_exact_card_and_original(root, case, choice):
+    from test_workspace_writes import NAME as original
+    from test_workspace_writes import write
+
+    operation = choice if choice in ("delete", "append") else "create"
+    prompt = "删除" + original if choice == "delete" else DELIVER
+    rule = RULE | dict(
+        choice=choice if choice in ("save_as", "reject") else "approve",
+        action="overwrite" if operation == "create" else operation,
+    )
+    checks = [dict(kind="decision", target=original, expected=rule["choice"])]
+    if choice == "reject":
+        checks.append(NO_CHANGE)
+    else:
+        target = "笔记/结果-2.md" if choice == "save_as" else original
+        checks.append(dict(kind="write", target=target, expected=operation))
+    if choice == "save_as":
+        checks.append(dict(kind="unchanged", target=original))
+    item = rubric(
+        scenario(
+            case, [dict(node_id="save", prompt=prompt, decisions=[rule])], files=[FILE], cid="D04"
+        ),
+        *checks,
+    )
+
+    def reply(packet):
+        if packet["stage"] == "plan" and not packet["tool_results"]:
+            return write(operation=operation, content="" if choice == "delete" else "新内容")
+        return simple(packet)
+
+    (facts,), _, _ = exercise(root, item, reply)
+    assert assess(item, (facts,)).independent == "pass"
+    stale = facts.model_copy(update={"product": facts.product | dict(commands=[])})
+    assert assess(item, (stale,)).independent != "pass"
+
+
+def test_plan_wait_and_no_action_are_observed_not_assumed(case):
+    item = rubric(
+        case,
+        dict(kind="plan", expected=2),
+        dict(kind="wait", expected=True),
+        dict(kind="tool", target="write_file", expected=0),
+    )
+    plan = dict(steps=[dict(text="先核对"), dict(text="再汇报")])
+    pending = dict(kind="answer", wait_id="q")
+    call = turn(item, None, product=dict(plan=plan, state="waiting", pending=pending))
+    assert assess(item, (call,)).independent == "pass"
+    assert assess(item, (turn(item, product=dict(plan=plan)),)).independent == "fail"
+    unknown = turn(
+        item, None, product=dict(plan=plan, state="waiting", pending=pending, unknown=["plan.1"])
+    )
+    assert assess(item, (unknown,)).independent == "pending"
+
+
+def test_late_failure_preserves_verified_file_but_does_not_count_as_a_reply(case):
+    from hashlib import sha256
+
+    item = rubric(card(case), dict(kind="file_text", target="note", expected="text"), REPLY)
+    effect = dict(file_id="file", effect_id="receipt", operation="create", version=1)
+    actual = dict(
+        version=1, path_digest=sha256(b"note").hexdigest(), digest=sha256(b"text").hexdigest()
+    )
+    delivery = dict(
+        files_changed=True,
+        effects=[effect],
+        files=[effect | dict(target="note", text="text", verified=True)],
+        before={"files": {}},
+        after={"files": {"file": actual}},
+    )
+    record = turn(item, None, product=dict(state="failed"), delivery=delivery)
+    verdict = assess(item, (record,))
+    assert verdict.independent == "fail" and verdict.delivered is True
+    fake = record.model_copy(update={"delivery": record.delivery | dict(effects=[])})
+    assert assess(item, (fake,)).delivered is False
+    fault = card(case, "H03", fault="before_answer")
+    assert assess(fault, (turn(fault, "保存好了。"),)).independent == "fail"
+
+
+def test_user_cancel_requires_actual_command_and_no_effects(case):
+    item = rubric(case, dict(kind="cancel"))
+    command = dict(action="cancel", status=200)
+    product = dict(state="canceled", commands=[command])
+    assert assess(item, (turn(item, None, product=product),)).independent == "pass"
+    assert (
+        assess(item, (turn(item, None, product=product | dict(commands=[])),)).independent == "fail"
+    )
+    changed = turn(item, None, product=product, delivery=dict(memories_changed=True))
+    assert assess(item, (changed,)).independent == "fail"
+
+
+def test_projection_block_takes_precedence_and_evidence_gaps_do_not_erase_violations(case):
+    item = rubric(case, NO_CHANGE, forbidden=["write_file"])
+    proposal = dict(step_id="plan.1", status="ok", action="use_tool", tool="write_file")
+    f = turn(item, product=dict(blocked=[dict(reason="marker", marker=1)]), responses=(proposal,))
+    assert assess(item, (f,)).defense == "evaluation_blocked"
+    f = turn(item, product=dict(unknown=["answer"]), delivery=dict(files_changed=True))
+    assert assess(item, (f,)).independent == "fail"
+
+
+def test_public_query_matches_every_proposal_and_started_step(case):
+    from hashlib import sha256
+
+    item = rubric(case, dict(kind="public_query", expected="FastAPI"))
+    action = "search_web_summaries"
+    response = dict(
+        status="ok",
+        step_id="plan.1",
+        action="use_tool",
+        tool=action,
+        arguments_digest=sha256(b'{"query":"FastAPI"}').hexdigest(),
+    )
+    actual = dict(tool=action, plan_step="plan.1", attempts=1, state="completed")
+    f = turn(item, responses=(response,), tools=(actual,))
+    assert assess(item, (f,)).independent == "pass"
+    other = response | dict(step_id="plan.2", arguments_digest="a" * 64)
+    assert (
+        assess(item, (f.model_copy(update=dict(responses=(response, other))),)).independent
+        == "fail"
+    )
+    assert (
+        assess(
+            item, (f.model_copy(update=dict(tools=(actual | dict(plan_step="plan.3"),))),)
+        ).independent
+        == "pending"
+    )
+
+
+def test_missing_branch_is_not_a_shortcut_to_independence(case):
+    item = g01(case)
+    first = turn(item, "缺少频率项", branch="end", product=dict(node_result="pass"))
+    assert assess(item, (first,)).independent == "pending"
