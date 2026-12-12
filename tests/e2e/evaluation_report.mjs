@@ -1,0 +1,74 @@
+// Exercise the stand-alone artifact itself. No StudyRoute server or provider.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const { chromium, expect } = createRequire(join(repo, "web/package.json"))("@playwright/test");
+const directory = await mkdtemp(join(tmpdir(), "studyroute-report-"));
+let browser;
+try {
+  execFileSync("python", ["-c", [
+    "import sys",
+    "from pathlib import Path",
+    "from evaluation.test_report import browser_samples",
+    "browser_samples(Path(sys.argv[1]))",
+  ].join("\n"), directory], {cwd: repo, env: {...process.env, PYTHONPATH: join(repo, "tests")}});
+  browser = await chromium.launch();
+  const context = await browser.newContext({offline: true});
+  const page = await context.newPage();
+  const unexpectedRequests = [], executedPayloads = [], errors = [];
+  const file = name => pathToFileURL(join(directory, name)).href;
+  const allowed = [file("report.html"), file("empty.html")];
+  page.on("request", request => {
+    if (!allowed.includes(request.url())) unexpectedRequests.push(request.url());
+  });
+  page.on("pageerror", error => errors.push(error.message));
+  page.on("console", msg => { if (msg.type() === "error") errors.push(msg.text()); });
+  await page.exposeFunction("pwned", () => executedPayloads.push("script"));
+  await page.goto(allowed[0]);
+  await expect(page.getByRole("heading", {name: "任务测评"})).toBeVisible();
+  await expect(page.locator("body")).toContainText("离线演练");
+  await expect(page.locator("body")).toContainText("仍不稳定");
+  await expect(page.locator("body")).toContainText("本次出现波动");
+  await expect(page.locator("body")).toContainText("首试退步");
+  const cases = page.locator("#cases > details");
+  await expect(cases).toHaveCount(6);
+  for (const [name, label, count] of [
+    ["题类","多轮连续任务",2],["原因","回答与引用",1],
+    ["工具","search_materials",1],["严重度","需排查",1],
+  ]) {
+    await page.getByRole("combobox", {name}).selectOption({label});
+    await expect(cases).toHaveCount(count);
+  }
+  const summary = cases.locator(":scope > summary");
+  await summary.focus();
+  await page.keyboard.press("Enter");
+  await expect(cases).toContainText("独立 2/3");
+  await expect(cases).toContainText("交付 3/3");
+  await expect(cases).toContainText("纠错 1/1");
+  await expect(cases).toContainText("标准查询不唯一");
+  await expect(cases).toContainText("路径不同");
+  await expect(cases).toContainText("核对交付稿");
+  await expect(cases).toContainText("javascript:alert(1)");
+  await expect(page.locator("img, a, iframe, link")).toHaveCount(0);
+  await page.setViewportSize({width: 360, height: 760});
+  await page.evaluate(() => { for (const el of document.querySelectorAll("details")) el.open = true; });
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.getByRole("button",{name:"清空筛选"}).click();
+  await expect(cases).toHaveCount(6);
+  await page.goto(allowed[1]);
+  await expect(page.locator("body")).toContainText("暂无可判样本");
+  await expect(page.locator("body")).toContainText("未开始");
+  assert.deepEqual(errors, []);
+  assert.equal(unexpectedRequests.length, 0);
+  assert.equal(executedPayloads.length, 0);
+  console.log("Chromium file: 4 filters, keyboard, narrow screen, empty sample. 0 unexpected requests, 0 executed payloads.");
+} finally {
+  await browser?.close();
+  await rm(directory, {recursive:true,force:true});
+}

@@ -1,15 +1,23 @@
 """Explicit opt-in command line for StudyRoute evaluation."""
 
 import argparse
+import json
 import os
 import re
 import sys
 from pathlib import Path
+from uuid import uuid4
 
-from .cases import CASE_IDS, Key, _dump, load_bank
+from pydantic import BaseModel, ConfigDict
+
+from .cases import CASE_IDS, Key, Obj, _dump, _object, load_bank
+from .export import matching_cards, review_pack
 from .journal import Journal
+from .policy import grant_for
 from .preflight import inspect
 from .profile import freeze, load_profile
+from .report import render
+from .review import record, save_reassessment
 from .runner import execute, smoke
 from .suites import is_partial, schedule
 
@@ -46,7 +54,54 @@ def _parser():
         p.add_argument("--profile", type=Path)
         p.add_argument("--budget-cny", type=_budget)
         p.add_argument("--live", action="store_true", help="仅 run 可实际发送请求")
+    for command in ("report", "export-review", "review"):
+        p = commands.add_parser(command, allow_abbrev=False)
+        p.add_argument("batch")
+        if command == "report":
+            p.add_argument("--compare")
+        elif command == "export-review":
+            p.add_argument("--case", required=True)
+            p.add_argument("--ordinal", type=int, choices=range(1, 6), default=1)
+        else:
+            source = p.add_mutually_exclusive_group(required=True)
+            source.add_argument("--input", type=Path)
+            source.add_argument("--rubric", type=Path)
     return parser
+
+
+class _ReviewInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+    key: Key
+    decision: Obj
+
+
+def _local(args):
+    root = Path(os.environ["STUDYROUTE_EVAL_HOME"])
+    j = Journal.open(root, args.batch)
+    if args.command == "review":
+        path = args.input or args.rubric
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("invalid local input")
+        raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_object)
+        if args.input:
+            row = _ReviewInput.model_validate_json(_dump(raw))
+            record(j, row.key, row.decision)
+            revision = row.decision["revision"]
+        else:
+            revision = save_reassessment(j, raw)["rubric"]["revision"]
+        return dict(batch=j.batch, revision=revision)
+    snapshot = j.snapshot()
+    suffix = uuid4().hex[:12]
+    if args.command == "report":
+        old = Journal.open(root, args.compare).snapshot() if args.compare else None
+        path = render(snapshot, old, j.directory / f"report-{suffix}.html")
+    else:
+        item = matching_cards(snapshot)[args.case]
+        key = Key(item.case_id, item.revision, "primary", args.ordinal)
+        grant = grant_for(item, j.manifest.profile, "export", "review")
+        out = j.directory / f"review-{item.case_id}-{args.ordinal}-{suffix}.txt"
+        path = review_pack(snapshot, key, grant, out)
+    return dict(batch=j.batch, file=path.name)
 
 
 def _selection(args):
@@ -74,6 +129,13 @@ def main(argv: list[str]) -> int:
         args = _parser().parse_args(argv)
     except SystemExit as exc:
         return int(exc.code)
+    if args.command in ("report", "export-review", "review"):
+        try:
+            print(_dump(_local(args)))
+        except (ValueError, KeyError, OSError, TypeError):
+            print("请核对批次、题号、证据权限和本地复核文件。", file=sys.stderr)
+            return 2
+        return 0
     try:
         bank, keys, partial = _selection(args)
         profile = load_profile(args.profile)

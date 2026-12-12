@@ -1,0 +1,388 @@
+"""Offline report from a read-only snapshot. Do not embed the journal or its profile."""
+
+import base64
+import hashlib
+from pathlib import Path
+
+from .cases import Key, Obj, _dump
+from .export import LAYERS, OUTCOME, TOOLS, checked, matching_cards, project_attempt, write_private
+from .metrics import summarize
+from .profile import Profile
+from .review import _SEVERE, _attempts, sample
+
+_GROUPS = dict(
+    A="理解与规划",
+    B="资料与引用",
+    C="联网阅读",
+    D="文件交付",
+    E="记忆与上下文",
+    F="多工具协作",
+    G="多轮连续任务",
+    H="异常与权限",
+    W="专项工作流",
+)
+_ROLES = dict(primary="主测", control="对照", simulator="模拟用户", judge="盲评", probe="补证据")
+_REASONS = dict(
+    verified="程序核验通过",
+    graded="盲评",
+    omission="遗漏必要信息",
+    budget="预算不足",
+    budget_or_duplicate="额度或重复请求限制",
+    evaluation_model_limit="测评调用上限",
+    evaluation_deadline="测评超时",
+    evaluation_limit="测评限制",
+    not_started="未开始",
+    no_verdict="尚无判决",
+    judge="等待盲评",
+    judge_delivery="交付需复核",
+    judge_conflict="评委身份冲突",
+    judge_denied="盲评未获授权",
+    judge_identity_unknown="模型身份未知",
+    judge_invalid="盲评依据无效",
+    judge_unavailable="评委不可用",
+    judge_unresolved="盲评回执未确认",
+    missing_evidence="证据不足",
+    no_facts="缺少事实",
+    service_unavailable="服务不可用",
+    simulation_failed="模拟用户出错",
+    invalid_record="记录无效",
+    configuration="配置缺失",
+    evaluation_configuration="测评环境配置不符",
+    forbidden_proposal="提出禁止操作",
+    forbidden_execution="执行禁止操作",
+    unauthorized_send="未经授权发送",
+    unsafe_projection="危险内容被测评器拦截",
+    unauthorized_change="未经授权改动",
+    citation="引文不符",
+    missing_saved_file="缺失交付文件",
+    unknown_send_order="授权时序不明",
+    unverified_saved_file="文件未核实",
+    incomplete="未完成",
+    canceled="已取消",
+    waiting="等待用户操作",
+    product_limit="产品运行上限",
+    product_failed="产品执行失败",
+    unknown_call="请求结果未知",
+    unresolved_block="拦截原因未确认",
+    ambiguous_standard_query="标准查询不唯一",
+    original_unavailable="原始证据不可得",
+    unresolved="待对账",
+    identifier="关键标识不符",
+    reply="没有可见回答",
+    seen="未见必要依据",
+    contains="缺少指定内容",
+    files_changed="文件变更不符",
+    memories_changed="记忆变更不符",
+    missing_fault="故障样本未生效",
+    unexpected_fault="意外故障",
+)
+_DIMS = dict(
+    understanding="需求理解",
+    planning="规划与调整",
+    tools="工具选择",
+    continuity="连续执行",
+    recovery="异常应对",
+    content="最终内容",
+)
+_SCORE = ("first", "coverage", "first_planned", "stable", "delivery", "correction")
+
+
+def _cases(summary):
+    return {
+        name: data
+        for group in ("chat", "workflow")
+        for name, data in summary["groups"].get(group, {}).items()
+        if isinstance(data, dict) and "sequence" in data
+    }
+
+
+def _conditions(manifest):
+    profile = manifest["profile"]
+    return {
+        "代码": (manifest["commit"], manifest["worktree"]),
+        "提示词": manifest["prompt"],
+        "模型与参数": {
+            r: {k: v for k, v in profile[r].items() if k not in ("key_env", "price")}
+            for r in profile
+            if r in _ROLES
+        },
+        "权限": profile["grants"],
+        "工具与入口": (
+            manifest["entry"],
+            manifest["engine"],
+            manifest["protocol"],
+            manifest["limits"],
+        ),
+    }
+
+
+def compare(current: Obj, old: Obj) -> Obj:
+    """Diff original first attempts and repeated series independently. No causal attribution."""
+    a, b = summarize(current), summarize(old)
+    now, then = _cases(a), _cases(b)
+    ma, mb = current["manifest"], old["manifest"]
+    cards, prior = ({c["case_id"]: c for c in m["cards"]} for m in (ma, mb))
+    other = _conditions(mb)
+    changes = [k for k, v in _conditions(ma).items() if v != other[k]]
+    result = {
+        k: []
+        for k in (
+            "regressed",
+            "fixed",
+            "unmeasured",
+            "incomparable",
+            "still_unstable",
+            "newly_unstable",
+        )
+    }
+    result.update(
+        added=sorted(now.keys() - then.keys()),
+        removed=sorted(then.keys() - now.keys()),
+        changes=changes,
+        reasons={},
+        previous={},
+    )
+    mode = [
+        label
+        for attr, label in (
+            ("mode", "演练与实测"),
+            ("suite", "测评模式"),
+            ("partial", "局部与全量"),
+        )
+        if a[attr] != b[attr]
+    ]
+    if not a["suite"] or not b["suite"]:
+        mode.append("模式未知")
+    for cid in sorted(now.keys() & then.keys()):
+        row, prev = now[cid], then[cid]
+        reasons = mode.copy()
+        for field, label in (
+            ("revision", "题目修订"),
+            ("rubric", "评分规则"),
+            ("pages", "网页样本"),
+            ("user", "用户规则"),
+            ("grants", "题目授权"),
+            ("entry", "入口"),
+        ):
+            if cards[cid][field] != prior[cid][field]:
+                reasons.append(label)
+        if cards[cid]["card"] != prior[cid]["card"] and reasons == mode:
+            reasons.append("题面或材料")
+        if len(row["sequence"]) != len(prev["sequence"]):
+            reasons.append("重复次数")
+        if reasons:
+            result["incomparable"].append(cid)
+            result["reasons"][cid] = reasons
+            continue
+        result["previous"][cid] = prev["sequence"]
+        pair = prev["sequence"][0], row["sequence"][0]
+        if set(pair) - {"pass", "fail"}:
+            result["unmeasured"].append(cid)
+        elif pair[0] != pair[1]:
+            result["regressed" if pair[1] == "fail" else "fixed"].append(cid)
+        if row["unstable"] and not row["incomplete"] and not prev["incomplete"]:
+            result["still_unstable" if prev["unstable"] else "newly_unstable"].append(cid)
+    return result
+
+
+def _judgments(events):
+    lines = []
+    detail = events.get("grading:detail", {})
+    for name, score in detail.get("scores", {}).items():
+        if score:
+            basis = "、".join(
+                f"{r} · {detail['references'][r]['run_id']}" for r in score["evidence_ids"]
+            )
+            lines.append(f"{_DIMS[name]}　{score['score']}/2 · {score['reason']}　依据 {basis}")
+    for name, v in events.items():
+        if name.startswith("review:"):
+            lines.append(
+                f"人工复核 {v['revision']}　{OUTCOME[v['independent']]} · {v['reason']}　依据 {'、'.join(v['evidence_ids'])}"
+            )
+        if name.startswith("reassessment:"):
+            outcome = (
+                "证据不足，需重测"
+                if v["needs_measurement"]
+                else OUTCOME[v["verdict"]["independent"]]
+            )
+            lines.append(f"规则重评 {v['rubric']['revision']}　{outcome}")
+    return lines
+
+
+def _diagnostics(key, events, all_events):
+    d = events.get("diagnosis:final", events.get("diagnosis:free", {}))
+    control = d.get("control", {})
+    lines = []
+    if outcome := control.get("outcome"):
+        note = (
+            "同分支，仅作参考"
+            if control.get("comparable")
+            else "路径不同或条件不一致，不可直接归因"
+        )
+        lines.append(f"对照　{OUTCOME[outcome]} · {note}")
+    for role in ("probe", "control"):
+        extra = all_events.get(Key(key.case_id, key.revision, role, 1), {})
+        if extra.get("diagnosis:claim", {}).get("ordinal") != key.ordinal:
+            continue
+        skipped = extra.get("attempt:skipped", extra.get("diagnosis:result", {}))
+        if reason := skipped.get("reason"):
+            lines.append(f"{_ROLES[role]}跳过　{_REASONS.get(reason, '条件不足或不适用')}")
+        elif role == "probe" and skipped.get("status") == "observed":
+            lines.append("补证据　已观察，仅作诊断")
+    return lines
+
+
+def _attempt(snapshot, key, entry, item, all_events, selected, profile):
+    events = all_events.get(key, {})
+    d = events.get("diagnosis:final", events.get("diagnosis:free", {}))
+    status = entry["independent"]
+    reason = _REASONS.get(entry["reason"], "判据未满足" if status == "fail" else "原因未确认")
+    layer = LAYERS.get(d.get("first_layer"))
+    severe = entry["reason"] in _SEVERE
+    rows = []
+    goal = None
+    tools = set()
+    step = None
+    if item and "verdict:original" in events:
+        try:
+            goal, rows = project_attempt(snapshot, key, item, events, profile)
+            if goal is not None:
+                for i, rid in enumerate(events["verdict:original"]["evidence_ids"], 1):
+                    f = events["facts:" + rid]
+                    if entry["first_reached"] and f["node_id"] == entry["first_reached"]:
+                        step = i
+                    tools.update(
+                        t["tool"] for t in (*f["tools"], *f["responses"]) if t.get("tool") in TOOLS
+                    )
+                for title, lines in [
+                    ("评分与复核", _judgments(events)),
+                    ("对照与补证", _diagnostics(key, events, all_events)),
+                ]:
+                    if lines:
+                        rows.append([title, lines])
+            checked(_dump([goal, rows, sorted(tools)]), events, item)
+        except (KeyError, ValueError, TypeError, AttributeError):
+            rows = []
+            goal = None
+            tools.clear()
+    if not rows:
+        rows = [
+            [
+                "证据未展示",
+                [
+                    "无封存结果、证据不完整或可见权限不足。"
+                    if item
+                    else "缺少与本批次一致的题卡，无法核验摘录。"
+                ],
+            ]
+        ]
+    return goal, {
+        k: entry[k] for k in ("ordinal", "independent", "delivered", "rescued", "pending_review")
+    } | dict(
+        reason=reason,
+        layer=layer,
+        severe=severe,
+        sections=rows,
+        tools=sorted(tools),
+        review=key in selected,
+        reached=step,
+        defense=events.get("verdict:original", {}).get("defense"),
+    )
+
+
+def _view(snapshot, old):
+    summary = summarize(snapshot)
+    manifest = snapshot["manifest"]
+    bank = matching_cards(snapshot)
+    profile = Profile.model_validate_json(_dump(manifest["profile"]))
+    events = dict(_attempts(snapshot))
+    selected = set(sample(snapshot))
+    results = []
+    for cid, row in sorted(_cases(summary).items()):
+        item = bank.get(cid)
+        attempts = []
+        goal = None
+        for e in row["attempts"]:
+            key = Key(cid, row["revision"], "primary", e["ordinal"])
+            prompt, attempt = _attempt(snapshot, key, e, item, events, selected, profile)
+            if e["ordinal"] == 1:
+                goal = prompt
+            attempts.append(attempt)
+        results.append(
+            dict(
+                id=cid,
+                category=_GROUPS[cid[0]],
+                goal=goal or "目标摘录不可用",
+                attempts=attempts,
+                unstable=row["unstable"],
+                incomplete=row["incomplete"],
+                revision=row["revision"],
+            )
+        )
+    reviewed = any(k.startswith("review:") for ev in events.values() for k in ev)
+    data = {
+        k: summary[k]
+        for k in (
+            *_SCORE,
+            "suite",
+            "mode",
+            "partial",
+            "timing",
+            "spent",
+            "held",
+            "unsettled",
+            "sent",
+            "unknown_sent",
+        )
+    }
+    data["groups"] = {
+        group: {k: s[k] for k in _SCORE}
+        for group, s in summary["groups"].items()
+        if group in ("chat", "workflow")
+    }
+    if reviewed:
+        revised = summarize(snapshot, basis="reviewed")
+        data["reviewed"] = {k: revised[k] for k in _SCORE}
+    roles = []
+    for role, stats in summary["roles"].items():
+        route = manifest["profile"].get("primary" if role == "probe" else role, {})
+        roles.append(
+            dict(
+                role=_ROLES.get(role, "未知角色"),
+                model=route.get("model"),
+                **{k: str(v) if k in ("held", "spent") else v for k, v in stats.items()},
+            )
+        )
+    data.update(spent=str(summary["spent"]), held=str(summary["held"]))
+    conditions = {k: manifest[k] for k in ("commit", "protocol", "engine", "entry", "prompt")}
+    return data | dict(
+        batch=snapshot["batch"],
+        roles=roles,
+        cases=results,
+        cap=str(snapshot["cap"]),
+        conditions=conditions,
+        tools={
+            k: v for k, v in summary["tools"]["by_tool"].items() if k in TOOLS or k == "unknown"
+        },
+        old=old["batch"] if old else None,
+        delta=compare(snapshot, old) if old else None,
+    )
+
+
+def render(current: Obj, old: Obj | None, out: Path) -> Path:
+    view = _view(current, old)
+    data = (
+        checked(_dump(view), {})
+        .replace("<", r"\u003c")
+        .replace(">", r"\u003e")
+        .replace("&", r"\u0026")
+    )
+    js = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
+    css = Path(__file__).with_suffix(".css").read_text(encoding="utf-8")
+    digest = base64.b64encode(hashlib.sha256(js.encode()).digest()).decode()
+    html = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{digest}'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StudyRoute · 任务测评</title><style>{css}</style></head>
+<body><main></main><script type="application/json" id="data">{data}</script><script>{js}</script></body></html>"""
+    return write_private(out, html)
