@@ -36,6 +36,8 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
   const terminal = ['completed', 'canceled', 'partial'].includes(item.state);
   const {page, events, error, reconnect} = useRunProgress(base, 'activity', terminal ? null : item.id);
   const [problem, setProblem] = useState('');
+  const [historyError, setHistoryError] = useState('');
+  const [historyAttempt, setHistoryAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [answer, setAnswer] = useState('');
   const controls = terminal ? item.chat_runtime : page?.chat_runtime;
@@ -43,10 +45,17 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
   // Revocation can remove a card without adding an event. Re-read the history projection too.
   const version = interactionVersion(controls);
   const revision = page && !page.has_more ? page.last_seq + ':' + version : null;
-  const synced = terminal || (revision !== null && version === interactionVersion(item.chat_runtime));
+  const synced = terminal || (!historyError && revision !== null && version === interactionVersion(item.chat_runtime));
   useEffect(() => {
-    if (revision !== null) void refresh(item.id).catch(e => setProblem(message(e)));
-  }, [item.id, refresh, revision]);
+    if (revision === null) return;
+    // The final page stops polling. Retry only the history GET, even after a decision.
+    let current = true;
+    void refresh(item.id).then(
+      () => { if (current) setHistoryError(''); },
+      e => { if (current) setHistoryError(message(e)); },
+    );
+    return () => { current = false; };
+  }, [item.id, refresh, revision, historyAttempt]);
 
   const unknown = controls?.phase === 'reconciliation_required'
     || page?.reason === 'external_result_unknown' || page?.reason === 'capability_changed';
@@ -88,6 +97,9 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
       <p>{item.learning_handoff.path_name} · {item.learning_handoff.goal}</p>
       <a href={handoffHref}>查看学习建议</a>
     </aside>}
+    {historyError && revision !== null && <p className="error" role="alert">
+      {historyError} <button type="button" onClick={() => setHistoryAttempt(n => n + 1)}>重试读取本轮</button>
+    </p>}
     <ToolProgress base={base} runId={item.id} status={synced ? controls : null} ready={terminal || (ready && synced)}
       refresh={() => terminal ? refresh(item.id) : reconnect()} />
     <Sources projectId={project} turnId={item.id} sources={item.sources} />

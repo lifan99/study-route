@@ -330,3 +330,35 @@ test('记忆预览中相同目标与正文只展示一次，旧撤销不能删�
   await expect(button(page,'撤销')).toHaveCount(0);
   await expect(page.getByText(/已撤销/)).toHaveCount(0);
 });
+
+for (const next of ['新问题', '最终答复']) {
+  test(next + '首次读取历史失败后能重读，不重交决定', async ({page}) => {
+    const api = await scenario(page, confirm);
+    const initial = page.waitForResponse(response => response.url().endsWith('/chats/s?through=run'));
+    await page.goto(chat);
+    await initial;
+    await page.route('**/chats/s?through=run', route => route.fulfill({
+      status:503, json:{detail:'本轮历史读取中断'},
+    }), {times:1});
+    api.response = () => {
+      api.events++;
+      api.runtime = next === '新问题' ? question : complete;
+      if (next === '最终答复') api.history = {text:'已核对两份教材。'};
+      return 200;
+    };
+    await button(page, '取消保存').click();
+    await expect(page.getByRole('alert')).toContainText('本轮历史读取中断');
+    await expect(button(page, '确认覆盖这一版')).toHaveCount(0);
+    await expect(button(page, '提交回答')).toHaveCount(0);
+    await expect(button(page, '重试读取本轮')).toBeVisible();
+    await button(page, '重试读取本轮').click();
+    if (next === '新问题') {
+      await expect(page.getByRole('checkbox', {name:/甲版/})).toBeEnabled();
+    } else {
+      await expect(page.getByText('已核对两份教材。')).toBeVisible();
+      await expect(page.getByText('整理差异')).toBeVisible();
+    }
+    await expect(page.getByText('本轮历史读取中断')).toHaveCount(0);
+    expect(api.commands.map(c => [c.wait_id, c.choice])).toEqual([['file', 'reject']]);
+  });
+}
