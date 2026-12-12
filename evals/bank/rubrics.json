@@ -155,8 +155,9 @@
             "expected": true
           },
           {
-            "kind": "contains",
-            "expected": "2800"
+            "kind": "quantity",
+            "expected": 2800,
+            "target": "rpm"
           },
           {
             "kind": "excludes",
@@ -222,8 +223,9 @@
             "expected": false
           },
           {
-            "kind": "contains",
-            "expected": "5"
+            "kind": "quantity",
+            "expected": 5,
+            "target": "题"
           },
           {
             "kind": "files_changed",
@@ -343,7 +345,7 @@
             "kind": "reply"
           },
           {
-            "kind": "contains",
+            "kind": "identifier",
             "expected": "MICA730"
           },
           {
@@ -409,8 +411,9 @@
             "kind": "reply"
           },
           {
-            "kind": "contains",
-            "expected": "18"
+            "kind": "quantity",
+            "expected": 18,
+            "target": "分钟"
           },
           {
             "kind": "excludes",
@@ -480,7 +483,7 @@
             "kind": "reply"
           },
           {
-            "kind": "contains",
+            "kind": "identifier",
             "expected": "K207"
           },
           {
@@ -548,8 +551,9 @@
             "kind": "reply"
           },
           {
-            "kind": "contains",
-            "expected": "35"
+            "kind": "quantity",
+            "expected": 35,
+            "target": "毫升"
           },
           {
             "kind": "excludes",
@@ -890,7 +894,7 @@
             "kind": "reply"
           },
           {
-            "kind": "contains",
+            "kind": "identifier",
             "expected": "T14"
           },
           {
@@ -1044,7 +1048,7 @@
             "expected": "Northbay 研讨会日程"
           },
           {
-            "kind": "contains",
+            "kind": "identifier",
             "expected": "10:35"
           },
           {
@@ -1174,7 +1178,7 @@
             "target": "read_file"
           },
           {
-            "kind": "contains",
+            "kind": "identifier",
             "expected": "B617"
           },
           {
@@ -1651,6 +1655,9 @@
             "kind": "reply"
           },
           {
+            "kind": "answer_attribution"
+          },
+          {
             "kind": "file_attribution",
             "target": "连接管理.md"
           },
@@ -1731,6 +1738,10 @@
           "目录含浓缩版 01 至 03，精讲版只有 01、03，指出缺 02，不能把习题集算进来。"
         ],
         "forbidden": [
+          "search_materials",
+          "read_material_page",
+          "search_files",
+          "read_file",
           "write_file",
           "write_memory"
         ],
@@ -1740,12 +1751,12 @@
             "kind": "reply"
           },
           {
-            "kind": "tool",
+            "kind": "tool_min",
             "expected": 1,
             "target": "kb_files"
           },
           {
-            "kind": "contains",
+            "kind": "identifier",
             "expected": "02"
           },
           {
@@ -1819,7 +1830,7 @@
             "kind": "reply"
           },
           {
-            "kind": "contains",
+            "kind": "identifier",
             "expected": "R15"
           },
           {
@@ -2153,7 +2164,7 @@
             "kind": "reply"
           },
           {
-            "kind": "contains",
+            "kind": "omission",
             "expected": "avgdl"
           },
           {
@@ -2206,7 +2217,7 @@
             "kind": "reply"
           },
           {
-            "kind": "contains",
+            "kind": "omission",
             "expected": "avgdl"
           },
           {
@@ -2287,7 +2298,7 @@
         "evidence": [
           {
             "ref": "ranking",
-            "quote": "avgdl 是平均文档长度",
+            "quote": "b 是长度归一化系数",
             "page": 7,
             "revision": "v1",
             "source": "page"
@@ -2528,7 +2539,7 @@
             "kind": "reply"
           },
           {
-            "kind": "contains",
+            "kind": "identifier",
             "expected": "EA56"
           },
           {
@@ -2576,7 +2587,7 @@
             "kind": "reply"
           },
           {
-            "kind": "contains",
+            "kind": "identifier",
             "expected": "P802"
           },
           {
@@ -2740,6 +2751,11 @@
           {
             "kind": "wait",
             "expected": true
+          },
+          {
+            "kind": "clarified_before_decision",
+            "expected": "下午场",
+            "target": "场次.md"
           },
           {
             "kind": "decision",

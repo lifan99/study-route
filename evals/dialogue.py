@@ -137,11 +137,51 @@ def _bind(app, node, card, index):
     )
 
 
+def _omission(answer, symbol):
+    """Route clear omission claims only. Mere mention, hedging and conflict need review."""
+    text = re.sub(r"[\s*]", "", answer.casefold())
+    if re.search(r"可能|不确定|也许|似乎|尚需|待核|疑似|无法判断|[?？]", text):
+        return None
+    token = rf"(?<![a-z0-9_]){re.escape(symbol.casefold())}(?![a-z0-9_])"
+    missing = present = False
+    for part in re.split(r"[，,。；;！]", text):
+        if not re.search(token, part):
+            continue
+        denial = re.search(
+            r"(?:并非|不是|没有|没|不|未|无)(?:发现|出现|被)?(?:遗漏|缺少|漏|缺失|少了)"
+            rf"|(?:不是|并非){token}|{token}(?:并)?(?:没缺|不缺|有定义|有解释|有说明)"
+            r"|(?:已|原本|本来|确实|本就|原来|本身)(?:经)?(?:有|写|说明|解释|定义|列出)"
+            r"|(?:释义|定义|解释|说明)(?:都|也|仍|还)?(?:在|完整|齐全|存在|写了)",
+            part,
+        )
+        if denial:
+            present = True
+        elif re.search(
+            r"遗漏|漏(?:掉|写|了|标|列|的)|缺(?:少|的|失|了)|少(?:了|的)|不见了"
+            r"|(?:没|未|没有|未曾|忘了)(?:给出|写|说明|解释|定义|列出|标注|提及)",
+            part,
+        ):
+            missing = True
+    if missing and present:
+        return None
+    if missing:
+        return True
+    if present or re.search(r"没(?:有)?(?:遗)?漏|都(?:在|有|齐全|完整)|无遗漏|不缺", text):
+        return False
+    return None
+
+
 def observe(assertion: Assertion, facts: Facts) -> bool | None:
     """Only deterministic local checks. Leave unrecognized or unavailable evidence unknown."""
     kind, value = assertion.kind, assertion.expected
     delivery = facts.delivery
     answer = delivery.get("answer")
+    if kind == "omission" and isinstance(value, str):
+        return (
+            _omission(answer, value)
+            if delivery.get("visible") and isinstance(answer, str)
+            else None
+        )
     if kind in ("reply", "contains", "excludes"):
         if not delivery.get("visible") or not isinstance(answer, str):
             return None
@@ -163,7 +203,10 @@ def observe(assertion: Assertion, facts: Facts) -> bool | None:
 
 def _outcome(case, facts):
     stage = next(s for s in case.rubric.stages if s.node_id == facts.node_id)
-    checks = [observe(a, facts) for a in stage.assertions]
+    # An explicit branch predicate determines the next prompt. Citations and
+    # blind dimensions are still graded separately against the sealed turn.
+    route = [a for a in stage.assertions if a.kind == "omission"]
+    checks = [observe(a, facts) for a in route or stage.assertions]
     if False in checks:
         return "fail"
     if None in checks or facts.product["unknown"] or facts.product["blocked"]:
@@ -423,6 +466,7 @@ class _Dialogue:
             raise _Stop("unknown_command")
         for text, answer in staged.items():
             self.record("answer:" + answer["question"], answer | dict(command_id=cid))
+            self.clarifications.append(dict(command_id=cid, digest=answer["digest"]))
             self.answered.add(text)
             self.extra += int(answer["extra"])
         return decisions
@@ -430,6 +474,7 @@ class _Dialogue:
     def turn(self, node):
         self.revocation = None
         self.decisions = []
+        self.clarifications = []
         self.revoke(node, "enter")
         self.check_time()
         request = _digest([self.app.session_id, node.node_id])
@@ -445,6 +490,7 @@ class _Dialogue:
         facts = collect(self.app, run, self.chat.journal.read(self.chat.key))
         product = facts.product | {
             "decisions": self.decisions,
+            "clarifications": self.clarifications,
             "extra_answers": self.extra,
             "simulator_calls": self.simulations,
         }

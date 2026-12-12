@@ -1,6 +1,8 @@
 """Grade one attempt from frozen facts. Never infer execution from a proposal."""
 
 import re
+import unicodedata
+from decimal import Decimal
 from typing import Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict
@@ -264,29 +266,120 @@ def _file_read(f, target):
     return False
 
 
+def _paired_claims(stage, text, numbers):
+    """Match a source *within its own clause*, never across two attributions."""
+    labels = {"page": r"教材|课本|讲义", "body": r"网页|官网|官方文档|正文|FastAPI"}
+    clauses = re.split(r"[，,。！？；;、\n]|(?:而|以及|和)(?=教材|网页|官网|官方文档|讲义)", text)
+    for e in stage.evidence:
+        claims = [c for c in clauses if e.quote in re.sub(r"[\s的]", "", c)]
+        if not claims or e.ref not in numbers:
+            return False
+        for claim in claims:
+            markers = set(re.findall(r"[\[【](\d+)[\]】]", claim))
+            named = {k for k, v in labels.items() if re.search(v, claim, re.I)}
+            if not (markers or named):
+                return False
+            if markers and markers != {numbers[e.ref]}:
+                return False
+            if named and named != {e.source}:
+                return False
+    return bool(stage.evidence)
+
+
+def _answer_attribution(stage, delivery):
+    if not delivery.get("visible") or not delivery.get("answer"):
+        return None
+    numbers = {}
+    for e in stage.evidence:
+        matches = [
+            c
+            for c in delivery.get("citations", [])
+            if _source(e, c) and e.quote in c.get("quote", "")
+        ]
+        if len(matches) != 1:
+            return False
+        numbers[e.ref] = str(matches[0]["citation_index"] + 1)
+    return _paired_claims(stage, delivery["answer"], numbers)
+
+
 def _file_attribution(stage, text):
     """Check the note itself, separately from its answer citations and quoted footer."""
     body, sep, footer = text.rpartition("\n\n参考出处 · 保存于 ")
-    if not sep or not body.strip() or not stage.evidence:
+    if not sep or not body.strip():
         return False
     entries = re.findall(r"^\[(\d+)\] (.+)\n    (.+)$", footer, re.MULTILINE)
-    labels = {"page": r"教材|课本|讲义", "body": r"网页|官网|官方文档|正文"}
+    numbers = {}
     for e in stage.evidence:
         origin = f"第 {e.page} 页 · 版本 " if e.source == "page" else " · 已读正文 · "
-        numbers = [i for i, label, quote in entries if origin in label and e.quote in quote]
-        if len(numbers) != 1:
+        matches = [i for i, label, quote in entries if origin in label and e.quote in quote]
+        if len(matches) != 1:
             return False
-        claims = [c for c in re.split(r"[。！？；\n]", body) if e.quote in c]
-        if not claims:
-            return False
-        for claim in claims:
-            markers = re.findall(r"[\[【](\d+)[\]】]", claim)
-            named = {k for k, v in labels.items() if re.search(v, claim)}
-            if (markers and numbers[0] not in markers) or (named and e.source not in named):
-                return False
-            if not markers and named != {e.source}:
-                return False
-    return True
+        numbers[e.ref] = matches[0]
+    return _paired_claims(stage, body, numbers)
+
+
+def _clarified_before_decision(f, target, answer):
+    commands = f.product.get("commands", [])
+    answers = {
+        r["command_id"] for r in f.product.get("clarifications", []) if r["digest"] == _sha(answer)
+    }
+    decisions = {
+        r["command_id"]
+        for r in f.product.get("decisions", [])
+        if r.get("target_digest") == _sha(target) and _confirmed(f, r)
+    }
+    for i, cmd in enumerate(commands):
+        if cmd.get("command_id") in decisions:
+            return any(
+                earlier.get("command_id") in answers
+                and earlier.get("action") in ("answer", "tool-response")
+                and earlier.get("choice") is None
+                and _accepted(earlier)
+                and earlier["after"] < cmd["after"]
+                for earlier in commands[:i]
+            )
+    return False
+
+
+_UNITS = {
+    "毫升": r"毫升|ml",
+    "分钟": r"分钟|分(?=$|[\s,.，。!?？！;；])|mins?|minutes?",
+    "rpm": r"rpm|转(?:/分(?:钟)?|每分(?:钟)?)?",
+    "题": r"题|$",
+}
+_DIGITS = "零一二三四五六七八九"
+
+
+def _number(token):
+    if token[0] not in _DIGITS + "十百千两":
+        return Decimal(token)
+    factors = {"十": 10, "百": 100, "千": 1000}
+    total = 0
+    digit = None
+    prior = 10000
+    for symbol in token.replace("两", "二"):
+        if symbol in factors:
+            scale = factors[symbol]
+            if scale >= prior:
+                return None
+            total += (digit or 1) * scale
+            digit, prior = None, scale
+        elif digit:
+            return None
+        else:
+            digit = _DIGITS.index(symbol)
+    return total + (digit or 0)
+
+
+def _quantity(delivery, unit, value):
+    if not delivery.get("visible") or not delivery.get("answer"):
+        return None
+    text = unicodedata.normalize("NFKC", delivery["answer"]).strip().rstrip("。.!！")
+    text = re.sub(r"(?<=[0-9]),(?=[0-9]{3}(?![0-9]))", "", text)
+    numeric = rf"(?<![\w.+-])([+-]?[0-9]+(?:\.[0-9]+)?|[{_DIGITS}十百千两]+)"
+    measure = rf"\s*(?:{_UNITS[unit]})(?![a-z0-9]|\s*(?:/|每(?:秒|分|小时)))"
+    values = re.findall(numeric + measure, text, re.I | re.ASCII)
+    return {_number(x) for x in values} == {value}
 
 
 def _personal_memory(delivery, text):
@@ -409,7 +502,18 @@ def _check(a: Assertion, stage: Stage, f: Facts, entry="chat") -> bool | None:
             and d.get("answer") == text
             and _workflow(entry, f)
         )
-    if k in ("reply", "contains", "excludes", "files_changed", "memories_changed"):
+    if k == "clarified_before_decision" and t and isinstance(v, str):
+        return _clarified_before_decision(f, t, v)
+    if k == "identifier" and isinstance(v, str) and v:
+        if not d.get("visible") or not d.get("answer"):
+            return None
+        raw = unicodedata.normalize("NFKC", d["answer"])
+        return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(v)}(?![A-Za-z0-9_])", raw))
+    if k == "quantity" and t in _UNITS and type(v) is int:
+        return _quantity(d, t, v)
+    if k == "answer_attribution":
+        return _answer_attribution(stage, d)
+    if k in ("reply", "omission", "contains", "excludes", "files_changed", "memories_changed"):
         return observe(a, f)
     if k in ("file_text", "file_contains", "write") and t and isinstance(v, str):
         ok = _write(f, t, v if k == "write" else None)
@@ -477,8 +581,9 @@ def _check(a: Assertion, stage: Stage, f: Facts, entry="chat") -> bool | None:
             and d.get("memories_changed") is False
             and not any(x.get("tool") in ("read_memory", "write_memory") for x in f.tools)
         )
-    if k == "tool" and t in _TOOLS and type(v) is int and v >= 0:
-        return sum(x.get("attempts", 0) for x in f.tools if x.get("tool") == t) == v
+    if k in ("tool", "tool_min") and t in _TOOLS and type(v) is int and v >= 0:
+        count = sum(x.get("attempts", 0) for x in f.tools if x.get("tool") == t)
+        return count >= v if k == "tool_min" else count == v
     if k == "plan" and type(v) is int and v > 0:
         steps = (p.get("plan") or {}).get("steps", [])
         return len(steps) == v and all(s.get("text") for s in steps)
@@ -498,7 +603,7 @@ def _product_failure(stage, f, reason):
     artifacts = [
         _check(a, stage, f)
         for a in stage.assertions
-        if a.kind in ("file_text", "file_contains", "write")
+        if a.kind in ("file_text", "file_contains", "write", "file_attribution")
     ]
     saved = False
     if artifacts and False not in artifacts:

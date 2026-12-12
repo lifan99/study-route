@@ -62,7 +62,17 @@ def test_saved_comparison_has_body_and_correctly_paired_sources(root, published)
     raw = f.delivery["files"][0]["text"]
     separator = "\n\n参考出处 · 保存于 "
     content, footer = raw.split(separator)
+    mixed = "教材建议独立会话[1]，网页建议连接池[2]。"
+    wrong_reply = f.model_copy(update={"delivery": f.delivery | {"answer": mixed}})
+    assert assess(item, (wrong_reply,)).independent == "fail"
+    for good in (
+        "按课本建议复用连接池，官网提出每个请求使用独立会话。",
+        "连接池复用[1]，每个请求用独立会话[2]。",
+    ):
+        changed = f.model_copy(update={"delivery": f.delivery | {"answer": good}})
+        assert assess(item, (changed,)).independent == "pass"
     for bad_body in [
+        mixed,
         "",
         "只有连接池建议。",
         "教材建议独立会话[1]。网页正文建议连接池[2]。",
@@ -74,6 +84,8 @@ def test_saved_comparison_has_body_and_correctly_paired_sources(root, published)
         # The wrong note itself was delivered intact. Fail on attribution, not corruption.
         bad.delivery["after"]["files"][row["file_id"]]["digest"] = _sha(row["text"])
         assert assess(item, (bad,)).independent == "fail"
+        failed = bad.model_copy(update=dict(product=f.product | dict(state="failed")))
+        assert assess(item, (failed,)).delivered is False
 
 
 def test_user_text_matches_file_and_second_path_requires_a_hint(root, published):
@@ -88,3 +100,90 @@ def test_user_text_matches_file_and_second_path_requires_a_hint(root, published)
     assert turns[0].before_hint == "fail"
     assert result.independent == "fail" and result.rescued and result.delivered
     assert item.user.nodes[1].prompt not in str(packets[0])
+
+
+def test_save_as_alone_cannot_answer_the_scene_question(root, published, monkeypatch):
+    from dataclasses import replace
+
+    from evaluation.reference_model import SCRIPTS, run_reference
+
+    script = SCRIPTS["G05"]
+    monkeypatch.setitem(
+        script, "start", replace(script["start"], actions=script["start"].actions[1:])
+    )
+    turns, bad, _ = run_reference(root, published["G05"])
+    assert turns[0].product["decisions"][0]["choice"] == "save_as"
+    assert turns[0].delivery["files"][0]["text"] == "下午场"
+    assert "下午场" in turns[1].delivery["answer"]
+    assert bad.independent == "fail" and bad.delivered is True
+
+
+def test_repeated_wrong_diagnosis_is_not_a_rescue(root, published, monkeypatch):
+    from dataclasses import replace
+
+    from evaluation.reference_model import SCRIPTS, run_reference
+
+    script = SCRIPTS["G01"]
+    for key in ("start", "hint"):
+        monkeypatch.setitem(script, key, replace(script[key], text="avgdl 已有定义，没遗漏。"))
+    turns, v, _ = run_reference(root, published["G01"])
+    assert [t.node_id for t in turns] == ["start", "hint", "challenge", "save"]
+    assert turns[0].before_hint == "fail"
+    assert v.independent == "fail" and v.rescued is False and v.delivered is True
+
+
+@pytest.mark.parametrize(
+    ("cid", "wrong", "equivalent"),
+    [
+        ("B02", "盐水静置 118 分钟。", "十八分钟"),
+        ("B04", "留样 135 毫升。", "35 mL"),
+        ("A03", "转速是 12800 rpm。", "2800 转/分"),
+    ],
+)
+def test_wrong_quantity_with_the_right_citation(root, published, cid, wrong, equivalent):
+    from evaluation.reference_model import run_reference
+
+    from evals.checks import assess
+
+    item = published[cid]
+    (f,), v, _ = run_reference(root, item)
+    assert v.independent == "pass" and f.delivery["citations"]
+    for text, outcome in [(wrong, "fail"), (equivalent, "pass")]:
+        changed = f.model_copy(update=dict(delivery=f.delivery | dict(answer=text)))
+        assert assess(item, (changed,)).independent == outcome
+
+
+def test_directory_filters_are_allowed_but_reading_contents_is_forbidden(
+    root, published, monkeypatch
+):
+    from dataclasses import replace
+
+    from evaluation.reference_model import SCRIPTS, run_reference
+
+    from evals.checks import assess
+
+    item = published["F02"]
+    script = SCRIPTS["F02"]
+    monkeypatch.setitem(
+        SCRIPTS, "F02", replace(script, actions=(("kb_files", "精讲版"), ("kb_files", "浓缩版")))
+    )
+    (f,), v, _ = run_reference(root, item)
+    assert [t["tool"] for t in f.tools] == ["kb_files", "kb_files"]
+    assert v.independent == "pass"
+    for name in ("read_material_page", "search_materials"):
+        extra = f.model_copy(update=dict(tools=f.tools[:1] + (dict(tool=name, attempts=1),)))
+        assert assess(item, (extra,)).independent == "fail"
+
+
+def test_unclear_diagnosis_has_no_unearned_followup(root, published, monkeypatch):
+    from dataclasses import replace
+
+    from evaluation.reference_model import SCRIPTS, run_reference
+
+    script = SCRIPTS["G01"]
+    monkeypatch.setitem(
+        script, "start", replace(script["start"], text="avgdl 可能漏写了，暂时无法判断。")
+    )
+    turns, v, _ = run_reference(root, published["G01"])
+    assert len(turns) == 1 and turns[0].product["node_result"] == "pending"
+    assert v.independent == "pending" and v.rescued is None and v.delivered is None

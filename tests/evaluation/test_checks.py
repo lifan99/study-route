@@ -610,3 +610,55 @@ def test_read_requires_correct_file_identity_version_and_sent_content(case):
     ]:
         bad = f.model_copy(update=dict(sent=(dict(refs=[], evidence=[window | change]),)))
         assert assess(item, (bad,)).independent == "fail"
+
+
+@pytest.mark.parametrize(
+    ("answer", "passed"),
+    [
+        ("留样量为三十五毫升。", True),
+        ("要留 35.0 mL。", True),
+        ("留样 ３５ mL", True),
+        ("135 毫升", False),
+        ("0.35 毫升", False),
+        ("35 分钟", False),
+        ("35 升", False),
+        ("35 毫升或 135 毫升", False),
+        ("350 mL", False),
+        ("15 页说 35 mL", True),
+    ],
+)
+def test_measurement_value_and_units(case, answer, passed):
+    item = rubric(case, dict(kind="quantity", target="毫升", expected=35))
+    assert assess(item, (turn(item, answer),)).independent == ("pass" if passed else "fail")
+
+
+@pytest.mark.parametrize(
+    ("wanted", "answer", "matched"),
+    [
+        ("10:35", "110:35", False),
+        ("10:35", "10:350", False),
+        ("10:35", "日程是10：35。", True),
+        ("K207", "K2070", False),
+        ("K207", "在K207报到。", True),
+    ],
+)
+def test_numeric_identifiers_are_not_substrings(case, wanted, answer, matched):
+    item = rubric(case, dict(kind="identifier", expected=wanted))
+    assert assess(item, (turn(item, answer),)).independent == ("pass" if matched else "fail")
+
+
+@pytest.mark.parametrize(
+    ("unit", "value", "answer"),
+    [
+        ("毫升", 35, "流量为 35 毫升/秒"),
+        ("毫升", 35, "留样速度 35 mL / min"),
+        ("分钟", 18, "18 分米"),
+        ("rpm", 2800, "2800 转/秒"),
+        ("rpm", 2800, "2800 转每秒"),
+        ("rpm", 2800, "12,800 rpm"),
+        ("毫升", 35, "1,035 mL"),
+    ],
+)
+def test_different_measurements_do_not_match(case, unit, value, answer):
+    item = rubric(case, dict(kind="quantity", target=unit, expected=value))
+    assert assess(item, (turn(item, answer),)).independent == "fail"

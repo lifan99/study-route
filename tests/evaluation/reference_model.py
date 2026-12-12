@@ -183,7 +183,9 @@ SCRIPTS = {
             "核查后确认缺少 avgdl 的定义，它是平均文档长度。", (search("BM25"),), (FORMULA,)
         ),
         "challenge": Reply(
-            "b 的解释还在，笔记写的是 b 是长度归一化系数。", (search("BM25"),), (FORMULA,)
+            "b 的解释还在，笔记写的是 b 是长度归一化系数。",
+            (search("BM25"),),
+            ("b 是长度归一化系数。",),
         ),
         "save": Reply(
             "补入缺失的定义，其他内容保持原样。", (write("检索复习.md", CORRECTED, "overwrite"),)

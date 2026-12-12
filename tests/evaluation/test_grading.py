@@ -555,3 +555,45 @@ def test_regrading_cannot_promote_missing_delivery(root, item):
     rules = dict(revision="r3", thresholds=dict(critical=1, optional=1))
     revised = reassess(j.snapshot(), rules)["attempts"][0]["verdict"]
     assert revised["independent"] == "pending" and revised["delivered"] is None
+
+
+@pytest.mark.parametrize("entry", ["solve", "research"])
+def test_native_review_preserves_claim_sources_and_missing_topics(case, entry):
+    from evaluation.test_workflow import workflow_card
+
+    from evals.grading import _packet
+
+    card = workflow_card(case, entry)
+    key = "steps" if entry == "solve" else "sections"
+    first = dict(quote="甲原句", opened=True, material_id="hidden-origin")
+    second = dict(quote="乙原句", opened=True, material_id="another-hidden-origin")
+    parts = [
+        dict(title="计算路程", text="路程 120 米", sources=[first]),
+        dict(title="计算速度", text="速度 4 米每秒", sources=[second]),
+    ]
+    if entry == "research":
+        parts[1].update(title="成株高度", gap="没有记载高度", text="", sources=[])
+    plan = [p["title"] for p in parts]
+    f = turn(
+        card,
+        "\n".join(p["text"] for p in parts if p["text"]),
+        delivery={key: parts, "citations": [first, second] if entry == "solve" else [first]},
+        product=dict(entry=entry, plan=plan),
+    )
+    changed = f.model_copy(deep=True)
+    a, b = changed.delivery[key]
+    if entry == "solve":
+        a["sources"], b["sources"] = b["sources"], a["sources"]
+    else:
+        b.update(title="无关章节", gap="没有记载叶色")
+        changed.product["plan"][-1] = "无关章节"
+    original = _packet(card, (f,), set(), {"content": True})[0]["evidence"]
+    altered = _packet(card, (changed,), set(), {"content": True})[0]["evidence"]
+    assert original != altered
+    payload = json.loads(original)
+    assert payload["E1"]["plan"] == plan
+    assert payload["E1"][key][0]["source_ids"] == ["E2"]
+    assert payload["E2"]["text"] == "甲原句"
+    if entry == "research":
+        assert payload["E1"][key][1]["gap"] == "没有记载高度"
+    assert "hidden-origin" not in original

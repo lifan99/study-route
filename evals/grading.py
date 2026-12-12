@@ -152,6 +152,7 @@ def _packet(case, facts, names, dimensions):
         ref = f"E{len(references) + 1}"
         references[ref] = dict(run_id=run, field=field, **more)
         evidence[ref] = dict(turn=len(prompts), kind=field, text=blind(text))
+        return ref
 
     for f in facts:
         prompts.append(blind(nodes[f.node_id].prompt))
@@ -165,14 +166,32 @@ def _packet(case, facts, names, dimensions):
         d = f.delivery
         if d.get("visible") is not True:
             raise ValueError("hidden turn")
-        if d.get("answer"):
-            add(f.run_id, "answer", d["answer"])
+        answer = add(f.run_id, "answer", d["answer"]) if d.get("answer") else None
         for i, file in enumerate(d.get("files", [])):
             if file.get("verified") is True:
                 add(f.run_id, "files", file["text"], index=i)
+        citation_ids = {}
         for i, c in enumerate(d.get("citations", [])):
             if c.get("verified") is True or c.get("opened") is True:
-                add(f.run_id, "citations", c["quote"], index=i)
+                citation_ids[i] = add(f.run_id, "citations", c["quote"], index=i)
+        if answer and case.scene.entry in ("solve", "research"):
+            field = "steps" if case.scene.entry == "solve" else "sections"
+            evidence[answer]["plan"] = [blind(title) for title in f.product["plan"]]
+            linked = []
+            for part in d[field]:
+                sources = part.get("sources", []) + part.get("external_sources", [])
+                # Only anonymous identifiers leave the grader. Keep each excerpt
+                # attached to its actual step even if another step uses the same quote.
+                ids = [citation_ids[d["citations"].index(source)] for source in sources]
+                linked.append(
+                    dict(
+                        title=blind(part["title"]),
+                        text=blind(part["text"]) if part.get("text") else "",
+                        gap=blind(part["gap"]) if part.get("gap") else "",
+                        source_ids=ids,
+                    )
+                )
+            evidence[answer][field] = linked
         for i, tool in enumerate(f.tools):
             if tool.get("tool") and tool.get("status"):
                 add(f.run_id, "tools", f"{tool['tool']} {tool['status']}", index=i)

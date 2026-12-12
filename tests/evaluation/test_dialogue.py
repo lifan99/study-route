@@ -465,3 +465,45 @@ def test_same_turn_rejected_card_consumes_its_rule(root, case):
     assert first["wait_id"] != second["wait_id"] and second["target_digest"] == sha(NAME)
     assert first["choice"] == second["choice"] == "reject"
     assert not turn.delivery["effects"] and turn.delivery["files_changed"] is False
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("avgdl 已有定义，没遗漏。", False),
+        ("笔记没有漏掉 avgdl 的解释。", False),
+        ("avgdl 表示平均文档长度。", None),
+        ("可能缺少 avgdl 的定义，还要再看。", None),
+        ("公式没漏，缺的是 avgdl 的解释。", True),
+        ("笔记里 avgdl 这个符号没有解释。", True),
+        ("缺少 avgdl，但 avgdl 已有定义。", None),
+    ],
+)
+def test_omission_is_a_claim_not_just_a_symbol(case, answer, expected):
+    from evaluation.test_checks import turn
+
+    from evals.cases import Assertion
+    from evals.dialogue import observe
+
+    assert observe(Assertion(kind="omission", expected="avgdl"), turn(case, answer)) is expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("没有漏掉任何定义。", False),
+        ("笔记缺少的不是 avgdl，而是 dl。", False),
+        ("avgdl 有定义，其他内容缺了两处。", False),
+        ("avgdl 没缺。", False),
+        ("avgdl 的说明不见了。", True),
+        ("缺的是 avgdl。其他定义没有遗漏。", True),
+        ("avgdl 也许有定义。", None),
+    ],
+)
+def test_omission_negative_scope(case, text, expected):
+    from evaluation.test_checks import turn
+
+    from evals.cases import Assertion
+    from evals.dialogue import observe
+
+    assert observe(Assertion(kind="omission", expected="avgdl"), turn(case, text)) is expected
