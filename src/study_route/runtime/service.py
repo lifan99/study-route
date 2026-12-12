@@ -61,10 +61,12 @@ class TurnService:
         native_publishers: Mapping[str, Callable[[sqlite3.Connection, sqlite3.Row], int]]
         | None = None,
         public_readers: Mapping[str, PublicReader] | None = None,
+        after_stop: Callable[[Callable[[], sqlite3.Connection], str], None] | None = None,
     ):
         if not 0 < lease_seconds <= 3600:
             raise ValueError("执行期限须大于零且不超过一小时")
         self.open_db = open_db
+        self.after_stop = after_stop
         self.projection = projection
         self.capabilities = dict(capabilities)
         self.native_publishers = dict(native_publishers or {})
@@ -77,10 +79,20 @@ class TurnService:
         self.lease_seconds = lease_seconds
 
     @contextmanager
-    def _write(self) -> Iterator[sqlite3.Connection]:
+    def _write(self, *, check_stop: str | None = None) -> Iterator[sqlite3.Connection]:
+        stopped = None
         with closing(self.open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             yield db
+            if check_stop and self.after_stop:
+                stopped = db.execute(
+                    """SELECT 1 FROM runtime_turns t WHERE t.id=? AND t.phase IN ('canceled','failed')
+                       AND EXISTS(SELECT 1 FROM runtime_effects WHERE turn_id=t.id AND staged=1)""",
+                    (check_stop,),
+                ).fetchone()
+        # Run housekeeping only after the terminal transition was committed.
+        if check_stop and self.after_stop and stopped:
+            self.after_stop(self.open_db, check_stop)
 
     def publish(self, db, row):
         publisher = self.native_publishers.get(row["capability"], self.projection.publish)
@@ -242,7 +254,7 @@ class TurnService:
         return result
 
     def command(self, project_id: str, tid: str, cmd: TurnCommand) -> Snapshot:
-        with self._write() as db:
+        with self._write(check_stop=tid if cmd.action == "cancel" else None) as db:
             row = store.load(db, project_id, tid)
             if row["capability"] in self.native_publishers:
                 raise Denied("请使用此能力的专用入口")
@@ -268,7 +280,7 @@ class TurnService:
         displayed_revision: int | None = None,
     ) -> Snapshot:
         """Translate the observed legacy event to its exact revision and wait slot."""
-        with self._write() as db:
+        with self._write(check_stop=tid if action == "cancel" else None) as db:
             row = store.load(db, project_id, tid)
             if row["capability"] in self.native_publishers:
                 raise Conflict("请使用此能力的专用命令入口")
@@ -601,7 +613,11 @@ class TurnService:
         Check time only after taking the write lock. Publication, old projection, domain
         artifact and event all commit together. Provider IO belongs outside this method.
         """
-        with self._write() as db:
+        with self._write(
+            check_stop=claim.turn_id
+            if isinstance(claim.capability, gateway.GatewayCapability)
+            else None
+        ) as db:
             row = store.load(db, claim.project_id, claim.turn_id)
             if not store.owns(row, claim.generation):
                 return False

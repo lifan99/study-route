@@ -297,6 +297,7 @@ def create_app(
         paused_activities=paused_activities,
         native_publishers={"study": study_projection.publish},
         lease_seconds=runtime_lease_seconds,
+        after_stop=file_writes.after_stop,
         public_readers={
             "chat": partial(
                 chat_visibility.runtime_visibility,

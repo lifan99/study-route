@@ -1,6 +1,7 @@
 """Isolated chat, actual immutable objects and simulated worker interruptions."""
 
 import json
+import os
 from contextlib import closing, contextmanager
 
 import pytest
@@ -269,7 +270,8 @@ class PowerLoss(BaseException):
     pass
 
 
-def interrupt(tmp_path, pid, script, point, monkeypatch):
+@contextmanager
+def manual_worker(root, pid, script, monkeypatch):
     services = []
 
     @contextmanager
@@ -277,6 +279,13 @@ def interrupt(tmp_path, pid, script, point, monkeypatch):
         services.append(service)
         yield
 
+    with monkeypatch.context() as m:
+        m.setattr(worker, "running", manual)
+        with routine(root, pid, script) as c:
+            yield c, services[0]
+
+
+def interrupt(tmp_path, pid, script, point, monkeypatch, *, prompt="保存为", approval=None):
     def crash(*a, **kw):
         raise PowerLoss
 
@@ -284,26 +293,41 @@ def interrupt(tmp_path, pid, script, point, monkeypatch):
         mutate(self, bound)
         raise PowerLoss
 
+    def before_commit(*args):
+        stage(*args)
+        raise PowerLoss
+
     mutate = gateway.Execution.mutate
-    with monkeypatch.context() as m:
-        m.setattr(worker, "running", manual)
-        if point == "intent":
-            m.setattr(effects, "commit_once", crash)
-        elif point == "object":
-            m.setattr(store, "register", crash)
-        else:
-            m.setattr(gateway.Execution, "mutate", after_receipt)
-        with routine(tmp_path, pid, script) as c:
-            run = submit(c, base(pid), spec("restart", "保存为" + NAME))
-            service = services[0]
+    stage = paths.stage
+    with manual_worker(tmp_path, pid, script, monkeypatch) as (c, service):
+        run = submit(c, base(pid), spec("restart", prompt + NAME))
+        claim = service.claim()
+        if approval:
+            assert service.finish(claim, service.execute(claim))
+            card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+            c.post(run + "/tool-response", json=choice(card, approval)).raise_for_status()
             claim = service.claim()
+        with monkeypatch.context() as m:
+            if point == "uncommitted":
+                m.setattr(paths, "stage", before_commit)
+            elif point == "intent":
+                m.setattr(effects, "commit_once", crash)
+            elif point == "object":
+                # Includes deletion, whose provisional manifest change must roll back.
+                m.setattr(effects, "_finish", crash)
+            else:
+                m.setattr(gateway.Execution, "mutate", after_receipt)
             with pytest.raises(PowerLoss):
                 service.execute(claim)
     with closing(connect(tmp_path)) as db, db:
         db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (claim.turn_id,))
-        assert db.execute("SELECT count(*) FROM workspace_files").fetchone()[0] == int(
-            point == "receipt"
-        )
+        intent = db.execute(
+            "SELECT state FROM workspace_file_intents WHERE turn_id=?", (claim.turn_id,)
+        ).fetchone()
+        if point == "uncommitted":
+            assert intent is None
+        else:
+            assert intent[0] == ("applied" if point == "receipt" else "prepared")
     return run
 
 
@@ -313,6 +337,10 @@ def test_recover_after_publish(tmp_path, point, monkeypatch):
     script = plans(write())
     run = interrupt(tmp_path, pid, script, point, monkeypatch)
     folder = tmp_path / "workspace-files" / pid
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("SELECT count(*) FROM workspace_files").fetchone()[0] == int(
+            point == "receipt"
+        )
     original = list(folder.iterdir())
     assert len(original) == 1
     inode = original[0].stat().st_ino
@@ -511,3 +539,185 @@ def test_volume_without_operation_tags_retains_no_unapproved_payload(tmp_path, m
         assert upload(c, pid).status_code == 409
         assert not c.get(endpoint(pid)).json()["files"]
         assert not list((tmp_path / "workspace-files" / pid).iterdir())
+
+
+@pytest.mark.parametrize("point", ["intent", "object", "receipt"])
+@pytest.mark.parametrize(
+    "operation, prompt, approval",
+    [
+        ("append", "追加到", None),
+        ("overwrite", "修改", "approve"),
+        ("delete", "删除文件", "approve"),
+        ("save_as", "保存为", "save_as"),
+    ],
+)
+def test_recover_edits_once(tmp_path, point, operation, prompt, approval, monkeypatch):
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, NAME, "old")
+    action = "create" if operation == "save_as" else operation
+    script = plans(write(action, content="" if action == "delete" else "new"))
+    run = interrupt(tmp_path, pid, script, point, monkeypatch, prompt=prompt, approval=approval)
+    folder = tmp_path / "workspace-files" / pid
+    old = folder / paths.object_name(fid, 1)
+    objects = [obj for obj in folder.iterdir() if obj != old]
+    if action == "delete":
+        assert not objects
+    else:
+        assert len(objects) == 1
+        candidate = objects[0].stat()
+    with closing(connect(tmp_path)) as db:
+        row = db.execute("SELECT version FROM workspace_files WHERE file_id=?", (fid,)).fetchone()
+        if point != "receipt" or action == "create":
+            assert old.exists() and row[0] == 1
+        elif action == "delete":
+            assert not old.exists() and row is None
+        else:
+            assert not old.exists() and row[0] == 2
+    with routine(tmp_path, pid, script) as c:
+        snapshot = run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/")
+        runtime_observed(c, snapshot, "completed")
+        receipt = get_effect(c, run)
+        assert receipt["operation"] == action
+        assert script.plan_calls == 2
+        output = receipt["file_id"]
+        if action == "delete":
+            assert output == fid and receipt["version"] == 1
+            assert not old.exists() and c.get(item(pid, fid)).status_code == 404
+            fresh = upload(c, pid, raw=b"recreated").raise_for_status().json()["file_id"]
+            assert fresh != fid
+        else:
+            version = receipt["version"]
+            assert os.path.samestat(candidate, (folder / paths.object_name(output, version)).stat())
+            if action == "create":
+                assert output != fid and version == 1
+                assert receipt["target"] == "笔记/结果-2.md"
+                assert c.get(item(pid, fid)).text == "old"
+            else:
+                assert output == fid and version == 2 and not old.exists()
+            assert c.get(item(pid, output, version)).text == (
+                "oldnew" if action == "append" else "new"
+            )
+    with routine(tmp_path, pid, script) as c:
+        assert submit(c, base(pid), spec("restart", prompt + NAME)) == run
+        assert get_effect(c, run) == receipt and script.plan_calls == 2
+        if action == "delete":
+            assert c.get(item(pid, fresh)).text == "recreated"
+        assert len(list(folder.iterdir())) == (2 if action == "create" else 1)
+
+
+@pytest.mark.parametrize("action,prompt", [("overwrite", "修改"), ("delete", "删除文件")])
+def test_recovery_rejects_equal_byte_prior_substitution(tmp_path, monkeypatch, action, prompt):
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, NAME, "same")
+    script = plans(write(action, content="" if action == "delete" else "new"))
+    run = interrupt(tmp_path, pid, script, "intent", monkeypatch, prompt=prompt, approval="approve")
+    old = tmp_path / "workspace-files" / pid / paths.object_name(fid, 1)
+    other = old.with_suffix(".later")
+    other.write_bytes(old.read_bytes())
+    other.replace(old)
+    with routine(tmp_path, pid, script) as c:
+        snapshot = run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/")
+        runtime_observed(c, snapshot, "reconciliation_required")
+        assert old.read_bytes() == b"same"
+        assert c.get(item(pid, fid)).text == "same"
+        assert not c.get(run).json()["chat_runtime"].get("effects")
+
+
+def test_reclaim_uncommitted_stage_only_with_operation_proof(tmp_path, monkeypatch):
+    pid, _, _ = setup(tmp_path, None)
+    script = plans(write())
+    interrupt(tmp_path, pid, script, "uncommitted", monkeypatch)
+    folder = tmp_path / "workspace-files" / pid
+    (stage,) = folder.iterdir()
+    assert stage.suffix == ".0" and stage.read_text() == "新内容"
+    unowned = folder / ("1" * 32 + ".0")
+    unowned.write_bytes(b"unowned")
+    os.setxattr(unowned, "user.studyroute.effect", b"9" * 32)
+    alias = folder / ("2" * 32 + ".0")
+    alias.symlink_to(unowned)
+    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3, start_worker=False):
+        assert not stage.exists()
+        assert unowned.read_bytes() == b"unowned" and alias.is_symlink()
+
+
+@pytest.mark.parametrize("remove_prior", [False, True])
+def test_cancel_releases_version_without_restart(tmp_path, monkeypatch, remove_prior):
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, NAME, "original")
+    script = plans(write("overwrite"))
+    run = interrupt(tmp_path, pid, script, "object", monkeypatch, prompt="修改", approval="approve")
+    candidate = tmp_path / "workspace-files" / pid / paths.object_name(fid, 2)
+    assert candidate.exists()
+    with manual_worker(
+        tmp_path, pid, plans(write("overwrite", content="replacement")), monkeypatch
+    ) as (c, service):
+        if remove_prior:
+            url = endpoint(pid) + "/" + fid
+            card = c.post(url + "/delete-preview", json={"version": 1}).raise_for_status().json()
+            c.delete(url, params={"version": 1, "approval": card["effect_id"]}).raise_for_status()
+        c.post(run + "/cancel").raise_for_status()
+        assert not candidate.exists()
+        with closing(connect(tmp_path)) as db:
+            assert (
+                db.execute(
+                    "SELECT state FROM workspace_file_intents WHERE turn_id IS NOT NULL"
+                ).fetchone()[0]
+                == "discarded"
+            )
+        if remove_prior:
+            assert c.get(item(pid, fid)).status_code == 404
+            return
+        again = submit(c, base(pid), spec("next", "修改" + NAME))
+        claim = service.claim()
+        assert service.finish(claim, service.execute(claim))
+        card = observed(c, again, "waiting")["chat_runtime"]["pending"]
+        c.post(
+            again + "/tool-response", json=choice(card) | {"command_id": "approve-next"}
+        ).raise_for_status()
+        claim = service.claim()
+        assert service.finish(claim, service.execute(claim))
+        assert get_effect(c, again)["version"] == 2
+        assert c.get(item(pid, fid, 2)).text == "replacement"
+
+
+def test_delayed_retirement_checks_original_operation_tag(tmp_path, monkeypatch):
+    pid, _, _ = setup(tmp_path, None)
+    with routine(tmp_path, pid, plans()) as c:
+        fid = upload(c, pid).raise_for_status().json()["file_id"]
+        url = endpoint(pid) + "/" + fid
+        card = c.post(url + "/delete-preview", json={"version": 1}).raise_for_status().json()
+        with monkeypatch.context() as m:
+            m.setattr(writes, "after_commit", lambda *_: None)
+            c.delete(url, params={"version": 1, "approval": card["effect_id"]}).raise_for_status()
+    old = tmp_path / "workspace-files" / pid / paths.object_name(fid, 1)
+    os.setxattr(old, "user.studyroute.effect", b"9" * 32)
+    with routine(tmp_path, pid, plans()):
+        assert old.read_bytes() == b"local"
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_versioned_cancel_only_reclaims_bound_candidate(tmp_path, monkeypatch, changed):
+    pid, _, _ = setup(tmp_path, None)
+    script = plans(write())
+    run = interrupt(tmp_path, pid, script, "object", monkeypatch)
+    (obj,) = (tmp_path / "workspace-files" / pid).iterdir()
+    with chat_client(
+        tmp_path, base(pid), script=script, chat_tool_protocol=3, start_worker=False
+    ) as c:
+        snapshot = run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/")
+        revision = c.get(snapshot).raise_for_status().json()["revision"]
+        cmd = {"action": "cancel", "expected_revision": revision, "command_id": "cancel-v2"}
+        assert (
+            c.post(
+                snapshot + "/commands", json=cmd | {"expected_revision": revision + 1}
+            ).status_code
+            == 409
+        )
+        assert obj.exists()
+        if changed:
+            os.setxattr(obj, "user.studyroute.effect", b"4" * 32)
+        c.post(snapshot + "/commands", json=cmd).raise_for_status()
+        assert obj.exists() == changed
+    with routine(tmp_path, pid, script) as c:
+        assert not c.get(endpoint(pid)).json()["files"]
+        assert obj.exists() == changed

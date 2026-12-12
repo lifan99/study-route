@@ -22,8 +22,12 @@ def migrate(db):
     db.execute("""CREATE TABLE IF NOT EXISTS workspace_file_intents(
         effect_id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         turn_id TEXT,file_id TEXT NOT NULL,version INTEGER NOT NULL,path TEXT NOT NULL,
-        operation TEXT NOT NULL,previous TEXT,stamp TEXT,digest TEXT NOT NULL,
+        operation TEXT NOT NULL,previous TEXT,previous_stamp TEXT,stamp TEXT,digest TEXT NOT NULL,
         approval TEXT NOT NULL,sources TEXT NOT NULL,state TEXT NOT NULL)""")
+    if "previous_stamp" not in {
+        r[1] for r in db.execute("PRAGMA table_info(workspace_file_intents)")
+    }:
+        db.execute("ALTER TABLE workspace_file_intents ADD COLUMN previous_stamp TEXT")
     db.execute("""CREATE INDEX IF NOT EXISTS pending_file_operations
         ON workspace_file_intents(state,turn_id)""")
     db.execute("""CREATE TABLE IF NOT EXISTS workspace_file_retired(
@@ -44,6 +48,7 @@ class FileIntent:
     path: str
     operation: str
     previous: str | None
+    previous_stamp: str | None
     stamp: str | None
     digest: str
     approval: str
@@ -205,9 +210,13 @@ def _reserve(db, pid, tid, change, sources):
         raise Conflict("目标文件已改变")
     fid = prior["file_id"] if prior else change.effect_id
     number = prior["version"] + int(not removing) if prior else 1
-    stamp = None
-    if not removing:
-        with paths.directory(db, pid, create=True) as folder:
+    stamp = previous_stamp = None
+    with paths.directory(db, pid, create=prior is None) as folder:
+        if prior:
+            previous_stamp = paths.identity(
+                folder, paths.object_name(fid, prior["version"]), prior["digest"]
+            )
+        if not removing:
             stamp = paths.stage(folder, change.effect_id, change.content.encode())
     intent = FileIntent(
         change.effect_id,
@@ -218,15 +227,18 @@ def _reserve(db, pid, tid, change, sources):
         change.target,
         change.operation,
         change.expected_version,
+        previous_stamp,
         stamp,
         change.digest,
         change.approval_digest(),
         json.dumps(sources, ensure_ascii=False),
     )
     db.execute(
-        """INSERT INTO workspace_file_intents VALUES(
+        """INSERT INTO workspace_file_intents(
+        effect_id,project_id,turn_id,file_id,version,path,operation,
+        previous,previous_stamp,stamp,digest,approval,sources,state) VALUES(
         :effect_id,:project_id,:turn_id,:file_id,:version,:path,:operation,
-        :previous,:stamp,:digest,:approval,:sources,:state)""",
+        :previous,:previous_stamp,:stamp,:digest,:approval,:sources,:state)""",
         asdict(intent),
     )
     return intent
@@ -249,29 +261,34 @@ def _find(db, effect_id):
     return FileIntent(**row)
 
 
-def _inspect(db, intent, *, publish=False, discard=False):
+def _inspect(db, intent, *, publish=False):
     prior = _target(db, intent.project_id, intent.path)
     if intent.state != "prepared" or _version(prior) != intent.previous:
         raise Conflict("目标已变化")
     with paths.directory(db, intent.project_id) as folder:
         if prior:
             old = paths.object_name(prior["file_id"], prior["version"])
-            stamp = paths.identity(folder, old, prior["digest"])
-            if publish:
-                db.execute(
-                    "INSERT INTO workspace_file_retired VALUES(?,?,?,?,?)",
-                    (intent.effect_id, intent.project_id, old, stamp, prior["digest"]),
-                )
+            if paths.identity(folder, old, prior["digest"]) != intent.previous_stamp:
+                raise Conflict("原文件已变化")
+        raw = None
         if intent.operation != "delete":
-            return paths.staged_object(
+            raw = paths.staged_object(
                 folder,
                 intent.effect_id,
                 intent.stamp,
                 paths.object_name(intent.file_id, intent.version),
                 intent.digest,
                 publish=publish,
-                discard=discard,
             )
+        if prior and publish:
+            # Never adopt a replacement during recovery or while linking the new version.
+            if paths.identity(folder, old, prior["digest"]) != intent.previous_stamp:
+                raise Conflict("原文件已变化")
+            db.execute(
+                "INSERT INTO workspace_file_retired VALUES(?,?,?,?,?)",
+                (intent.effect_id, intent.project_id, old, intent.previous_stamp, prior["digest"]),
+            )
+        return raw
 
 
 def publish_file(db, intent, *, origins=None):
@@ -347,31 +364,81 @@ def after_commit(open_db, effect_id):
         pass
 
 
+def _discard_stopped(db, tid=None):
+    """An aborted write has no right to change a manifest, even if its old target vanished."""
+    rows = db.execute(
+        """SELECT i.* FROM workspace_file_intents i JOIN runtime_turns t
+           ON i.turn_id=t.id AND i.project_id=t.project_id
+           WHERE i.state IN ('prepared','reconciliation_required') AND (? IS NULL OR t.id=?)
+           AND (t.phase='canceled' OR (t.phase='failed' AND t.reason IN ('scope_changed','egress_denied')))""",
+        (tid, tid),
+    ).fetchall()
+    for row in rows:
+        intent = FileIntent(**row)
+        state = "discarded"
+        if intent.operation != "delete":
+            visible = db.execute(
+                "SELECT 1 FROM workspace_files WHERE project_id=? AND file_id=? AND version=?",
+                (intent.project_id, intent.file_id, intent.version),
+            ).fetchone()
+            try:
+                with paths.directory(db, intent.project_id) as folder:
+                    paths.staged_object(
+                        folder,
+                        intent.effect_id,
+                        intent.stamp,
+                        None if visible else paths.object_name(intent.file_id, intent.version),
+                        intent.digest,
+                        discard=True,
+                    )
+            except OSError:
+                state = "reconciliation_required"
+        db.execute(
+            "UPDATE workspace_file_intents SET state=? WHERE effect_id=?", (state, intent.effect_id)
+        )
+
+
+def after_stop(open_db, tid):
+    try:
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            _discard_stopped(db, tid)
+    except sqlite3.Error:
+        # The stop is durable even if cleanup must wait until startup.
+        pass
+
+
+def _reclaim_untracked(db):
+    def registered(effect_id):
+        return db.execute(
+            "SELECT 1 FROM workspace_file_intents WHERE effect_id=?", (effect_id,)
+        ).fetchone()
+
+    # Preparation and this sweep both hold BEGIN IMMEDIATE. No live writer can
+    # have private bytes on disk while its intent is still invisible to us.
+    for (pid,) in db.execute("SELECT id FROM projects"):
+        try:
+            with paths.directory(db, pid) as folder:
+                paths.reclaim_untracked(folder, registered)
+        except OSError:
+            continue
+
+
 def reconcile(db, root: Path):
     """Inspect pending object proofs, never authorize a private write outside its live worker."""
     if Path(db.execute("PRAGMA database_list").fetchone()[2]).parent != root.resolve():
         raise Conflict("工作区存储位置不匹配")
+    _reclaim_untracked(db)
     _cleanup(db)
+    _discard_stopped(db)
     results = []
     for row in db.execute("SELECT * FROM workspace_file_intents WHERE state='prepared'").fetchall():
         intent = FileIntent(**row)
         try:
             if intent.turn_id is None:
                 results.append(finish_upload(db, intent))
-                continue
-            # The worker never claims an aborted operation. Remove only its verified,
-            # unpublished inode, under the same project lock as manifest changes.
-            stopped = db.execute(
-                """SELECT 1 FROM runtime_turns WHERE id=? AND project_id=?
-              AND (phase='canceled' OR (phase='failed' AND reason IN ('scope_changed','egress_denied')))""",
-                (intent.turn_id, intent.project_id),
-            ).fetchone()
-            _inspect(db, intent, discard=bool(stopped))
-            if stopped:
-                db.execute(
-                    "UPDATE workspace_file_intents SET state='discarded' WHERE effect_id=?",
-                    (intent.effect_id,),
-                )
+            else:
+                _inspect(db, intent)
         except (OSError, Conflict):
             db.execute(
                 "UPDATE workspace_file_intents SET state='reconciliation_required' WHERE effect_id=?",

@@ -1,5 +1,6 @@
 """Only the caller's SQLite data root and server-issued IDs can select physical objects."""
 
+import errno
 import os
 import re
 import stat
@@ -94,6 +95,10 @@ def directory(db, pid: str, *, create=False):
 
 
 def read_object(folder: int, name: str) -> bytes:
+    return _read(folder, name)[0]
+
+
+def _read(folder: int, name: str, *, fingerprint=False):
     """Read once by handle. Do not follow links or block on special objects."""
     if not re.fullmatch(r"[0-9a-f]{32}\.[0-9]{1,19}", name):
         raise FileNotFoundError
@@ -105,6 +110,15 @@ def read_object(folder: int, name: str) -> bytes:
         raw = bytearray()
         while part := os.read(fd, min(65536, MAX_BYTES + 1 - len(raw))):
             raw.extend(part)
+        stamp = None
+        if fingerprint:
+            try:
+                tag = os.getxattr(fd, "user.studyroute.effect")
+            except OSError as error:
+                if error.errno != errno.ENODATA:
+                    raise
+                tag = b""  # Untagged originals may predate managed publication.
+            stamp = f"{before.st_dev}:{before.st_ino}:{before.st_ctime_ns}:{tag.hex()}"
         after = os.stat(name, dir_fd=folder, follow_symlinks=False)
         if (
             not os.path.samestat(before, after)
@@ -113,7 +127,7 @@ def read_object(folder: int, name: str) -> bytes:
             or len(raw) != before.st_size
         ):
             raise FileNotFoundError
-        return bytes(raw)
+        return bytes(raw), stamp
     finally:
         os.close(fd)
 
@@ -129,8 +143,8 @@ def _identity(folder, name):
 
 def identity(folder, name, digest):
     """Capture both a directory entry's identity and its exact content before retirement."""
-    stamp = _identity(folder, name)
-    if sha256(read_object(folder, name)).hexdigest() != digest or stamp != _identity(folder, name):
+    raw, stamp = _read(folder, name, fingerprint=True)
+    if sha256(raw).hexdigest() != digest:
         raise FileNotFoundError
     return stamp
 
@@ -158,6 +172,34 @@ def stage(folder, effect_id, raw):
         os.close(fd)
 
 
+def reclaim_untracked(folder, registered):
+    """With the DB writer lock, reclaim only our tagged, single-link staging files."""
+    for name in os.listdir(folder):
+        if not name.endswith(".0"):
+            continue
+        effect_id = name[:-2]
+        if not _ID.fullmatch(effect_id) or registered(effect_id):
+            continue
+        try:
+            stamp = _identity(folder, name)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+            try:
+                info = os.fstat(fd)
+                if (
+                    stat.S_ISREG(info.st_mode)
+                    and info.st_nlink == 1
+                    and stamp == f"{info.st_dev}:{info.st_ino}"
+                    and os.getxattr(fd, "user.studyroute.effect") == effect_id.encode("ascii")
+                    and _identity(folder, name) == stamp
+                ):
+                    os.unlink(name, dir_fd=folder)
+                    os.fsync(folder)
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+
+
 def staged_object(folder, effect_id, stamp, target, digest, *, publish=False, discard=False):
     """Resume only this exact intent. Never replace a different file at the target."""
     if not _ID.fullmatch(effect_id):
@@ -165,6 +207,8 @@ def staged_object(folder, effect_id, stamp, target, digest, *, publish=False, di
     temp = effect_id + ".0"
     found = []
     for name in (temp, target):
+        if name is None and discard:
+            continue
         try:
             current = _identity(folder, name)
         except FileNotFoundError:
