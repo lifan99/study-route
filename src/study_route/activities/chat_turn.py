@@ -292,6 +292,11 @@ class ChatGateway(TurnGateway):
             pid, {} if isinstance(editions, library.LibraryEditions) else editions
         )
 
+    @property
+    def legacy_library_route(self):
+        """The protocol-2 route for this exact operator-installed recipient."""
+        return tool_execution_route(self.model.route_id, 2)
+
     def guard(self, db, pid, tid, *, check_memory=True, action="read"):
         policy = self.library_policy(db, pid)
         legacy_view = (
@@ -318,6 +323,10 @@ class ChatGateway(TurnGateway):
             ):
                 raise Failure(blocked)
         else:
+            if legacy_view and self.tool_protocol_version == GENERAL_TOOL_PROTOCOL:
+                # Local snapshots may reopen a V2 pin. Execution still requires the
+                # exact V3 ledger route, tool scope and current recipient revision.
+                policy = replace(policy, route=self.legacy_library_route)
             ctx, verified = chat_context.checked_context(
                 db, pid, tid, check_memory=check_memory, policy=policy
             )

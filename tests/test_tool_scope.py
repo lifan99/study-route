@@ -222,3 +222,39 @@ def test_changed_recipient_at_protocol_upgrade_suppresses_private_defaults(tmp_p
         finish(api, base, later)
         assert not api.get(base + "/chat-recipient").json()["enabled"]
         assert "REV-TEXT" not in str(script.packets)
+
+
+def test_same_recipient_upgrade_preserves_legacy_citation_only_for_local_reads(tmp_path):
+    pid, lid, doc = setup_library(tmp_path)
+    base = f"/api/projects/{pid}"
+    script = ModelScript(search)
+    gate = counting_gateway(pid, [], script, {"local": 0})
+    with loopback(tmp_path, gate, protocol=2) as api:
+        tid = submit(api, base, "old-source", session_id="s", prompt="LEGACY-MARKER")
+        original = finish(api, base, tid)
+        assert original["sources"][0]["material_id"] == doc.material_id
+        sibling = submit(api, base, "other", session_id="other")
+        finish(api, base, sibling)
+    script.packets.clear()
+    with loopback(tmp_path, gate, protocol=3) as api:
+        restored = finish(api, base, tid)
+        assert restored["sources"] == original["sources"] and restored["text"] == original["text"]
+        source = base + f"/materials/{doc.material_id}/versions/{doc.version}/units/1/view"
+        api.get(source, params={"turn_id": tid}).raise_for_status()
+        assert not script.packets
+        with closing(connect(tmp_path)) as db, pytest.raises(Failure):
+            tool_scope.pin(db, pid, tid, gate.model.route_id)
+        follow = submit(api, base, "fresh", session_id="s")
+        finish(api, base, follow)
+        assert "LEGACY-MARKER" not in str(script.packets)
+        path = base + "/chat-library-selection/s"
+        api.put(path, json={"mode": "none", "library_ids": []}).raise_for_status()
+        api.put(path, json={"mode": "selected", "library_ids": [lid]}).raise_for_status()
+        assert not finish(api, base, tid).get("text")
+        assert api.get(source, params={"turn_id": tid}).status_code == 404
+        assert finish(api, base, sibling)["sources"]
+        settings = base + "/chat-recipient"
+        for enabled in (False, True):
+            rev = api.get(settings).json()["revision"]
+            api.put(settings, json={"enabled": enabled, "revision": rev}).raise_for_status()
+        assert not finish(api, base, sibling).get("text")

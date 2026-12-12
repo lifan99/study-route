@@ -236,7 +236,9 @@ def create_app(
             if general:
                 tool_scope.observe(db, chat_gateway)
             library_selection.observe_model_policy(
-                db, (chat_gateway if general else initial_gateway).library_policy
+                db,
+                (chat_gateway if general else initial_gateway).library_policy,
+                previous_route=chat_gateway.legacy_library_route if general else None,
             )
     chat = gateway.GatewayCapability(
         chat_gateway,

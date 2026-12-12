@@ -8,6 +8,7 @@ from study_route.agent.model import endpoint_identity
 from study_route.runtime import ledger
 from study_route.runtime.contracts import Conflict, Denied
 from study_route.runtime.gateway import Failure
+from study_route.source_library import selection
 from study_route.turns import store
 
 from . import chat_web
@@ -28,12 +29,10 @@ def _digest(value: str) -> str:
 
 def observe(db, gateway):
     """An intervening route change or project withdrawal invalidates outstanding work."""
-    from .chat_turn import tool_execution_route
-
     current = _digest(gateway.model.route_id)
     # V2 already recorded the operator route, but had no explicit recipient table.
     # Do not silently take a different endpoint as the first trusted V3 recipient.
-    legacy = tool_execution_route(gateway.model.route_id, 2)
+    legacy = gateway.legacy_library_route
     db.execute(
         """INSERT OR IGNORE INTO chat_recipients
         SELECT t.project_id, ?, g.route_id = ?, 0 FROM runtime_turns t
@@ -85,6 +84,8 @@ def confirm(db, pid, gateway, enabled, revision):
         raise Denied("本工作区未开放聊天模型")
     if before["enabled"] == enabled:
         return before
+    if not enabled:
+        selection.withdraw_model_policy(db, pid)
     db.execute(
         """INSERT INTO chat_recipients VALUES(?,?,?,1)
         ON CONFLICT(project_id) DO UPDATE SET recipient=excluded.recipient,enabled=excluded.enabled,
