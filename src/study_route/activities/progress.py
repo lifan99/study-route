@@ -103,14 +103,18 @@ def interaction_visible(db, runtime, pid, tid, *, read=None) -> bool:
     return True
 
 
-def chat_status(db, turn, *, visible: bool) -> ChatRuntimeStatus:
+def chat_status(db, turn, *, visible: bool, output: dict | None = None) -> ChatRuntimeStatus:
     snapshot = runtime_store.snapshot(turn)
     return ChatRuntimeStatus(
         phase=snapshot.phase,
         allowed_actions=[
             action for action in snapshot.allowed_actions if visible or action != "tool-response"
         ],
-        plan=interactions.progress(db, snapshot) if visible else None,
+        plan=interactions.progress(
+            db, snapshot, learning_published=bool(output and output.get("learning_handoff"))
+        )
+        if visible
+        else None,
         pending=interactions.pending(db, snapshot) if visible else None,
     )
 
@@ -143,7 +147,7 @@ def page(db: sqlite3.Connection, row: sqlite3.Row, after: int, *, runtime=None) 
             visible = interactions.present(db, run_id) and interaction_visible(
                 db, runtime, row["project_id"], run_id
             )
-            chat_runtime = chat_status(db, turn, visible=visible)
+            chat_runtime = chat_status(db, turn, visible=visible, output=output)
     end = last_seq(db, run_id)
     if after > end:
         raise SubmissionConflict("事件位置超出本次运行，请重新载入")

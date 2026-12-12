@@ -246,3 +246,30 @@ def test_failed_or_unconfirmed_call_never_marks_plan_done(tmp_path):
             assert [s["status"] for s in status["plan"]["steps"]] == [step, "pending"]
             assert history(c, url)["chat_runtime"] == status
             assert script.stages == ["plan", "answer"]
+
+
+def test_learning_plan_follows_published_handoff_without_an_answer_call(tmp_path):
+    from test_learning_handoff import ChatProject
+
+    url, _ = prepare_chat(tmp_path)
+    decision = {
+        "action": "recommend_learning",
+        "source_required": False,
+        "learning": {"mode": "resume", "topic": "代数"},
+        "update_plan": {"steps": ["推荐待答练习"]},
+    }
+    script = ModelScript(lambda *_: decision)
+    with chat_client(tmp_path, url, script=script, chat_tool_protocol=3) as c:
+        project = ChatProject(c, url.rsplit("/", 1)[1])
+        target = project.seed("代数", "original")
+        for prompt, expected in (("继续代数", "completed"), ("继续其他课程", "failed")):
+            run = submit(c, url, request(prompt) | {"prompt": prompt, "tools": []})
+            state = observed(c, run, "completed")["chat_runtime"]
+            message = history(c, url)
+            if expected == "completed":
+                assert message["learning_handoff"]["path_id"] == target["path_id"]
+            else:
+                assert "learning_handoff" not in message
+            assert state["plan"]["steps"] == [{"text": "推荐待答练习", "status": expected}]
+            assert message["chat_runtime"] == state
+        assert script.stages == ["plan", "plan"]

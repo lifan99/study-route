@@ -172,7 +172,7 @@ def _status(row, snapshot):
     }.get(snapshot.phase, "pending")
 
 
-def progress(db, snapshot: Snapshot) -> PlanProgress | None:
+def progress(db, snapshot: Snapshot, *, learning_published: bool = False) -> PlanProgress | None:
     """Match visible steps to dispatched operations. Never infer success from a plan."""
     tid = snapshot.turn_id
     plan = db.execute(
@@ -197,6 +197,13 @@ def progress(db, snapshot: Snapshot) -> PlanProgress | None:
                 if db.execute("SELECT answer FROM runtime_turns WHERE id=?", (tid,)).fetchone()[0]
                 else _status(None, snapshot)
             )
+        elif action.get("action") == "recommend_learning":
+            # The planning decision publishes a local handoff without an answer call.
+            # A completed turn can also contain a fallback asking for a clearer target.
+            if snapshot.phase == "completed":
+                status = "completed" if learning_published else "failed"
+            else:
+                status = _status(None, snapshot)
         elif action.get("action") in {"blocked", "insufficient"}:
             status = "failed"
         else:

@@ -111,7 +111,10 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                 ):
                     status = {
                         "chat_runtime": progress.chat_status(
-                            db, runtime_store.load(db, project_id, row["id"]), visible=True
+                            db,
+                            runtime_store.load(db, project_id, row["id"]),
+                            visible=True,
+                            output=output,
                         )
                     }
                 history.append(
