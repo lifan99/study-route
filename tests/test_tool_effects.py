@@ -410,3 +410,23 @@ def test_direct_grant_binds_the_staged_draft_and_recovery(tmp_path):
         assert options["script"].plan_calls == 1
         with closing(connect(tmp_path)) as db:
             assert db.execute("SELECT generation FROM runtime_turns").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("action", ["reject", "save_as", "approve"])
+def test_collision_consumes_create_grant_across_target_and_tool_changes(tmp_path, action):
+    url, options = setup(
+        tmp_path, propose(target="旧.md"), propose(name="alternate_save", target="换名.md")
+    )
+    with chat_client(tmp_path, url, **options) as c:
+        run = submit(c, url, request() | {"prompt": "整理为文件，保存在这里"})
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        c.post(run + "/tool-response", json=choice(card, action)).raise_for_status()
+        if action == "reject":
+            observed(c, run, "completed")
+            assert not writes(tmp_path)
+            assert options["script"].packets[-1]["tool_results"][-1]["status"] == "denied"
+        else:
+            next_card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+            assert next_card["preview"]["target"] == "换名.md"
+            expected = "旧.md" if action == "approve" else "报告-2.md"
+            assert writes(tmp_path) == [(expected, "新内容")]

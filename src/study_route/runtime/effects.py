@@ -201,10 +201,13 @@ def _rejected(db, tid, change):
     return db.execute(
         """SELECT 1 FROM runtime_effects e JOIN runtime_waits w USING(turn_id,step)
            JOIN runtime_answers a USING(turn_id,wait_id)
-           WHERE e.turn_id=? AND json_extract(a.answer,'$.choice')='reject'
-           AND json_extract(e.draft,'$.area')=? AND json_extract(e.draft,'$.target')=?
-           AND json_extract(e.draft,'$.operation')=?""",
-        (tid, change.area, change.target, change.operation),
+           WHERE e.turn_id=:tid AND json_extract(a.answer,'$.choice')='reject'
+           AND json_extract(e.draft,'$.area')=:area
+           AND ((json_extract(e.draft,'$.target')=:target
+                 AND json_extract(e.draft,'$.operation')=:operation)
+             OR (:area='file' AND :operation IN ('create','overwrite')
+                 AND json_extract(e.draft,'$.operation') IN ('create','overwrite')))""",
+        dict(tid=tid, area=change.area, target=change.target, operation=change.operation),
     ).fetchone()
 
 
@@ -218,7 +221,12 @@ def propose(db, scope: ToolScope, change: Change) -> Decision:
     memory = change.area != "file"
     # In a deletion the text names an existing record, not a new preference.
     temporary = memory and change.operation != "delete" and _TEMPORARY.search(prompt) is not None
-    span = None if temporary else _instruction(prompt, change)
+    # A collision consumes the user's create request even when the final
+    # operation requires confirmation. Its span can never authorize overwrite.
+    request = change
+    if not memory and change.operation == "overwrite":
+        request = change.model_copy(update={"operation": "create"})
+    span = None if temporary else _instruction(prompt, request)
     change = change.model_copy(
         update={
             "effect_id": uuid4().hex,
@@ -247,9 +255,11 @@ def propose(db, scope: ToolScope, change: Change) -> Decision:
     if (
         span
         and not db.execute(
-            """SELECT 1 FROM runtime_effects WHERE turn_id=? AND kind='apply'
-           AND json_extract(draft,'$.instruction_span')=json(?)""",
-            (scope.tid, json.dumps(span)),
+            """SELECT 1 FROM runtime_effects WHERE turn_id=? AND (
+              (kind IN ('apply','confirm') AND json_extract(draft,'$.instruction_span')=json(?))
+              OR (kind='confirm' AND ?='file' AND json_extract(draft,'$.area')='file'
+                  AND json_extract(draft,'$.operation')='overwrite'))""",
+            (scope.tid, json.dumps(span), change.area),
         ).fetchone()
     ):
         return Decision("apply", change)
