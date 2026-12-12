@@ -118,9 +118,11 @@ _NEGATION = re.compile(
     r"|\b(?:not|never|avoid|forbidden|prohibited|mustn't|shouldn't|don't)\b",
     re.I,
 )
+# Ignore ordinals, page locators and digits embedded in IDs such as req-2.
 _NUMBER = re.compile(
-    r"[0-9]+|\b(?:one|two|three|four|five|six|seven|eight|nine|ten)\b"
-    r"|(?<![一二三四五六七八九十百])[一二三四五六七八九十](?=[个次种项条份组])",
+    r"(?<![a-z0-9_第])(?<![a-z0-9_][-./])[0-9]+(?:\.[0-9]+)?(?![a-z0-9_页章]|\.\d)"
+    r"|\b(?:one|two|three|four|five|six|seven|eight|nine|ten)\b"
+    r"|(?<![第一二三四五六七八九十百])[一二三四五六七八九十](?=[个次种项条份组])",
     re.I,
 )
 _CARDINALS = {
@@ -134,7 +136,10 @@ _CARDINALS = {
 
 
 def _quantities(text):
-    return {_CARDINALS.get(value, value) for value in _NUMBER.findall(text.casefold())}
+    return {
+        _CARDINALS.get(value, value)
+        for value in _NUMBER.findall(text.casefold().replace("两", "二"))
+    }
 
 
 def file_claims_match(body: str, levels: dict[int, str], quotes: list[str]) -> bool:
@@ -182,8 +187,9 @@ def file_claims_match(body: str, levels: dict[int, str], quotes: list[str]) -> b
             return False
         if bool(_NEGATION.search(claim)) != any(_NEGATION.search(quotes[i]) for i in selected):
             return False
-        observed = _quantities(claim) & set().union(*quantities)
-        if observed - set().union(*(quantities[i] for i in selected)):
+        # An invented count is absent from every quote. Compare it directly
+        # against these sources instead of first intersecting with all quotes.
+        if _quantities(claim) - set().union(*(quantities[i] for i in selected)):
             return False
     return True
 
