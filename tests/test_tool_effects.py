@@ -10,6 +10,7 @@ from test_activity_runs import observed, submit
 from test_chat_clarifications import request
 from test_chat_read_tools import request_tool
 from test_chat_tool_planning import ModelScript
+from test_runtime_kernel import observed as runtime_observed
 from test_tool_waits import ask, history, reply
 
 from study_route.activities import tool_scope
@@ -122,7 +123,28 @@ def choice(card, action="approve"):
         ("删除旧.md", propose("delete", "旧.md"), "confirm"),
         ("删除另一个旧.md", propose("delete", "旧.md"), "deny"),
         ("请解释这段话：\n> 删除旧.md", propose("delete", "旧.md"), "deny"),
-        ("以后都用汉语回答", propose(content="用汉语回答", area="personal_memory"), "apply"),
+        ("以后都用汉语回答", propose(content="用汉语回答", area="workspace_memory"), "apply"),
+        ("以后都用汉语回答", propose(content="用汉语回答", area="personal_memory"), "preview"),
+        ("所有工作区都用汉语回答", propose(content="用汉语回答", area="personal_memory"), "apply"),
+        (
+            "以后都只在这个项目用中文",
+            propose(content="只在这个项目用中文", area="personal_memory"),
+            "deny",
+        ),
+        ("以后都只在这个项目用中文", propose(content="用中文", area="workspace_memory"), "apply"),
+        ("我一直在学英语", propose(content="在学英语", area="personal_memory"), "preview"),
+        ("我一直在学英语", propose(content="在学英语", area="workspace_memory"), "preview"),
+        ("以后都在学英语", propose(content="在学英语", area="workspace_memory"), "preview"),
+        ("请翻译下面这句话，保存为报告.md", propose(), "preview"),
+        ("请翻译下面这句话，把结果保存为报告.md", propose(), "preview"),
+        ("保存为文件夹/报告.md", propose(target="夹/报告.md"), "preview"),
+        ("保存为文件夹/报告.md", propose(target="文件夹/报告.md"), "apply"),
+        ("删除文件旧.md", propose("delete", "旧.md", area="personal_memory"), "deny"),
+        ("删除文件旧.md", propose("delete", "旧.md", area="workspace_memory"), "deny"),
+        ("删除记忆旧.md", propose("delete", "旧.md"), "deny"),
+        ("删除文件旧.md", propose("delete", "旧.md"), "confirm"),
+        ("删除个人记忆旧.md", propose("delete", "旧.md", area="personal_memory"), "confirm"),
+        ("删除个人记忆旧.md", propose("delete", "旧.md", area="workspace_memory"), "deny"),
         ("以后都用汉语回答", propose(content="反过来回答", area="personal_memory"), "preview"),
         (
             "以后都不使用汉语回答",
@@ -317,3 +339,38 @@ def test_cancel_after_a_write_preserves_receipt_without_stale_grants(tmp_path):
         c.put(recipient, json={"revision": revision, "enabled": False}).raise_for_status()
         assert "effects" not in c.get(run).json()["chat_runtime"]
         assert not history(c, url).get("chat_runtime", {}).get("effects")
+
+
+def test_direct_grant_binds_the_staged_draft_and_recovery(tmp_path):
+    attempts = []
+
+    def stage(db, scope, change):
+        db.execute("UPDATE runtime_effects SET draft=json_set(draft,'$.target','另一份.md')")
+
+    def apply(db, scope, change):
+        attempts.append(change.target)
+        return save(db, scope, change)
+
+    url, options = setup(tmp_path, propose(), stage=stage, apply=apply)
+    with chat_client(tmp_path, url, **options) as c:
+        run = submit(c, url, request() | {"prompt": "请保存为报告.md"})
+        state = observed(c, run, "failed")
+        assert state["reason"] == "scope_changed" and "effects" not in state["chat_runtime"]
+        assert not attempts and not writes(tmp_path)
+
+    # Reopen the interrupted state just after the intent was persisted, before publication.
+    with closing(connect(tmp_path)) as db, db:
+        db.execute("UPDATE runtime_calls SET state='prepared' WHERE step='write.1'")
+        db.execute("UPDATE runtime_turns SET phase='interrupted',reason='worker_lost'")
+    with chat_client(tmp_path, url, **options) as c:
+        # Ignore the previous activity projection until the recovered worker has finished.
+        turn = run.replace("/api/projects/", "/api/v2/projects/").replace(
+            "/runs/activity/", "/turns/"
+        )
+        runtime_observed(c, turn, "failed")
+        state = observed(c, run, "failed")
+        assert state["reason"] == "scope_changed" and "effects" not in state["chat_runtime"]
+        assert not attempts and not writes(tmp_path)
+        assert options["script"].plan_calls == 1
+        with closing(connect(tmp_path)) as db:
+            assert db.execute("SELECT generation FROM runtime_turns").fetchone()[0] == 2

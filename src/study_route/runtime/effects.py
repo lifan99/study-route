@@ -54,59 +54,99 @@ def migrate(db):
         turn_id TEXT NOT NULL, step TEXT NOT NULL, effect_id TEXT NOT NULL UNIQUE,
         tool TEXT NOT NULL, version TEXT NOT NULL, binding TEXT NOT NULL,
         kind TEXT NOT NULL, draft TEXT NOT NULL, staged INTEGER NOT NULL DEFAULT 0,
+        grant_digest TEXT,
         PRIMARY KEY(turn_id,step), FOREIGN KEY(turn_id,step) REFERENCES runtime_calls(turn_id,step))""")
+    # Never derive an old grant from the mutable draft on restart.
+    if "grant_digest" not in {row[1] for row in db.execute("PRAGMA table_info(runtime_effects)")}:
+        db.execute("ALTER TABLE runtime_effects ADD COLUMN grant_digest TEXT")
 
 
-# Accept a narrow set of direct imperatives. An uncertain affirmative can still
-# become a preview. In particular, a quoted imperative is never a delete request.
+# Parse the user's words first. Never interpolate the proposed target into a
+# pattern that can backtrack over a prefix, or treat an arbitrary tail as a command.
 _INDIRECT = re.compile(
-    r"""["'“”‘’「」『』\x60>\n:：?？]|不要|不用|不必|(?<!差)别|禁止|取消|拒绝|如果|假如|是否|能否|假设|示例|例如|引用|原文|转述|写着|提到|指令|命令|摘录|要求我|说过|假装"""
+    r"""["'“”‘’「」『』\x60>\n:：?？]|不要|不用|不必|(?<!差)别|禁止|取消|拒绝|如果|假如|是否|能否|假设"""
+    r"|示例|例如|引用|原文|转述|写着|提到|指令|命令|摘录|要求我|说过|假装|翻译|复述|照抄"
 )
-_PREFIX = r"(?:请)?(?:帮我)?(?:把(?:结果|结论|对比结果|内容|这段话))?"
 _TEMPORARY = re.compile(r"本次|这次|这一轮|本轮|临时|暂时|仅限今天|这一次")
+_LOCAL = r"(?:只|仅)?在?(?:这个|当前|该|本|这)(?:项目|工作区)(?:中|里)?"
+_GLOBAL = r"在?(?:所有|每个|全部|各个|各)(?:项目|工作区)(?:中|里)?"
+_PREFERENCE = re.compile(
+    rf"(?:请)?(?P<remember>记住)?(?P<future>(?:以后|今后)都?)?"
+    rf"(?:(?P<personal>{_GLOBAL})|(?P<local>{_LOCAL}))?都?(?P<body>[^，。；]+)"
+)
+_COMPARISON = re.compile(
+    r"(?:请)?(?:帮我)?(?:对照|比较|对比)[^，。；]{1,200}"
+    r"(?:，(?:看看|分析|说明)[^，。；]{1,200})?[，。](?:附上出处，)?"
+    r"(?=把(?:结果|结论|对比结果))"
+)
+_FILE = re.compile(
+    r"(?:请)?(?:帮我)?(?:把(?:结果|结论|对比结果|内容|这段话))?"
+    r"(?:(?P<generic>整理为文件，保存在这里|(?:整理|保存|写)成文件|保存为文件|保存在这里)"
+    r"|(?P<verb>保存为|新建|创建|写入|追加到|追加至)\s*(?P<name>[^，。；]+))"
+)
+_DELETE = re.compile(
+    r"(?:请)?(?:帮我)?(?:删除|删掉)\s*(?P<kind>个人记忆|工作区记忆|记忆|文件(?!夹))?\s*(?P<name>[^，。；]+)"
+)
+
+
+def _preference(text: str, change: Change) -> bool:
+    match = _PREFERENCE.fullmatch(text)
+    if not match or change.content not in {text, match["body"]}:
+        return False
+    # General timing alone cannot grant cross-workspace access.
+    if (change.area == "personal_memory") != bool(match["personal"]):
+        return False
+    if match["remember"]:
+        return True
+    if not (match["future"] or match["personal"] or match["local"]):
+        return False
+    return bool(
+        re.fullmatch(
+            r"(?:用|使用)(?:中文|汉语|英文|英语|简体中文|繁体中文)(?:来?(?:回答|回复|解释|交流))?"
+            r"|(?:我偏好|我喜欢|默认使用|优先使用).+",
+            match["body"],
+        )
+    )
+
+
+def _name(raw: str) -> str:
+    # Only unambiguous delimiters are syntax. 文件夹/ and 工作区/ are path components.
+    wrapped = re.fullmatch(r"(?:工作区里的|工作区中的|文件)?《([^《》]+)》", raw)
+    return wrapped[1] if wrapped else raw
 
 
 def _instruction(prompt: str, change: Change) -> tuple[int, int] | None:
     if _INDIRECT.search(prompt):
         return None
     text = prompt.rstrip("。！! ")
-    target = re.escape(change.target)
-    name = rf"(?:《{target}》|{target})"
     if change.operation == "delete":
-        pattern = rf"(?:请)?(?:帮我)?(?:删除|删掉)(?:文件|记忆)?\s*{name}"
-    elif change.area != "file":
-        # An exact preference is required. A model summary cannot substitute
-        # for the user's words or lift a workspace instruction to personal scope.
-        preference = re.fullmatch(
-            r"(?:请)?(?:记住|以后都?|今后都?|我一直|所有工作区|个人偏好|全局)([^，。；]+)", text
-        )
-        if not preference or change.content not in {text, preference[1]}:
+        deletion = _DELETE.fullmatch(text)
+        if not deletion:
             return None
-        if change.area == "personal_memory" and (
-            re.search("本项目|该项目|本工作区|这个工作区|当前工作区", text)
-            or not re.search("以后都|今后都|所有工作区|个人偏好|全局|我一直", text)
-        ):
-            return None
-        return preference.span()
-    elif change.operation == "append":
-        pattern = rf"{_PREFIX}追加(?:到|至)\s*{name}(?:末尾)?"
-    elif change.operation == "create":
-        pattern = (
-            rf"{_PREFIX}(?:(?:保存为|新建|创建|写入)(?:工作区(?:里的|中的)?)?(?:文件)?\s*{name}"
-            r"|整理为文件，保存在这里|(?:整理|保存|写)成文件|保存为文件|保存在这里)"
-        )
-    else:
+        area = {
+            "记忆": "workspace_memory",
+            "工作区记忆": "workspace_memory",
+            "个人记忆": "personal_memory",
+        }.get(deletion["kind"], "file")
+        if area == change.area and _name(deletion["name"]) == change.target:
+            return deletion.span()
         return None
-    match = re.fullmatch(pattern, text)
-    if match is None and change.area == "file" and change.operation in {"create", "append"}:
-        # An explicit final request can follow the user’s comparison question.
-        match = re.search(rf"(?<=[，。；]){pattern}\Z", text)
-        # An earlier destination cannot be replaced by a generic final clause.
-        if match and re.search(
-            r"保存|创建|新建|写入|追加|\.(?:md|txt|csv|json)\b", text[: match.start()], re.I
-        ):
-            return None
-    return match.span() if match else None
+    if change.area != "file":
+        return (0, len(text)) if _preference(text, change) else None
+    comparison = _COMPARISON.match(text)
+    if comparison and re.search(
+        r"保存|创建|新建|写入|追加|\.(?:md|txt|csv|json)\b", comparison[0], re.I
+    ):
+        return None
+    request = _FILE.fullmatch(text, comparison.end() if comparison else 0)
+    if not request:
+        return None
+    operation = "append" if request["verb"] in {"追加到", "追加至"} else "create"
+    if operation != change.operation:
+        return None
+    if request["generic"] or _name(request["name"]) == change.target:
+        return request.span()
+    return None
 
 
 def _rejected(db, tid, change):
@@ -137,6 +177,8 @@ def propose(db, scope: ToolScope, change: Change) -> Decision:
         }
     )
     memory = change.area != "file"
+    if change.area == "personal_memory" and re.search(_LOCAL, prompt):
+        return Decision("deny", change)
     if _rejected(db, scope.tid, change):
         return Decision("deny", change)
     if memory and (
@@ -167,6 +209,7 @@ def _draft(row) -> Change:
     change = Change.model_validate_json(row["draft"])
     if (
         change.effect_id != row["effect_id"]
+        or (row["kind"] == "apply" and row["grant_digest"] != change.approval_digest())
         or change.digest != hashlib.sha256(change.content.encode()).hexdigest()
     ):
         raise Conflict("操作内容已改变")
@@ -276,7 +319,9 @@ def _finish(db, row, status, result):
     return data
 
 
-def commit_once(db, effect_id: str, apply: Callable[[], dict]) -> dict:
+def commit_once(
+    db, effect_id: str, apply: Callable[[], dict], *, change: Change | None = None
+) -> dict:
     """Caller holds the write transaction. apply rechecks live policy and target under this lock."""
     row = db.execute(
         """SELECT e.*, c.state,c.checkpoint,c.generation,t.project_id FROM runtime_effects e
@@ -291,6 +336,10 @@ def commit_once(db, effect_id: str, apply: Callable[[], dict]) -> dict:
     decision = _chosen(db, row)
     if row["state"] != "prepared" or decision.kind != "apply":
         raise Conflict("操作未获批准")
+    if change is None:
+        change = decision.change
+    elif change != decision.change:
+        raise Conflict("待提交的内容已改变")
     tid = row["turn_id"]
 
     def owned():
@@ -307,7 +356,6 @@ def commit_once(db, effect_id: str, apply: Callable[[], dict]) -> dict:
         for key in ("version", "file_id", "memory_id", "duplicate")
         if key in result
     }
-    change = decision.change
     return _finish(
         db,
         row,
@@ -335,8 +383,8 @@ def _reserve(db, execution, bound, writer, scope, refs, limits):
             (tid, step, execution.generation),
         )
         db.execute(
-            """INSERT INTO runtime_effects(turn_id,step,effect_id,tool,version,binding,kind,draft)
-            VALUES(?,?,?,?,?,?,?,?)""",
+            """INSERT INTO runtime_effects(turn_id,step,effect_id,tool,version,binding,kind,draft,grant_digest)
+            VALUES(?,?,?,?,?,?,?,?,?)""",
             (
                 tid,
                 step,
@@ -346,6 +394,7 @@ def _reserve(db, execution, bound, writer, scope, refs, limits):
                 bound.digest(),
                 decision.kind,
                 decision.change.model_dump_json(),
+                decision.change.approval_digest() if decision.kind == "apply" else None,
             ),
         )
     row = db.execute(
@@ -409,7 +458,7 @@ def execute(execution, bound):
             execution._owned(db)
             return writer.apply(db, current, change)
 
-        return _result(commit_once(db, change.effect_id, publish))
+        return _result(commit_once(db, change.effect_id, publish, change=change))
 
 
 def receipts(db, tid):
