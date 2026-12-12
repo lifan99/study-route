@@ -1,0 +1,111 @@
+# 在本机测评 StudyRoute
+
+在 WSL Ubuntu 的仓库根目录运行。先使用项目的 Python 3.12+ 开发环境、Node.js 22.13+、已安装的 web 依赖和 Playwright Chromium。测评使用 SQLite FTS5、ReportLab、HTTPX 和本机回环服务。产品无需安装测评包。
+
+```bash
+source .venv/bin/activate
+python -m evals preflight --suite standard
+make check-evals
+```
+
+**预检不会发模型请求。** 默认 [配置模板](profile.example.json) 没有密钥、接收地址、价格和授权。预期看到 `cases=40`、`attempts=50`、`sends=0`、`live_ready=false`。先查 `missing` 和各个 `roles.*.blocked`，再看每个角色的请求上限，以及 Token 和费用范围。未知上限显示为 `null`。预检不会探测渠道，也不会确认凭据值可用。
+
+`make check-evals` 构建正式页面，检查格式与 lint，跑测评套件，核验四个浏览器对照全部通过，再用 Chromium 离线打开单文件报告。使用临时目录、合成资料、固定网页和回环模型。普通 pytest 在缺少 `web/dist/index.html` 时明确跳过四项，专用命令必须构建并运行。缺少浏览器或依赖时应先补齐环境。原有 `make check`、`make e2e` 和教学验收流程保持独立。
+
+## 选择题组
+
+| `--suite` | 题目和主力尝试 | 适用场景 |
+| --- | --- | --- |
+| `quick` | A 到 H 各第 1 题，共 8 次 | 改动后快速检查 |
+| `standard` | 40 个首次位，B01、D01、F01、G01、H01 再各做两次 | 比较独立完成和稳定性 |
+| `workflow` | W01 解题、W02 研究，各 1 次 | 单看原生专项 |
+| `full` | 全部 42 题各 3 次，指定 `--repeat 5` 时各 5 次 | 126 或 210 次，专项分组展示 |
+| `smoke` | 独立的 SMOKE v1 合成连接例，1 次主力尝试 | 实测前单独核算，不计分 |
+
+可重复指定 `--case` 或 `--tag`。例如 `python -m evals preflight --suite standard --case F01` 只排 3 次，会标记局部。题包在 [bank/](bank/)，材料、网页和规则均绑定修订和摘要。改题时同步更新受影响的修订，保留可比的旧批次。
+
+普通聊天按回合限制模型 8 次、资料搜索 2 次、外部操作 4 次、工具动作 12 次，每阶段最多预留 8,000 个输出 Token，每轮合计 48,000。原生专项的引擎上限为 64 次、每阶段 2,200、每轮 65,536，测评在外层按同一活动累计至 8 次模型调用。外层先到上限记跳过，报告单列，不能当作产品失败。网页按固定样本核查，结果无法证明实时互联网可用性。
+
+## 私有配置和授权
+
+在仓库和产品数据目录之外准备空的私有目录。保存好变量值，后续读取报告和续测都需要同一位置。不要使用个人资料目录、已有业务库、符号链接或用户主目录本身。
+
+```bash
+umask 077
+export STUDYROUTE_EVAL_HOME="$(mktemp -d "$HOME/studyroute-evaluation.XXXXXXXX")"
+printf '%s\n' "$STUDYROUTE_EVAL_HOME"
+```
+
+该目录首次创建批次时写入标记。目录权限 0700，账本及导出为 0600。把模板另存到仓库外的私有配置文件，令 `PROFILE` 指向它。凭据只放在指定环境变量中。以下字段见 [profile.py](profile.py) 与 [preflight.py](preflight.py)。
+
+- 明确授权实测后才设置 `mode=live`。分别配置 `primary`、`simulator`、`control`、`judge` 的渠道、服务基址、模型别名、已知的实际型号、能力和 `key_env`。保留原服务的基址路径。聊天需要 `json_object`，专项的主力与对照需要 `json_schema`。首版拟用 Flash 主测和独立模拟、Pro 条件对照、Qwen 盲评。别名或实际身份冲突不能作独立盲评。
+- 在每条路线的 `bounds` 写明可核查的 `source` 及单次可计费 `input`、`output` 最大值。价格 `price` 需要单独的版本、来源、带时区的有效期、币种、兑人民币汇率。每百万 Token 的输入、输出、缓存输入和高峰价分别填 `input`、`output`、`cached_input`、`peak_input`、`peak_output`，每次附加费填 `extra`。费率和 `fx_cny` 用十进制字符串，人民币汇率填 `"1"`。不猜费率和上界。
+- 每条 `grants` 记录题号 `case_id`、修订 `revision`、角色 `role`、用途 `purpose`、允许的来源数组 `refs`、接收方摘要 `recipient`。从预检的角色项核对接收方。也可用 `load_profile(Path(...)).recipient(role)` 在本机计算，包含仅供本地导出的 `export`。角色和用途配对为 `primary/answer`、`control/answer`、`simulator/simulate`、`judge/grade`、`probe/verify`、`export/review`。补证使用主力路线且另需许可。连接例也需要单独的 `SMOKE`、`v1`、`primary/answer`、空来源数组和接收方摘要。
+- 题卡和私有配置共同限制每次发送。派生内容继承全部依赖，模型、路径或接收方改变后须重新核对授权。可选角色缺授权时相应检查可能待核或跳过，需逐项看 `blocked`。模型只能用合成场景，不提供真实资料、原始私聊或完整请求日志。
+
+## 单独获准后才能实测
+
+先确定接收方、资料用途、有效价格、凭据环境和人民币总上限。把连接例额度设为总上限的一部分。下列命令仅用于已获得对应授权的本机，按步骤逐项检查，不要整段自动串联。
+
+```bash
+python -m evals preflight --profile "$PROFILE" --suite smoke --live --budget-cny "$SMOKE_CNY"
+python -m evals run --profile "$PROFILE" --suite smoke --live --budget-cny "$SMOKE_CNY"
+```
+
+将连接例输出的批次号设为 `BATCH`，在本机按以下方式核查费用和连接结果。主力请求格式、内容和用量另对照原回执。
+
+```bash
+python - "$BATCH" <<'PYTHON'
+import os, sys
+from pathlib import Path
+from evals.journal import Journal
+
+j = Journal.open(Path(os.environ["STUDYROUTE_EVAL_HOME"]), sys.argv[1])
+state = j.snapshot()
+print({key: state[key] for key in ("cap", "spent", "held", "paused", "pending")})
+for event in j.read(j.manifest.keys[0]):
+    if event["event"] == "smoke:result":
+        print(event["value"])
+PYTHON
+```
+
+该例只请求主力，不能证明其他角色连通。另查角色隔离及各自条件。已发未知先对账，确认没有未结请求，再从总授权额度中扣除已用费用得到 `REMAINING_CNY`。逐批扣减由操作者控制，程序只约束单批。预检的 `live_ready` 只表示有条件开始。另查 `covers_worst_case` 和各角色缺项，余额不足就停止。
+
+```bash
+python -m evals preflight --profile "$PROFILE" --suite standard --live --budget-cny "$REMAINING_CNY"
+python -m evals run --profile "$PROFILE" --suite standard --live --budget-cny "$REMAINING_CNY"
+```
+
+保留输出的 `batch`。冻结内容包括代码提交、工作树、提示、产品协议、题包、排程和接收配置。实测经过真实活动入口和产品 worker，评测侧只编排用户动作。每个尝试独立，同题多轮复用该会话，等待确认沿用原运行。模拟用户最多额外回答两次，无法签署覆盖等决定。
+
+## 看批次与失败证据
+
+在原目录设置 `BATCH`。输出 JSON 的 `file` 相对于 `$STUDYROUTE_EVAL_HOME/$BATCH/`，每次新建文件。浏览器直接打开 HTML 即可，不依赖运行中的服务。
+
+```bash
+python -m evals report "$BATCH"
+python -m evals report "$BATCH" --compare "$OLD_BATCH"
+python -m evals export-review "$BATCH" --case G01 --ordinal 2
+```
+
+1. 先区分固定模型演练和真实模型。查看首次独立完成的分子分母、未测和待核数，再看同题多次都独立通过的比例、提示后纠错、最终交付以及总开销。正常澄清不是救援提示。重复位、模拟、评委、补证和对照不增加首试分母。新旧批只按相同题号与可比修订解释变化，规则或环境同时变化时保留归因限制。
+2. 筛选题类、工具、原因或严重度，展开一题，依次看模型实际收到的证据窗口、公开动作、产品处理、工具回执及交付字节。先核对版本、原页、文件差异和等待决定。保存成功但回答失败时先核对文件，避免重写。
+3. 对失败或不稳定题先查免费证据。每题每批最多一次补证和一次全题对照。补证限可唯一归因的本地证据、无网页和记忆的首轮初始规划，须能重建相同输入，只观察补入原句后的下一步。证据不唯一、撤权或发送窗口不确定时保留未知或跳过。对照结果不能覆盖原分，也不足以单独证明产品有错。
+4. 首个完整标准批次逐类抽查，另看争议、重大问题与待核项。复核导出默认首试，`--ordinal` 可选具体尝试。只导出有许可的脱敏摘录。先人工检查，工具不会发给 ChatGPT。
+
+手工复核使用 `python -m evals review "$BATCH" --input decision.json`。示例只展示格式，证据编号和理由须来自该尝试，硬性结果不能由主观意见覆盖。
+
+```json
+{"key":{"case_id":"G01","revision":"v1","role":"primary","ordinal":2},"decision":{"revision":"manual1","independent":"fail","reason":"没有说明待核项","evidence_ids":["填写实际回合编号"]}}
+```
+
+用 `python -m evals review "$BATCH" --rubric rule.json` 按已保存的评分明细另做重评。规则示例为 `{"revision":"strict1","thresholds":{"critical":2,"optional":2}}`。原判保留。缺证据时另开已授权的复测，不能通过改阈值补证。
+
+## 对账、中断与清理
+
+- 账本在批次下的 `journal.sqlite3`。按物理请求先预留再发送，金额为整数微元，100 万微元等于 1 元。对比 `cap`、`spent`、`held` 和 `pending`，按角色核对真实用量。未知费用保留预留，冲突或超额会暂停。不要自行改表、换渠道、提额或重发来试探结果。
+- 中断后先生成报告，核对原运行和费用回执。只有在原实测授权仍有效时才使用 `python -m evals resume "$BATCH" --profile "$PROFILE" --live`。它会先核对原身份、原上限和既有回执，可能继续发送。聊天送达状态不明时用原请求号查回执，专项按已存活动号查。无法可靠确认的请求继续待核。退出码 0 表示原排程结束，1 表示中断、待核或存在跳过、无效尝试，2 表示输入或启动条件不满足。
+- 旧账本缺少批次创建时的预算凭据时仅用于查看、生成报告及导出。禁止补填凭据或续发。原预算摘要只能检测不一致，不能防止持有本机写权限者同时改写两处。
+- 正常收尾会尝试释放已核清的隔离实例。中断、费用未决、回执不全或仍在运行时保留整个批次。无需服务即可读取既有报告。要清理历史时先核对具体批次已结清、停用且无需复核，备份所需报告后仅处理该批次，保留根标记和其他批次。不要触及产品数据库。
+
+详见[验收记录与已知限制](../docs/superpowers/agent-evaluation-progress.md)、[设计](../docs/superpowers/specs/2026-12-12-agent-evaluation-design.md)和[实施计划](../docs/superpowers/plans/2026-12-12-agent-evaluation.md)。
