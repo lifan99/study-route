@@ -129,21 +129,45 @@ _PRIVATE_TOPIC = re.compile(
 )
 
 
+# Only well-defined output instructions may follow a public topic. Validate
+# each clause so that a filename or a trailing local qualifier cannot be lost.
+_OUTPUT_CLAUSE = re.compile(
+    r"(?:看看|说明|比较|总结|列出)?(?:两边|两者|二者|双方)"
+    r"(?:关于[\w +.#-]{1,40})?(?:的)?(?:建议|做法|说法|观点)?(?:有)?(?:什么|哪些)?(?:差别|区别|差异|不同)|"
+    r"(?:附上|给出|标明|列出|注明)(?:出处|来源|引用)|"
+    r"(?:把|将)?(?:结果|比较结果|对比结果)?保存(?:到|为)(?:工作区里?的?)?"
+    r"(?:文件|《[^《》，。；\n]{1,100}》)"
+)
+
+
+def _output_only(tail: str) -> bool:
+    tail = tail.strip()
+    if not tail or tail in (".", "。", "？", "?", "！", "!"):
+        return True
+    if tail[0] not in "，,。；;":
+        return False
+    clauses = re.split(r"[，,。；;]", tail[1:].rstrip("。！？!?"))
+    return all(_OUTPUT_CLAUSE.fullmatch(clause.strip()) for clause in clauses)
+
+
 def _declared_topic(before: str, query: str, after: str) -> bool:
-    """A generic word in a private prompt cannot become a public topic by proximity."""
+    """Validate the whole request, including anything after the proposed term."""
     if _INDIRECT.search(before + query + after) or _PRIVATE_TOPIC.search(query):
         return False
     if _PUBLIC_LEAD.fullmatch(before):
-        return True
+        return _output_only(after)
     if not _DOC_LEAD.fullmatch(before):
         return False
-    # A product name immediately before "official docs" is a public topic.
-    # Do not let that suffix absorb unrelated text on the left.
     name = re.match(r"[a-zA-Z][a-zA-Z0-9.+#-]*", query)
     if not name:
         return False
+    # Accept either the product name alone or the complete official-docs
+    # phrase. The same trailing scope check applies to both choices.
     suffix = query[name.end() :]
-    return bool(_PUBLIC_DOC.fullmatch(suffix) if suffix else _PUBLIC_DOC.match(after))
+    if suffix:
+        return bool(_PUBLIC_DOC.fullmatch(suffix) and _output_only(after))
+    doc = _PUBLIC_DOC.match(after)
+    return bool(doc and _output_only(after[doc.end() :]))
 
 
 _PUBLIC_QUESTION = {
