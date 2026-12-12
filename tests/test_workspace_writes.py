@@ -188,7 +188,9 @@ def test_own_read_then_overwrite_preserves_receipt_no_reuse(tmp_path):
         assert history(c, base(pid))["chat_runtime"]["effects"] == [receipt]
 
 
-@pytest.mark.parametrize("invalid", ["wrong_quote", "invented_link", "none", None])
+@pytest.mark.parametrize(
+    "invalid", ["wrong_quote", "invented_link", "swapped", "summary_as_page", "none", None]
+)
 def test_commit_rechecks_material_and_web_then_revalidates_offline(tmp_path, invalid):
     pid, lid, _ = setup_library(tmp_path)
     with closing(connect(tmp_path)) as db, db:
@@ -207,10 +209,16 @@ def test_commit_rechecks_material_and_web_then_revalidates_offline(tmp_path, inv
                 {"passage_id": p["passages"][0]["id"], "quote": QUOTE},
                 {"web_id": "page-2", "quote": "wrong" if invalid == "wrong_quote" else QUOTE},
             ]
+            if invalid == "summary_as_page":
+                refs[1]["web_id"] = "web-1"
+            content = {
+                "invented_link": "PRIVATE-RESULT https://unverified.example/link",
+                "swapped": "教材建议使用连接池[2]。官网正文也建议使用连接池[1]。",
+                "summary_as_page": "教材建议使用连接池[1]。官网正文也建议使用连接池[2]。",
+            }.get(invalid, "PRIVATE-RESULT")
             return write(
                 path="连接管理.md",
-                content="PRIVATE-RESULT"
-                + (" https://unverified.example/link" if invalid == "invented_link" else ""),
+                content=content,
                 citations=[] if invalid == "none" else refs,
             )
         return answer_plan(p, s)
@@ -226,7 +234,7 @@ def test_commit_rechecks_material_and_web_then_revalidates_offline(tmp_path, inv
     ) as c:
         mode(c, "public")
         run = submit(c, base(pid), spec("mixed", PROMPT, web_requested=True))
-        if invalid in ("wrong_quote", "invented_link"):
+        if invalid in ("wrong_quote", "invented_link", "swapped", "summary_as_page"):
             observed(c, run, "failed")
             assert c.get(endpoint(pid)).json()["files"] == []
             return

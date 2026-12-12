@@ -131,7 +131,7 @@ def _sources(db, scope, proposals):
     return sorted(
         checked.sources + checked.external_sources + checked.file_sources,
         key=lambda r: r["citation_index"],
-    ), set(checked.levels().values())
+    ), checked.levels()
 
 
 def _footer(sources):
@@ -155,9 +155,8 @@ def draft(db, scope, arguments):
     body = arguments["content"]
     proposals = arguments["citations"]
     sources, levels = _sources(db, scope, proposals)
-    if chat_web.contains_model_link(body) or any(
-        not chat_support.matches_evidence(claim, levels)
-        for claim in chat_support.answer_claims(body)
+    if chat_web.contains_model_link(body) or not chat_support.file_claims_match(
+        body, levels, [ref["quote"] for ref in sources]
     ):
         raise Failure("model_output_invalid")
     if sources:

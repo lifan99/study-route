@@ -275,3 +275,54 @@ def test_preswitch_restart_uses_the_assembled_route(tmp_path):
         assert record["sources"]
     with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=2) as c:
         assert history(c, base(pid))["sources"] == record["sources"]
+
+
+@pytest.mark.parametrize(
+    ("body", "valid"),
+    [
+        ("教材建议复用连接池中的连接[1]。官网正文建议每个请求使用一个会话[2]。", True),
+        ("教材建议复用连接池中的连接。[1] 官网正文建议每个请求使用一个会话。[2]", True),
+        ("教材建议复用连接池中的连接[2]。官网正文建议每个请求使用一个会话[1]。", False),
+        ("教材建议不要复用连接池中的连接[1]。官网正文建议每个请求使用一个会话[2]。", False),
+        ("教材建议每个请求使用一个会话[1]。官网正文建议复用连接池中的连接[2]。", False),
+        (
+            "教材写道“Use one session per request.”[1]。官网正文写道“Reuse connections in a pool.”[2]。",
+            False,
+        ),
+        ("教材建议复用连接池中的连接[1]。官网正文建议每个请求使用一个会话[3]。", False),
+        ("教材建议复用连接池中的连接[0]。", False),
+        ("教材建议复用连接池中的连接[1]，官网正文建议每个请求使用一个会话[1]。", False),
+    ],
+)
+def test_file_claims_are_checked_before_commit_and_within_budget(tmp_path, body, valid):
+    from e2e.general_tools_fixture import plan
+
+    pid, lid, _ = seed(tmp_path)
+    script = fixed_model()
+
+    def choose(packet, model):
+        action = plan(packet, model)
+        if action.get("tool") == "write_file":
+            action["arguments"]["content"] = body
+        return action
+
+    script._plan = choose
+    with chat_client(
+        tmp_path,
+        base(pid),
+        script=script,
+        web=lambda q: [SUMMARY],
+        chat_web_transport=pages(),
+    ) as c:
+        select(c, base(pid), lid)
+        run = submit(c, base(pid), spec("claim", PROMPT, tools=["materials"]))
+        state = observed(c, run, "completed" if valid else "failed")
+        if valid:
+            receipt = state["chat_runtime"]["effects"][0]
+            saved = c.get(item(pid, receipt["file_id"])).raise_for_status().text
+            assert body in saved and "[1] 《database.pdf》" in saved and "[2] FastAPI" in saved
+            assert script.stages == ["plan"] * 6 + ["answer", "verify"]
+        else:
+            assert state["reason"] == "model_output_invalid"
+            assert not c.get(endpoint(pid)).json()["files"]
+            assert script.stages == ["plan"] * 5

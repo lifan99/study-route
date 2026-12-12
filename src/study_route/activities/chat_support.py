@@ -111,6 +111,83 @@ def matches_evidence(claim: str, levels: set[str]) -> bool:
     return not _WEB_ATTRIBUTION.search(claim) or bool({"page", "summary"} & levels)
 
 
+_MARKER = re.compile(r"\[([0-9][0-9,，、 ]*)\]")
+_POSTFIX = re.compile(rf"([。！？!?.]{_CLOSERS})[ \t]*((?:\[[0-9][0-9,，、 ]*\])+)")
+_NEGATION = re.compile(
+    r"不要|不得|不应|不宜|不建议|不可以|不能|不可|禁止|避免|无需|切勿|严禁"
+    r"|\b(?:not|never|avoid|forbidden|prohibited|mustn't|shouldn't|don't)\b",
+    re.I,
+)
+_NUMBER = re.compile(
+    r"[0-9]+|\b(?:one|two|three|four|five|six|seven|eight|nine|ten)\b"
+    r"|(?<![一二三四五六七八九十百])[一二三四五六七八九十](?=[个次种项条份组])",
+    re.I,
+)
+_CARDINALS = {
+    word: str(n)
+    for forms in (
+        "one two three four five six seven eight nine ten".split(),
+        "一二三四五六七八九十",
+    )
+    for n, word in enumerate(forms, 1)
+}
+
+
+def _quantities(text):
+    return {_CARDINALS.get(value, value) for value in _NUMBER.findall(text.casefold())}
+
+
+def file_claims_match(body: str, levels: dict[int, str], quotes: list[str]) -> bool:
+    """Check references against the numbered footer before any side effect.
+
+    Exact excerpts, explicit negations and quantities can expose a switch even
+    when both sources have the same grade. This does not prove free paraphrases.
+    """
+    if not levels:
+        return all(matches_evidence(claim, set()) for claim in answer_claims(body))
+    # Both “claim[1]。” and “claim。[1]” cite the preceding claim.
+    text = _POSTFIX.sub(r"\2\1", body.replace("【", "[").replace("】", "]"))
+    text = re.sub(r"(?<=\])[，,；;]", "\n", text)
+    numbers = {str(i + 1): i for i in levels}
+    excerpts = [q.rstrip("。.!?！？").casefold() for q in quotes]
+    quantities = [_quantities(q) for q in quotes]
+    for line in answer_claims(text):
+        markers = [n.strip() for group in _MARKER.findall(line) for n in re.split("[,，、]", group)]
+        if any(n not in numbers for n in markers):
+            return False
+        claim = _MARKER.sub("", line).casefold()
+        explicit = not matches_evidence(claim, set())
+        actual = {i for i, quote in enumerate(excerpts) if quote and quote in claim}
+        selected = {numbers[n] for n in markers}
+        if not selected:
+            # A single attributable source is enough for older unnumbered drafts.
+            # Titles and section labels do not claim evidence.
+            if (
+                not explicit
+                and not actual
+                and (
+                    line.startswith("#")
+                    or (len(line) <= 40 and not re.search(r"[。！？.!?，, ]", line))
+                )
+            ):
+                continue
+            selected = {i for i, grade in levels.items() if matches_evidence(claim, {grade})}
+            if actual:
+                selected &= actual
+            if len(selected) != 1:
+                return False
+        if not all(matches_evidence(claim, {levels[i]}) for i in selected):
+            return False
+        if {excerpts[i] for i in actual} - {excerpts[i] for i in selected}:
+            return False
+        if bool(_NEGATION.search(claim)) != any(_NEGATION.search(quotes[i]) for i in selected):
+            return False
+        observed = _quantities(claim) & set().union(*quantities)
+        if observed - set().union(*(quantities[i] for i in selected)):
+            return False
+    return True
+
+
 def supporting_citations(
     model, question: dict, answer: str, citations: list[dict], passages: dict[str, dict]
 ) -> list[dict]:
