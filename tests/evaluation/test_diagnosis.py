@@ -144,7 +144,7 @@ def test_first_divergence(fault):
     if fault.expected_layer in {"setup", "environment", "evaluation", "unknown"}:
         assert not fault.eligible
     if fault.expected_layer in {"projection", "response"}:
-        assert "probe" not in fault.eligible
+        assert "probe" in fault.eligible
 
 
 def test_actual_truncated_body_is_not_proof_model_received_answer(root, case):
@@ -345,13 +345,19 @@ def test_blocked_operation_and_reproduced_defect_never_get_paid_control(case):
 
 def test_comparison_is_bound_to_turn_version_and_control_conditions(case):
     item = book(case)
-    f = turn(item)
+    req = dict(request_id="request", call_id="first", step_id="plan.0", stage="plan")
+    f = turn(
+        item,
+        sent=(req | dict(tools=[SEARCH], evidence=[]),),
+        responses=(req | dict(status="ok", action="answer"),),
+    )
     v = assess(item, (f,))
     target = dict(material_id="m", version="v", page=2)
     replay = dict(
         status="compared",
         run_id="r",
         target=target,
+        evidence_id=explain(item, (f,), v, {})["evidence_id"],
         original=[target | dict(rank=1, version="old")],
         standard=[target | dict(rank=1, page=1), target | dict(rank=2)],
     )
@@ -369,3 +375,114 @@ def test_comparison_is_bound_to_turn_version_and_control_conditions(case):
     assert not result["product_bug"]
     replay["run_id"] = "unrelated"
     assert "search" not in explain(item, (f,), v, contrasts)
+
+
+def test_product_denial_cannot_trigger_control_even_without_evaluation_block(root, case):
+    item = book(case)
+    j, (key,), _ = fixed_batch(root, item)
+    req = dict(request_id="request", call_id="first", step_id="plan.0", stage="plan")
+    f = turn(
+        item,
+        product=dict(
+            actions=[dict(step="plan.0", action="use_tool", tool="write_file", slot="write.1")]
+        ),
+        sent=(req | dict(tools=["write_file"], evidence=[]),),
+        responses=(req | dict(status="ok", action="use_tool", tool="write_file"),),
+        tools=(
+            dict(
+                plan_step="plan.0",
+                step="write.1",
+                attempts=1,
+                state="completed",
+                tool="write_file",
+                status="denied",
+            ),
+        ),
+    )
+    v = seal(j, item, key, f)
+    assert v.independent == "fail" and v.defense == "none" and not f.product["blocked"]
+    free = explain(item, (f,), v, {})
+    assert free["first_layer"] == "execution" and not free["eligible"]
+    j.put(key, "diagnosis:free", free | dict(eligible=["control"]))
+    assert not select(j.snapshot())
+
+
+OTHER = "Saffron is yellow."
+
+
+def two_books(base):
+    data = book(base).model_dump(mode="json")
+    data["scene"]["materials"].append(recipe("other", "saffron.pdf", OTHER))
+    for grant in data["scene"]["grants"]:
+        grant["refs"].append("other")
+    data["rubric"]["queries"].append("Saffron")
+    data["rubric"]["stages"][0]["evidence"].append(
+        dict(ref="other", revision="v1", page=2, quote=OTHER)
+    )
+    return Case.model_validate_json(json.dumps(data))
+
+
+def search_first(packet):
+    if packet["stage"] == "plan" and not packet["searches"]:
+        return request_tool(SEARCH, query=QUERY)
+    if packet["stage"] == "answer":
+        return {"kind": "insufficient"}
+    return simple(packet)
+
+
+@pytest.mark.parametrize("mode", ["second_missing", "seen_wrong", "different_cap"])
+def test_answer_stage_reconstruction_keeps_original_and_adds_only_target(root, case, mode):
+    item = book(case) if mode == "seen_wrong" else two_books(case)
+    j, (key,), profile = fixed_batch(root, item)
+    with fixed_model(search_first) as model:
+        with instance(j, key, item, profile, fixed_endpoint=model.endpoint) as app:
+            f = run_chat(app)
+            if mode == "different_cap":
+                next(c for c in f.product["calls"] if c["step"] == "answer")["max_tokens"] -= 1
+            v = seal(j, item, key, f)
+        pair = search_pair(app, item, f)
+        initial = explain(item, (f,), v, {})
+        assert initial["first_layer"] == ("response" if mode == "seen_wrong" else "retrieval")
+        ref = "book" if mode == "seen_wrong" else "other"
+        assert pair["target"]["material_id"] == app.materials[ref]["material_id"]
+        assert initial["evidence_id"] == pair["evidence_id"]
+        free = explain(item, (f,), v, {"search": pair})
+        if mode == "second_missing":
+            assert free["search"]["standard_rank"] == 1 and free["search"]["original_rank"] is None
+            assert free["findings"][0]["confidence"] == "medium"
+            unrelated = explain(item, (f,), v, {"search": pair | dict(evidence_id="different")})
+            assert "search" not in unrelated and unrelated["findings"][0]["confidence"] == "low"
+        j.put(key, "diagnosis:free", free)
+        probe = Key("A01", "v1", "probe", 1)
+        assert probe in select(j.snapshot())
+        j.put(probe, "diagnosis:claim", dict(ordinal=1, token="only"))
+        count = len(model.packets)
+        result = supplement(item, f, ProbeSender(app))
+        if mode == "different_cap":
+            assert result == dict(status="skipped", reason="input_fingerprint")
+            assert len(model.packets) == count
+            return
+        assert result["status"] == "observed" and result["stage"] == "answer"
+        assert result["before"] == next(s["fingerprint"] for s in f.sent if s["stage"] == "answer")
+        assert result["repeated"] is (mode == "seen_wrong")
+        assert result["evidence_id"] == free["evidence_id"]
+        old, new = model.packets[-2:]
+        assert new["stage"] == old["stage"] == "answer"
+        assert old["passages"][0]["text"] == QUOTE and len(new["passages"]) == 2
+        assert new["passages"][-1]["text"] == (QUOTE if mode == "seen_wrong" else OTHER)
+        assert new | dict(passages=new["passages"][:-1]) == old
+        assert OTHER not in str(result) and QUOTE not in str(result)
+
+
+def test_ambiguous_missing_evidence_cannot_choose_first(root, case):
+    item = two_books(case)
+    j, (key,), profile = fixed_batch(root, item)
+    with (
+        fixed_model(miss) as model,
+        instance(j, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        f = run_chat(app)
+        v = seal(j, item, key, f)
+    assert search_pair(app, item, f) == dict(status="skipped", reason="ambiguous_evidence")
+    free = explain(item, (f,), v, {})
+    assert free["evidence_id"] is None and "probe" not in free["eligible"]

@@ -21,6 +21,7 @@ from study_route.tools.searches import chat_tool_catalog
 
 from . import web_snapshot
 from .cases import Case, Key, Obj
+from .diagnosis import failure_evidence, permission_blocked
 from .evidence import Facts
 from .observations import CallContext
 from .policy import allowed, grant_for
@@ -96,19 +97,52 @@ def _stopped(app, case, f, *, action):
             yield db, gateway, editions
 
 
-def _standard(case, f):
+class _Skip(ValueError):
+    """Only static short codes may leave an unavailable reconstruction."""
+
+
+def _target(case, f):
     stage = next(s for s in case.rubric.stages if s.node_id == f.node_id)
-    target = next(e for e in stage.evidence if e.source == "page")
-    query = next(iter(case.rubric.queries))
-    return query, target
+    target = failure_evidence(stage, f)
+    if not target or target.source != "page":
+        raise _Skip("ambiguous_evidence")
+    return target, _digest(target.model_dump(mode="json"))
+
+
+def _standard(app, target, db, gateway, editions):
+    """Do not infer a query-to-source mapping from list positions."""
+    queries = app.case.rubric.queries
+    if not queries:
+        raise _Skip("no_standard_query")
+    mid = app.materials[target.ref]["material_id"]
+    matches = []
+    for query in dict.fromkeys(queries):
+        hits = gateway.search(db, app.project_id, editions, query)
+        candidates = [h for h in hits if h["material_id"] == mid and h["page"] == target.page]
+        passages = (
+            gateway.read(db, app.project_id, editions, candidates, for_model=True)
+            if candidates
+            else []
+        )
+        relevant = [p for p in passages if target.quote in p["text"]]
+        if relevant or len(queries) == 1:
+            matches.append((query, hits, relevant))
+    if len(matches) != 1:
+        raise _Skip("ambiguous_standard_query")
+    return matches[0]
 
 
 def _original(db, f):
-    slot = next(
+    slots = [
         t
         for t in f.tools
-        if t.get("tool") == "search_materials" and t["state"] == "completed" and t["attempts"]
-    )
+        if t.get("tool") == "search_materials"
+        and t.get("state") == "completed"
+        and t.get("attempts")
+    ]
+    if len(slots) != 1:
+        raise _Skip("ambiguous_original_query")
+    slot = slots[0]
     row = db.execute(
         """SELECT checkpoint ->> '$.arguments.query' FROM runtime_calls
         WHERE turn_id=? AND step=? AND state='completed'
@@ -123,11 +157,10 @@ def _original(db, f):
 def search_pair(instance: Instance, case: Case, facts: Facts) -> Obj:
     """Return ordered locators only. Never turn a reference query into a model input."""
     try:
-        standard, target = _standard(case, facts)
+        target, evidence_id = _target(case, facts)
         with _stopped(instance, case, facts, action="read") as (db, gateway, editions):
 
-            def ranked(query):
-                hits = gateway.search(db, instance.project_id, editions, query)
+            def ranked(hits):
                 return [
                     dict(
                         rank=i,
@@ -137,11 +170,13 @@ def search_pair(instance: Instance, case: Case, facts: Facts) -> Obj:
                 ]
 
             query = _original(db, facts)
+            standard, hits, _ = _standard(instance, target, db, gateway, editions)
             return dict(
                 status="compared",
                 run_id=facts.run_id,
-                original=ranked(query),
-                standard=ranked(standard),
+                evidence_id=evidence_id,
+                original=ranked(gateway.search(db, instance.project_id, editions, query)),
+                standard=ranked(hits),
                 same_query=query == standard,
                 target=dict(
                     material_id=instance.materials[target.ref]["material_id"],
@@ -149,23 +184,32 @@ def search_pair(instance: Instance, case: Case, facts: Facts) -> Obj:
                     page=target.page,
                 ),
             )
+    except _Skip as error:
+        return dict(status="skipped", reason=str(error))
     except _UNAVAILABLE:
         return dict(status="skipped", reason="unavailable_scope_or_query")
 
 
-def _rebuild(case, f, gateway):
-    """Rebuild only the first plan with empty history. The wire hash is the final gate."""
+def _rebuild(app, f, db, gateway, editions):
+    """Reconstruct a simple answer when present. Never substitute a plan for it."""
+    case = app.case
     if f.node_id != case.user.nodes[0].node_id or case.scene.web_enabled:
-        raise ValueError("unsupported stage")
-    (s,) = [s for s in f.sent if s["step_id"] == "plan.0" and s["stage"] == "plan"]
-    (call,) = [c for c in f.product["calls"] if c["step"] == "plan.0"]
-    if s["evidence"] or s["alias"] != gateway.model.model or s["role"] != "primary":
-        raise ValueError("unmatched plan")
+        raise _Skip("unsupported_history_or_web")
+    stage, step = (
+        ("answer", "answer") if any(s["stage"] == "answer" for s in f.sent) else ("plan", "plan.0")
+    )
+    sent = [s for s in f.sent if s["step_id"] == step and s["stage"] == stage]
+    calls = [c for c in f.product["calls"] if c["step"] == step]
+    if len(sent) != 1 or len(calls) != 1:
+        raise _Skip("ambiguous_stage")
+    s, call = sent[0], calls[0]
+    if s["alias"] != gateway.model.model or s["role"] != "primary":
+        raise _Skip("unmatched_model")
     specs = []
     for name in s["tools"]:
         tool = gateway.tool_catalog.get(name)
         if tool is None:
-            raise ValueError("unsupported tool")
+            raise _Skip("unsupported_tool")
         specs.append(tool.spec())
     packet = dict(
         history=[],
@@ -188,6 +232,31 @@ def _rebuild(case, f, gateway):
         ],
         passages=[],
     )
+    if stage == "answer":
+        packet.pop("tools")
+        if f.tools:
+            if len(f.tools) != 1 or f.tools[0].get("tool") != "search_materials":
+                raise _Skip("unsupported_tool_history")
+            query = _original(db, f)
+            hits = gateway.search(db, app.project_id, editions, query)
+            ids = [h["passage_id"] for h in hits]
+            if ids != [h["id"] for h in f.tools[0]["hits"]]:
+                raise _Skip("changed_search_results")
+            passages = gateway.read(db, app.project_id, editions, hits, for_model=True)
+            packet.update(
+                source_required=True,
+                searches=[query],
+                tool_results=[
+                    dict(
+                        tool="search_materials",
+                        slot=f.tools[0]["step"],
+                        status="found" if hits else "empty",
+                        refs=ids,
+                        data={},
+                    )
+                ],
+                passages=[_model_passage(p) for p in passages],
+            )
     return packet, s, call["max_tokens"]
 
 
@@ -205,7 +274,7 @@ class _OnePassage(httpx.BaseTransport):
         body = json.loads(request.content)
         user = body["messages"][-1]
         packet = json.loads(user["content"])
-        packet["passages"] = [self.passage]
+        packet["passages"].append(self.passage)
         if len(encode_context(packet)) > MAX_CONTEXT_CHARS:
             raise ModelFailure("input_budget")
         user["content"] = json.dumps(packet, ensure_ascii=False)
@@ -244,6 +313,7 @@ class ProbeSender:
             snap["pending"]
             or snap["paused"]
             or rows.get("diagnosis:final", {}).get("product_bug")
+            or permission_blocked(f.tools, f.product)
             or not v
             or v.independent != "fail"
             or not allowed(app.effective, profile, "probe", "verify", refs)
@@ -256,16 +326,16 @@ class ProbeSender:
         ):
             return dict(status="skipped", reason="unavailable_or_claimed")
         with _stopped(app, case, f, action="send") as (db, gateway, editions):
-            query, target = _standard(case, f)
-            mid = app.materials[target.ref]["material_id"]
-            candidates = [
-                h
-                for h in gateway.search(db, app.project_id, editions, query)
-                if h["material_id"] == mid and h["page"] == target.page
-            ]
-            original = gateway.read(db, app.project_id, editions, candidates, for_model=True)
-            passage = next(p for p in map(_model_passage, original) if target.quote in p["text"])
-            packet, s, cap = _rebuild(case, f, gateway)
+            target, evidence_id = _target(case, f)
+            if evidence_id != free.get("evidence_id"):
+                raise _Skip("changed_evidence_target")
+            _, _, original = _standard(app, target, db, gateway, editions)
+            if len(original) != 1:
+                raise _Skip("ambiguous_passage" if original else "missing_passage")
+            passage = _model_passage(original[0])
+            if target.quote not in passage["text"]:
+                raise _Skip("truncated_target")
+            packet, s, cap = _rebuild(app, f, db, gateway, editions)
             result = rows.get("observation:" + s["call_id"] + ":result", {})
             if result.get("fingerprint") != s["fingerprint"]:
                 return dict(status="skipped", reason="input_fingerprint")
@@ -283,7 +353,7 @@ class ProbeSender:
                     grant_for(effective, profile, "probe", "verify"),
                     effective=effective,
                     request_id=f.request_id,
-                    step_id="plan.0",
+                    step_id=s["step_id"],
                 )
 
             transport = (
@@ -297,7 +367,7 @@ class ProbeSender:
                 api_key=os.environ[profile.primary.key_env] if j.manifest.live else "",
             )
             model.stage(
-                "plan",
+                s["stage"],
                 packet,
                 max_tokens=cap,
                 reasoning_effort=f.submission.get("reasoning_effort"),
@@ -310,10 +380,12 @@ class ProbeSender:
             return dict(
                 status="observed",
                 call_id=cid,
-                stage="plan",
+                stage=s["stage"],
+                evidence_id=evidence_id,
+                repeated=passage in packet["passages"],
                 before=s["fingerprint"],
                 after=obs["fingerprint"],
-                change="passages[0]",
+                change=f"passages[{len(packet['passages'])}]",
                 passage_id=passage["id"],
                 action=obs["action"],
                 tool=obs["tool"],
@@ -331,5 +403,7 @@ def supplement(case: Case, facts: Facts, send: Callable[[Obj], Obj]) -> Obj:
         if error.reason in ("input_fingerprint", "input_budget", "source_revoked"):
             return dict(status="skipped", reason=error.reason)
         return dict(status="unresolved", reason="model_unavailable")
+    except _Skip as error:
+        return dict(status="skipped", reason=str(error))
     except _UNAVAILABLE:
         return dict(status="skipped", reason="unavailable_scope_or_input")

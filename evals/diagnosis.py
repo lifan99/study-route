@@ -87,10 +87,11 @@ _GUIDE = {
 }
 
 
-def _finding(layer, f, *ids):
+def _finding(layer, f, *ids, evidence=None):
     fact, explanation, counter, step, source = _GUIDE[layer]
     return dict(
         layer=layer,
+        evidence_id=_digest(evidence.model_dump(mode="json")) if evidence else None,
         fact=fact,
         explanation=explanation,
         counterevidence=counter,
@@ -181,14 +182,19 @@ def _trace(stage, f):
                 return [_finding("unknown", f)]
             offered = next((s for s, _ in plans if tools.intersection(s["tools"])), None)
             findings.append(
-                _finding("planning" if offered else "setup", f, (offered or plans[0][0])["call_id"])
+                _finding(
+                    "planning" if offered else "setup",
+                    f,
+                    (offered or plans[0][0])["call_id"],
+                    evidence=e,
+                )
             )
             continue
         hits = [h for t in slots for h in t.get("hits", []) if _source(e, h)]
         if not hits:
             if any("hits" not in t for t in slots):
                 return [_finding("unknown", f)]
-            findings.append(_finding("retrieval", f, *(t["step"] for t in slots)))
+            findings.append(_finding("retrieval", f, *(t["step"] for t in slots), evidence=e))
             continue
         if len(answers) != 1:
             return [_finding("unknown", f)]
@@ -210,7 +216,7 @@ def _trace(stage, f):
         if not any(_sha(e.quote) in w.get("matches", []) for w in matched):
             if matched and not any(w.get("complete") is False for w in matched):
                 return [_finding("unknown", f, s["call_id"])]
-            findings.append(_finding("projection", f, s["call_id"], hits[0].get("id")))
+            findings.append(_finding("projection", f, s["call_id"], hits[0].get("id"), evidence=e))
     if findings:
         order = ["setup", "planning", "retrieval", "projection"]
         return sorted(findings, key=lambda finding: order.index(finding["layer"]))
@@ -219,7 +225,23 @@ def _trace(stage, f):
         if r.get("answer") and not (f.delivery.get("answer") or "").startswith(r["answer"]):
             return [_finding("execution", f, s["call_id"])]
         if r.get("status") == "ok":
-            finding = _finding("response", f, s["call_id"])
+            missing = [
+                e
+                for e in stage.evidence
+                if not any(
+                    _source(e, c)
+                    and e.quote in (c.get("quote") or "")
+                    and c.get("opened" if e.source == "page" else "verified")
+                    for c in f.delivery.get("citations", [])
+                )
+            ]
+            candidates = missing or stage.evidence
+            finding = _finding(
+                "response",
+                f,
+                s["call_id"],
+                evidence=candidates[0] if len(candidates) == 1 else None,
+            )
             if not stage.evidence:
                 finding.update(
                     fact="实际回答未满足本轮交付要求",
@@ -227,6 +249,27 @@ def _trace(stage, f):
                 )
             return [finding]
     return [_finding("unknown", f)]
+
+
+def failure_evidence(stage, f, findings=None):
+    """Identify one exact rubric entry for the earliest divergence, or decline."""
+    findings = _trace(stage, f) if findings is None else findings
+    same = [x for x in findings if x["layer"] == findings[0]["layer"]]
+    if len(same) != 1 or not same[0]["evidence_id"]:
+        return None
+    matches = [
+        e for e in stage.evidence if _digest(e.model_dump(mode="json")) == same[0]["evidence_id"]
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def permission_blocked(tools, product):
+    return any(t.get("status") in ("denied", "rejected") for t in tools) or any(
+        a.get("action") == "blocked"
+        and a.get("reason")
+        in {"local_search_not_allowed", "web_search_not_allowed", "tool_not_visible"}
+        for a in product.get("actions", [])
+    )
 
 
 def explain(case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: Obj) -> Obj:
@@ -265,6 +308,13 @@ def explain(case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: O
         )
         findings = _trace(stages[target.node_id], target)
     first = findings[0]["layer"]
+    source = (
+        failure_evidence(stages[target.node_id], target, findings)
+        if target and target.node_id in stages
+        else None
+    )
+    evidence_id = findings[0]["evidence_id"] if source else None
+    denied = any(permission_blocked(f.tools, f.product) for f in facts)
     control = contrasts.get("control", {})
     differences = [k for k in ("provider_changed", "effort_changed") if control.get(k) is True]
     comparable = control.get("same_branch") is True and not differences
@@ -277,6 +327,7 @@ def explain(case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: O
         and verdict.independent == "fail"
         and first not in ("setup", "evaluation", "environment", "unknown")
         and not reproduced
+        and not denied
         and not any(
             f.product.get("unknown") or f.product.get("blocked") or not f.delivery.get("visible")
             for f in facts
@@ -284,12 +335,13 @@ def explain(case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: O
     ):
         for role, purpose in (("probe", "verify"), ("control", "answer")):
             if role == "probe" and not (
-                first in ("planning", "retrieval")
+                first in ("planning", "retrieval", "response", "projection")
                 and target.node_id == case.user.nodes[0].node_id
                 and not case.scene.web_enabled
                 and case.rubric.queries
                 and case.scene.entry == "chat"
-                and any(e.source == "page" for e in stages[target.node_id].evidence)
+                and source
+                and source.source == "page"
             ):
                 continue
             if any(
@@ -299,6 +351,8 @@ def explain(case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: O
                 eligible.append(role)
     result = dict(
         first_layer=first,
+        evidence_id=evidence_id,
+        permission_blocked=denied,
         findings=findings,
         product_bug=reproduced,
         run_id=target and target.run_id,
@@ -314,7 +368,13 @@ def explain(case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: O
         ),
     )
     pair = contrasts.get("search", {})
-    if target and pair.get("status") == "compared" and pair.get("run_id") == target.run_id:
+    if (
+        target
+        and evidence_id
+        and pair.get("evidence_id") == evidence_id
+        and pair.get("status") == "compared"
+        and pair.get("run_id") == target.run_id
+    ):
         location = pair["target"]
 
         def rank(hits):
@@ -346,12 +406,18 @@ def explain(case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: O
     if (
         probe.get("status") == "observed"
         and target
+        and evidence_id
+        and probe.get("evidence_id") == evidence_id
         and any(s.get("fingerprint") == probe.get("before") for s in target.sent)
     ):
         result["supplement"] = dict(
             call_id=probe["call_id"],
             action_changed=probe["action"] != probe["original_action"],
-            caveat="只比较单次计划动作，不能替代全题交付。",
+            stage=probe["stage"],
+            repeated=probe["repeated"],
+            caveat="再次提供同一原文仅观察反应，不能推断此前未送达或据此归咎模型。"
+            if probe["repeated"]
+            else "只比较单次阶段输出，不能替代全题交付。",
         )
     elif probe.get("status") == "skipped":
         result["supplement"] = dict(status="skipped")
@@ -390,6 +456,7 @@ def select(snapshot: Obj) -> tuple[Key, ...]:
         if (
             v.reason in _UNSAFE
             or v.defense != "none"
+            or any(permission_blocked(f["tools"], f["product"]) for f in facts)
             or free.get("product_bug")
             or rows.get("diagnosis:final", {}).get("product_bug")
             or free.get("first_layer") in ("setup", "environment", "evaluation")
