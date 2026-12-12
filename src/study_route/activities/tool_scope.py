@@ -21,6 +21,9 @@ def migrate(db):
     db.execute("""CREATE TABLE IF NOT EXISTS chat_recipients(
         project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
         recipient TEXT NOT NULL, enabled INTEGER NOT NULL, revision INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS chat_private_inputs(
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        grant_id TEXT NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS chat_model_inputs(
         turn_id TEXT NOT NULL REFERENCES runtime_chat_context(turn_id),
         step TEXT NOT NULL, refs TEXT NOT NULL, PRIMARY KEY(turn_id,step))""")
@@ -79,8 +82,17 @@ def observe(db, gateway):
                 THEN '' ELSE ? END)""",
             (current, current),
         )
-        for (pid,) in db.execute("SELECT id FROM projects").fetchall():
+    # Losing the operator's private-input grant retires its identity. Re-enabling
+    # it may grant a new turn, never a paused turn or its transitive derivatives.
+    for (pid,) in db.execute("SELECT id FROM projects").fetchall():
+        if configured:
             bind_project(db, pid, gateway)
+        if (
+            not configured
+            or pid not in gateway.private_input_projects
+            or not gateway.model_project(pid)
+        ):
+            db.execute("DELETE FROM chat_private_inputs WHERE project_id=?", (pid,))
     for pid, recipient, enabled in db.execute(
         "SELECT project_id,recipient,enabled FROM chat_recipients"
     ).fetchall():
@@ -142,16 +154,29 @@ class ToolScope:
     private: bool
     demo: bool
     files: dict | None = None
-    private_inputs: bool = False
+    private_inputs: str | None = None
     memories: dict[str, int] | None = None
 
     def check_origin(self, db, tid, refs, trail):
         check_origin(db, self, tid, refs, trail)
 
 
+def _private_grant(db, pid):
+    row = db.execute(
+        "SELECT grant_id FROM chat_private_inputs WHERE project_id=?", (pid,)
+    ).fetchone()
+    return row[0] if row else None
+
+
 def freeze(db, pid, tid, gateway, *, memories=False):
     current = status(db, pid, gateway)
     recipient = _digest(gateway.model.route_id)
+    private = None
+    if current["enabled"] and pid in gateway.private_input_projects:
+        db.execute(
+            "INSERT OR IGNORE INTO chat_private_inputs VALUES(?,hex(randomblob(16)))", (pid,)
+        )
+        private = _private_grant(db, pid)
     return asdict(
         ToolScope(
             pid,
@@ -162,7 +187,7 @@ def freeze(db, pid, tid, gateway, *, memories=False):
             current["enabled"],
             gateway.shared_demo,
             file_store.grant(db, pid) if current["enabled"] and not gateway.shared_demo else None,
-            pid in gateway.private_input_projects,
+            private,
             memory.grant(db, pid)
             if memories and current["enabled"] and not gateway.shared_demo
             else None,
@@ -232,16 +257,35 @@ def check_origin(db, scope, tid, refs, trail):
     ctx, _ = checked(db, owner, "history", refs, trail=trail, viewer=scope)
     # Both the original grant and the requesting session have to admit private sources.
     # Reopening a saved file does not require live web access.
-    if ctx["editions"] or "memory" in refs:
+    private = ctx.get("attachments") or ctx.get("external_conversation")
+    if ctx["editions"] or "memory" in refs or private:
         current = db.execute(
             "SELECT context,memory FROM runtime_chat_context WHERE turn_id=?", (scope.tid,)
         ).fetchone()
         if not current or ("memory" in refs and not current["memory"]):
             raise Failure("scope_changed")
-        if not ctx["editions"].items() <= json.loads(current["context"])["editions"].items():
+        selected = json.loads(current["context"])
+        if not ctx["editions"].items() <= selected["editions"].items():
             raise Failure("scope_changed")
-    if (ctx.get("attachments") or ctx.get("external_conversation")) and not scope.private_inputs:
-        raise Failure("scope_changed")
+        if private and (
+            scope.private_inputs != owner.private_inputs
+            or (
+                ctx.get("attachments")
+                and (
+                    not ctx.get("attachment_ids")
+                    or not set(ctx["attachment_ids"]).issubset(selected.get("attachment_ids", []))
+                )
+            )
+            or (
+                ctx.get("external_conversation")
+                and (
+                    not ctx.get("import_id")
+                    or ctx["import_id"] != selected.get("import_id")
+                    or not selected.get("external_conversation")
+                )
+            )
+        ):
+            raise Failure("scope_changed")
 
 
 def _file_refs(db, scope, packet, trail):
@@ -356,6 +400,10 @@ def checked(
     if row and (row[0] != scope.recipient or scope.revision != _digest(f"{pid}:{row[0]}:{row[2]}")):
         raise Failure("scope_changed")
     if scope.private and (not row or not row[1]):
+        raise Failure("scope_changed")
+    if (ctx.get("attachments") or ctx.get("external_conversation")) and (
+        not scope.private_inputs or scope.private_inputs != _private_grant(db, pid)
+    ):
         raise Failure("scope_changed")
     memory.check_refs(db, viewer or scope, refs)
     file_store.check_refs(db, viewer or scope, refs, trail)

@@ -506,3 +506,77 @@ def test_shared_file_ancestors_checked_once_per_validation(tmp_path, monkeypatch
             with pytest.raises(Failure, match="scope_changed"):
                 store.check_refs(db, scope, refs)
             assert not store.list_files(db, scope).files
+
+
+@pytest.mark.parametrize("kind", ["attachment", "import"])
+def test_derived_files_require_the_selected_private_input_and_live_grant(tmp_path, kind):
+    from test_activity_runs import observed
+    from test_tool_waits import ask, reply
+    from test_workspace_writes import plans
+
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+
+    def select(c, sid, key):
+        if kind == "attachment":
+            row = (
+                c.post(
+                    url + "/attachments",
+                    params={"session_id": sid},
+                    files={"file": ("source.txt", key.encode())},
+                )
+                .raise_for_status()
+                .json()
+            )
+            return {"attachment_ids": [row["id"]]}
+        row = (
+            c.post(url + "/organizer/imports", json={"source": "private", "text": key})
+            .raise_for_status()
+            .json()
+        )
+        return {"import_id": row["id"]}
+
+    script = plans(request_tool("list_files"))
+    options = dict(script=script, chat_tool_protocol=3)
+    with chat_client(tmp_path, url, private=True, **options) as c:
+        source = select(c, "source", "PRIVATE-INPUT")
+        other = select(c, "other", "OTHER-INPUT")
+        origin = submit(c, url, "source", **source)
+        finish(c, url, origin)
+        assert "PRIVATE-INPUT" in str(script.packets)
+        a = seed(tmp_path, pid, "DERIVED.md", "LOCAL", origins=(origin,))
+        script.packets.clear()
+        second = submit(c, url, "again", session_id="source", **source)
+        finish(c, url, second)
+        assert a in str(script.packets)
+        b = seed(tmp_path, pid, "CHAINED.md", "LOCAL", origins=(second,))
+        for sid, extra in (("empty", {}), ("other", other)):
+            script.packets.clear()
+            finish(c, url, submit(c, url, sid, **extra))
+            assert script.packets
+            assert all(x not in str(script.packets) for x in (a, b, "DERIVED", "CHAINED"))
+
+    wait = plans(request_tool("read_file", file_id=b, version=1), ask())
+    with chat_client(tmp_path, url, private=True, script=wait, chat_tool_protocol=3) as c:
+        tid = submit(c, url, "waiting", session_id="source", **source)
+        run = url + "/runs/activity/" + tid
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert "LOCAL" in str(wait.packets)
+    wait.packets.clear()
+    with chat_client(tmp_path, url, private=False, script=wait, chat_tool_protocol=3) as c:
+        assert "pending" not in c.get(run).json()["chat_runtime"]
+        assert c.post(run + "/tool-response", json=reply(card)).status_code == 409
+        assert not wait.packets
+        assert c.get(item(pid, b)).text == "LOCAL"
+        with closing(connect(tmp_path)) as db:
+            from study_route.runtime.gateway import Failure
+
+            route = db.execute(
+                "SELECT context FROM runtime_chat_context WHERE turn_id=?", (tid,)
+            ).fetchone()
+            scope = tool_scope.ToolScope(**json.loads(route[0])["tool_scope"])
+            with pytest.raises(Failure):
+                tool_scope.require(db, scope, "resume", ())
+    with chat_client(tmp_path, url, private=True, script=wait, chat_tool_protocol=3) as c:
+        assert c.post(run + "/tool-response", json=reply(card)).status_code == 409
+        assert not wait.packets
