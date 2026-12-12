@@ -162,6 +162,15 @@ def _ledger(app, run_id, visible):
                         revision=app.materials[ref]["revision"],
                     )
                 )
+        # A denied or rejected write closes its slot without applying a change.
+        statuses.update(
+            db.execute(
+                """SELECT step,checkpoint ->> '$.status' FROM runtime_calls
+            WHERE turn_id=? AND step GLOB 'write.*' AND state='completed'
+            AND checkpoint ->> '$.status' IN ('applied','rejected','denied')""",
+                (run_id,),
+            )
+        )
         for step, status, ident, url, kind, version, truncated in db.execute(
             """
             SELECT step,checkpoint ->> 'status',h.value ->> 'id',h.value ->> 'url',h.value ->> 'kind',

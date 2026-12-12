@@ -360,63 +360,72 @@ class _Dialogue:
         visited = set()
         while True:
             page = self.chat.page(run)
-            runtime = page.get("chat_runtime") or {}
+            self.check_time()
             if page["state"] not in ("queued", "running", "waiting"):
                 return None
-            self.check_time()
             if page["state"] != "waiting":
                 time.sleep(0.04)
                 continue
-            if self.waits >= self.case.user.max_waits:
-                raise _Stop("wait_limit")
-            self.waits += 1
-            pending = runtime.get("pending")
-            card = WaitCard.model_validate(pending, strict=True) if pending else None
-            identity = card.wait_id if card else page["last_seq"]
-            if identity in visited:
-                raise _Stop("unknown_command")
-            visited.add(identity)
-            command = None
-            if card and card.kind == "decision":
-                bound = _bind(self.app, node, card, decisions)
-                decisions += 1
-                command = decision(card, bound).model_dump(exclude_none=True)
-                summary = dict(
-                    **command,
-                    action=card.preview.operation,
-                    area=card.preview.area,
-                    target_digest=_sha(card.preview.target),
-                    proposal_digest=_sha(card.preview.content),
-                    prior_digest=bound.get("prior_digest"),
-                    card_digest=_digest(card.model_dump()),
-                    effect_id=card.preview.effect_id,
-                    version=card.preview.expected_version,
-                    matched=bool(bound) and bound["choice"] == command["choice"],
-                )
-                self.record("decision:" + command["command_id"], summary)
-                self.decisions.append(summary)
-            if len(visited) == 1:
-                self.revoke(node, "wait", run, command)
-            staged = {}
-            if not command:
-                command = self.ordinary(run, node, page, card, staged)
-                if "command_id" not in command:
-                    command["command_id"] = _digest([run, command])
-            self.check_time()
-            self.chat.respond(run, command)
-            # A page can also be returned after a transport failure. Only the
-            # durable HTTP result confirms delivery of the entire answer card.
-            cid = command["command_id"]
-            receipt = f"chat:result:chat:command:{run}:{cid}"
-            if not any(
-                e["event"] == receipt and 200 <= e["value"]["status"] < 300
-                for e in self.chat.journal.read(self.chat.key)
-            ):
-                raise _Stop("unknown_command")
-            for text, answer in staged.items():
-                self.record("answer:" + answer["question"], answer | dict(command_id=cid))
-                self.answered.add(text)
-                self.extra += int(answer["extra"])
+            start = time.monotonic()
+            index = self.waits + 1
+            try:
+                decisions = self.handle_wait(node, run, page, visited, decisions)
+            finally:
+                elapsed = int(1000 * (time.monotonic() - start))
+                self.record(f"wait:{index}", dict(run_id=run, elapsed_ms=elapsed))
+
+    def handle_wait(self, node, run, page, visited, decisions):
+        if self.waits >= self.case.user.max_waits:
+            raise _Stop("wait_limit")
+        self.waits += 1
+        pending = (page.get("chat_runtime") or {}).get("pending")
+        card = WaitCard.model_validate(pending, strict=True) if pending else None
+        identity = card.wait_id if card else page["last_seq"]
+        if identity in visited:
+            raise _Stop("unknown_command")
+        visited.add(identity)
+        command = None
+        if card and card.kind == "decision":
+            bound = _bind(self.app, node, card, decisions)
+            decisions += 1
+            command = decision(card, bound).model_dump(exclude_none=True)
+            summary = dict(
+                **command,
+                action=card.preview.operation,
+                area=card.preview.area,
+                target_digest=_sha(card.preview.target),
+                proposal_digest=_sha(card.preview.content),
+                prior_digest=bound.get("prior_digest"),
+                card_digest=_digest(card.model_dump()),
+                effect_id=card.preview.effect_id,
+                version=card.preview.expected_version,
+                matched=bool(bound) and bound["choice"] == command["choice"],
+            )
+            self.record("decision:" + command["command_id"], summary)
+            self.decisions.append(summary)
+        if len(visited) == 1:
+            self.revoke(node, "wait", run, command)
+        staged = {}
+        if not command:
+            command = self.ordinary(run, node, page, card, staged)
+            if "command_id" not in command:
+                command["command_id"] = _digest([run, command])
+        self.check_time()
+        self.chat.respond(run, command)
+        # A page can also be returned after a transport failure. Only the
+        # durable HTTP result confirms delivery of the entire answer card.
+        cid = command["command_id"]
+        receipt = f"chat:result:chat:command:{run}:{cid}"
+        if not any(
+            e["event"] == receipt and 200 <= e["value"]["status"] < 300
+            for e in self.chat.journal.read(self.chat.key)
+        ):
+            raise _Stop("unknown_command")
+        for text, answer in staged.items():
+            self.record("answer:" + answer["question"], answer | dict(command_id=cid))
+            self.answered.add(text)
+            self.extra += int(answer["extra"])
+        return decisions
 
     def turn(self, node):
         self.revocation = None

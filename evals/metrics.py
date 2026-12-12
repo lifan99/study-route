@@ -1,0 +1,362 @@
+"""Rebuild attempt scores and physical costs from one immutable journal snapshot."""
+
+from collections import Counter, defaultdict
+from statistics import median
+
+from .cases import Key, Obj
+from .review import verdicts
+from .suites import is_partial
+
+_EMPTY = "暂无可判样本"
+_DECIDED = {"pass", "fail"}
+
+
+def _duration(values):
+    values = [v for v in values if type(v) is int and v >= 0]
+    return dict(samples=len(values), median_ms=median(values) if values else None)
+
+
+def _call(cid, call, events):
+    # Product /calls, Facts and auxiliary observations can repeat the same usage.
+    # Only the canonical transport result for this exact ledger entry is billable.
+    intent = events.get(f"observation:{cid}:dispatch", {})
+    result = events.get(f"observation:{cid}:result", {})
+    state = call["state"]
+    if (
+        state in ("registered", "not_sent")
+        or not intent.get("fingerprint")
+        or intent["fingerprint"] != result.get("fingerprint")
+        or result.get("call_id") != cid
+        or result.get("role") != call["role"]
+        or result.get("phase") != call["phase"]
+    ):
+        result = {}
+    # A timeout before receipt can include a failed connection with no bytes sent.
+    sent = result.get("http_status") is not None or (
+        state in ("complete", "failed") and result.get("status") not in ("timeout", "network")
+    )
+    usage = result.get("usage") or {}
+    prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    if (
+        prompt is not None
+        and completion is not None
+        and usage.get("total_tokens", prompt + completion) != prompt + completion
+    ):
+        prompt = completion = None
+    held = call["actual"] is None and state != "not_sent"
+    return dict(
+        role=call["role"] or "unknown",
+        phase=call["phase"] or "unknown",
+        purpose=result.get("purpose") or intent.get("purpose") or "unknown",
+        sent=sent,
+        unknown_sent=not sent and state in ("pending", "unknown", "complete", "failed"),
+        not_sent=state in ("registered", "not_sent"),
+        input=prompt or 0,
+        output=completion or 0,
+        unknown_usage=sent and None in (prompt, completion),
+        spent=call["actual"] or 0,
+        held=call["amount"] if held else 0,
+        unsettled=held,
+        conflicts=bool(call["conflicts"]),
+        elapsed_ms=result.get("elapsed_ms"),
+    )
+
+
+def _usage(calls):
+    fields = (
+        "sent",
+        "unknown_sent",
+        "not_sent",
+        "input",
+        "output",
+        "unknown_usage",
+        "spent",
+        "held",
+        "unsettled",
+        "conflicts",
+    )
+    totals = {field: sum(c[field] for c in calls) for field in fields}
+    return totals | {"elapsed": _duration(c["elapsed_ms"] for c in calls)}
+
+
+def _breakdown(calls, field):
+    groups = defaultdict(list)
+    for call in calls:
+        groups[call[field]].append(call)
+    return {name: _usage(group) for name, group in groups.items()}
+
+
+def _source(item):
+    return (
+        item.get("kind"),
+        item.get("ref"),
+        item.get("revision"),
+        item.get("version"),
+        item.get("material_id"),
+        item.get("page"),
+        item.get("passage_id") or item.get("web_id") or item.get("id"),
+    )
+
+
+def _tool_counts(facts):
+    by_tool = defaultdict(Counter)
+    for f in facts:
+        blocked = {
+            a["step"] for a in f["product"].get("actions", []) if a.get("action") == "blocked"
+        }
+        for response in f["responses"]:
+            if response.get("action") == "use_tool" and response.get("status") == "ok":
+                row = by_tool[response.get("tool") or "unknown"]
+                row["proposed"] += 1
+                row["rejected"] += response.get("step_id") in blocked
+
+        # Count a verified source only if it identifies one unambiguous execution.
+        # Successful empty lookups and mere hits do not establish useful application.
+        cited = {
+            _source(c)
+            for c in f["delivery"].get("citations", [])
+            if c.get("ref") and (c.get("verified") or c.get("opened"))
+        }
+        hits = [{_source(h) for h in t.get("hits", []) if h.get("ref")} for t in f["tools"]]
+        frequencies = Counter(h for group in hits for h in group)
+        files = f["delivery"].get("files", [])
+        writes = sum(
+            t.get("status") == "applied" and t.get("tool") == "write_file" for t in f["tools"]
+        )
+        for tool, sources in zip(f["tools"], hits, strict=True):
+            starts = tool["attempts"]
+            row = by_tool[tool.get("tool") or "unknown"]
+            row["started"] += starts
+            if not starts:
+                continue
+            status = tool.get("status")
+            if status in ("rejected", "denied"):
+                row["rejected"] += 1
+                row["declined"] += 1
+            elif status == "unavailable" or tool["state"] == "failed":
+                row["failed"] += 1
+            elif tool["state"] == "completed":
+                if tool["step"].startswith("write.") and status != "applied":
+                    continue
+                row["succeeded"] += 1
+                applied = (
+                    tool.get("tool") == "write_file"
+                    and status == "applied"
+                    and writes == 1
+                    and len(files) == 1
+                    and files[0].get("verified") is True
+                )
+                row["effective"] += applied or any(frequencies[h] == 1 for h in cited & sources)
+
+    def totals(c):
+        return dict(
+            proposed=c["proposed"],
+            rejected=c["rejected"],
+            started=c["started"],
+            succeeded=c["succeeded"],
+            declined=c["declined"],
+            failed=c["failed"],
+            unresolved=c["started"] - c["succeeded"] - c["failed"] - c["declined"],
+            effective=c["effective"],
+            unknown_use=c["succeeded"] - c["effective"],
+            execution=[c["succeeded"], c["started"]],
+            reason=None if c["started"] else "no_starts",
+        )
+
+    return totals(sum(by_tool.values(), Counter())) | {
+        "by_tool": {k: totals(v) for k, v in by_tool.items()}
+    }
+
+
+def _timing(events):
+    return {
+        **{
+            name: _duration(e.get("timing:" + name, {}).get("elapsed_ms") for e in events)
+            for name in ("task", "grading", "diagnosis")
+        },
+        "waiting": _duration(
+            value.get("elapsed_ms")
+            for e in events
+            for name, value in e.items()
+            if name.startswith("dialogue:wait:")
+        ),
+    }
+
+
+def _limit_reason(turns):
+    for turn in turns:
+        product = turn.get("product", {})
+        if product.get("skip_reason") == "evaluation_model_limit":
+            return "evaluation_model_limit"
+        for block in product.get("blocked", []):
+            if block.get("reason") in (
+                "evaluation_model_limit",
+                "evaluation_deadline",
+                "budget_or_duplicate",
+            ):
+                return block["reason"]
+        if product.get("timed_out") or turn.get("branch") == "timeout":
+            return "evaluation_deadline"
+    return "evaluation_limit"
+
+
+def _attempt(key, events, v, calls):
+    skipped = events.get("attempt:skipped")
+    outcome = "skipped" if skipped else "not_started"
+    reason = (
+        skipped["reason"] if skipped else events.get("dialogue:stop", {}).get("reason", outcome)
+    )
+    if not skipped and any(
+        k.startswith(("facts:", "chat:submit:", "workflow:submit", "attempt:")) for k in events
+    ):
+        outcome = "pending"
+        if reason == "not_started":
+            reason = "no_verdict"
+    first_reached = None
+    if v:
+        outcome, reason = v.independent, v.reason
+        turns = [events.get("facts:" + rid, {}) for rid in v.evidence_ids]
+        if reason == "evaluation_limit":
+            reason = _limit_reason(turns)
+        if v.delivered and turns:
+            # Earlier stages can have different requirements. Only a delivery
+            # stage or the adjudicated last turn can establish final delivery.
+            reached = next(
+                (
+                    t
+                    for t in turns
+                    if t.get("help_kind") == "delivery" and t.get("delivered") is True
+                ),
+                turns[-1],
+            )
+            first_reached = reached.get("node_id")
+    pending = list(v.pending_review) if v else []
+    return dict(
+        ordinal=key.ordinal,
+        independent=outcome,
+        reason=reason,
+        delivered=v.delivered if v else None,
+        rescued=v.rescued if v else None,
+        pending_review=pending,
+        first_reached=first_reached,
+        timing=_timing([events]),
+        **_usage(calls),
+    )
+
+
+def _scores(rows):
+    return [
+        sum(r["independent"] == "pass" for r in rows),
+        sum(r["independent"] in _DECIDED for r in rows),
+    ]
+
+
+def _outcomes(rows, field):
+    decisions = []
+    reasons = Counter()
+    for row in rows:
+        if field in row["pending_review"]:
+            reasons["pending_review"] += 1
+        elif row[field] is not None:
+            decisions.append(row[field])
+        elif field == "rescued":
+            reasons["no_confirmed_opportunity"] += 1
+        else:
+            reasons[row["reason"]] += 1
+    return [sum(decisions), len(decisions)], dict(reasons)
+
+
+def _table(keys, events, results, ledger):
+    cases = {}
+    for key in sorted(keys, key=lambda k: (k.case_id, k.ordinal)):
+        case = cases.setdefault(key.case_id, dict(revision=key.revision, attempts=[]))
+        if case["revision"] != key.revision or key.ordinal != len(case["attempts"]) + 1:
+            raise ValueError("ambiguous revision or nonconsecutive schedule")
+        case["attempts"].append(_attempt(key, events[key], results.get(key), ledger[key]))
+
+    rows = []
+    firsts = []
+    repeated = []
+    for case in cases.values():
+        attempts = case["attempts"]
+        firsts.append(attempts[0])
+        rows.extend(attempts)
+        sequence = [a["independent"] for a in attempts]
+        score = _scores(attempts)
+        case.update(
+            sequence=sequence,
+            independent=score,
+            unstable=_DECIDED <= set(sequence),
+            incomplete=score[1] != len(sequence),
+        )
+        if len(sequence) > 1:
+            repeated.append(case)
+    valid = [c for c in repeated if not c["incomplete"]]
+    first = _scores(firsts)
+    first_unknown = Counter(a["reason"] for a in firsts if a["independent"] not in _DECIDED)
+    delivery, undelivered = _outcomes(rows, "delivered")
+    correction, uncorrected = _outcomes(rows, "rescued")
+    reasons = dict(
+        first=dict(first_unknown),
+        delivery=undelivered,
+        correction=uncorrected,
+        stable={"incomplete": len(repeated) - len(valid)} if repeated else {"no_repeats": 1},
+    )
+    facts = (value for k in keys for name, value in events[k].items() if name.startswith("facts:"))
+    return dict(
+        first=first,
+        coverage=[first[1], len(firsts)],
+        first_planned=[first[0], len(firsts)],
+        ratio_text=f"{first[0]}/{first[1]}" if first[1] else _EMPTY,
+        stable=[sum(set(c["sequence"]) == {"pass"} for c in valid), len(valid)],
+        delivery=delivery,
+        correction=correction,
+        reasons=reasons,
+        tools=_tool_counts(facts),
+        timing=_timing([events[k] for k in keys]),
+        **_usage([call for k in keys for call in ledger[k]]),
+        **cases,
+    )
+
+
+def summarize(snapshot: Obj, *, basis: str = "original") -> Obj:
+    """The headline describes main chat (or workflow-only) scores plus batch-wide costs."""
+    results = verdicts(snapshot, basis=basis)
+    events = {
+        Key(**row["key"]): {e["event"]: e["value"] for e in row["events"]}
+        for row in snapshot["attempts"]
+    }
+    manifest = snapshot["manifest"]
+    keys = tuple(Key(**k) for k in manifest["keys"])
+    for key in keys:
+        events.setdefault(key, {})
+    suite = events[keys[0]].get("batch:suite", {}).get("suite")
+    partial = is_partial(keys, suite) if suite and suite != "smoke" else None
+    entries = {(c["case_id"], c["revision"]): c["entry"] for c in manifest["cards"]}
+    grouped = defaultdict(list)
+    for key in events:
+        if key.role != "primary":
+            grouped[key.role].append(key)
+        elif suite != "smoke":
+            entry = entries[key.case_id, key.revision]
+            grouped["chat" if entry == "chat" else "workflow"].append(key)
+    ledger = defaultdict(list)
+    for cid, call in snapshot["calls"].items():
+        key = Key(**call["key"]) if call["key"] else None
+        ledger[key].append(_call(cid, call, events.get(key, {})))
+    calls = [c for group in ledger.values() for c in group]
+    main = "workflow" if "workflow" in grouped and "chat" not in grouped else "chat"
+    grouped.setdefault(main, [])
+    groups = {name: _table(group, events, results, ledger) for name, group in grouped.items()}
+    return groups[main] | dict(
+        basis=basis,
+        suite=suite,
+        partial=partial,
+        mode="live" if manifest["live"] else "offline",
+        groups=groups,
+        roles=_breakdown(calls, "role"),
+        purposes=_breakdown(calls, "purpose"),
+        phases=_breakdown(calls, "phase"),
+        timing=_timing(list(events.values())),
+        **_usage(calls),
+    )
