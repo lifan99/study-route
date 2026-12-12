@@ -69,13 +69,17 @@ _INDIRECT = re.compile(
     r"""["'“”‘’「」『』\x60>\n:：?？]|不要|不用|不必|(?<!差)别|禁止|取消|拒绝|如果|假如|是否|能否|假设"""
     r"|示例|例如|引用|原文|转述|写着|提到|指令|命令|摘录|要求我|说过|假装|翻译|复述|照抄"
 )
-_DURATION = r"[\d零〇一二三四五六七八九十百两几半]{1,8}\s*个?(?:分钟|小时|天|日|周|星期|月|年|次|轮|回合|问题|回答)"
+_COUNT = r"[\d零〇一二三四五六七八九十百两几半]{1,8}\s*个?"
+
 _TEMPORARY = re.compile(
     r"临时|暂时|暂且|限时|截止|截至|直到|为止|期间|有效期"
     r"|今天|今日|今晚|今早|明天|明日|明晚|后天|今年|明年"
     r"|(?:本|这|下|当前)(?:一|个|段|场)?(?:次|轮|回合|会话|对话|聊天|问题|回答|周|星期|月|学期|节课)"
-    rf"|(?:接下来|未来|今后|这|下|近|[仅只][限在用]?)的?\s*{_DURATION}"
-    rf"|{_DURATION}(?:[以之]?[内前]|后失效|后结束)"
+    # A duration alone limits the instruction, even at the end of a sentence.
+    rf"|{_COUNT}(?:秒钟?|分钟|小时|钟头|天|日|周|星期|月|年|次|轮|回合)"
+    # A count of questions or answers can also describe a permanent format.
+    rf"|(?:接下来|未来|今后|这|下|近|[仅只][限在用]?)的?\s*{_COUNT}(?:问题|回答)"
+    rf"|{_COUNT}(?:问题|回答)(?:[以之]?[内前]|后失效|后结束)"
     r"|\d{4}[-/]\d{1,2}[-/]\d{1,2}"
     r"|\b(?:today|tonight|tomorrow|for now|this (?:turn|week|month|session|chat|conversation))\b",
     re.IGNORECASE,
