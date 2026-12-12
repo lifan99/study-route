@@ -99,6 +99,8 @@ python -m evals export-review "$BATCH" --case G01 --ordinal 2
 {"key":{"case_id":"G01","revision":"v1","role":"primary","ordinal":2},"decision":{"revision":"manual1","independent":"fail","reason":"没有说明待核项","evidence_ids":["填写实际回合编号"]}}
 ```
 
+语义待核与证据不足分列。人工判定须引用对应的回合编号，原判和人工意见分别保存。若 G01 首轮含义不明且未继续，确认该轮答对时将决定改为 `"independent":"pending"` 和 `"semantic":"pass"`，不填写交付和纠错。报告会列出仍待测的后续节点。答错时可按上述示例判为失败。已证实的错误或缺失的回合、发送记录、文件和引用不能手工补成通过。
+
 用 `python -m evals review "$BATCH" --rubric rule.json` 按已保存的评分明细另做重评。规则示例为 `{"revision":"strict1","thresholds":{"critical":2,"optional":2}}`。原判保留。缺证据时另开已授权的复测，不能通过改阈值补证。
 
 ## 对账、中断与清理

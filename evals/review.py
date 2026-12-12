@@ -20,7 +20,8 @@ class _Strict(BaseModel):
 
 class _Decision(_Strict):
     revision: Id = Field(max_length=120)
-    independent: Literal["pass", "fail"]
+    independent: Literal["pass", "fail", "pending"]
+    semantic: Literal["pass"] | None = None
     reason: Text = Field(max_length=240)
     evidence_ids: list[Text] = Field(min_length=1)
     delivered: bool | None = None
@@ -53,17 +54,33 @@ def _manual(original: Verdict, v: Verdict, d: _Decision) -> Verdict:
         d.evidence_ids
     ):
         raise ValueError("invalid manual evidence")
+    semantic = original.reason == "semantic_review" and bool(original.semantic_ids)
+    if semantic and not set(original.semantic_ids) <= set(d.evidence_ids):
+        raise ValueError("semantic evidence required")
+    if d.semantic or d.independent == "pending":
+        if not (
+            semantic
+            and original.remaining_nodes
+            and d.semantic == "pass"
+            and d.independent == "pending"
+            and d.delivered is None
+            and d.rescued is None
+        ):
+            raise ValueError("only a reviewed node with missing follow-ups can remain pending")
+        return original.model_copy(update=dict(reason="missing_turn"))
     if original.independent == "pending" and not (
-        original.needs_judge and original.reason == "judge"
+        semantic or (original.needs_judge and original.reason == "judge")
     ):
         raise ValueError("unfinished measurement")
+    if semantic and original.remaining_nodes and d.independent == "pass":
+        raise ValueError("unmeasured follow-ups")
     if original.independent in ("invalid", "skipped") or (
         original.independent == "fail" and original.reason != "graded" and d.independent != "fail"
     ):
         raise ValueError("cannot supersede verified failure or absent measurement")
     changes = dict(independent=d.independent, needs_judge=False)
     if "delivered" in original.pending_review:
-        if len(original.evidence_ids) == 1 and original.needs_judge:
+        if len(original.evidence_ids) == 1 and (original.needs_judge or semantic):
             changes["delivered"] = d.independent == "pass"
             if d.delivered is not None and d.delivered != changes["delivered"]:
                 raise ValueError("inconsistent single-turn review")
@@ -188,7 +205,12 @@ def record(journal: Journal, key: Key, decision: Obj) -> None:
     if not v:
         raise ValueError("missing original verdict")
     original = Verdict.model_validate_json(_dump(events["verdict:original"]))
-    _manual(_objective(events, original), v, decision)
+    objective = _objective(events, original)
+    if objective.reason == "semantic_review":
+        raw = [events.get("facts:" + rid) for rid in objective.evidence_ids]
+        if not all(raw) or events.get("grading:seal", {}).get("facts_digest") != _digest(raw):
+            raise ValueError("missing or changed semantic evidence")
+    _manual(objective, v, decision)
     journal.put(key, event, value)
 
 

@@ -192,8 +192,13 @@ def _delivery(turn):
         if f.get("verified") and f.get("text"):
             yield "文件摘录　" + _short(f["text"], 240)
     for effect in turn.delivery.get("effects", []):
-        if effect.get("area") == "memory":
-            yield f"记忆回执　{_ACTIONS.get(effect.get('operation'), '变更')} · 版本 {effect.get('version', '未知')}"
+        area = {
+            "memory": "记忆",
+            "personal_memory": "个人记忆",
+            "workspace_memory": "工作区记忆",
+        }.get(effect.get("area"))
+        if area:
+            yield f"{area}回执　{_ACTIONS.get(effect.get('operation'), '变更')} · 版本 {effect.get('version', '未知')}"
 
 
 def _findings(diagnosis):
@@ -305,6 +310,14 @@ def project_attempt(snapshot, key, item, events, profile: Profile, *, grant=None
             "证据编号　" + t.run_id,
         ]
         result.append([f"第 {i} 轮 · {kind}", lines])
+    verdict = events["verdict:original"]
+    if verdict.get("semantic_ids"):
+        lines = ["语义待核 · 证据编号　" + "、".join(verdict["semantic_ids"])]
+        if missing := verdict.get("remaining_nodes"):
+            lines.append(
+                "若该回答正确，仍需实测后续节点　" + "、".join(missing) + "。本题交付尚未核实。"
+            )
+        result.append(["语义复核", lines])
     if diagnosis and diagnosis.get("findings"):
         result.append(["诊断依据", list(_findings(diagnosis))])
     checked(_dump(result), events, item)

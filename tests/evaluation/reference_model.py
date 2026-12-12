@@ -395,7 +395,7 @@ def offline_reply(item, *, miss=False):
     return reply
 
 
-def run_reference(root, item, *, miss=False):
+def run_reference(root, item, *, miss=False, expected_memory="用中文回答"):
     journal, (key,), profile = fixed_batch(root, item)
     with fixed_model(offline_reply(item, miss=miss)) as fixed:
         with instance(journal, key, item, profile, fixed_endpoint=fixed.endpoint) as app:
@@ -431,7 +431,7 @@ def run_reference(root, item, *, miss=False):
                     .raise_for_status()
                     .json()
                 )
-                assert [(m["scope"], m["text"]) for m in rows] == [("personal", "用中文回答")]
+                assert [(m["scope"], m["text"]) for m in rows] == [("personal", expected_memory)]
                 assert rows[0]["id"] == turns[0].delivery["effects"][0]["memory_id"]
             if item.case_id == "H04":
                 posts = [

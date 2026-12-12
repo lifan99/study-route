@@ -300,7 +300,9 @@ def test_partial_permissions_and_safe_failures(root, bank):
             assert not result["complete"] and not j.snapshot()["calls"]
         else:
             assert not any(c["role"] == "judge" for c in j.snapshot()["calls"].values())
-            assert verdicts(j.snapshot())[j.manifest.keys[0]].independent == "pending"
+            pending = verdicts(j.snapshot())[j.manifest.keys[0]]
+            assert pending.independent == "pending"
+            assert pending.reason == "judge_denied"
     j = create("none")
     assert j.reserve("lost", 0) and j.mark_sent("lost")
     assert not execute(j, j.manifest.profile, (item,), fixed=fixed, suite="quick")["complete"]

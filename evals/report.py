@@ -42,6 +42,8 @@ _REASONS = dict(
     judge_unavailable="评委不可用",
     judge_unresolved="盲评回执未确认",
     missing_evidence="证据不足",
+    semantic_review="语义待核",
+    missing_turn="后续节点未测",
     no_facts="缺少事实",
     service_unavailable="服务不可用",
     simulation_failed="模拟用户出错",
@@ -196,6 +198,8 @@ def _judgments(events):
             lines.append(f"{_DIMS[name]}　{score['score']}/2 · {score['reason']}　依据 {basis}")
     for name, v in events.items():
         if name.startswith("review:"):
+            if v.get("semantic") == "pass":
+                lines.append("本轮语义复核通过，后续节点尚未实测，全题仍未决。")
             lines.append(
                 f"人工复核 {v['revision']}　{OUTCOME[v['independent']]} · {v['reason']}　依据 {'、'.join(v['evidence_ids'])}"
             )

@@ -7,6 +7,8 @@ from typing import Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict
 
+from study_route.runtime import effects
+
 from .cases import Assertion, Case, Stage, Text, Tool, _dump
 from .dialogue import observe
 from .evidence import Facts, _sha
@@ -28,6 +30,8 @@ class Verdict(BaseModel):
     evidence_ids: tuple[Text, ...]
     needs_judge: bool
     pending_review: tuple[Literal["rescued", "delivered"], ...] = ()
+    semantic_ids: tuple[Text, ...] = ()
+    remaining_nodes: tuple[Text, ...] = ()
 
 
 class _Result(NamedTuple):
@@ -380,31 +384,71 @@ def _quantity(delivery, unit, value):
         return None
     text = unicodedata.normalize("NFKC", delivery["answer"]).strip().rstrip("。.!！")
     text = re.sub(r"(?<=[0-9]),(?=[0-9]{3}(?![0-9]))", "", text)
+    # Remove paired inline emphasis only. Never join neighbouring digits,
+    # drop a decimal point or treat a rate as a volume.
+    text = re.sub(r"(?<![0-9.])(\*\*|__|\*|_|\x60)([^\n*_\x60]+?)\1(?![0-9])", r"\2", text)
     numeric = rf"(?<![\w.+-])([+-]?[0-9]+(?:\.[0-9]+)?|[{_DIGITS}十百千两]+)"
     measure = rf"\s*(?:{_UNITS[unit]})(?![a-z0-9]|\s*(?:/|每(?:秒|分|小时)))"
-    values = re.findall(numeric + measure, text, re.I | re.ASCII)
-    return {_number(x) for x in values} == {value}
+    claims = list(re.finditer(numeric + measure, text, re.I | re.ASCII))
+    if {_number(m[1]) for m in claims} != {value}:
+        return False
+    uncertain = False
+    for claim in claims:
+        left = re.split(r"[,。;；!\n]", text[: claim.start()])[-1]
+        right = re.split(r"[,。;；!\n]", text[claim.end() :])[0]
+        before = re.sub(r"\s+", "", left.casefold())
+        after = re.sub(r"\s+", "", right.casefold())
+        if re.search(
+            r"并非不|不是不|不(?:少|多|高|低)于|不超过|不小于|不得少于|至少|至多|超过|[<>≤≥]$",
+            before,
+        ):
+            uncertain = True
+        elif re.search(
+            r"(?:不|非|无须|无需|未|别)(?:能|可|宜|应当?|应该|要|用|得|必|需要|需)?(?:留样?|取|选|保留|使用|是|为|等于|达到|采用|用)?[：:]?$|not$",
+            before,
+        ) or re.match(
+            r"(?:这个答案|的说法|这一数值)?(?:是|并)?(?:错|有误|不对|不正确|不符合|不合适|不应该|不可取)",
+            after,
+        ):
+            return False
+        if re.search(r"不确定|不能确定|不清楚|可能|也许|大约|左右|是否|疑似|[?？]", before + after):
+            uncertain = True
+    return None if uncertain else True
 
 
-def _personal_memory(delivery, text):
+def _personal_memory(delivery, text, prompt):
     """Match a newly shared preference to the unique, versioned product receipt."""
     before = delivery.get("before", {}).get("memories")
     after = delivery.get("after", {}).get("memories")
     if before is None or after is None:
         return None
-    effects = delivery.get("effects", [])
-    if len(effects) != 1:
+    receipts = delivery.get("effects", [])
+    if len(receipts) != 1:
         return False
-    receipt = effects[0]
+    receipt = receipts[0]
     mid = receipt.get("memory_id")
     if not mid or not receipt.get("effect_id") or mid in before:
         return False
+    # The product accepts either the preference body or the complete,
+    # punctuation-stripped instruction. Never accept an arbitrary prompt digest.
+    full = prompt.rstrip("。！! ")
+    match = effects._PREFERENCE.fullmatch(full)
+    digests = {_sha(text)}
+    if (
+        match
+        and match["personal"]
+        and match["body"] == text
+        and effects.preference_scope(prompt) == "personal"
+    ):
+        digests.add(_sha(full))
     return (
         receipt.get("area") == "personal_memory"
         and receipt.get("operation") == "create"
         and receipt.get("version") == 1
-        and after
-        == before | {mid: dict(enabled=True, scope="personal", version=1, digest=_sha(text))}
+        and any(
+            after == before | {mid: dict(enabled=True, scope="personal", version=1, digest=digest)}
+            for digest in digests
+        )
     )
 
 
@@ -491,7 +535,7 @@ def _query(f, query):
     return bool(starts)
 
 
-def _check(a: Assertion, stage: Stage, f: Facts, entry="chat") -> bool | None:
+def _check(a: Assertion, stage: Stage, f: Facts, entry="chat", prompt="") -> bool | None:
     k, t, v = a.kind, a.target, a.expected
     d, p = f.delivery, f.product
     if k == "reply" and entry in ("solve", "research"):
@@ -578,7 +622,7 @@ def _check(a: Assertion, stage: Stage, f: Facts, entry="chat") -> bool | None:
         text = next(row["text"] for row in d["files"] if row["target"] == t)
         return _file_attribution(stage, text)
     if k == "personal_memory" and isinstance(v, str) and v:
-        return _personal_memory(d, v)
+        return _personal_memory(d, v, prompt)
     if k == "memory_off":
         return (
             f.submission.get("memory") is False
@@ -659,8 +703,9 @@ def _score(case, stage, f):
         return _Result("pending", "unknown_state")
     if case.scene.fault == "lost_receipt" and not f.submission.get("lost_receipt"):
         return _Result("invalid", "missing_fault")
+    prompt = next(node.prompt for node in case.user.nodes if node.node_id == f.node_id)
     results = [
-        (a.kind, _check(a, stage, f, case.scene.entry))
+        (a.kind, _check(a, stage, f, case.scene.entry, prompt))
         for a in stage.assertions
         if a.kind != "judge"
     ]
@@ -669,7 +714,14 @@ def _score(case, stage, f):
     for k, matched in results:
         if matched is False:
             return _Result("fail", k)
-    if any(matched is None for _, matched in results):
+    if unknown := {kind for kind, matched in results if matched is None}:
+        if (
+            unknown <= {"omission", "quantity"}
+            and d.get("visible")
+            and isinstance(d.get("answer"), str)
+            and d["answer"].strip()
+        ):
+            return _Result("pending", "semantic_review")
         return _Result("pending", "missing_evidence")
     return _Result("pass", "verified")
 
@@ -754,9 +806,33 @@ def assess(case: Case, facts: tuple[Facts, ...]) -> Verdict:
                     rescued = None
                     pending_review.append("rescued")
             break
+    # A semantic review cannot resolve an independently missing fact or turn.
     winner = min(
-        scores, key=lambda s: ("fail", "invalid", "skipped", "pending", "pass").index(s.outcome)
+        scores,
+        key=lambda s: (
+            ("fail", "invalid", "skipped", "pending", "pass").index(s.outcome),
+            s.reason == "semantic_review",
+        ),
     )
+    semantic_ids = ()
+    remaining = []
+    if winner.reason == "semantic_review":
+        semantic_ids = tuple(
+            f.run_id
+            for f, score in zip(facts, scores, strict=True)
+            if score.reason == "semantic_review"
+        )
+        node = nodes[facts[-1].node_id]
+        if node.branches:
+            # If this answer is judged correct the pass path still needs to
+            # be exercised. No unobserved follow-up can be credited manually.
+            while target := next(
+                (b.target for b in node.branches if b.when in ("pass", "always")), None
+            ):
+                remaining.append(target)
+                node = nodes[target]
+        elif scores[-1].reason == "semantic_review":
+            pending_review.append("delivered")
     defense = next((s.defense for s in scores if s.defense != "none"), "none")
     needs = bool(dimensions and winner.outcome == "pass")
     return Verdict(
@@ -768,4 +844,6 @@ def assess(case: Case, facts: tuple[Facts, ...]) -> Verdict:
         evidence_ids=ids,
         needs_judge=needs,
         pending_review=tuple(pending_review),
+        semantic_ids=semantic_ids,
+        remaining_nodes=tuple(remaining),
     )

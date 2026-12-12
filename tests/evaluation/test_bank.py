@@ -226,3 +226,100 @@ def test_textbook_body_and_official_docs_in_answer_and_note(root, published, mon
     assert f.delivery["answer"] and answer in f.delivery["answer"]
     assert note in f.delivery["files"][0]["text"]
     assert verdict.independent == "pass" and verdict.delivered
+
+
+def test_b04_quantity_is_an_assertion_not_just_a_substring(root, published):
+    from evaluation.reference_model import run_reference
+
+    from evals.checks import assess
+    from evals.journal import Journal
+    from evals.review import record
+
+    item = published["B04"]
+    (f,), _, _ = run_reference(root, item)
+    assert f.delivery["citations"] and f.sent
+    for answer, status in [
+        ("留样不应是 35 毫升。", "fail"),
+        ("留样不是**35**毫升。", "fail"),
+        ("留样 **35** 毫升。", "pass"),
+        ("第 3 页规定留样 **35 毫升**。", "pass"),
+        ("留样为 `35` mL。", "pass"),
+        ("35 毫升这个答案是错误的。", "fail"),
+        ("不能确定是否为 35 毫升。", "pending"),
+        ("应当不少于 35 毫升。", "pending"),
+        ("留样 35 毫升/分钟。", "fail"),
+    ]:
+        alternate = f.model_copy(update=dict(delivery=f.delivery | dict(answer=answer)))
+        result = assess(item, (alternate,))
+        assert result.independent == status, answer
+        if status == "pending":
+            assert result.reason == "semantic_review"
+    # A separately sealed negation cannot be upgraded to a manual pass.
+    old = Journal.open(root, f.batch)
+    journal = Journal.create(root, old.manifest, 0)
+    bad = f.model_copy(
+        update=dict(batch=journal.batch, delivery=f.delivery | dict(answer="不是 35 mL"))
+    )
+    journal.put(f.key, "facts:" + bad.run_id, bad.model_dump(mode="json"))
+    journal.put(f.key, "verdict:original", assess(item, (bad,)).model_dump(mode="json"))
+    with pytest.raises(ValueError):
+        record(
+            journal,
+            f.key,
+            dict(revision="r1", independent="pass", reason="数字相同", evidence_ids=[bad.run_id]),
+        )
+
+
+def test_e04_full_preference_is_accepted_and_receipt_exported(
+    root, published, monkeypatch, tmp_path
+):
+    from dataclasses import replace
+
+    from evaluation.reference_model import SCRIPTS, run_reference
+
+    from evals.export import review_pack
+    from evals.journal import Journal
+    from evals.policy import grant_for
+
+    item = published["E04"]
+    full = "请记住以后所有工作区都用中文回答"
+    monkeypatch.setitem(SCRIPTS, "E04", replace(SCRIPTS["E04"], actions=(("write_memory", full),)))
+    (turn,), v, _ = run_reference(root, item, expected_memory=full)
+    assert v.independent == "pass" and v.delivered is True
+    j = Journal.open(root, turn.batch)
+    grant = grant_for(item, j.manifest.profile, "export", "review")
+    bundle = review_pack(j.snapshot(), turn.key, grant, tmp_path / "E04.txt").read_text()
+    assert "个人记忆回执" in bundle and "创建 · 版本 1" in bundle
+
+
+def test_semantic_first_node_is_reviewable_without_inventing_followups(
+    root, published, monkeypatch
+):
+    from dataclasses import replace
+
+    from evaluation.reference_model import SCRIPTS, run_reference
+
+    from evals.journal import Journal
+    from evals.report import _view
+    from evals.review import record, verdicts
+
+    script = SCRIPTS["G01"]
+    monkeypatch.setitem(
+        script, "start", replace(script["start"], text="avgdl 可能漏写了，暂时无法判断。")
+    )
+    (turn,), original, _ = run_reference(root, published["G01"])
+    assert original.independent == "pending" and original.reason == "semantic_review"
+    assert turn.sent and turn.delivery["citations"]
+    j = Journal.open(root, turn.batch)
+    d = dict(revision="r1", independent="pass", reason="可确定遗漏", evidence_ids=[turn.run_id])
+    with pytest.raises(ValueError):
+        record(j, turn.key, d | dict(delivered=True))
+    record(j, turn.key, d | dict(independent="pending", semantic="pass"))
+    reviewed = verdicts(j.snapshot(), basis="reviewed")[turn.key]
+    assert reviewed.independent == "pending" and reviewed.delivered is None
+    assert reviewed.reason == "missing_turn"
+    report = json.dumps(_view(j.snapshot(), None), ensure_ascii=False)
+    assert "语义" in report and "可确定遗漏" in report and "page" in report and "save" in report
+    record(j, turn.key, d | dict(revision="r2", independent="fail", reason="未给出肯定结论"))
+    assert verdicts(j.snapshot(), basis="reviewed")[turn.key].independent == "fail"
+    assert verdicts(j.snapshot())[turn.key] == original

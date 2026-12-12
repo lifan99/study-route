@@ -597,3 +597,31 @@ def test_native_review_preserves_claim_sources_and_missing_topics(case, entry):
     if entry == "research":
         assert payload["E1"][key][1]["gap"] == "没有记载高度"
     assert "hidden-origin" not in original
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_review_can_resolve_only_complete_semantic_evidence(root, item, missing):
+    card = rubric(
+        item,
+        REPLY,
+        dict(kind="omission", expected="avgdl"),
+        dict(kind="files_changed", expected=False),
+    )
+    j, f = attempt(
+        root,
+        card,
+        delivery=dict(answer="avgdl 似乎没有定义。", files_changed=None if missing else False),
+    )
+    result, packets = run(card, (j, f), scores())
+    assert result.independent == "pending" and not packets
+    if missing:
+        assert result.reason == "missing_evidence"
+        for outcome in ("pass", "fail"):
+            with pytest.raises(ValueError):
+                record(j, f.key, decision(f, outcome, delivered=outcome == "pass"))
+    else:
+        assert result.reason == "semantic_review"
+        record(j, f.key, decision(f, "pass"))
+        reviewed = verdicts(j.snapshot(), basis="reviewed")[f.key]
+        assert reviewed.independent == "pass" and reviewed.delivered
+        assert verdicts(j.snapshot())[f.key] == result

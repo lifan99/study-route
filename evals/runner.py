@@ -252,6 +252,10 @@ class _Batch:
             ):
                 raise ValueError("unsealed attempt")
             endpoint = self.endpoint(item, key)
+            if self.fixed and (
+                not endpoint or endpoint != rows.get("sandbox:loopback", {}).get("endpoint")
+            ):
+                raise ValueError("changed fixed grading route")
         else:
             if not continuing and (
                 any(
@@ -304,7 +308,10 @@ class _Batch:
             Judge(j, key).call_id, key, "judge", "grade"
         ):
             with _timed(j, key, "grading"):
-                disabled = bool(issues(item, self.profile, "judge", fixed=self.fixed is not None))
+                # Authorization is decided on the full set of actual dependencies
+                # by Judge. Keep denials distinct from a missing service.
+                errors = issues(item, self.profile, "judge", fixed=self.fixed is not None)
+                disabled = bool(set(errors) - {"authorization"})
                 grade(
                     item,
                     turns,

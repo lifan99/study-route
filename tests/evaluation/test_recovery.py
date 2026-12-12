@@ -760,3 +760,68 @@ def test_resume_deadline_preserves_original_result(root, cards, monkeypatch, che
         assert turn["product"]["state"] == "completed" and turn["delivery"]["answer"]
         assert turn["branch"] == ("end" if timely else "timeout")
         assert verdicts(j.snapshot())[key].independent == ("pass" if timely else "skipped")
+
+
+def test_grading_only_resume_requires_original_loopback(root, cards, monkeypatch):
+    item = cards["A01"]
+    with batch(root, item) as (j, key, run, model):
+        with interrupted(monkeypatch, "attempt:complete"):
+            run()
+        before = len(model.packets)
+        with fixed_model(offline_reply(item)) as other:
+            with pytest.raises(ValueError):
+                resume(j, j.manifest.profile, (item,), fixed=lambda *_: nullcontext(other.endpoint))
+            assert not other.packets
+        assert len(model.packets) == before and "verdict:original" not in _events(j, key)
+        repeated(j, run, model)
+        assert len(model.packets) == before + 1
+        assert "criteria" in model.packets[-1]
+
+
+def test_two_recovery_processes_only_one_can_resume_grading(root, cards, monkeypatch):
+    import select
+    import subprocess
+    import sys
+
+    item = cards["A01"]
+    with batch(root, item) as (j, key, run, model):
+        with interrupted(monkeypatch, "attempt:complete"):
+            run()
+        before = len(model.packets)
+        # Stop the independent owner at its first grading handoff, with the
+        # exclusive batch lock held. The other process must reject immediately.
+        owner = """
+import sys
+from pathlib import Path
+from contextlib import nullcontext
+from evals.recovery import resume, published
+from evals.journal import Journal
+journal = Journal.open(Path(sys.argv[1]), sys.argv[2])
+def fixed(*_):
+    print("locked", flush=True)
+    assert input() == "go"
+    return nullcontext(sys.argv[3])
+result = resume(journal, journal.manifest.profile, published(journal.manifest), fixed=fixed)
+assert result["complete"] and result["sends"] == 1
+"""
+        with subprocess.Popen(
+            [sys.executable, "-c", owner, str(root), j.batch, model.endpoint],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            try:
+                assert select.select([proc.stdout], [], [], 30)[0]
+                assert proc.stdout.readline().strip() == "locked"
+                with pytest.raises(BlockingIOError):
+                    run(True)
+                assert len(model.packets) == before
+                print("go", file=proc.stdin, flush=True)
+                assert proc.wait(timeout=30) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        repeated(j, run, model)
+        assert len(model.packets) == before + 1
+        assert len([p for p in model.packets if "criteria" in p]) == 1
+        assert verdicts(j.snapshot())[key].independent == "pass"
