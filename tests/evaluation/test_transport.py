@@ -17,6 +17,7 @@ from evals.observations import CallContext, Observation
 from evals.policy import grant_for
 from evals.profile import Route, freeze
 from evals.transport import ask, direct, guarded, offline_guarded
+from study_route.activities import research, solve
 from study_route.agent.chat_model import ChatModelGateway
 from study_route.agent.turn_gateway import ModelFailure
 
@@ -96,7 +97,7 @@ def setup(case, root):
         }
     )
 
-    def make(role="primary", cap=100000, mode="offline", change=None, workflow=False):
+    def make(role="primary", cap=100000, mode="offline", change=None, workflow=None):
         selected = route.model_copy(update=change or {})
         profile = offline_profile(primary=selected, simulator=selected).model_copy(
             update={"mode": mode}
@@ -104,13 +105,19 @@ def setup(case, root):
         selected_card = card
         key = KEY
         if workflow:
+            case_id = "W01" if workflow == "solve" else "W02"
             selected_card = card.model_copy(
-                update={"case_id": "W01", "scene": card.scene.model_copy(update={"entry": "solve"})}
+                update={
+                    "case_id": case_id,
+                    "scene": card.scene.model_copy(update={"entry": workflow}),
+                }
             )
-            key = Key("W01", "v1", "primary", 1)
+            key = Key(case_id, "v1", "primary", 1)
             profile = profile.model_copy(
                 update={
-                    "grants": tuple(g.model_copy(update={"case_id": "W01"}) for g in profile.grants)
+                    "grants": tuple(
+                        g.model_copy(update={"case_id": case_id}) for g in profile.grants
+                    )
                 }
             )
         journal = Journal.create(
@@ -382,7 +389,7 @@ def test_fixed_model_is_loopback_only_and_disallowed_in_live(setup):
 def test_workflow_schema_uses_same_boundary(setup):
     from study_route.agent.runtime import OpenAICompatibleModel
 
-    env = setup(workflow=True)
+    env = setup(workflow="solve")
     model = OpenAICompatibleModel(
         base_url=URL,
         model="flash",
@@ -392,7 +399,7 @@ def test_workflow_schema_uses_same_boundary(setup):
         name="solve_plan",
         instructions="answer",
         context={"passages": [{"id": "p", "text": "given"}]},
-        schema={"type": "object"},
+        schema=solve.Plan.model_json_schema(),
         max_tokens=100,
         require_final_200=True,
     ) == {"steps": ["first"]}
@@ -519,3 +526,91 @@ def test_bad_usage_envelope_keeps_invalid_outcome(setup):
         stage(wrap(env, lambda _: httpx.Response(200, json=envelope(usage="unexpected"))))
     (event,) = observations(env)
     assert event.status == "invalid" and env.journal.snapshot()["held"] == 36000
+
+
+@pytest.mark.parametrize(
+    "stage_name,schema",
+    [
+        ("solve_plan", solve.Plan),
+        ("solve_step", solve.Step),
+        ("research_plan", research.Plan),
+        ("research_section", research.Section),
+    ],
+)
+def test_workflow_rejects_invalid_structure_but_bills_once(setup, stage_name, schema):
+    from study_route.agent.runtime import OpenAICompatibleModel
+
+    env = setup(workflow=stage_name.split("_")[0])
+    model = OpenAICompatibleModel(
+        base_url=URL,
+        model="flash",
+        transport=wrap(env, lambda _: httpx.Response(200, json=envelope('{"junk":true}'))),
+    )
+    # The product validates after transport. Do not suppress the invalid object here.
+    assert model.compose(
+        name=stage_name,
+        instructions="answer",
+        context={},
+        schema=schema.model_json_schema(),
+        max_tokens=100,
+        require_final_200=True,
+    ) == {"junk": True}
+    (event,) = observations(env)
+    assert event.status == "invalid" and event.stage == stage_name
+    snap = env.journal.snapshot()
+    assert snap["calls"]["call-1"]["state"] == "failed" and snap["spent"] == 23
+
+
+def test_workflow_name_alone_does_not_authenticate_schema(setup):
+    from study_route.agent.runtime import OpenAICompatibleModel
+
+    env = setup(workflow="solve")
+    model = OpenAICompatibleModel(
+        base_url=URL, model="flash", transport=wrap(env, lambda _: pytest.fail("wrong schema sent"))
+    )
+    with pytest.raises(ModelFailure, match="evaluation_input"):
+        model.compose(
+            name="solve_plan",
+            instructions="answer",
+            context={},
+            schema=solve.Step.model_json_schema(),
+            max_tokens=100,
+            require_final_200=True,
+        )
+    assert env.journal.snapshot()["spent"] == 0
+
+
+def test_unverified_stage_keeps_cost_separate_from_validation(setup):
+    env = setup()
+    model = ChatModelGateway(
+        enabled=True,
+        base_url=URL,
+        model="flash",
+        transport=wrap(env, lambda _: httpx.Response(200, json=envelope())),
+    )
+    assert (
+        model.request_json(
+            "answer",
+            {},
+            name="unknown",
+            max_tokens=100,
+            before_send=lambda: None,
+            on_usage=lambda _: None,
+        )
+        == PLAN
+    )
+    (event,) = observations(env)
+    assert event.status == "unknown" and env.journal.snapshot()["spent"] == 23
+
+
+def test_auxiliary_escaped_marker_blocks_delivery_and_bills_failed_once(setup):
+    env = setup("simulator")
+    reply = json.dumps({"answer": 'bad"marker'})
+    transport = wrap(env, lambda _: httpx.Response(200, json=envelope(reply)))
+    with pytest.raises(ModelFailure, match="model_output_invalid"):
+        ask(transport, env.profile, "simulator", {"facts": "yes", "question": "yes?"})
+    (event,) = observations(env)
+    assert event.status == "invalid"
+    snap = env.journal.snapshot()
+    assert snap["calls"]["call-1"]["state"] == "failed" and snap["spent"] == 23
+    assert "marker" not in str(env.journal.read(KEY))

@@ -8,12 +8,20 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, NonNegativeInt
 from pydantic.dataclasses import dataclass
 
+from study_route.activities import research, solve
 from study_route.activities.chat_turn import _validated
 from study_route.agent.model import _parse_envelope
 from study_route.runtime.gateway import Failure
 
 from .cases import Case, Digest, Id, Key, Obj, Text, _dump, _object
 from .policy import Grant
+
+WORKFLOW_SCHEMAS = {
+    "solve_plan": solve.Plan,
+    "solve_step": solve.Step,
+    "research_plan": research.Plan,
+    "research_section": research.Section,
+}
 
 _STRICT = ConfigDict(strict=True, frozen=True, extra="forbid", hide_input_in_errors=True)
 
@@ -64,7 +72,16 @@ class Observation(BaseModel):
     evidence: tuple[Window, ...]
     fingerprint: Digest
     status: Literal[
-        "dispatch", "ok", "invalid", "network", "timeout", "partial", "oversize", "http", "pending"
+        "dispatch",
+        "ok",
+        "unknown",
+        "invalid",
+        "network",
+        "timeout",
+        "partial",
+        "oversize",
+        "http",
+        "pending",
     ]
     elapsed_ms: NonNegativeInt | None = None
     http_status: int | None = None
@@ -165,8 +182,22 @@ def _name(value: object) -> str | None:
     return value if isinstance(value, str) and re.fullmatch(r"[\w.-]{1,128}", value) else None
 
 
-def check_auxiliary(reply: Obj, role: str) -> None:
+def decoded_strings(data):
+    if isinstance(data, dict):
+        yield from data.keys()
+        for value in data.values():
+            yield from decoded_strings(value)
+    elif isinstance(data, list):
+        for item in data:
+            yield from decoded_strings(item)
+    elif isinstance(data, str):
+        yield data
+
+
+def check_auxiliary(reply: object, role: str, case: Case, secret: str) -> None:
     """Grading dimensions and evidence references are checked by the rubric owner."""
+    if not isinstance(reply, dict) or restricted("\n".join(decoded_strings(reply)), case, secret):
+        raise ValueError("invalid auxiliary output")
     if role == "simulator" and (
         reply.keys() != {"answer"}
         or not isinstance(reply["answer"], str)
@@ -211,11 +242,14 @@ def receipt(
             return result
         stage = packet.get("stage")
         if ask_role:
-            check_auxiliary(reply, ask_role)
-            if restricted(_dump(reply), case, secret):
-                return result
+            check_auxiliary(reply, ask_role, case, secret)
         elif case.scene.entry == "chat" and stage in ("plan", "answer", "verify"):
             _validated(stage, reply, packet)
+        elif case.scene.entry != "chat" and stage in WORKFLOW_SCHEMAS:
+            WORKFLOW_SCHEMAS[stage].model_validate(reply)
+        else:
+            result["status"] = "unknown"
+            return result
         result["status"] = "ok"
         result["action"] = _name(reply.get("action", reply.get("kind")))
         result["tool"] = _name(reply.get("tool"))

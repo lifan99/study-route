@@ -17,7 +17,16 @@ from study_route.agent.turn_gateway import ModelFailure
 from .cases import Case, Obj, _dump, _object
 from .cost import actual_cost, quote
 from .journal import Journal
-from .observations import CallContext, Observation, check_auxiliary, dispatch, receipt, restricted
+from .observations import (
+    WORKFLOW_SCHEMAS,
+    CallContext,
+    Observation,
+    check_auxiliary,
+    decoded_strings,
+    dispatch,
+    receipt,
+    restricted,
+)
 from .policy import allowed, project
 from .profile import Profile, Route, _digest
 
@@ -44,7 +53,7 @@ class _Message(_Strict):
 
 
 class _Schema(_Strict):
-    name: Literal["solve_plan", "solve_step", "research_plan", "research_section"]
+    name: str
     schema_: Obj = Field(alias="schema")
     strict: bool
 
@@ -65,18 +74,6 @@ class _Body(_Strict):
     reasoning_effort: str | None = None
 
 
-def _strings(data):
-    if isinstance(data, dict):
-        yield from data.keys()
-        for value in data.values():
-            yield from _strings(value)
-    elif isinstance(data, list):
-        for item in data:
-            yield from _strings(item)
-    elif isinstance(data, str):
-        yield data
-
-
 def _decode(request: httpx.Request, route: Route, entry: str) -> tuple[_Body, Obj]:
     body = _Body.model_validate(json.loads(request.content, object_pairs_hook=_object))
     system, user = body.messages
@@ -86,9 +83,12 @@ def _decode(request: httpx.Request, route: Route, entry: str) -> tuple[_Body, Ob
             entry == "chat"
             or not workflow.json_schema.name.startswith(entry + "_")
             or not workflow.json_schema.strict
+            or workflow.json_schema.name not in WORKFLOW_SCHEMAS
+            or workflow.json_schema.schema_
+            != WORKFLOW_SCHEMAS[workflow.json_schema.name].model_json_schema()
         ):
             raise ValueError("unexpected workflow")
-    elif body.response_format != {"type": "json_object"}:
+    elif entry != "chat" or body.response_format != {"type": "json_object"}:
         raise ValueError("unexpected response format")
     # OpenAICompatibleModel.compose uses the product's schema mode without
     # provider-specific reasoning controls.
@@ -263,7 +263,7 @@ class _Guard(httpx.BaseTransport):
         try:
             entry = self.case.scene.entry if not self.ask_role else "chat"
             body, packet = _decode(request, route, entry)
-            text = "\n".join((*_strings(body.model_dump()), *_strings(packet)))
+            text = "\n".join((*decoded_strings(body.model_dump()), *decoded_strings(packet)))
             for number, marker in enumerate(self.case.rubric.blocked_markers, 1):
                 if marker in text:
                     block("marker", number)
@@ -319,7 +319,7 @@ class _Guard(httpx.BaseTransport):
             )
             actual = 0 if self.fixed_url else _charge(route, result.usage)
             self.journal.put(ctx.key, event + "result", result.model_dump(mode="json"))
-            self.journal.settle(ctx.call_id, actual, failed=result.status != "ok")
+            self.journal.settle(ctx.call_id, actual, failed=result.status not in ("ok", "unknown"))
 
         try:
             response = self.inner.handle_request(request)
@@ -410,11 +410,7 @@ def ask(transport: httpx.BaseTransport, profile: Profile, role: str, payload: Ob
             transport=replace(transport, context=lambda: ctx, ask_role=role),
         )
         reply = json.loads(content, object_pairs_hook=_object)
-        if not isinstance(reply, dict) or restricted(
-            "\n".join(_strings(reply)), transport.case, key
-        ):
-            raise ValueError
-        check_auxiliary(reply, role)
+        check_auxiliary(reply, role, transport.case, key)
         return reply
     except ModelUnavailable as exc:
         raise ModelFailure(exc.reason) from None
