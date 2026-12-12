@@ -98,6 +98,7 @@ def test_only_one_send_and_no_automatic_resend(journal, root):
 
 def test_conflicting_receipts_pause_batch(journal, root):
     assert journal.reserve("first", 50)
+    assert journal.mark_sent("first")
     assert journal.reserve("second", 20)
     journal.settle("first", 10)
     with pytest.raises(ValueError):
@@ -108,11 +109,12 @@ def test_conflicting_receipts_pause_batch(journal, root):
     data = reopened.snapshot()
     assert data["paused"]
     assert data["spent"] == 10
-    assert data["calls"]["first"]["conflicts"] == [15]
+    assert data["calls"]["first"]["conflicts"] == [{"actual": 15, "state": "complete"}]
 
 
 def test_insufficient_hold_stops_even_below_cap(journal):
     assert journal.reserve("one", 20)
+    assert journal.mark_sent("one")
     journal.settle("one", 21)
     assert journal.snapshot()["spent"] == 21
     assert journal.snapshot()["paused"]
@@ -124,6 +126,7 @@ def test_invalid_money_rejected(journal, bad):
     with pytest.raises(ValueError):
         journal.reserve("bad", bad)
     assert journal.reserve("ok", 10)
+    assert journal.mark_sent("ok")
     with pytest.raises(ValueError):
         journal.settle("ok", bad)
     assert journal.snapshot()["held"] == 10
@@ -294,6 +297,7 @@ def test_forged_cap_never_increases_budget(journal):
 
 def test_unknown_replay_never_erases_paid_usage(journal):
     assert journal.reserve("receipt", 30)
+    assert journal.mark_sent("receipt")
     journal.settle("receipt", 10)
     journal.settle("receipt", None)
     assert journal.snapshot()["spent"] == 10
@@ -316,3 +320,34 @@ def test_partial_or_invalid_usage_cannot_clear_hold(charge):
         actual_cost(charge, {"input": 10, "output": 0, "cached_input": 11})
     with pytest.raises(ValueError):
         actual_cost(charge, {"input": False, "output": 0, "cached_input": 0})
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_equal_amount_opposite_terminal_receipts_pause_after_reopen(journal, root, failed):
+    assert journal.reserve("call", 25)
+    assert journal.mark_sent("call")
+    journal.settle("call", 10, failed=failed)
+    journal.settle("call", 10, failed=failed)
+    assert not journal.snapshot()["paused"]
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            journal.settle("call", 10, failed=not failed)
+    recovered = Journal.open(root, journal.batch)
+    data = recovered.snapshot()
+    assert data["paused"] and not recovered.reserve("another", 1)
+    assert data["spent"] == 10
+    call = data["calls"]["call"]
+    assert call["state"] == ("failed" if failed else "complete")
+    assert call["conflicts"] == [{"actual": 10, "state": "complete" if failed else "failed"}]
+
+
+@pytest.mark.parametrize("actual", [None, 10])
+def test_registration_cannot_settle_before_transport_claim(journal, root, actual):
+    assert journal.reserve("reserved", 25)
+    with pytest.raises(ValueError):
+        journal.settle("reserved", actual)
+    recovered = Journal.open(root, journal.batch)
+    data = recovered.snapshot()
+    assert data["calls"]["reserved"]["state"] == "registered"
+    assert (data["spent"], data["held"]) == (0, 25)
+    assert recovered.mark_sent("reserved")

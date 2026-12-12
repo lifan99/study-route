@@ -27,7 +27,8 @@ CREATE TABLE calls (
     attempt TEXT, role TEXT, phase TEXT
 );
 CREATE TABLE conflicts (
-    id TEXT NOT NULL REFERENCES calls(id), actual INTEGER NOT NULL, PRIMARY KEY(id,actual)
+    id TEXT NOT NULL REFERENCES calls(id), actual INTEGER NOT NULL, state TEXT NOT NULL,
+    PRIMARY KEY(id,actual,state)
 );
 """
 
@@ -237,18 +238,16 @@ class Journal:
         if actual is not None:
             _money(actual)
         with self._transaction(write=True) as db:
-            row = db.execute(
-                "SELECT actual FROM calls WHERE id=? AND state != 'not_sent'", (call,)
-            ).fetchone()
-            if row is None:
-                raise ValueError("unregistered call")
-            if row[0] is None:
-                state = "unknown" if actual is None else "failed" if failed else "complete"
+            row = db.execute("SELECT actual,state FROM calls WHERE id=?", (call,)).fetchone()
+            if row is None or row["state"] not in ("pending", "unknown", "complete", "failed"):
+                raise ValueError("no transport claim")
+            state = "unknown" if actual is None else "failed" if failed else "complete"
+            if row["actual"] is None:
                 db.execute("UPDATE calls SET state=?,actual=? WHERE id=?", (state, actual, call))
                 return
-            if actual is None or actual == row[0]:
+            if actual is None or (actual == row["actual"] and state == row["state"]):
                 return
-            db.execute("INSERT OR IGNORE INTO conflicts VALUES(?,?)", (call, actual))
+            db.execute("INSERT OR IGNORE INTO conflicts VALUES(?,?,?)", (call, actual, state))
         # Raise after commit so other connections see the pause and both receipts.
         raise ValueError("conflicting receipt")
 
@@ -271,8 +270,10 @@ class Journal:
                 item["key"] = json.loads(attempt) if attempt is not None else None
                 item["conflicts"] = []
                 calls[item.pop("id")] = item
-            for call, amount in db.execute("SELECT id,actual FROM conflicts ORDER BY rowid"):
-                calls[call]["conflicts"].append(amount)
+            for call, amount, state in db.execute(
+                "SELECT id,actual,state FROM conflicts ORDER BY rowid"
+            ):
+                calls[call]["conflicts"].append({"actual": amount, "state": state})
             pending = [
                 call
                 for call, item in calls.items()
