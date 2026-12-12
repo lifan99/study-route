@@ -32,6 +32,7 @@ def exclusive(journal: Journal):
     fd = os.open(journal.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        journal.require_budget()
         yield
     finally:
         os.close(fd)
@@ -381,9 +382,6 @@ def _account(j, items):
 def _inspect(j, items, apps):
     from .runner import uncertain
 
-    original = _events(j, j.manifest.keys[0]).get("batch:budget")
-    if original is not None and original != {"cap": j.cap}:
-        raise ValueError("changed batch budget")
     ready = _account(j, items)
     snap = j.snapshot()
     result = dict(ready=[], terminal=[], pending=[], grading=[])

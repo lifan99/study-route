@@ -13,11 +13,13 @@ from uuid import uuid4
 from study_route.db import default_data_dir
 
 from .cases import Key, Obj, _dump
-from .profile import Manifest
+from .profile import Manifest, _digest
 
 _MARKER = ".studyroute-eval-v1"
 _SCHEMA = """
-CREATE TABLE batch (id TEXT PRIMARY KEY, manifest TEXT NOT NULL, cap INTEGER NOT NULL);
+CREATE TABLE batch (
+    id TEXT PRIMARY KEY, manifest TEXT NOT NULL, cap INTEGER NOT NULL, budget_digest TEXT NOT NULL
+);
 CREATE TABLE events (
     attempt TEXT NOT NULL, event TEXT NOT NULL, value TEXT NOT NULL,
     PRIMARY KEY(attempt,event)
@@ -125,13 +127,28 @@ class Journal:
         directory = root / uuid4().hex
         directory.mkdir(mode=0o700)
         (directory / "journal.sqlite3").touch(mode=0o600, exist_ok=False)
+        journal = cls(directory, frozen, cap)
         with _connect(directory, write=True) as db:
             for statement in _SCHEMA.strip().rstrip(";").split(";"):
                 db.execute(statement)
             db.execute(
-                "INSERT INTO batch VALUES(?,?,?)", (directory.name, frozen.model_dump_json(), cap)
+                "INSERT INTO batch VALUES(?,?,?,?)",
+                (journal.batch, frozen.model_dump_json(), cap, journal._budget_digest()),
             )
-        return cls(directory, frozen, cap)
+        return journal
+
+    def _budget_digest(self):
+        return _digest(["batch:budget", self.batch, self.manifest.fingerprint, self.cap])
+
+    def _check_budget(self, db):
+        # Older three-column batches remain readable for reports, never for dispatch.
+        row = db.execute("SELECT * FROM batch WHERE id=?", (self.batch,)).fetchone()
+        if "budget_digest" not in row.keys() or row["budget_digest"] != self._budget_digest():
+            raise ValueError("missing or changed original budget")
+
+    def require_budget(self):
+        with self._transaction() as db:
+            self._check_budget(db)
 
     @classmethod
     def open(cls, root: Path, batch: str) -> "Journal":
@@ -209,6 +226,7 @@ class Journal:
                 _id(item)
         attempt = self._attempt(key) if key is not None else None
         with self._transaction(write=True) as db:
+            self._check_budget(db)
             spent, held, paused = _balance(db)
             allowed = not paused and spent + held + amount <= self.cap
             state = "registered" if allowed else "not_sent"
@@ -245,6 +263,7 @@ class Journal:
         """Claim the single handoff to transport. A crash after this point is pending."""
         _id(call)
         with self._transaction(write=True) as db:
+            self._check_budget(db)
             spent, held, paused = _balance(db)
             if paused or spent + held > self.cap:
                 return False

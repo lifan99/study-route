@@ -594,6 +594,18 @@ def _worker(journal, key, case, profile, endpoint, reopen, lock_fd):
                 raise RuntimeError("instance shutdown timed out") from None
 
 
+def _ensure_web(client):
+    """Complete first-use setup once. A later settings revision is not consent."""
+    route = "/api/chat-settings"
+    current = client.get(route).raise_for_status().json()
+    if current["revision"] == 0 and current["web_mode"] == "off":
+        current = (
+            client.put(route, json={"web_mode": "public", "revision": 0}).raise_for_status().json()
+        )
+    if current["revision"] != 1 or current["web_mode"] != "public":
+        raise ValueError("unexpected evaluation web settings")
+
+
 @contextmanager
 def instance(
     journal: Journal,
@@ -636,10 +648,12 @@ def instance(
                 timeout=15,
             ) as client:
                 client.get("/api/status").raise_for_status()
-                if not reopen and case.scene.entry == "chat" and case.scene.web_enabled:
-                    client.put(
-                        "/api/chat-settings", json={"web_mode": "public", "revision": 0}
-                    ).raise_for_status()
+                if (
+                    case.scene.entry == "chat"
+                    and case.scene.web_enabled
+                    and not any(name.startswith("chat:submit:") for name in _events(journal, key))
+                ):
+                    _ensure_web(client)
                 app = Instance(
                     client,
                     base,

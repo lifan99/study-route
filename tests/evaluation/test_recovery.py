@@ -149,7 +149,7 @@ def test_resume_once(restarts):
     "case_id,event,before",
     [
         ("A01", "attempt:intent", False),
-        ("A01", "sandbox:created", False),
+        ("A01", "chat:submit:", True),
         ("H04", "chat:receipt:", True),
         ("D04", "dialogue:decision:", False),
         ("G04", "facts:", False),
@@ -164,9 +164,6 @@ def test_resume_once(restarts):
 )
 def test_resume_next_step(root, cards, monkeypatch, case_id, event, before):
     with batch(root, cards[case_id]) as (j, key, run, model):
-        # Sandbox seeding is in a child. Interrupt the parent just after that step.
-        if event == "sandbox:created":
-            event, before = "chat:submit:", True
         with interrupted(monkeypatch, event, before=before):
             run()
         rows = _events(j, key)
@@ -620,3 +617,104 @@ def test_old_approval_stays_unavailable_after_an_unknown_replay(root, cards, mon
         calls = j.snapshot()["calls"]
         repeated(j, run, model, complete=False)
         assert not facts(j, key) and j.snapshot()["calls"] == calls
+
+
+@pytest.mark.parametrize("entry", ["reconcile", "resume", "execute"])
+def test_budget_frozen_before_suite_and_before_any_dispatch(root, cards, monkeypatch, entry):
+    import sqlite3
+    from contextlib import closing
+
+    with batch(root, cards["A01"]) as (j, key, run, model):
+        with interrupted(monkeypatch, "batch:suite"):
+            run()
+        assert "attempt:intent" not in _events(j, key)
+        with closing(sqlite3.connect(j.directory / "journal.sqlite3")) as db, db:
+            db.execute("UPDATE batch SET cap=100000")
+        reopened = Journal.open(root, j.batch)
+        with pytest.raises(ValueError):
+            if entry == "reconcile":
+                reconcile(reopened, j.manifest)
+            else:
+                run(entry == "resume")
+        assert not model.packets and not reopened.snapshot()["calls"]
+
+
+def test_old_batch_missing_budget_can_be_reported_but_never_run(root, cards, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from evaluation.test_report import observe
+
+    with batch(root, cards["A01"]) as (j, key, run, model):
+        with interrupted(monkeypatch, "batch:suite"):
+            run()
+        observe(j, cards["A01"], 1, True)
+        # Reconstruct an earlier three-column batch record without an original cap proof.
+        with closing(sqlite3.connect(j.directory / "journal.sqlite3")) as db, db:
+            db.execute("ALTER TABLE batch RENAME TO prior")
+            db.execute(
+                "CREATE TABLE batch (id TEXT PRIMARY KEY, manifest TEXT NOT NULL, cap INTEGER NOT NULL)"
+            )
+            db.execute("INSERT INTO batch SELECT id,manifest,cap FROM prior")
+            db.execute("DROP TABLE prior")
+        old = Journal.open(root, j.batch)
+        prior = old.snapshot()
+        assert main(["report", j.batch]) == 0
+        assert list(old.directory.glob("report-*.html"))
+        assert main(["export-review", j.batch, "--case", "A01"]) == 0
+        assert list(old.directory.glob("review-*.txt"))
+        with pytest.raises(ValueError):
+            old.reserve("unapproved", 0)
+        with pytest.raises(ValueError):
+            reconcile(old, old.manifest)
+        for restart in (False, True):
+            with pytest.raises(ValueError):
+                run(restart)
+        assert not model.packets and old.snapshot() == prior
+
+
+@pytest.mark.parametrize("breakpoint", ["before", "after", "revoked"])
+def test_first_web_setting_verified_before_any_chat(root, cards, monkeypatch, breakpoint):
+    import httpx
+
+    put = httpx.Client.put
+    writes = []
+
+    def setting(client, url, **kwargs):
+        if url != "/api/chat-settings":
+            return put(client, url, **kwargs)
+        if breakpoint == "before" and not writes:
+            writes.append("interrupted")
+            raise KeyboardInterrupt()
+        response = put(client, url, **kwargs)
+        writes.append(response.raise_for_status().json()["revision"])
+        if len(writes) == 1:
+            if breakpoint == "revoked":
+                prior = (
+                    put(client, url, json=dict(web_mode="off", revision=1))
+                    .raise_for_status()
+                    .json()
+                )
+                assert prior["revision"] == 2
+            raise KeyboardInterrupt()
+        return response
+
+    monkeypatch.setattr(httpx.Client, "put", setting)
+    with batch(root, cards["C01"]) as (j, key, run, model):
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        events = _events(j, key)
+        assert "sandbox:created" in events
+        assert not any(k.startswith("chat:submit:") for k in events)
+        assert not model.packets
+        if breakpoint == "revoked":
+            with pytest.raises(ValueError):
+                run(True)
+            assert writes == [1] and not model.packets
+            return
+        repeated(j, run, model)
+        assert writes == (["interrupted", 1] if breakpoint == "before" else [1])
+        assert verdicts(j.snapshot())[key].independent == "pass"
+        (turn,) = facts(j, key)
+        assert [tool["tool"] for tool in turn["tools"]] == ["search_web_summaries", "web_fetch"]
+        assert turn["delivery"]["citations"][0]["verified"]

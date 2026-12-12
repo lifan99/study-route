@@ -552,7 +552,6 @@ def _execute(
     if resuming and not approved:
         raise ValueError("resume preflight failed")
     j.put(keys[0], "batch:suite", dict(suite=suite))
-    j.put(keys[0], "batch:budget", dict(cap=j.cap))
     completed = False
     if approved:
         with ExitStack() as stack:
