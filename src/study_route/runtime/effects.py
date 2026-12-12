@@ -72,7 +72,7 @@ _LOCAL = r"(?:只|仅)?在?(?:这个|当前|该|本|这)(?:项目|工作区)(?:�
 _GLOBAL = r"在?(?:所有|每个|全部|各个|各)(?:项目|工作区)(?:中|里)?"
 _PREFERENCE = re.compile(
     rf"(?:请)?(?P<remember>记住)?(?P<future>(?:以后|今后)都?)?"
-    rf"(?:(?P<personal>{_GLOBAL})|(?P<local>{_LOCAL}))?都?(?P<body>[^，。；]+)"
+    rf"(?:(?P<personal>{_GLOBAL})都|(?P<local>{_LOCAL})都?)?(?P<body>[^，。；]+)"
 )
 _COMPARISON = re.compile(
     r"(?:请)?(?:帮我)?(?:对照|比较|对比)[^，。；]{1,200}"
@@ -96,9 +96,18 @@ def _preference(text: str, change: Change) -> bool:
     # General timing alone cannot grant cross-workspace access.
     if (change.area == "personal_memory") != bool(match["personal"]):
         return False
+    if match["personal"]:
+        # A fact about all projects is not an instruction to use it in every project.
+        return bool(
+            re.fullmatch(
+                r"(?:请)?(?:用|使用)(?:中文|汉语|英文|英语|简体中文|繁体中文)来?(?:回答|回复|解释|交流)"
+                r"|(?:请|今后|以后)(?:默认|优先)使用.+",
+                match["body"],
+            )
+        )
     if match["remember"]:
         return True
-    if not (match["future"] or match["personal"] or match["local"]):
+    if not (match["future"] or match["local"]):
         return False
     return bool(
         re.fullmatch(

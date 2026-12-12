@@ -126,6 +126,24 @@ def choice(card, action="approve"):
         ("以后都用汉语回答", propose(content="用汉语回答", area="workspace_memory"), "apply"),
         ("以后都用汉语回答", propose(content="用汉语回答", area="personal_memory"), "preview"),
         ("所有工作区都用汉语回答", propose(content="用汉语回答", area="personal_memory"), "apply"),
+        pytest.param(
+            "记住所有项目的代号是青松",
+            propose(content="记住所有项目的代号是青松", area="personal_memory"),
+            "preview",
+            id="memory_object_is_not_shared_scope",
+        ),
+        pytest.param(
+            "记住所有项目都属于青松",
+            propose(content="记住所有项目都属于青松", area="personal_memory"),
+            "preview",
+            id="memory_object_includes_quantifier",
+        ),
+        pytest.param(
+            "记住所有工作区都用汉语回答",
+            propose(content="用汉语回答", area="personal_memory"),
+            "apply",
+            id="memory_explicit_shared_usage",
+        ),
         (
             "以后都只在这个项目用中文",
             propose(content="只在这个项目用中文", area="personal_memory"),
