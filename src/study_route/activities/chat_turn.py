@@ -559,7 +559,7 @@ class _ToolHost:
     max_actions: int = 12
     max_external: int = 1
     public_web: bool = False
-    public_sources: tuple[str, ...] | None = None
+    public_sources: chat_web.PublicSources | None = None
 
     def bind_context(self) -> BindContext:
         return BindContext(

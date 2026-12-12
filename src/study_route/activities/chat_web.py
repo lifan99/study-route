@@ -14,6 +14,7 @@ import httpx
 from study_route.materials.quotes import original_quote
 from study_route.runtime import interactions, ledger
 from study_route.runtime.gateway import Failure
+from study_route.tools.catalog import PublicSources
 
 from . import chat_settings, research
 
@@ -183,17 +184,22 @@ def public_question():
     return dict(_PUBLIC_QUESTION)
 
 
-def public_sources(execution, prior) -> tuple[str, ...]:
+def link_id(url: str) -> str:
+    return "link-" + hashlib.sha256(url.encode()).hexdigest()[:20]
+
+
+def public_sources(execution, prior) -> PublicSources:
     """Rebuild public inputs from earlier receipts in this turn, also during recovery."""
     eligible = [
         item
         for item in prior
-        if (item.channel == "external" and item.tool == "search_web_summaries")
+        if (item.channel == "external" and item.tool in {"search_web_summaries", "web_fetch"})
         or (item.tool == "ask_user" and item.arguments == {"questions": [_PUBLIC_QUESTION]})
     ]
     if not eligible:
-        return ()
+        return PublicSources()
     sources = []
+    links = {}
     with closing(execution.open_db()) as db:
         db.execute("BEGIN")
         for item in eligible:
@@ -215,7 +221,11 @@ def public_sources(execution, prior) -> tuple[str, ...]:
                     and hashlib.sha256(hit["text"].encode()).hexdigest() == hit["version"]
                 ):
                     sources.extend([hit["title"], hit["text"]])
-    return tuple(sources)
+                    links[hit["id"]] = hit["url"]
+                    for link in hit.get("links", ()):
+                        if link["id"] == link_id(link["url"]):
+                            links[link["id"]] = link["url"]
+    return PublicSources(tuple(sources), links)
 
 
 def public_binding(query: str, prompt: str, public: tuple[str, ...]) -> dict | None:

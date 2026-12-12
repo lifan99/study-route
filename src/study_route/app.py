@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 if TYPE_CHECKING:
     from study_route.activities.chat_turn import ChatGateway
+    from study_route.activities.web_fetch import PublicTransport
 
 
 from fastapi import (
@@ -139,6 +140,7 @@ def create_app(
     turn_gateway: TurnGateway | None = None,
     chat_gateway: "ChatGateway | None" = None,
     chat_tool_protocol: int | None = None,
+    chat_web_transport: "PublicTransport | None" = None,
     chat_tool_definitions: tuple[ToolDefinition, ...] = (),
 ) -> FastAPI:
     demo = os.getenv("ZHIBU_SHARED_DEMO") == "1"
@@ -225,7 +227,11 @@ def create_app(
     if chat_gateway.tool_catalog is None:
         protocol = chat_tool_protocol or 2
         catalog = chat_tool_catalog(
-            chat_gateway, web_provider, tuple(chat_tool_definitions), protocol=protocol
+            chat_gateway,
+            web_provider,
+            tuple(chat_tool_definitions),
+            protocol=protocol,
+            web_transport=chat_web_transport,
         )
         chat_gateway = replace(chat_gateway, tool_protocol_version=protocol, tool_catalog=catalog)
     elif chat_tool_definitions or chat_tool_protocol is not None:

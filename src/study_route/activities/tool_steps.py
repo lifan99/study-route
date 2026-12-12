@@ -27,6 +27,11 @@ def _fit_directory(observation: dict, limit: int) -> dict:
 
 def observe(bound: BoundTool, result: ToolResult) -> dict:
     data = result.information or {}
+    # A page includes up to 6,000 visible characters and a bounded set of links.
+    # fit_packet still enforces the same whole-stage limit for every tool.
+    limit = (
+        9000 if result.channel == "external" and data.get("kind") == "page" else _OBSERVATION_LIMIT
+    )
     if bound.tool == "kb_files":
         data = data | {"offset": bound.arguments["offset"], "name": bound.arguments["name"]}
     observation = {
@@ -40,10 +45,10 @@ def observe(bound: BoundTool, result: ToolResult) -> dict:
         observation["status"] = "invalid"
     if len(result.refs) > 16:
         observation["truncated"] = True
-    if len(encode_context(observation)) <= _OBSERVATION_LIMIT:
+    if len(encode_context(observation)) <= limit:
         return observation
     if bound.tool == "kb_files":
-        return _fit_directory(observation, _OBSERVATION_LIMIT)
+        return _fit_directory(observation, limit)
     # Keep locators intact. Never shorten an opaque identifier into a different one.
     observation.update(truncated=True, data={}, refs=[])
     for ref in result.refs[:16]:
@@ -51,17 +56,17 @@ def observe(bound: BoundTool, result: ToolResult) -> dict:
             observation["refs"].append(ref)
     for key, value in sorted(data.items(), key=lambda pair: len(encode_context(pair[1]))):
         candidate = observation["data"] | {key: value}
-        if len(encode_context(observation | {"data": candidate})) <= _OBSERVATION_LIMIT:
+        if len(encode_context(observation | {"data": candidate})) <= limit:
             observation["data"] = candidate
         elif key in {"text", "interpretation", "snippet"} and isinstance(value, str):
-            room = _OBSERVATION_LIMIT - len(encode_context(observation)) - len(key) - 8
+            room = limit - len(encode_context(observation)) - len(key) - 8
             if room > 6:
                 observation["data"][key] = value[: room // 6]
         elif isinstance(value, list):
             items = []
             for item in value:
                 candidate = observation["data"] | {key: [*items, item]}
-                if len(encode_context(observation | {"data": candidate})) > _OBSERVATION_LIMIT:
+                if len(encode_context(observation | {"data": candidate})) > limit:
                     break
                 items.append(item)
             if items:

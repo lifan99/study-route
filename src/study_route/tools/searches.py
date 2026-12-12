@@ -14,6 +14,7 @@ from study_route.tools import (
     TurnView,
     interaction_tools,
     library_tools,
+    web_tools,
 )
 
 SEARCH_WEB_SUMMARIES = ("search_web_summaries", "1.0.0")
@@ -30,6 +31,7 @@ def chat_tool_catalog(
     extra: tuple[ToolDefinition, ...] = (),
     *,
     protocol: int = 2,
+    web_transport=None,
 ) -> ToolCatalog:
     """Compose the fixed production definitions with trusted domain readers."""
 
@@ -39,7 +41,7 @@ def chat_tool_catalog(
     def normalize_web(arguments, context) -> dict:
         if context.public_sources is not None:
             binding = chat_web.public_binding(
-                arguments.query, context.prompt, context.public_sources
+                arguments.query, context.prompt, context.public_sources.terms
             )
             if not binding:
                 raise ToolRejected("web_search_not_allowed", question=chat_web.public_question())
@@ -55,11 +57,11 @@ def chat_tool_catalog(
             raise ToolRejected("web_search_not_allowed")
         if context.public_sources is not None:
             index = arguments.get("origin")
-            if type(index) is not int or not 0 <= index <= len(context.public_sources):
+            if type(index) is not int or not 0 <= index <= len(context.public_sources.terms):
                 raise ToolRejected("web_search_not_allowed")
-            source = (context.prompt, *context.public_sources)[index]
+            source = (context.prompt, *context.public_sources.terms)[index]
             query = chat_web.public_query(
-                source[span[0] : span[1]], context.prompt, context.public_sources
+                source[span[0] : span[1]], context.prompt, context.public_sources.terms
             )
         else:
             query = chat_web.from_span(context.prompt, span)
@@ -100,6 +102,11 @@ def chat_tool_catalog(
             execute=execute_web,
         ),
         *(interaction_tools.definitions() if protocol == GENERAL_TOOL_PROTOCOL else ()),
+        *(
+            web_tools.definitions(transport=web_transport)
+            if protocol == GENERAL_TOOL_PROTOCOL
+            else ()
+        ),
         *extra,
     )
     return ToolCatalog(definitions)

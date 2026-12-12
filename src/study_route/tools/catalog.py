@@ -95,6 +95,12 @@ class TurnView:
 
 
 @dataclass(frozen=True)
+class PublicSources:
+    terms: tuple[str, ...] = ()
+    links: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class BindContext:
     view: TurnView
     prompt: str
@@ -104,7 +110,7 @@ class BindContext:
     max_actions: int = 12
     max_external: int = 1
     reuse_reads: bool = False
-    public_sources: tuple[str, ...] | None = None
+    public_sources: PublicSources | None = None
 
     def __post_init__(self):
         if not isinstance(self.view, TurnView) or not isinstance(self.prompt, str):
@@ -174,6 +180,8 @@ class ToolExecution(Protocol):
     def mutate(self, bound: BoundTool) -> dict: ...
 
     def read_tool(self, step: str, start: Callable) -> dict: ...
+
+    def allows_external(self, authorized: Callable[[Any], bool]) -> bool: ...
 
     def external(
         self,

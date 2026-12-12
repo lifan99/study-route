@@ -408,6 +408,17 @@ class Execution:
             lambda db, pid, editions: self.ports.search(db, pid, editions, query),
         )
 
+    def allows_external(self, authorized: StageAuthorization) -> bool:
+        """Check the lease and live grants again before each hop, without a new slot."""
+        with closing(self.open_db()) as db:
+            db.execute("BEGIN")
+            try:
+                self._owned(db)
+                _, _, blocked = self._scope(db)
+                return not blocked and authorized(db)
+            except (Failure, Conflict):
+                return False
+
     def external(
         self,
         step: str,
