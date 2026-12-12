@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
@@ -29,6 +30,7 @@ from study_route.agent.turn_gateway import ModelFailure
 from study_route.agent.vision import Vision
 from study_route.app import create_app
 from study_route.db import default_data_dir
+from study_route.runtime import effects
 
 from . import fixtures, web_snapshot
 from .cases import Case, Key, Obj, _dump
@@ -69,6 +71,29 @@ def _references(case):
     return frozenset(refs)
 
 
+def _workflow_limit(journal, key, events, request, turn, step):
+    # Native activities run independently of the polling client. Their own
+    # teaching budget is larger; this evaluation also counts pre-restart calls.
+    submit = events.get("workflow:submit")
+    if submit and (submit["request_id"] != request or time.time() >= submit["deadline"]):
+        reason = "evaluation_deadline" if submit["request_id"] == request else "authorization"
+    elif (
+        sum(
+            name.startswith("observation:")
+            and name.endswith(":dispatch")
+            and value["request_id"] == request
+            for name, value in events.items()
+        )
+        >= journal.manifest.limits.max_model_calls
+    ):
+        reason = "evaluation_model_limit"
+    else:
+        return
+    call_id = _digest([turn, step])
+    journal.put(key, f"observation:{call_id}:blocked", {"reason": reason})
+    raise ModelFailure(reason)
+
+
 def _context(journal, key, case, root, data):
     # before_send in the product commits this unique claim before HTTPX can call us.
     with _database(root) as db:
@@ -76,13 +101,15 @@ def _context(journal, key, case, root, data):
             """SELECT r.request_id,c.step,c.turn_id,
                     r.editions, coalesce(json_extract(r.spec,'$.memory'),1)
                 FROM runtime_calls c JOIN activity_runs r ON r.id=c.turn_id
-                WHERE c.state='sent' AND r.project_id=?""",
-            (data["project_id"],),
+                WHERE c.state='sent' AND r.project_id=? AND r.engine_version=2
+                    AND r.activity=?""",
+            (data["project_id"], case.scene.entry),
         ).fetchall()
     if len(rows) != 1:
         raise ModelFailure("evaluation_ambiguous_call")
     request, step, turn, editions, memory = rows[0]
-    effective = _effective(case, _events(journal, key))
+    events = _events(journal, key)
+    effective = _effective(case, events)
     purpose = "verify" if key.role == "probe" else "answer"
     grant = grant_for(effective, journal.manifest.profile, key.role, purpose)
     refs = _references(case)
@@ -91,9 +118,35 @@ def _context(journal, key, case, root, data):
     }
     # Validate the actual frozen scope even when an HTTP client deviates from the card.
     if not set(json.loads(editions).items()) <= selected or (
-        memory and not case.scene.memory_enabled
+        case.scene.entry == "chat" and memory and not case.scene.memory_enabled
     ):
         grant = replace(grant, enabled=False)
+    if case.scene.entry != "chat":
+        _workflow_limit(journal, key, events, request, turn, step)
+    if (
+        case.scene.entry == "chat"
+        and case.scene.fault == "before_answer"
+        and step == "answer"
+        and grant.enabled
+        and refs <= grant.refs
+        and "sandbox:before_answer" not in events
+    ):
+        # This is the transport boundary. No request has been sent or billed.
+        with _database(root) as db:
+            saved = [
+                r
+                for r in effects.receipts(db, turn, local_only=True) or ()
+                if r.get("file_id") and r.get("operation") in {"create", "append", "overwrite"}
+            ]
+        if saved:
+            call_id = _digest([turn, step])
+            journal.put(key, f"observation:{call_id}:blocked", {"reason": "before_answer"})
+            journal.put(
+                key,
+                "sandbox:before_answer",
+                dict(call_id=call_id, run_id=turn, effect_ids=[r["effect_id"] for r in saved]),
+            )
+            raise ModelFailure("evaluation_before_answer")
     return CallContext(
         key,
         key.role,
@@ -234,28 +287,57 @@ def _application(root, journal, key, case, data, endpoint):
         else guarded(direct(), journal, profile, case, context)
     )
     pid = data["project_id"]
-    model = ChatModelGateway(
-        enabled=True,
+    options = dict(
         base_url=endpoint or route.endpoint,
         model=route.model,
         api_key="" if endpoint else os.environ[route.key_env],
         transport=_ModelOnly(transport),
     )
-    materials = frozenset(
-        m["material_id"] for m in data["materials"].values() if m["access"] == "selected"
+    entry = case.scene.entry
+    editions = {
+        m["material_id"]: m["version"]
+        for m in data["materials"].values()
+        if m["access"] == "selected"
+    }
+
+    def permits(name, project_id, req, pinned):
+        return (
+            name == entry
+            and project_id == pid
+            and req.session_id == data["session_id"]
+            and req.prompt == case.user.nodes[0].prompt.strip()
+            and not req.attachment_ids
+            and not req.question_id
+            and pinned == editions == req.editions
+            and set(req.material_ids) == set(editions)
+        )
+
+    model = ChatModelGateway(enabled=True, **options) if entry == "chat" else ChatModelGateway()
+    tutor = (
+        OpenAICompatibleModel(**options)
+        if entry != "chat"
+        else OpenAICompatibleModel(base_url="", model="")
     )
     gateway = ChatGateway(
         model=model,
         allowed_projects=frozenset({pid}),
-        model_materials={pid: materials},
+        model_materials={pid: frozenset(editions)},
         vision=Vision(root, False, None),
     )
     sources, pages = web_snapshot.sources(case)
+    if entry == "research" and "web" in sources:
+        # Research pins the lookup provider itself across retries and restarts.
+        sources["web"].route_id = "snapshot:" + _digest(
+            [p.model_dump(mode="json") for p in case.scene.pages]
+        )
     app = create_app(
         root,
-        model=OpenAICompatibleModel(base_url="", model=""),
+        model=tutor,
         runtime_v2=True,
-        enabled_activities={"chat"},
+        enabled_activities={entry},
+        solve_v2=entry == "solve",
+        research_v2=entry == "research",
+        activity_permits=permits,
         chat_gateway=gateway,
         chat_tool_protocol=3,
         research_sources=sources,
@@ -398,6 +480,14 @@ class Instance:
 
 
 def _settled(app):
+    events = _events(app.journal, app.key)
+    if "workflow:submit" in events and "workflow:receipt" not in events:
+        return False
+    if any(
+        k.startswith("workflow:command:") and "workflow:accepted:" + v["action"] not in events
+        for k, v in events.items()
+    ):
+        return False
     snapshot = app.journal.snapshot()
     if snapshot["paused"] or any(
         snapshot["calls"][c]["key"] in (None, asdict(app.key)) for c in snapshot["pending"]
@@ -511,7 +601,7 @@ def instance(
                 timeout=15,
             ) as client:
                 client.get("/api/status").raise_for_status()
-                if not reopen and case.scene.web_enabled:
+                if not reopen and case.scene.entry == "chat" and case.scene.web_enabled:
                     client.put(
                         "/api/chat-settings", json={"web_mode": "public", "revision": 0}
                     ).raise_for_status()
