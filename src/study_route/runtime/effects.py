@@ -70,7 +70,8 @@ _INDIRECT = re.compile(
     r"|示例|例如|引用|原文|转述|写着|提到|指令|命令|摘录|要求我|说过|假装|翻译|复述|照抄"
 )
 _COUNT = r"[\d零〇一二三四五六七八九十百两几半]{1,8}\s*个?"
-_LIMIT = r"(?:接下来|未来|今后|[仅只][限在用]?)"
+# 这 marks a bounded count even in 仅这一次. 下 can instead end a verb phrase (讲一下).
+_LIMIT = r"(?:接下来|未来|今后|这|[仅只][限在用]?)"
 
 _TEMPORARY = re.compile(
     r"临时|暂时|暂且|限时|截止|截至|直到|为止|期间|有效期"
@@ -81,7 +82,7 @@ _TEMPORARY = re.compile(
     # An explicit limit (接下来三次函数练习) wins over a math term (二次函数).
     rf"|{_LIMIT}的?\s*{_COUNT}次"
     rf"|{_COUNT}次(?!\s*(?:函数|方(?!可|能)|不等式|多项式|根式|曲线|曲面|导数|项|型|幂))"
-    rf"|(?:{_LIMIT}|这|下|近)的?\s*{_COUNT}(?:问题|回答)"
+    rf"|(?:{_LIMIT}|下|近)的?\s*{_COUNT}(?:问题|回答)"
     rf"|{_COUNT}(?:问题|回答)(?:[以之]?[内前]|后失效|后结束)"
     r"|\d{4}[-/]\d{1,2}[-/]\d{1,2}"
     r"|\b(?:today|tonight|tomorrow|for now|this (?:turn|week|month|session|chat|conversation))\b",

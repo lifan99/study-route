@@ -184,6 +184,12 @@ def choice(card, action="approve"):
             "deny",
             id="temporary_math_overwrite",
         ),
+        pytest.param(
+            "记住只在这两次函数练习先给提示",
+            propose("overwrite", "旧.md", content="函数练习先给提示", area="workspace_memory"),
+            "deny",
+            id="math_limited_overwrite",
+        ),
     ],
 )
 def test_authority_is_bound_to_operation(tmp_path, prompt, action, expected):

@@ -569,6 +569,12 @@ def test_ownerless_legacy_record_is_not_a_shared_preference(tmp_path):
         ("记住讲二次函数时先画图三次", "讲二次函数时先画图三次"),
         ("记住接下来三次讲二次函数时先画图", "讲二次函数时先画图"),
         pytest.param("记住接下来三次函数练习先给提示", "函数练习先给提示", id="math_sessions"),
+        pytest.param(
+            "记住仅这一次函数练习先给提示", "仅这一次函数练习先给提示", id="math_only_this_once"
+        ),
+        pytest.param(
+            "记住只限这一次函数练习先给提示", "只限这一次函数练习先给提示", id="math_limited_once"
+        ),
     ],
 )
 def test_time_bound_instructions_never_persist(tmp_path, prompt, text):
