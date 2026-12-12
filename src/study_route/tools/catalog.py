@@ -95,11 +95,16 @@ class BindContext:
     prior: tuple["BoundTool", ...] = ()
     max_local_starts: int = 0
     authorized: Callable[[Any], bool] | None = None
+    max_actions: int = 12
+    max_external: int = 1
 
     def __post_init__(self):
         if not isinstance(self.view, TurnView) or not isinstance(self.prompt, str):
             raise ToolConfigurationError("工具绑定上下文无效")
-        if type(self.max_local_starts) is not int or self.max_local_starts < 0:
+        if any(
+            type(n) is not int or n < 0
+            for n in (self.max_local_starts, self.max_actions, self.max_external)
+        ):
             raise ToolConfigurationError("工具绑定预算无效")
 
 
@@ -230,9 +235,11 @@ class ToolCatalog:
         *,
         enforce_budget: bool = True,
     ) -> str:
+        if enforce_budget and len(context.prior) >= context.max_actions:
+            raise ToolRejected("budget_exhausted")
         starts = sum(prior.channel == definition.channel for prior in context.prior)
         if definition.channel == "external":
-            if starts:
+            if starts or (enforce_budget and not context.max_external):
                 raise ToolRejected("web_search_not_allowed")
             return "external.1"
         if definition.channel == "read":

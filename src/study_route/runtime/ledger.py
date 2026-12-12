@@ -18,6 +18,8 @@ class Limits:
     turn_output_tokens: int = 1024
     max_model_calls: int = 1
     max_searches: int = 1
+    max_external: int = 4
+    max_actions: int = 12
 
     def __post_init__(self):
         if any(type(v) is not int or v < 0 or v > 65536 for v in asdict(self).values()):
@@ -102,6 +104,12 @@ def pin(
     )
 
 
+def pinned_limits(row: sqlite3.Row) -> Limits:
+    data = json.loads(row["limits_json"])
+    data.setdefault("max_external", 1)
+    return Limits(**data)
+
+
 def scope(db: sqlite3.Connection, tid: str) -> sqlite3.Row | None:
     return db.execute("SELECT * FROM runtime_gateway_scopes WHERE turn_id=?", (tid,)).fetchone()
 
@@ -137,17 +145,32 @@ def evidence(db: sqlite3.Connection, tid: str) -> list[dict]:
     return list(ordered.values())
 
 
+ACTION_CHANNELS = frozenset({"search", "read", "external", "interaction", "write"})
+
+
+def is_action(step: str) -> bool:
+    return step.partition(".")[0] in ACTION_CHANNELS
+
+
+def action_counts(db: sqlite3.Connection, tid: str) -> tuple[int, int]:
+    """External starts and distinct tool actions. A seed has no start, retries reuse a slot."""
+    rows = db.execute("SELECT step FROM runtime_calls WHERE turn_id=? AND attempts>0", (tid,))
+    steps = [step for (step,) in rows if is_action(step)]
+    return sum(step.startswith("external.") for step in steps), len(steps)
+
+
 def spent(db: sqlite3.Connection, tid: str) -> tuple[int, int, int]:
-    """Count physical starts and reserved output across all stages, including pre-crash debits."""
-    row = db.execute(
-        """SELECT COALESCE(SUM(CASE WHEN step='search' OR step GLOB 'search.*'
-                    THEN attempts ELSE 0 END),0),
-                  COALESCE(SUM(CASE WHEN step!='search' AND step NOT GLOB 'search.*' AND step NOT GLOB 'external.*' AND step NOT GLOB 'read.*'
-                    THEN attempts ELSE 0 END),0), COALESCE(SUM(max_tokens),0)
-           FROM runtime_calls WHERE turn_id=?""",
-        (tid,),
-    ).fetchone()
-    return tuple(row)
+    """Physical searches, model sends and reserved output, including pre-crash debits."""
+    searches = models = reserved = 0
+    for step, attempts, tokens in db.execute(
+        "SELECT step,attempts,max_tokens FROM runtime_calls WHERE turn_id=?", (tid,)
+    ):
+        if step == "search" or step.startswith("search."):
+            searches += attempts
+        elif not is_action(step):
+            models += attempts
+            reserved += tokens
+    return searches, models, reserved
 
 
 def sent(db: sqlite3.Connection, tid: str) -> bool:

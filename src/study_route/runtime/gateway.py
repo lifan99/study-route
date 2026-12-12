@@ -11,6 +11,7 @@ from uuid import uuid4
 from . import ledger, store
 from .contracts import Conflict, Publisher, StepInput, Submission
 from .ledger import Limits
+from .tool_budget import GENERAL_TOOL_PROTOCOL, stage_cap
 
 StageAuthorization = Callable[[sqlite3.Connection], bool]
 STAGE_SCOPE_CHANGED = "stage_scope_changed"
@@ -88,6 +89,9 @@ class PlanState:
     evidence_count: int
     model_calls: int
     reserved_tokens: int
+    limits: Limits = Limits()
+    remaining_external: int = 1
+    remaining_actions: int = 12
 
 
 @dataclass(frozen=True)
@@ -127,7 +131,7 @@ class Execution:
         pinned = ledger.scope(db, self.tid)
         if pinned["route_id"] != self.ports.route_id:
             raise Failure("scope_changed")
-        limits = Limits(**json.loads(pinned["limits_json"])).restricted_by(self.ports.limits)
+        limits = ledger.pinned_limits(pinned).restricted_by(self.ports.limits)
         editions = verified_editions(db, self.capability, self.pid, self.tid, pinned)
         return editions, limits, pinned["dispatch_blocker"]
 
@@ -135,7 +139,7 @@ class Execution:
         """Use the admission-time limits to reconstruct decisions; each new send rechecks live limits."""
         with closing(self.open_db()) as db:
             pinned = ledger.scope(db, self.tid)
-            return Limits(**json.loads(pinned["limits_json"]))
+            return ledger.pinned_limits(pinned)
 
     def _passages(
         self, db: sqlite3.Connection, *, for_model: bool, checked_scope=None
@@ -162,12 +166,16 @@ class Execution:
             editions, limits, _ = self._scope(db)
             starts, calls, reserved = ledger.spent(db, self.tid)
             evidence = ledger.evidence(db, self.tid)
+            external, actions = ledger.action_counts(db, self.tid)
             return PlanState(
                 editions=dict(editions),
                 remaining_searches=max(0, limits.max_searches - starts),
                 evidence_count=len(evidence),
                 model_calls=calls,
                 reserved_tokens=reserved,
+                limits=limits,
+                remaining_external=max(0, limits.max_external - external),
+                remaining_actions=max(0, limits.max_actions - actions),
             )
 
     def checkpoint(self, step: str) -> dict | None:
@@ -213,6 +221,14 @@ class Execution:
             ).fetchall()
             return [dict(row) for row in rows]
 
+    def check_action_budget(self, db: sqlite3.Connection, limits: Limits, step: str) -> None:
+        """Check new tool starts inside the same transaction that records the debit."""
+        external, actions = ledger.action_counts(db, self.tid)
+        if actions >= limits.max_actions or (
+            step.startswith("external.") and external >= limits.max_external
+        ):
+            raise Failure("budget_exhausted")
+
     def local(
         self,
         step: str,
@@ -239,6 +255,8 @@ class Execution:
             if saved and saved["state"] in {"sent", "unknown"}:
                 raise Failure("external_result_unknown")
             starts, _, _ = ledger.spent(db, self.tid)
+            if not saved or not saved["attempts"]:
+                self.check_action_budget(db, limits, step)
             if starts >= limits.max_searches:
                 raise Failure("budget_exhausted")
             self._owned(db)
@@ -284,6 +302,7 @@ class Execution:
                 if saved["state"] != "completed":
                     raise Failure("external_result_unknown")
                 return json.loads(saved["checkpoint"])
+            self.check_action_budget(db, checked[1], step)
             db.execute("PRAGMA query_only=ON")
             try:
                 result = start(db, self.pid, selected, passage_id)
@@ -336,7 +355,7 @@ class Execution:
         revoked = {"status": "revoked", "hits": []}
         with self.write() as db:
             self._owned(db)
-            self._scope(db)
+            _, limits, _ = self._scope(db)
             saved = ledger.call(db, self.tid, step)
             if saved and saved["state"] == "completed":
                 return json.loads(saved["checkpoint"]) if authorized(db) else revoked
@@ -344,6 +363,7 @@ class Execution:
                 raise Failure("external_result_unknown")
             if not authorized(db):
                 return revoked
+            self.check_action_budget(db, limits, step)
             db.execute(
                 """INSERT INTO runtime_calls(turn_id,step,state,generation,attempts)
                 VALUES(?,?,'sent',?,1)""",
@@ -371,10 +391,16 @@ class Execution:
                 raise Failure("external_result_unknown")
         return receipt
 
-    def _cap(self, db: sqlite3.Connection, stage_limit: int | None) -> int:
+    def _cap(self, db: sqlite3.Connection, step: str, stage_limit: int | None) -> int:
         _, limits, _ = self._scope(db)
         _, starts, reserved = ledger.spent(db, self.tid)
         cap = min(limits.stage_output_tokens, limits.turn_output_tokens - reserved)
+        if getattr(self.ports, "tool_protocol_version", None) == GENERAL_TOOL_PROTOCOL:
+            # The planner may reserve an additional verification stage. Even a direct
+            # dispatch must leave room for the answer and respect the decision cap.
+            stage = step.partition(".")[0]
+            if stage in ("plan", "vision"):
+                cap = stage_cap(limits, starts, reserved, stage, verify=stage == "vision")
         if stage_limit is not None:
             cap = min(cap, stage_limit)
         if cap <= 0 or starts >= limits.max_model_calls:
@@ -387,7 +413,7 @@ class Execution:
             if authorized and not authorized(db):
                 raise Failure(STAGE_SCOPE_CHANGED)
             self._passages(db, for_model=True)
-            if self._cap(db, cap) != cap:
+            if self._cap(db, step, cap) != cap:
                 raise Failure("budget_exhausted")
             self._owned(db)
             claimed = db.execute(
@@ -435,7 +461,7 @@ class Execution:
         checkpoint: bool,
         authorized: StageAuthorization | None = None,
     ) -> dict:
-        if step == "search" or step.startswith(("search.", "external.", "read.")):
+        if ledger.is_action(step):
             raise ValueError("invalid model step")
         with self.write() as db:
             self._owned(db)
@@ -447,7 +473,7 @@ class Execution:
                 return json.loads(saved["checkpoint"])
             if ledger.sent(db, self.tid):
                 raise Failure("external_result_unknown")
-            cap = self._cap(db, max_tokens)
+            cap = self._cap(db, step, max_tokens)
             db.execute(
                 """INSERT INTO runtime_calls(turn_id,step,state,generation)
                 VALUES(?,?,'prepared',?) ON CONFLICT(turn_id,step) DO NOTHING""",

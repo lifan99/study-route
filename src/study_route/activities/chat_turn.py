@@ -4,7 +4,7 @@ import hashlib
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Literal, Protocol
 
@@ -16,6 +16,7 @@ from study_route.agent.turn_gateway import ModelFailure
 from study_route.materials import library
 from study_route.runtime.contracts import Denied, ReasoningEffort, StepInput, Submission
 from study_route.runtime.gateway import STAGE_SCOPE_CHANGED, Execution, Failure, Outcome
+from study_route.runtime.tool_budget import CHAT_LIMITS, GENERAL_TOOL_PROTOCOL, stage_cap
 from study_route.source_library import scope
 from study_route.tools import (
     BindContext,
@@ -32,7 +33,7 @@ from .chat_support import SupportReview, answer_claims, supported_claims
 from .research import Provider
 from .turn_tools import TurnGateway
 
-CHAT_STAGE_OUTPUT_TOKENS = 8_000
+CHAT_STAGE_OUTPUT_TOKENS = CHAT_LIMITS.stage_output_tokens
 TOOL_PLAN_NAMESPACE = "zhibu.chat.tool-plan"
 TOOL_PLAN_ROUTE_PREFIX = "toolplan-"
 
@@ -253,6 +254,10 @@ class ChatGateway(TurnGateway):
 
     def __post_init__(self):
         super().__post_init__()
+        ceiling = CHAT_LIMITS
+        if self.tool_protocol_version not in (None, GENERAL_TOOL_PROTOCOL):
+            ceiling = replace(ceiling, max_external=1)
+        object.__setattr__(self, "limits", self.limits.restricted_by(ceiling))
         if (self.tool_protocol_version is None) != (self.tool_catalog is None):
             raise ToolConfigurationError("工具规划协议与目录必须同时注入")
         if self.tool_protocol_version is not None:
@@ -455,12 +460,17 @@ class _ToolHost:
     protocol: int
     authorized: Callable[[sqlite3.Connection], bool] | None
 
+    max_actions: int = 12
+    max_external: int = 1
+
     def bind_context(self) -> BindContext:
         return BindContext(
             view=self.view,
             prompt=self.prompt,
             prior=self.prior,
             max_local_starts=self.max_local_starts,
+            max_actions=self.max_actions,
+            max_external=self.max_external,
             authorized=self.authorized,
         )
 
@@ -777,6 +787,23 @@ def _finish(
         packet = packet | {"source_required": False}
     if packet["source_required"] and not passages and not web_hits:
         return _gap()
+    if (
+        execution.ports.tool_protocol_version == GENERAL_TOOL_PROTOCOL
+        and execution.checkpoint("answer") is None
+    ):
+        state = execution.plan_state()
+        output_cap = min(
+            output_cap,
+            stage_cap(
+                state.limits,
+                state.model_calls,
+                state.reserved_tokens,
+                "answer",
+                verify=packet["source_required"],
+            ),
+        )
+        if not output_cap:
+            return _gap()
     draft = _stage(
         execution,
         "answer",
@@ -925,10 +952,35 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
             required=required,
             prior=tuple(prior),
             max_local_starts=local_slots + state.remaining_searches,
+            max_actions=len(prior) + state.remaining_actions,
+            max_external=sum(b.channel == "external" for b in prior) + state.remaining_external,
             web_authorized=web_authorized,
             protocol=protocol,
             authorized=lambda db: execution.ports.web_authorized(db, execution.pid, execution.tid),
         )
+        if (
+            protocol == GENERAL_TOOL_PROTOCOL
+            and execution.checkpoint(f"plan.{round_number}") is None
+        ):
+            plan_cap = stage_cap(
+                state.limits,
+                state.model_calls,
+                state.reserved_tokens,
+                "plan",
+                verify=bool(required or state.editions or web_authorized),
+            )
+            if not state.remaining_actions:
+                packet["tools"] = []
+            if not plan_cap or (not state.remaining_actions and state.evidence_count):
+                if not state.evidence_count:
+                    return _gap()
+                return _finish(
+                    execution,
+                    packet | {"source_required": True},
+                    output_cap=response_cap,
+                    reasoning_effort=reasoning_effort,
+                    answer_policy=answer_policy,
+                )
         plan = _tool_plan_stage(
             execution,
             f"plan.{round_number}",
@@ -977,7 +1029,14 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
             if result.search_query is not None:
                 searches.append(result.search_query)
             if result.information is not None:
-                data = page_vision.observation(execution, result.information, bound, request.prompt)
+                try:
+                    data = page_vision.observation(
+                        execution, result.information, bound, request.prompt
+                    )
+                except Failure as exc:
+                    if protocol != GENERAL_TOOL_PROTOCOL or exc.reason != "budget_exhausted":
+                        raise
+                    data = result.information | {"status": "vision_unavailable"}
                 if data.get("page_ref") and data.get("passage_count"):
                     required = True
                 observations.append({"tool": bound.tool, "data": data})

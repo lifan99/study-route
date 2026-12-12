@@ -39,6 +39,8 @@ class TurnGateway:
     turn_output_tokens: int = 1024
     max_model_calls: int = 1
     max_searches: int = 1
+    max_external: int = 4
+    max_actions: int = 12
     limits: Limits = field(init=False)
     route_id: str = field(init=False)
 
@@ -57,6 +59,8 @@ class TurnGateway:
                 self.turn_output_tokens,
                 self.max_model_calls,
                 self.max_searches,
+                self.max_external,
+                self.max_actions,
             ),
         )
         # Resume on the same operator-installed model route. Credentials may rotate;
