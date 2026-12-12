@@ -37,6 +37,13 @@ def chat_tool_catalog(
         return view.may_search_web and view.web_authorized
 
     def normalize_web(arguments, context) -> dict:
+        if context.public_sources is not None:
+            binding = chat_web.public_binding(
+                arguments.query, context.prompt, context.public_sources
+            )
+            if not binding:
+                raise ToolRejected("web_search_not_allowed", question=chat_web.public_question())
+            return binding
         span = chat_web.phrase_span(context.prompt, arguments.query)
         if span is None:
             raise ToolRejected("web_search_not_allowed")
@@ -46,7 +53,16 @@ def chat_tool_catalog(
         span = arguments.get("web_span")
         if not isinstance(span, list) or len(span) != 2 or any(type(n) is not int for n in span):
             raise ToolRejected("web_search_not_allowed")
-        query = chat_web.from_span(context.prompt, arguments.get("web_span"))
+        if context.public_sources is not None:
+            index = arguments.get("origin")
+            if type(index) is not int or not 0 <= index <= len(context.public_sources):
+                raise ToolRejected("web_search_not_allowed")
+            source = (context.prompt, *context.public_sources)[index]
+            query = chat_web.public_query(
+                source[span[0] : span[1]], context.prompt, context.public_sources
+            )
+        else:
+            query = chat_web.from_span(context.prompt, span)
         if query is None:
             raise ToolRejected("web_search_not_allowed")
         return {"query": query}
@@ -57,16 +73,25 @@ def chat_tool_catalog(
         receipt = execution.external(
             bound.slot,
             authorized=bound.authorized,
-            invoke=partial(chat_web.lookup, web_provider, bound.arguments["query"]),
+            invoke=partial(
+                chat_web.lookup, web_provider, bound.arguments["query"], slot=bound.slot
+            ),
         )
-        return ToolResult("external", receipt=receipt)
+        hits = receipt["hits"]
+        return ToolResult(
+            "external",
+            receipt=receipt,
+            status=receipt["status"],
+            refs=tuple(hit["id"] for hit in hits),
+            information={"hits": [chat_web.model_hit(hit) for hit in hits]},
+        )
 
     definitions = (
         *library_tools.definitions(gateway),
         ToolDefinition(
             name=SEARCH_WEB_SUMMARIES[0],
             version=SEARCH_WEB_SUMMARIES[1],
-            description="检索公开网页摘要；只发送当前问题中的合规连续公开短语。",
+            description="检索公开网页摘要。只允许当前问题中的合规公开短语。public_web 为 true 时还可选此前公开结果中的连续短语。",
             parameters=ChatWebQuery,
             channel="external",
             visible=visible_web,

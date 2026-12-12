@@ -329,18 +329,20 @@ def create_app(
             runtime,
         )
     )
+    can_browse = bool(
+        runtime.chat_accepting
+        and chat_gateway.model.enabled
+        and (chat_gateway.all_model_projects or chat_gateway.allowed_projects)
+        and "chat" in enabled
+        and not demo
+    )
     app.include_router(
         chat_settings_routes(
             open_db,
             configured=web_provider is not None,
-            available=(
-                web_provider is not None
-                and runtime.chat_accepting
-                and chat_gateway is not None
-                and chat_gateway.model.enabled
-                and bool(chat_gateway.all_model_projects or chat_gateway.allowed_projects)
-                and "chat" in enabled
-            ),
+            available=web_provider is not None and can_browse,
+            general=general,
+            fetch=can_browse and chat_gateway.web_fetch_available,
         )
     )
     app.include_router(recipient_routes(open_db, chat_gateway))

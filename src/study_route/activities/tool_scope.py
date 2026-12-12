@@ -195,7 +195,7 @@ def packet_refs(db, tid, packet):
     return tuple(sorted(refs))
 
 
-def checked(db, scope, action, refs, *, policy=None, web_route=None):
+def checked(db, scope, action, refs, *, policy=None, web_route=None, web_fetch=False):
     from . import chat_context
 
     if action not in {"read", "send", "external", "commit", "publish", "resume", "history"}:
@@ -221,7 +221,12 @@ def checked(db, scope, action, refs, *, policy=None, web_route=None):
             raise Failure("egress_denied")
     uses_web = any(ref.startswith("slot:external.") for ref in refs)
     if action == "external" or (uses_web and action != "history"):
-        if not chat_web.has_consent(db, web, web_route if policy else (web or {}).get("route")):
+        if not chat_web.has_consent(
+            db,
+            web,
+            web_route if policy else (web or {}).get("route"),
+            fetch=web_fetch if policy else (web or {}).get("fetch", False),
+        ):
             raise Failure("scope_changed")
     return ctx, verified
 

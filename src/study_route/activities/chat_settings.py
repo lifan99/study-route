@@ -1,6 +1,22 @@
 """The local workspace's revisioned, opt-in grant for new ordinary-chat search."""
 
 import sqlite3
+from dataclasses import dataclass
+from typing import Literal
+
+WebMode = Literal["off", "summary", "public"]
+
+
+@dataclass(frozen=True)
+class WebGrant:
+    mode: WebMode
+    revision: int
+    route: str | None
+    fetch: bool
+
+    @property
+    def available(self):
+        return bool(self.route or self.fetch)
 
 
 def migrate(db: sqlite3.Connection) -> None:
@@ -12,11 +28,23 @@ def migrate(db: sqlite3.Connection) -> None:
         enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
         revision INTEGER NOT NULL CHECK(revision>=0)
     )""")
-    db.execute("INSERT OR IGNORE INTO chat_web_settings VALUES(1,0,0)")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(chat_web_settings)")}
+    if "public" not in columns:
+        db.execute(
+            "ALTER TABLE chat_web_settings ADD COLUMN public INTEGER NOT NULL DEFAULT 0 CHECK(public IN (0,1))"
+        )
+    db.execute("INSERT OR IGNORE INTO chat_web_settings(singleton,enabled,revision) VALUES(1,0,0)")
+
+
+def web_grant(db: sqlite3.Connection, *, route: str | None = None, fetch: bool = False) -> WebGrant:
+    """Combine the user's choice with the operator capabilities at this instant."""
+    enabled, revision, public = db.execute(
+        "SELECT enabled,revision,public FROM chat_web_settings WHERE singleton=1"
+    ).fetchone()
+    mode = "off" if not enabled else "public" if public else "summary"
+    return WebGrant(mode, revision, route if enabled else None, fetch and mode == "public")
 
 
 def consent(db: sqlite3.Connection) -> tuple[bool, int]:
-    enabled, revision = db.execute(
-        "SELECT enabled,revision FROM chat_web_settings WHERE singleton=1"
-    ).fetchone()
-    return bool(enabled), revision
+    grant = web_grant(db)
+    return grant.mode != "off", grant.revision

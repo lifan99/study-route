@@ -3,7 +3,7 @@
 from contextlib import closing
 
 from fastapi import APIRouter
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from study_route.activities import chat_settings
 from study_route.api.schemas import ApiError
@@ -12,47 +12,76 @@ from study_route.runtime.contracts import Conflict, Denied
 
 class ChatWebSettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    web_search_enabled: bool = Field(strict=True)
+    web_search_enabled: bool | None = Field(default=None, strict=True)
+    web_mode: chat_settings.WebMode | None = None
     revision: int = Field(ge=0, strict=True)
 
+    @model_validator(mode="after")
+    def check_choice(self):
+        if (
+            self.web_search_enabled is None
+            and self.web_mode is None
+            or any(getattr(self, name) is None for name in self.model_fields_set)
+            or self.web_mode is not None
+            and self.web_search_enabled is not None
+            and self.web_search_enabled != (self.web_mode != "off")
+        ):
+            raise ValueError("请选择一致的联网权限")
+        return self
 
-class ChatWebSettings(ChatWebSettingsUpdate):
+
+class ChatWebSettings(BaseModel):
+    revision: int
+    web_mode: chat_settings.WebMode
+    web_search_enabled: bool
     web_search_configured: bool
     web_search_available: bool
+    web_fetch_available: bool
 
 
-def chat_settings_routes(open_db, *, configured: bool, available: bool) -> APIRouter:
+def chat_settings_routes(
+    open_db, *, configured: bool, available: bool, general: bool, fetch: bool
+) -> APIRouter:
     router = APIRouter(prefix="/api/chat-settings")
 
-    def view(enabled: bool, revision: int) -> ChatWebSettings:
+    def view(grant: chat_settings.WebGrant) -> ChatWebSettings:
         return ChatWebSettings(
-            web_search_enabled=enabled,
-            revision=revision,
+            web_mode=grant.mode,
+            web_search_enabled=grant.mode != "off",
+            revision=grant.revision,
             web_search_configured=configured,
             web_search_available=available,
+            web_fetch_available=fetch,
         )
 
     @router.get("", response_model=ChatWebSettings)
     def get() -> ChatWebSettings:
         with closing(open_db()) as db:
-            return view(*chat_settings.consent(db))
+            return view(chat_settings.web_grant(db))
 
     @router.put("", response_model=ChatWebSettings, responses={409: {"model": ApiError}})
     def put(request: ChatWebSettingsUpdate) -> ChatWebSettings:
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            enabled, revision = chat_settings.consent(db)
-            if request.revision != revision:
+            current = chat_settings.web_grant(db)
+            if request.revision != current.revision:
                 raise Conflict("聊天设置已改变，请刷新后再试")
-            if enabled == request.web_search_enabled:
-                return view(enabled, revision)
-            if request.web_search_enabled and not available:
-                raise Denied("当前工作区未开放普通对话的网页检索")
+            # Old clients can only opt in to summaries, never to reading pages.
+            mode = request.web_mode or ("summary" if request.web_search_enabled else "off")
+            if current.mode == mode:
+                return view(current)
+            if (
+                mode == "summary"
+                and not available
+                or mode == "public"
+                and not (general and (available or fetch))
+            ):
+                raise Denied("当前工作区未开放此项联网权限")
             db.execute(
-                "UPDATE chat_web_settings SET enabled=?,revision=revision+1 WHERE singleton=1",
-                (request.web_search_enabled,),
+                "UPDATE chat_web_settings SET enabled=?, public=?, revision=revision+1 WHERE singleton=1",
+                (mode != "off", mode == "public"),
             )
-            return view(request.web_search_enabled, revision + 1)
+            return view(chat_settings.web_grant(db))
 
     return router
 

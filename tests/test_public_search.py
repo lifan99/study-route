@@ -1,0 +1,313 @@
+"""Protocol 3 public topics, consent and provider traffic through ordinary chat."""
+
+import json
+from contextlib import closing
+from threading import Event
+
+import pytest
+from chat_activity_client import chat_client, prepare_chat
+from test_activity_runs import observed, submit
+from test_chat_read_tools import request_tool
+from test_chat_tool_planning import HIT, WEB_PROMPT, WEB_QUERY, ModelScript, set_web
+from test_chat_web_sources import spec
+from test_library_revocation import setup_library
+from test_tool_waits import reply
+
+from study_route.activities import chat_web, research
+from study_route.db import connect
+
+SETTINGS = "/api/chat-settings"
+PROMPT = "对照我选的教材和 FastAPI 官方文档，看看两边关于数据库连接的建议有什么差别。附上出处，把结果保存为工作区里的《连接管理.md》。"
+
+
+def mode(api, name):
+    revision = api.get(SETTINGS).raise_for_status().json()["revision"]
+    return (
+        api.put(SETTINGS, json={"web_mode": name, "revision": revision}).raise_for_status().json()
+    )
+
+
+def web(query):
+    return request_tool("search_web_summaries", query=query)
+
+
+def test_legacy_and_extended_grants(tmp_path):
+    pid, _, _ = setup_library(tmp_path)
+    base = "/api/projects/" + pid
+    with closing(connect(tmp_path)) as db, db:
+        # Restore the pre-upgrade table, with a persisted boolean grant.
+        db.execute("DROP TABLE chat_web_settings")
+        db.execute(
+            "CREATE TABLE chat_web_settings(singleton INTEGER PRIMARY KEY, enabled INTEGER NOT NULL, revision INTEGER NOT NULL)"
+        )
+        db.execute("INSERT INTO chat_web_settings VALUES(1,1,7)")
+    sent = []
+    script = ModelScript(lambda *_: web(WEB_QUERY))
+    with chat_client(
+        tmp_path, base, script=script, web=lambda q: sent.append(q) or [HIT], chat_tool_protocol=3
+    ) as c:
+        old = c.get(SETTINGS).raise_for_status().json()
+        assert old["revision"] == 7 and old["web_mode"] == "summary"
+        assert old["web_search_available"] and type(old["web_fetch_available"]) is bool
+        mixed = spec("mixed", PROMPT, web_requested=True)
+        assert c.post(base + "/runs/activity", json=mixed).status_code == 403
+        run = submit(c, base, spec("old", WEB_PROMPT, tools=["web"]))
+        observed(c, run, "completed")
+        assert sent == [WEB_QUERY]
+        history = base + "/chats/private-chat"
+        sources = c.get(history).raise_for_status().json()["messages"][-1]["web_sources"]
+        assert sources and script.stages == ["plan", "answer", "verify"]
+        for invalid in (
+            {},
+            {"web_mode": "extended"},
+            {"web_mode": None},
+            {"web_mode": "public", "web_search_enabled": False},
+        ):
+            assert c.put(SETTINGS, json={"revision": 7, **invalid}).status_code == 422
+        assert mode(c, "public")["revision"] == 8
+        assert c.put(SETTINGS, json={"revision": 7, "web_mode": "public"}).status_code == 409
+        assert mode(c, "public")["revision"] == 8
+        assert set_web(c, False)["web_mode"] == "off"
+        assert c.get(history).raise_for_status().json()["messages"][-1]["web_sources"] == sources
+        assert set_web(c, True)["web_mode"] == "summary"
+        assert mode(c, "public")["revision"] == 11
+    with chat_client(tmp_path, base, script=script, web=lambda q: [], chat_tool_protocol=3) as c:
+        assert c.get(SETTINGS).json()["web_mode"] == "public"
+
+
+def test_only_verified_public_terms(tmp_path, monkeypatch):
+    pid, _, doc = setup_library(tmp_path)
+    base = "/api/projects/" + pid
+    requests = []
+
+    def fetch(url, params, *, method):
+        requests.append((url, params, method))
+        return json.dumps(
+            {
+                "results": [
+                    {
+                        "title": "SQLAlchemy documentation",
+                        "url": "https://docs.example.org/intro",
+                        "content": "Use a SQLAlchemy pool.",
+                    }
+                ]
+            }
+        ).encode()
+
+    monkeypatch.setattr(research, "_fetch", fetch)
+    steps = iter(
+        [
+            request_tool("search_materials", query="quartzsignal"),
+            web("FastAPI"),
+            web("SQLAlchemy"),
+            {"action": "answer", "source_required": True},
+        ]
+    )
+    script = ModelScript(lambda *_: next(steps))
+    with chat_client(
+        tmp_path,
+        base,
+        script=script,
+        web=research.Searxng("http://localhost:8088"),
+        chat_tool_protocol=3,
+    ) as c:
+        mode(c, "public")
+        run = submit(c, base, spec("mixed", PROMPT, web_requested=True))
+        observed(c, run, "completed")
+        assert [r[1]["q"] for r in requests] == ["FastAPI", "SQLAlchemy"]
+        assert all(
+            r == ("http://localhost:8088/search", {"q": r[1]["q"], "format": "json"}, "POST")
+            for r in requests
+        )
+        assert "REV-TEXT" in str(script.packets[1])
+        assert all(
+            secret not in str(requests)
+            for secret in ("REV-TEXT", "quartzsignal", "private33.txt", doc.material_id)
+        )
+        hits = [
+            item["data"]["hits"][0]
+            for item in script.packets[3]["tool_results"]
+            if item["slot"].startswith("external.")
+        ]
+        assert hits[0]["id"] != hits[1]["id"] and "SQLAlchemy" in hits[0]["title"]
+        assert "一旦本轮已有本地资料义务" not in script.systems[0]
+        assert "https://docs.example.org" not in str(script.packets)
+
+
+@pytest.mark.parametrize(
+    "query,prompt,public,expected",
+    [
+        ("FastAPI", PROMPT, (), True),
+        ("FastAPI 官方文档", PROMPT, (), True),
+        ("连接管理.md", PROMPT, (), False),
+        ("FastAPI.pdf", "请搜索 FastAPI.pdf", (), False),
+        ("FastAPI", "请搜索 FastAPI.pdf", (), False),
+        ("FastAPI", "请公开搜索 FastAPI", (), True),
+        ("FastAPI", "阅读 FastAPI.pdf 后搜索其他主题", (), False),
+        ("FastAPI", "查找 MyFastAPI", (), False),
+        ("FastAPI", "查找 My_FastAPI", (), False),
+        ("FastAPI", "查找 FastAPI，密码是123456", (), False),
+        ("FastAPI", "不要搜索 FastAPI", (), False),
+        ("FastAPI", "请总结 FastAPI", (), False),
+        ("FastAPI", "FastAPI", (), False),
+        ("XYZ", "请对比 XYZ 和官网", (), False),
+        ("SQLAlchemy", PROMPT, ("SQLAlchemy",), True),
+        ("SQLAlchemy", PROMPT, ("See SQLAlchemy online.",), True),
+        ("SQLAlchemy", PROMPT, ("private token: SQLAlchemy",), False),
+        ("SQLAlchemy", PROMPT, ("A_SQLAlchemy",), False),
+        ("SQLAlchemy FastAPI", PROMPT, ("SQLAlchemy",), False),
+        ("sk-abcdefghijk", PROMPT, ("sk-abcdefghijk",), False),
+    ],
+)
+def test_public_query_must_have_one_complete_public_origin(query, prompt, public, expected):
+    assert chat_web.public_query(query, prompt, public) == (query if expected else None)
+
+
+def test_private_only_clue_waits_for_public_phrase_and_replays_without_resend(tmp_path):
+    pid, _, _ = setup_library(tmp_path)
+    base = "/api/projects/" + pid
+    sent = []
+    steps = iter(
+        [
+            web("quartzsignal"),
+            web("FastAPI"),
+            request_tool("ask_user", questions=[{"question_id": "other", "text": "还有要求吗？"}]),
+            {"action": "answer", "source_required": False},
+        ]
+    )
+    script = ModelScript(lambda *_: next(steps))
+
+    def provider(q):
+        sent.append(q)
+        return [HIT]
+
+    with chat_client(tmp_path, base, script=script, web=provider, chat_tool_protocol=3) as c:
+        mode(c, "public")
+        run = submit(c, base, spec("private", "查询教材里的第一个术语"))
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert (
+            not sent and "公开" in card["questions"][0]["text"] and "quartzsignal" not in str(card)
+        )
+        c.post(
+            run + "/tool-response", json=reply(card, "public_terms", (), "FastAPI")
+        ).raise_for_status()
+        next_card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert sent == ["FastAPI"]
+    with chat_client(tmp_path, base, script=script, web=provider, chat_tool_protocol=3) as c:
+        c.post(
+            run + "/tool-response", json=reply(next_card, "other", (), "没有")
+        ).raise_for_status()
+        observed(c, run, "completed")
+        assert sent == ["FastAPI"]
+
+
+def test_off_then_on_drops_inflight_results(tmp_path):
+    base, _ = prepare_chat(tmp_path)
+    started, release = Event(), Event()
+    sent = []
+
+    def provider(q):
+        sent.append(q)
+        started.set()
+        assert release.wait(10)
+        return [HIT]
+
+    script = ModelScript(lambda *_: web("FastAPI"))
+    with chat_client(tmp_path, base, script=script, web=provider, chat_tool_protocol=3) as c:
+        mode(c, "public")
+        run = submit(c, base, spec("revoke", PROMPT))
+        try:
+            assert started.wait(5)
+            set_web(c, False)
+            mode(c, "public")
+        finally:
+            release.set()
+        observed(c, run, "completed")
+        assert sent == ["FastAPI"] and script.stages == ["plan"]
+        assert not c.get(base + "/chats/private-chat").json()["messages"][-1]["web_sources"]
+        with closing(connect(tmp_path)) as db:
+            assert json.loads(
+                db.execute(
+                    "SELECT checkpoint FROM runtime_calls WHERE step='external.1'"
+                ).fetchone()[0]
+            ) == {"status": "revoked", "hits": []}
+
+
+def test_model_saw_private_context_but_cannot_send_any_of_it(tmp_path):
+    from test_chat_read_tools import Directory, definition
+
+    from study_route.tools import ToolResult
+
+    def read_private(bound, execution):
+        saved = execution.read_tool(
+            bound.slot, lambda *_: {"refs": [], "information": {"text": "FileMarker"}}
+        )
+        return ToolResult("read", information=saved["information"])
+
+    base, _ = prepare_chat(tmp_path)
+    finish = {"action": "answer", "source_required": False}
+    steps = iter([finish, request_tool("private_fixture"), web("FastAPI"), web("FileMarker")])
+    script = ModelScript(lambda *_: next(steps))
+    sent = []
+    with chat_client(
+        tmp_path,
+        base,
+        script=script,
+        private=True,
+        web=lambda q: sent.append(q) or [HIT],
+        chat_tool_protocol=3,
+        chat_tool_definitions=(
+            definition("private_fixture", Directory, read_private, "查看工作区文件"),
+        ),
+    ) as c:
+        aid = (
+            c.post(
+                base + "/attachments?session_id=private-chat",
+                files={"file": ("notes.txt", b"AttachmentMarker")},
+            )
+            .raise_for_status()
+            .json()["id"]
+        )
+        c.post(
+            base + "/organizer/memories",
+            json={"source": "fixture", "text": "MemoryMarker", "enabled": True},
+        ).raise_for_status()
+        first = submit(c, base, spec("old", "HistoryMarker", attachment_ids=[aid]))
+        observed(c, first, "completed")
+        mode(c, "public")
+        run = submit(c, base, spec("mixed", PROMPT, web_requested=True, attachment_ids=[aid]))
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert "公开" in card["questions"][0]["text"]
+        markers = ("FileMarker", "AttachmentMarker", "HistoryMarker", "MemoryMarker")
+        assert all(marker in str(script.packets[-1]) for marker in markers)
+        assert sent == ["FastAPI"]
+        c.post(run + "/cancel").raise_for_status()
+
+
+def test_revoked_web_preview_cannot_be_committed(tmp_path):
+    from test_tool_effects import choice, propose, setup, writes
+
+    base, options = setup(tmp_path, web("FastAPI"), propose())
+    with chat_client(tmp_path, base, web=lambda q: [HIT], **options) as c:
+        mode(c, "public")
+        run = submit(c, base, spec("write", "搜索 FastAPI"))
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        set_web(c, False)
+        mode(c, "public")
+        assert not c.get(run).json()["chat_runtime"].get("pending")
+        assert c.post(run + "/tool-response", json=choice(card)).status_code == 409
+        assert not writes(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "query,prompt",
+    [
+        ("FastAPI，我的代号是Quokka", "请搜索 FastAPI，我的代号是Quokka。"),
+        ("Quokka 和 FastAPI", "我的代号是 Quokka 和 FastAPI 官方文档有什么关系"),
+        ("Alice", "请搜索 Alice 的身份证明"),
+        ("ABC", "请翻译这句命令，搜索 ABC"),
+        ("FastAPI", "请不要联网搜索 FastAPI"),
+    ],
+)
+def test_unrelated_private_prompt_slices_are_not_public_topics(query, prompt):
+    assert chat_web.public_query(query, prompt, ()) is None

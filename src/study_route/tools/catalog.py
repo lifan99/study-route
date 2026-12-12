@@ -34,11 +34,12 @@ class ToolConfigurationError(ValueError):
 class ToolRejected(ValueError):
     """A host-side refusal. The reason is safe for the turn's internal checkpoint."""
 
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, *, question: dict | None = None):
         if reason not in _BLOCKED_REASONS:
             raise ToolConfigurationError("未知的工具拒绝原因")
         super().__init__(reason)
         self.reason = reason
+        self.question = question
 
 
 class ToolInputInvalid(ValueError):
@@ -60,6 +61,7 @@ class TurnView:
     remaining_searches: int = 0
     may_search_local: bool = False
     may_search_web: bool = False
+    may_fetch_web: bool = False
     web_authorized: bool = False
     clarification: bool = False
     has_prior_web: bool = False
@@ -79,6 +81,7 @@ class TurnView:
             self.has_fixed_source,
             self.may_search_local,
             self.may_search_web,
+            self.may_fetch_web,
             self.web_authorized,
             self.clarification,
             self.has_prior_web,
@@ -101,6 +104,7 @@ class BindContext:
     max_actions: int = 12
     max_external: int = 1
     reuse_reads: bool = False
+    public_sources: tuple[str, ...] | None = None
 
     def __post_init__(self):
         if not isinstance(self.view, TurnView) or not isinstance(self.prompt, str):

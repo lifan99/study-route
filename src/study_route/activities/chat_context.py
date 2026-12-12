@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from dataclasses import asdict
 
 from study_route.materials import library, turn_evidence
 from study_route.materials.quotes import original_quote
@@ -300,23 +301,21 @@ def freeze(
     if spec.import_id and not editions:
         imported = organizer.record(db, pid, "imports", spec.import_id)
         ctx["external_conversation"] = {"source": imported["source"], "text": imported["text"]}
-    if (
-        req.web_requested is not False
-        and web_route
-        and not (
+    if req.web_requested is not False and not spec.source:
+        web = chat_settings.web_grant(
+            db, route=web_route, fetch=bool(gateway and gateway.web_fetch_available)
+        )
+        mixed = bool(
             ctx["library_ids"]
             or editions
-            or spec.source
             or spec.question_id
             or spec.import_id
             or spec.attachment_ids
             or required
             or private_history
         )
-    ):
-        enabled, revision = chat_settings.consent(db)
-        if enabled:
-            ctx["web"] = {"route": web_route, "revision": revision}
+        if web.available and (not mixed or (gateway and web.mode == "public")):
+            ctx["web"] = asdict(web)
     if req.web_requested and "web" not in ctx:
         raise jobs.Denied("本轮来源或会话范围不允许网页检索")
     db.execute(

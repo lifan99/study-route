@@ -324,6 +324,7 @@ class ChatGateway(TurnGateway):
                 tool_scope.dependencies(db, tid),
                 policy=policy,
                 web_route=self.web_route,
+                web_fetch=self.web_fetch_available,
             )
             if blocked := self.dispatch_blocker(
                 pid, verified if verified is not None else ctx["editions"]
@@ -392,12 +393,13 @@ class ChatGateway(TurnGateway):
         ):
             raise Denied("请先核对聊天模型接收方并授权私人来源")
         explicit = super().pin(db, pid, req)
-        if req.web_requested and (
-            not self.web_route or not chat_context.chat_settings.consent(db)[0]
+        if (
+            req.web_requested
+            and not chat_context.chat_settings.web_grant(
+                db, route=self.web_route, fetch=self.web_fetch_available
+            ).available
         ):
             raise Denied("本轮网页检索未获许可")
-        if req.web_requested and (req.attachment_ids or req.import_id or req.source):
-            raise Denied("含私人来源的聊天不能同时外发网页检索词")
         if req.attachment_ids or req.import_id:
             if pid not in self.private_input_projects:
                 raise Denied("该项目未授权将临时附件或导入对话发给聊天模型")
@@ -440,6 +442,14 @@ class ChatGateway(TurnGateway):
     def web_route(self) -> str | None:
         return chat_web.route(self.web_provider) if self.web_accepting else None
 
+    @property
+    def web_fetch_available(self) -> bool:
+        return bool(
+            self.tool_protocol_version == GENERAL_TOOL_PROTOCOL
+            and self.web_accepting
+            and self.tool_catalog.get("web_fetch")
+        )
+
     def public_web(self, frozen: dict) -> bool:
         """Only a host-pinned expanded grant may continue past one summary."""
         return (frozen.get("web") or {}).get("mode") == "public"
@@ -447,7 +457,7 @@ class ChatGateway(TurnGateway):
     def web_authorized(self, db: sqlite3.Connection, pid: str, tid: str) -> bool:
         if (
             not self.model_project(pid)
-            or not self.web_route
+            or not (self.web_route or self.web_fetch_available)
             or self.dispatch_blocker(pid, {}) is not None
         ):
             return False
@@ -461,6 +471,7 @@ class ChatGateway(TurnGateway):
                     (),
                     policy=self.library_policy(db, pid),
                     web_route=self.web_route,
+                    web_fetch=self.web_fetch_available,
                 )
                 return True
             pin = chat_context.load(db, pid, tid).get("web")
@@ -548,6 +559,7 @@ class _ToolHost:
     max_actions: int = 12
     max_external: int = 1
     public_web: bool = False
+    public_sources: tuple[str, ...] | None = None
 
     def bind_context(self) -> BindContext:
         return BindContext(
@@ -559,6 +571,7 @@ class _ToolHost:
             max_external=self.max_external,
             reuse_reads=self.protocol == GENERAL_TOOL_PROTOCOL,
             authorized=self.authorized,
+            public_sources=self.public_sources,
         )
 
 
@@ -598,17 +611,26 @@ def _tool_view(
         searches=tuple(searches),
         remaining_searches=remaining,
         may_search_local=(bool(state.editions) and not frozen.get("source") and remaining > 0),
-        may_search_web=(public_web and web_authorized and not frozen.get("source"))
-        or (
-            bool(frozen.get("web"))
-            and not frozen.get("editions")
-            and not frozen.get("source")
-            and not required
-            and not searches
-            and clarification is None
-            and round_number == 0
-            and not has_web
+        may_fetch_web=bool(
+            public_web
             and web_authorized
+            and not frozen.get("source")
+            and (frozen.get("web") or {}).get("fetch")
+        ),
+        may_search_web=bool((frozen.get("web") or {}).get("route"))
+        and (
+            (public_web and web_authorized and not frozen.get("source"))
+            or (
+                bool(frozen.get("web"))
+                and not frozen.get("editions")
+                and not frozen.get("source")
+                and not required
+                and not searches
+                and clarification is None
+                and round_number == 0
+                and not has_web
+                and web_authorized
+            )
         ),
         web_authorized=web_authorized,
         clarification=clarification is not None,
@@ -653,14 +675,28 @@ def _normalize_tool_plan(raw: dict, host: _ToolHost) -> dict:
             if not host.view.may_search_local:
                 return _blocked_plan("local_search_not_allowed", True, host.protocol)
         elif definition.channel == "external" and (
-            (required and not host.public_web) or not host.view.may_search_web
+            (required and not host.public_web)
+            or not (host.view.may_search_web or host.view.may_fetch_web)
         ):
             return _blocked_plan("web_search_not_allowed", host.required, host.protocol)
         try:
             bound = host.catalog.bind(definition, raw["arguments"], host.bind_context())
         except ToolRejected as exc:
-            return _blocked_plan(
-                exc.reason, host.required or definition.channel == "local", host.protocol
+            # A trusted adapter can request one safe clarification instead of sending.
+            question = host.catalog.get("ask_user") if exc.question and host.public_web else None
+            if (
+                not question
+                or not question.visible(host.view)
+                or any(
+                    item.tool == question.name and item.arguments == {"questions": [exc.question]}
+                    for item in host.prior
+                )
+            ):
+                return _blocked_plan(
+                    exc.reason, host.required or definition.channel == "local", host.protocol
+                )
+            return _normalize_tool_plan(
+                raw | {"tool": question.name, "arguments": {"questions": [exc.question]}}, host
             )
         except ToolInputInvalid:
             raise Failure("model_output_invalid") from None
@@ -723,7 +759,10 @@ def _validate_saved_tool_plan(saved: dict, host: _ToolHost, execution: Execution
     elif plan["channel"] != "external":
         if not definition.visible(host.view):
             raise Failure("scope_changed")
-    elif host.public_web and (not host.view.may_search_web or not definition.visible(host.view)):
+    elif host.public_web and (
+        not (host.view.may_search_web or host.view.may_fetch_web)
+        or not definition.visible(host.view)
+    ):
         raise Failure("scope_changed")
     elif host.view.has_fixed_source or (host.required and not host.public_web):
         raise Failure("model_output_invalid")
@@ -735,7 +774,7 @@ def _validate_saved_tool_plan(saved: dict, host: _ToolHost, execution: Execution
 
 
 def _audit_tool_slots(
-    execution: Execution, catalog: ToolCatalog, protocol: int, prompt: str
+    execution: Execution, catalog: ToolCatalog, protocol: int, prompt: str, *, public: bool = False
 ) -> None:
     """Reject an orphan slot, a borrowed slot or an unexplained protocol before execution."""
     prior: list[BoundTool] = []
@@ -755,6 +794,7 @@ def _audit_tool_slots(
             prompt=prompt,
             prior=tuple(prior),
             max_local_starts=2,
+            public_sources=chat_web.public_sources(execution, prior) if public else None,
             max_external=CHAT_LIMITS.max_external if protocol == GENERAL_TOOL_PROTOCOL else 1,
         )
         try:
@@ -1010,7 +1050,9 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
     protocol = ports.tool_protocol_version
     if catalog is None or protocol is None:
         raise Failure("model_configuration")
-    _audit_tool_slots(execution, catalog, protocol, request.prompt)
+    general = protocol == GENERAL_TOOL_PROTOCOL
+    public_web = general and ports.public_web(frozen)
+    _audit_tool_slots(execution, catalog, protocol, request.prompt, public=public_web)
     plan_cap = frozen.get("stage_output_cap", 384)
     response_cap = frozen.get("stage_output_cap", 768)
     reasoning_effort = frozen.get("reasoning_effort")
@@ -1022,8 +1064,6 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
     resolved_question = None
     required = frozen["source_required"] or bool(frozen["source"])
     round_number = 0
-    general = protocol == GENERAL_TOOL_PROTOCOL
-    public_web = general and ports.public_web(frozen)
     while True:
         state = execution.plan_state()
         web_authorized = bool(frozen.get("web")) and _web_authorized_now(execution)
@@ -1071,6 +1111,8 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
                 for spec in catalog.describe(view)
             ],
         }
+        if public_web and web_authorized:
+            packet["public_web"] = True
         if resolved_question is not None:
             packet["resolved_question"] = resolved_question
         local_slots = len({item.slot for item in prior if item.channel == "local"})
@@ -1086,6 +1128,7 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
             if public_web
             else min(1, state.limits.max_external),
             public_web=public_web,
+            public_sources=chat_web.public_sources(execution, prior) if public_web else None,
             web_authorized=web_authorized,
             protocol=protocol,
             authorized=lambda db: execution.ports.web_authorized(db, execution.pid, execution.tid),

@@ -23,6 +23,8 @@ def test_workspace_web_setting_is_strict_cas_and_persists(tmp_path):
     path = "/api/chat-settings"
     initial = {
         "web_search_enabled": False,
+        "web_mode": "off",
+        "web_fetch_available": False,
         "revision": 0,
         "web_search_configured": True,
         "web_search_available": True,
@@ -42,7 +44,7 @@ def test_workspace_web_setting_is_strict_cas_and_persists(tmp_path):
         ).status_code
         == 403
     )
-    enabled = initial | {"web_search_enabled": True, "revision": 1}
+    enabled = initial | {"web_search_enabled": True, "web_mode": "summary", "revision": 1}
     assert client.put(path, json={"web_search_enabled": True, "revision": 0}).json() == enabled
     assert client.put(path, json={"web_search_enabled": True, "revision": 0}).status_code == 409
     assert client.put(path, json={"web_search_enabled": True, "revision": 1}).json() == enabled
@@ -71,6 +73,8 @@ def test_available_requires_v2_opt_in_and_does_not_probe_provider(tmp_path):
     client = TestClient(app, base_url="http://localhost")
     assert client.get("/api/chat-settings").json() == {
         "web_search_enabled": False,
+        "web_mode": "off",
+        "web_fetch_available": False,
         "revision": 0,
         "web_search_configured": True,
         "web_search_available": False,

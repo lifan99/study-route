@@ -2058,19 +2058,28 @@ export interface components {
         };
         /** ChatWebSettings */
         ChatWebSettings: {
-            /** Web Search Enabled */
-            web_search_enabled: boolean;
             /** Revision */
             revision: number;
+            /**
+             * Web Mode
+             * @enum {string}
+             */
+            web_mode: "off" | "summary" | "public";
+            /** Web Search Enabled */
+            web_search_enabled: boolean;
             /** Web Search Configured */
             web_search_configured: boolean;
             /** Web Search Available */
             web_search_available: boolean;
+            /** Web Fetch Available */
+            web_fetch_available: boolean;
         };
         /** ChatWebSettingsUpdate */
         ChatWebSettingsUpdate: {
             /** Web Search Enabled */
-            web_search_enabled: boolean;
+            web_search_enabled?: boolean | null;
+            /** Web Mode */
+            web_mode?: ("off" | "summary" | "public") | null;
             /** Revision */
             revision: number;
         };

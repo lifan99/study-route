@@ -1,4 +1,4 @@
-"""The narrow outbound search boundary for ordinary V2 chat."""
+"""Bind ordinary-chat search to permitted public topics and receipt-backed evidence."""
 
 import hashlib
 import ipaddress
@@ -6,12 +6,13 @@ import json
 import re
 import sqlite3
 import unicodedata
+from contextlib import closing
 from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 
 from study_route.materials.quotes import original_quote
-from study_route.runtime import ledger
+from study_route.runtime import interactions, ledger
 from study_route.runtime.gateway import Failure
 
 from . import chat_settings, research
@@ -43,12 +44,18 @@ def route(provider: research.Provider | None) -> str | None:
     return "injected:" + hashlib.sha256(f"{identity}:{name}".encode()).hexdigest()
 
 
-def has_consent(db: sqlite3.Connection, pin: dict | None, provider: str | None) -> bool:
+def has_consent(
+    db: sqlite3.Connection, pin: dict | None, provider: str | None, *, fetch: bool = False
+) -> bool:
+    if not pin:
+        return False
+    grant = chat_settings.web_grant(db, route=provider, fetch=fetch)
     return bool(
-        pin
-        and provider
-        and pin["route"] == provider
-        and chat_settings.consent(db) == (True, pin["revision"])
+        grant.available
+        and grant.revision == pin["revision"]
+        and grant.mode == pin.get("mode", "summary")
+        and grant.route == pin["route"]
+        and (not pin.get("fetch") or grant.fetch)
     )
 
 
@@ -81,6 +88,133 @@ def from_span(prompt: str, span: list[int] | None) -> str | None:
         return None
     query = prompt[span[0] : span[1]]
     return query if phrase_span(prompt, query) == span else None
+
+
+# Only a declared public topic, approved free text, or an earlier public result.
+# The model cannot promote a private substring by putting it in a search request.
+_PUBLIC_LEAD = re.compile(
+    r"(?:公开搜索词|公开关键词|公开主题|搜索|搜一下|查找|查阅|查询|帮我查|搜|联网查|检索|"
+    r"\b(?:search(?: for)?|look up|check|public topic))\s*[:：]?\s*$",
+    re.I,
+)
+_PUBLIC_DOC = re.compile(
+    r"^\s*(?:的)?(?:官方文档|官网|官方说明|公开文档|official docs?|documentation\b)", re.I
+)
+_PRIVATE = re.compile(
+    r"不要(?:再)?(?:搜|查|联网|检索)|请勿|禁止|别(?:搜|查|联网)|不允许|"
+    r"\b(?:do not|don't|never|token|credential|secret|password)\b",
+    re.I,
+)
+_FILE = re.compile(r"\.(?:pdf|md|txt|csv|json|docx?|pptx?|xlsx?|png|jpe?g)(?![a-z0-9])", re.I)
+_INDIRECT = re.compile(
+    r"翻译|转述|改写|复述|转发|假设|保密|代号|凭据|账号|邮箱|学号|手机号|电话号码|身份证|"
+    r"不要|请勿|禁止|不许|无需|不用|"
+    r"\b(?:translate|paraphrase|rephrase|suppose|email|phone|username|login)\b",
+    re.I,
+)
+_PRIVATE_TOPIC = re.compile(
+    r"[，、]|(?:我的|我们|本地|文件名|个人|附件|资料库|教材|记忆|历史|目录|路径|另存|保存|并且)|"
+    r"\b(?:my|our|file|home|filename|attachment|history|memory)\b",
+    re.I,
+)
+
+
+def _declared_topic(before: str, query: str, after: str) -> bool:
+    """A generic word in a private prompt cannot become a public topic by proximity."""
+    if _INDIRECT.search(before + query + after) or _PRIVATE_TOPIC.search(query):
+        return False
+    if _PUBLIC_LEAD.search(before):
+        return True
+    # A product name immediately before "official docs" is a public topic.
+    # Do not let that suffix absorb unrelated text on the left.
+    name = re.match(r"[a-zA-Z][a-zA-Z0-9.+#-]*", query)
+    if not name:
+        return False
+    suffix = query[name.end() :]
+    return bool(_PUBLIC_DOC.fullmatch(suffix) if suffix else _PUBLIC_DOC.match(after))
+
+
+_PUBLIC_QUESTION = {
+    "question_id": "public_terms",
+    "text": "请输入一组可以发送给公开搜索服务的关键词。请勿填写私人信息。",
+    "options": [],
+    "multiple": False,
+    "allow_text": True,
+}
+
+
+def public_question():
+    return dict(_PUBLIC_QUESTION)
+
+
+def public_sources(execution, prior) -> tuple[str, ...]:
+    """Rebuild public inputs from earlier receipts in this turn, also during recovery."""
+    eligible = [
+        item
+        for item in prior
+        if (item.channel == "external" and item.tool == "search_web_summaries")
+        or (item.tool == "ask_user" and item.arguments == {"questions": [_PUBLIC_QUESTION]})
+    ]
+    if not eligible:
+        return ()
+    sources = []
+    with closing(execution.open_db()) as db:
+        db.execute("BEGIN")
+        for item in eligible:
+            if item.channel == "interaction":
+                response = interactions.responses(db, execution.tid).get(item.slot)
+                if response and response["kind"] == "answer":
+                    for answer in response["answers"]:
+                        if answer["question_id"] == "public_terms" and answer.get("text"):
+                            sources.append(answer["text"])
+                continue
+            row = ledger.call(db, execution.tid, item.slot)
+            if not row or row["state"] != "completed":
+                continue
+            receipt = json.loads(row["checkpoint"])
+            for hit in receipt.get("hits", ()):
+                if (
+                    hit.get("type") == "web"
+                    and safe_url(hit["url"]) == hit["url"]
+                    and hashlib.sha256(hit["text"].encode()).hexdigest() == hit["version"]
+                ):
+                    sources.extend([hit["title"], hit["text"]])
+    return tuple(sources)
+
+
+def public_binding(query: str, prompt: str, public: tuple[str, ...]) -> dict | None:
+    if query == prompt.strip() or query != query.strip() or _FILE.search(query):
+        return None
+    for index, origin in enumerate((prompt, *public)):
+        # A supplied public keyword or result title may itself be the whole term.
+        span = phrase_span(origin + "。" if index else origin, query)
+        if not span or _PRIVATE.search(origin):
+            continue
+        start, end = span
+        before, after = origin[:start], origin[end:]
+        if (
+            (before and before[-1] in "_.-/@")
+            or (after and after[0] in "_-/@")
+            or re.match(r"^\.[a-z0-9]", after, re.I)
+        ):
+            continue
+        if index == 0 and not _declared_topic(before, query, after):
+            continue
+        return {
+            "origin": index,
+            "web_span": span,
+            "digest": hashlib.sha256(origin.encode()).hexdigest(),
+        }
+    return None
+
+
+def public_query(query: str, prompt: str, public: tuple[str, ...]) -> str | None:
+    """Reconstruct the approved term, never forward an unverified model argument."""
+    binding = public_binding(query, prompt, public)
+    if binding is None:
+        return None
+    start, end = binding["web_span"]
+    return (prompt, *public)[binding["origin"]][start:end]
 
 
 def safe_url(raw: str) -> str | None:
@@ -124,7 +258,7 @@ def _clean(value: str, cap: int) -> str:
     ).strip()
 
 
-def lookup(provider: research.Provider, query: str) -> dict:
+def lookup(provider: research.Provider, query: str, *, slot: str = STEP) -> dict:
     try:
         payload = (
             provider.chat_search(query)
@@ -138,6 +272,7 @@ def lookup(provider: research.Provider, query: str) -> dict:
         raise Failure("external_result_unknown") from None
     if not isinstance(payload, list):
         return {"status": "unavailable", "hits": []}
+    prefix = "web" if slot == STEP else "web-" + slot.split(".")[1]
     hits = []
     seen = set()
     for row in payload[:50]:
@@ -164,7 +299,7 @@ def lookup(provider: research.Provider, query: str) -> dict:
         seen.add(identity)
         hits.append(
             {
-                "id": f"web-{len(hits) + 1}",
+                "id": f"{prefix}-{len(hits) + 1}",
                 "type": "web",
                 "title": title,
                 "text": text,
