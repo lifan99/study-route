@@ -210,6 +210,7 @@ class WriteTool:
     version: Callable
     apply: Callable
     stage: Callable | None = None
+    after_commit: Callable | None = None
 
 
 @dataclass(frozen=True)
@@ -241,8 +242,9 @@ class ToolDefinition:
                 raise ToolConfigurationError("写入服务只能绑定到写入工具")
             writer = self.execute
             callbacks = (writer.scope, writer.draft, writer.version, writer.apply)
-            if writer.stage is not None:
-                callbacks += (writer.stage,)
+            for optional in (writer.stage, writer.after_commit):
+                if optional is not None:
+                    callbacks += (optional,)
         for callback in (self.visible, self.normalize, self.restore, *callbacks):
             if not callable(callback):
                 raise ToolConfigurationError("工具定义缺少受信回调")

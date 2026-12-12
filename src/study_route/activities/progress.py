@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from study_route.agent.model import before_model_call, model_usage
 from study_route.runtime import effects, interactions
 from study_route.runtime import store as runtime_store
+from study_route.runtime.contracts import Conflict
 from study_route.runtime.gateway import Failure, GatewayCapability
 from study_route.turns.questions import SubmissionConflict
 from study_route.workflows import ChatRuntimeStatus, RunPage, make_page
@@ -97,8 +98,9 @@ def interaction_visible(db, runtime, pid, tid, *, read=None) -> bool:
         # The saved answer policy permits historical web citations. A live card
         # additionally needs the full dependency set to remain usable now.
         scope = tool_scope.pin(db, pid, tid, cap.ports.model.route_id)
-        tool_scope.require(db, scope, "resume", ())
-    except Failure:
+        _, _, refs = tool_scope.require(db, scope, "resume", ())
+        effects.check_pending(db, tid, scope, refs, cap.ports)
+    except (Failure, Conflict):
         return False
     return True
 
@@ -116,7 +118,7 @@ def chat_status(db, turn, *, visible: bool, output: dict | None = None) -> ChatR
         if visible
         else None,
         pending=interactions.pending(db, snapshot) if visible else None,
-        effects=effects.receipts(db, snapshot.turn_id) if visible else None,
+        effects=effects.receipts(db, snapshot.turn_id, local_only=not visible),
     )
 
 

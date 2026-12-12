@@ -80,8 +80,10 @@ _WEB_ATTRIBUTION = re.compile(
 def claims_file_content(claim: str) -> bool:
     return bool(
         re.search(
-            r"(?:据|根据|来自)工作区文件(?!目录)|工作区文件(?:中|里)?(?:写道|指出|提到|称|显示)",
+            r"(?:据|根据|来自)(?:工作区)?文件(?!目录)|(?:工作区)?文件(?:中|里)?(?:写道|写着|指出|提到|称|显示)"
+            r"|\baccording to (?:the )?(?:workspace )?file\b",
             claim,
+            re.I,
         )
     )
 

@@ -36,10 +36,12 @@ class Change(BaseModel):
     digest: str = ""
     instruction_span: tuple[int, int] | None = None
     refs: tuple[str, ...] = ()
+    evidence: str | None = None
 
     def approval_digest(self) -> str:
         """Bind the user's decision to the full effective draft, including save-as and refs."""
-        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
+        excluded = {"evidence"} if self.evidence is None else set()
+        return hashlib.sha256(self.model_dump_json(exclude=excluded).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -231,10 +233,14 @@ def preview(db, tid, step):
     ).fetchone()
     if not row or row["kind"] not in {"preview", "confirm"}:
         raise Conflict("没有可确认的操作")
-    card = EffectPreview(
-        kind=row["kind"], **_draft(row).model_dump(exclude={"instruction_span", "refs"})
+    return {"kind": "decision", "preview": preview_change(_draft(row), row["kind"])}
+
+
+def preview_change(change: Change, kind="confirm") -> EffectPreview:
+    """Share the exact public preview shape with direct management actions."""
+    return EffectPreview(
+        kind=kind, **change.model_dump(exclude={"instruction_span", "refs", "evidence"})
     )
-    return {"kind": "decision", "preview": card}
 
 
 def _selected(change, choice):
@@ -267,6 +273,21 @@ def _check(db, writer, scope, refs, change):
         raise Conflict("本轮的授权已改变")
     if _read(db, writer.version, scope, change.area, change.target) != change.expected_version:
         raise Conflict("目标版本已改变，请重新预览")
+
+
+def check_pending(db, tid, scope, refs, ports):
+    """A pending diff can contain target text never sent to the planner."""
+    row = db.execute(
+        """SELECT e.* FROM runtime_effects e JOIN runtime_waits w USING(turn_id,step)
+           JOIN runtime_turns t ON t.id=w.turn_id AND t.wait_id=w.wait_id
+           WHERE e.turn_id=? AND t.phase='waiting_input'""",
+        (tid,),
+    ).fetchone()
+    if row:
+        writer = ports.tool_catalog.writer(row["tool"], row["version"])
+        if not writer:
+            raise Conflict("原工具已改变")
+        _check(db, writer, scope, refs, _draft(row))
 
 
 def decide(db, tid: str, wait_id: str, command: ToolResponse, *, ports=None) -> Decision:
@@ -467,14 +488,27 @@ def execute(execution, bound):
             execution._owned(db)
             return writer.apply(db, current, change)
 
-        return _result(commit_once(db, change.effect_id, publish, change=change))
+        result = _result(commit_once(db, change.effect_id, publish, change=change))
+    # Deferred housekeeping cannot revoke a durable receipt. The domain retries at startup.
+    if writer.after_commit:
+        writer.after_commit(execution.open_db, change.effect_id)
+    return result
 
 
-def receipts(db, tid):
+def receipts(db, tid, *, local_only=False):
     rows = db.execute(
         """SELECT checkpoint FROM runtime_calls WHERE turn_id=? AND step GLOB 'write.*'
         AND state='completed' ORDER BY rowid""",
         (tid,),
     )
     calls = (json.loads(data) for (data,) in rows)
-    return [call["receipt"] for call in calls if call["status"] == "applied"] or None
+    items = [call["receipt"] for call in calls if call["status"] == "applied"]
+    if local_only:
+        # A user retains their local copy even when the original inputs may no
+        # longer enter a model request. No names, draft contents or source IDs.
+        items = [
+            {k: r[k] for k in ("file_id", "version", "effect_id", "operation", "area")}
+            for r in items
+            if r.get("area") == "file" and r.get("file_id")
+        ]
+    return items or None

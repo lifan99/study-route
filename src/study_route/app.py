@@ -80,6 +80,7 @@ from study_route.turns import native as study_native
 from study_route.turns import projection as study_projection
 from study_route.turns import questions, service
 from study_route.workspace_files import store as file_store
+from study_route.workspace_files import writes as file_writes
 
 MAX_MATERIAL_BYTES = 24 * 1024 * 1024
 
@@ -160,6 +161,7 @@ def create_app(
         service.init_db(db)
         home = library_catalog.bootstrap(db)
         file_store.migrate(db)
+        file_writes.migrate(db)
         if demo:
             db.execute("UPDATE projects SET title='共享样例（只读）' WHERE id=?", (home,))
         library_editions.recover_candidates(db, root)
@@ -170,6 +172,7 @@ def create_app(
         organizer.init_db(db)
         bridge.migrate(db)
         runtime_store.migrate(db)
+        file_writes.reconcile(db, root)
         chat_context.migrate(db)
         chat_settings.migrate(db)
         has_native = db.execute("SELECT 1 FROM study_execution LIMIT 1").fetchone() is not None

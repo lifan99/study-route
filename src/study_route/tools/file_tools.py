@@ -2,14 +2,16 @@
 
 from dataclasses import asdict
 from functools import partial
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from study_route.activities import tool_scope
+from study_route.activities import chat_evidence, tool_scope
 from study_route.agent.runtime import encode_context
 from study_route.runtime.gateway import Failure
 from study_route.tools import ToolDefinition, ToolResult
-from study_route.workspace_files import store
+from study_route.tools.catalog import WriteTool
+from study_route.workspace_files import paths, store, writes
 
 
 class _Params(BaseModel):
@@ -31,6 +33,22 @@ class Read(_Params):
     version: int = Field(ge=1, lt=2**63)
     offset: int = Field(default=0, ge=0, le=1048576)
     limit: int = Field(default=1600, ge=1, le=1600)
+
+
+class Write(_Params):
+    path: str = Field(min_length=1, max_length=240)
+    operation: Literal["create", "append", "overwrite", "delete"]
+    content: str = Field(default="", max_length=32000)
+    citations: list[chat_evidence.Citation] = Field(default_factory=list, max_length=5)
+
+    @model_validator(mode="after")
+    def valid_draft(self):
+        paths.relative(self.path)
+        if self.operation == "delete" and (self.citations or self.content):
+            raise ValueError("删除操作不接受正文")
+        if self.operation != "delete" and (not self.content or "\0" in self.content):
+            raise ValueError("请提供有效文本")
+        return self
 
 
 def _execute(gateway, operation, bound, execution):
@@ -72,6 +90,24 @@ def definitions(gateway):
         )
 
     return (
+        ToolDefinition(
+            name="write_file",
+            version="1.0.0",
+            description="保存工作区文件，path 是相对路径。create 新建，append 只传增量，overwrite 覆盖，delete 仅限用户明确要求。引文写入 citations，链接和页码由服务器生成。带引文请用 .md 或 .txt。",
+            channel="write",
+            parameters=Write,
+            visible=lambda view: view.may_use_files,
+            normalize=lambda args, ctx: args.model_dump(),
+            restore=lambda args, ctx: args,
+            execute=WriteTool(
+                tool_scope.for_write,
+                writes.draft,
+                writes.version,
+                writes.apply,
+                stage=writes.prepare,
+                after_commit=writes.after_commit,
+            ),
+        ),
         tool(
             "list_files",
             "列出工作区文本文件。folder 可填相对子目录，翻页传 next_cursor。目录与名称仅供查找。",

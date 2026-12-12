@@ -350,16 +350,20 @@ def test_read_cursor_tracks_visible_escaped_text(tmp_path):
         assert data["text"] and data["next_offset"] == len(data["text"]) < len(text)
 
 
-def test_read_metadata_never_claims_body(tmp_path):
+@pytest.mark.parametrize(
+    "claim",
+    ["工作区文件提到第二段。", "文件里写着第二段。", "According to the workspace file, second."],
+)
+def test_read_metadata_never_claims_body(tmp_path, claim):
     pid, _, _ = setup(tmp_path, None)
     seed(tmp_path, pid)
     script = ModelScript(
         lambda p, s: answer_plan(p, s) if p["tool_results"] else request_tool("list_files"),
-        answer=lambda p: dict(text="工作区文件提到第二段。", citations=[]),
+        answer=lambda p: dict(text=claim, citations=[]),
     )
     with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3) as c:
         view = finish(c, base(pid), submit(c, base(pid), "names"))
-        assert "提到第二段" not in view["text"]
+        assert claim not in view["text"]
 
 
 def test_unsupported_platform_keeps_chat_available(tmp_path, monkeypatch):

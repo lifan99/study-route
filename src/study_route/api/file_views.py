@@ -4,10 +4,11 @@ from contextlib import closing
 from dataclasses import asdict
 from urllib.parse import quote
 
-from fastapi import APIRouter, Query, Response
+from fastapi import APIRouter, Form, Query, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 
-from study_route.workspace_files import store
+from study_route.runtime.contracts import EffectPreview
+from study_route.workspace_files import paths, store, writes
 
 
 class AccessChoice(BaseModel):
@@ -25,6 +26,11 @@ class Files(BaseModel):
     next_cursor: str | None
 
 
+class FileVersion(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    version: int = Field(ge=1, lt=2**63)
+
+
 def file_routes(open_db):
     router = APIRouter(prefix="/api/projects/{project_id}/workspace-files")
 
@@ -39,6 +45,38 @@ def file_routes(open_db):
             access = store.access(db, project_id)
             page = store.management_page(db, project_id, folder, cursor)
             return Files(**asdict(access), **asdict(page))
+
+    @router.post("")
+    def upload(
+        project_id: str, file: UploadFile, path: str | None = Form(default=None)
+    ) -> writes.FileReceipt:
+        name = path if path is not None else file.filename or ""
+        raw = file.file.read(paths.MAX_BYTES + 1)
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            intent = writes.prepare_upload(db, project_id, name, raw)
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return writes.finish_upload(db, intent)
+
+    @router.post("/{file_id}/delete-preview")
+    def deletion_preview(project_id: str, file_id: str, body: FileVersion) -> EffectPreview:
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return writes.deletion_preview(db, project_id, file_id, body.version)
+
+    @router.delete("/{file_id}")
+    def delete(
+        project_id: str,
+        file_id: str,
+        version: int = Query(ge=1, lt=2**63),
+        approval: str = Query(pattern="^[0-9a-f]{32}$"),
+    ) -> writes.FileReceipt:
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            result = writes.delete(db, project_id, file_id, version, approval)
+        writes.after_commit(open_db, approval)
+        return result
 
     @router.put("/access")
     def change_access(project_id: str, body: AccessChoice) -> store.FileAccess:

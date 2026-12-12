@@ -106,19 +106,18 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                 )
                 status = {}
                 structured = row["engine_version"] == 2 and interactions.present(db, row["id"])
-                if (
-                    structured
-                    and show_question
-                    and progress.interaction_visible(db, runtime, project_id, row["id"], read=read)
-                ):
-                    status = {
-                        "chat_runtime": progress.chat_status(
-                            db,
-                            runtime_store.load(db, project_id, row["id"]),
-                            visible=True,
-                            output=output,
-                        )
-                    }
+                if structured:
+                    show_status = show_question and progress.interaction_visible(
+                        db, runtime, project_id, row["id"], read=read
+                    )
+                    details = progress.chat_status(
+                        db,
+                        runtime_store.load(db, project_id, row["id"]),
+                        visible=show_status,
+                        output=output,
+                    )
+                    if show_status or details.effects:
+                        status = {"chat_runtime": details}
                 history.append(
                     {
                         "id": row["id"],
