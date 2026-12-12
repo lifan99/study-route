@@ -12,7 +12,7 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -372,9 +372,30 @@ def _disabled_voice(*args, **kwargs):
     raise PermissionError("voice unavailable in evaluation")
 
 
-def _application(root, journal, key, case, data, endpoint):
+async def _drain(root):
+    # HTTP admission has stopped. Give the existing worker a short window to
+    # publish an accepted step before its normal lifespan shuts down. Never
+    # advance a lease or change a turn, even when a worker is stuck.
+    end = time.monotonic() + 3
+    with suppress(sqlite3.Error), _database(root) as db:
+        db.execute("PRAGMA busy_timeout=50")
+        while (
+            time.monotonic() < end
+            and db.execute(
+                "SELECT 1 FROM runtime_turns WHERE phase IN ('queued','running') LIMIT 1"
+            ).fetchone()
+        ):
+            await asyncio.sleep(0.04)
+
+
+def _application(root, journal, key, case, data, endpoint, owner_fd):
     profile = journal.manifest.profile
     route = profile.route(key.role)
+
+    def owner_alive():
+        # The driver never writes data. Readability means EOF, even if the
+        # event loop has not yet delivered the shutdown notification.
+        return not select.select([owner_fd], [], [], 0)[0]
 
     def context():
         return _context(journal, key, case, root, data)
@@ -382,7 +403,7 @@ def _application(root, journal, key, case, data, endpoint):
     transport = (
         offline_guarded(endpoint, journal, profile, case, context)
         if endpoint
-        else guarded(direct(), journal, profile, case, context)
+        else guarded(direct(), journal, profile, case, context, owner_alive=owner_alive)
     )
     pid = data["project_id"]
     options = dict(
@@ -442,10 +463,21 @@ def _application(root, journal, key, case, data, endpoint):
         chat_web_transport=pages,
         voice_renderer=_disabled_voice,
     )
+    lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def finish_accepted(application):
+        async with lifespan(application) as state:
+            yield state
+            await _drain(root)
+
+    app.router.lifespan_context = finish_accepted
     admission = asyncio.Lock()
 
     @app.middleware("http")
     async def serial(request, call_next):
+        if not owner_alive():
+            return JSONResponse({}, status_code=503)
         path = request.url.path.rstrip("/")
         if request.method == "POST" and path.endswith(("/runs/activity", "/activities", "/turns")):
             if path != f"/api/projects/{pid}/runs/activity":
@@ -478,6 +510,8 @@ def _application(root, journal, key, case, data, endpoint):
                 ):
                     return JSONResponse({}, status_code=403)
             async with admission:
+                if not owner_alive():
+                    return JSONResponse({}, status_code=503)
                 with _database(root) as db:
                     if db.execute("SELECT 1 FROM runtime_turns WHERE " + _TERMINAL).fetchone():
                         return JSONResponse({}, status_code=409)
@@ -526,7 +560,7 @@ def _serve():
                 "sandbox:created",
                 {"digest": _digest([journal.manifest.fingerprint, asdict(key), endpoint, data])},
             )
-        app = _application(root, journal, key, case, data, endpoint)
+        app = _application(root, journal, key, case, data, endpoint, start["owner_fd"])
         sock.bind(("127.0.0.1", 0))
         sock.listen()
         server = uvicorn.Server(
@@ -689,7 +723,8 @@ def _worker(journal, key, case, profile, endpoint, reopen, lock_fd):
         finally:
             owner.close()
             try:
-                child.wait(timeout=10)
+                # HTTP shutdown (8s), pending publication (3s), worker join and process exit.
+                child.wait(timeout=14)
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()

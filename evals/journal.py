@@ -6,6 +6,7 @@ import re
 import sqlite3
 import stat
 import time
+from collections.abc import Callable
 from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -260,7 +261,13 @@ class Journal:
                 )
             )
 
-    def mark_sent(self, call: str, *, deadline: float | None = None) -> bool:
+    def mark_sent(
+        self,
+        call: str,
+        *,
+        deadline: float | None = None,
+        owner_alive: Callable[[], bool] | None = None,
+    ) -> bool:
         """Claim the single handoff to transport. A crash after this point is pending."""
         _id(call)
         with self._transaction(write=True) as db:
@@ -270,13 +277,16 @@ class Journal:
                 return False
             # Acquiring the SQLite writer lock can itself cross the deadline.
             expired = deadline is not None and time.time() >= deadline
+            detached = owner_alive is not None and not owner_alive()
             changed = db.execute(
                 "UPDATE calls SET state=? WHERE id=? AND state='registered'",
-                ("not_sent" if expired else "pending", call),
+                ("not_sent" if expired or detached else "pending", call),
             ).rowcount
+        # Commit a released hold before reporting the block to the observer.
         if changed and expired:
-            # Commit the released hold before reporting the block to the observer.
             raise TimeoutError("evaluation deadline")
+        if changed and detached:
+            raise InterruptedError("evaluation driver stopped")
         return changed == 1
 
     def settle(self, call: str, actual: int | None, *, failed: bool = False) -> None:

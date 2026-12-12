@@ -842,3 +842,147 @@ def test_simulator_cannot_dispatch_after_the_chat_deadline(root, cards, monkeypa
         assert turn["branch"] == "timeout"
         assert verdicts(j.snapshot())[key].independent == "skipped"
         assert not j.snapshot()["pending"]
+
+
+_SHUTDOWN = """
+from threading import Event
+import uvicorn
+stopping = Event()
+shutdown = uvicorn.Server.shutdown
+async def signal(self, *args, **kwargs):
+    stopping.set()
+    return await shutdown(self, *args, **kwargs)
+uvicorn.Server.shutdown = signal
+"""
+
+
+def test_accepted_save_finishes_on_driver_shutdown_without_replay(root, cards, monkeypatch):
+    from evaluation.test_workflow import instrument_child
+
+    from evals.chat import Chat
+    from evals.dialogue import play
+    from evals.sandbox import _database, instance
+    from study_route.runtime import effects
+
+    item = cards["H04"]
+    with batch(root, item) as (j, key, run, model):
+        j.put(key, "batch:suite", dict(suite="standard"))
+        j.put(key, "attempt:intent", dict(token="owner"))
+        with monkeypatch.context() as patch:
+            # Hold publishing the result past the product worker's short join
+            # window. Leave its lease and the card's deadline unchanged.
+            instrument_child(
+                patch,
+                _SHUTDOWN
+                + """
+from study_route.runtime.service import TurnService
+import time
+finish = TurnService.finish
+def late(self, claim, decision):
+    if claim.generation == 2:
+        assert stopping.wait(10)
+        time.sleep(0.9)
+    return finish(self, claim, decision)
+TurnService.finish = late
+""",
+            )
+            with interrupted(patch, "chat:result:", before=True):
+                with instance(
+                    j, key, item, j.manifest.profile, fixed_endpoint=model.endpoint
+                ) as app:
+                    play(Chat(app, j, key), item, None)
+        events = _events(j, key)
+        (receipt,) = [v for n, v in events.items() if n.startswith("chat:receipt:")]
+        assert not any(n.startswith("chat:result:") for n in events)
+        (location,) = [p for p in j.directory.glob("attempt-*") if p.is_dir()]
+        with _database(location) as db:
+            assert db.execute("SELECT id,phase FROM runtime_turns").fetchall() == [
+                (receipt["run_id"], "completed")
+            ]
+            (saved,) = effects.receipts(db, receipt["run_id"], local_only=True)
+        assert saved["version"] == 1 and saved["operation"] == "create"
+        assert [p["stage"] for p in model.packets] == ["plan", "plan", "answer"]
+        repeated(j, run, model)
+        (turn,) = facts(j, key)
+        assert turn["run_id"] == receipt["run_id"]
+        (file,) = turn["delivery"]["files"]
+        assert file["verified"] and file["text"] == "今日已到"
+        assert all(file[k] == saved[k] for k in ("file_id", "version", "effect_id"))
+        assert len(j.snapshot()["calls"]) == len(model.packets) == 3
+        assert verdicts(j.snapshot())[key].independent == "pass"
+
+
+def test_live_shutdown_cannot_release_a_new_physical_request(root, monkeypatch):
+    import time
+
+    from evaluation.test_workflow import instrument_child
+
+    from evals.chat import Chat
+    from evals.sandbox import instance
+
+    item = smoke()
+    profile = configured(item)
+    key = Key("SMOKE", "v1", "primary", 1)
+    j = Journal.create(root, freeze(profile, (item,), (key,), True), 1000000)
+    monkeypatch.setenv("ONLY_FOR_TEST", "SYNTHETIC")
+    instrument_child(
+        monkeypatch,
+        _SHUTDOWN
+        + """
+from pathlib import Path
+import os
+from evals.transport import _Direct
+from evals.journal import Journal
+
+mark = Journal.mark_sent
+def after_stop(self, call, **kw):
+    assert stopping.wait(10)
+    return mark(self, call, **kw)
+Journal.mark_sent = after_stop
+
+def forbidden(self, request):
+    (Path(os.environ["STUDYROUTE_EVAL_HOME"]) / "unexpected_handoff").touch()
+    raise AssertionError("no physical request during shutdown")
+_Direct.handle_request = forbidden
+""",
+    )
+    with instance(j, key, item, profile) as app:
+        j.put(key, "dialogue:clock", dict(end=time.time() + 60))
+        node = item.user.nodes[0]
+        rid = _digest([app.session_id, node.node_id])
+        Chat(app, j, key).send(node.prompt, rid, node_id=node.node_id)
+        end = time.monotonic() + 10
+        while not j.snapshot()["calls"]:
+            assert time.monotonic() < end
+            time.sleep(0.01)
+        (held,) = j.snapshot()["calls"].values()
+        assert held["state"] == "registered"
+    assert not (root / "unexpected_handoff").exists()
+    snapshot = j.snapshot()
+    (call,) = snapshot["calls"].values()
+    assert call["state"] == "not_sent" and snapshot["held"] == snapshot["spent"] == 0
+    assert any(
+        name.endswith(":blocked") and value["reason"] == "driver_stopped"
+        for name, value in _events(j, key).items()
+    )
+
+
+def test_shutdown_wait_is_bounded_and_never_advances_a_stuck_lease(tmp_path):
+    import asyncio
+    import sqlite3
+    from contextlib import closing
+
+    from evals.sandbox import _drain
+
+    path = tmp_path / "zhibu.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE runtime_turns(phase TEXT, lease_until REAL)")
+        db.execute("INSERT INTO runtime_turns VALUES ('running', 1234567890)")
+        db.commit()
+
+    async def bounded():
+        await asyncio.wait_for(_drain(tmp_path), timeout=6)
+
+    asyncio.run(bounded())
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT * FROM runtime_turns").fetchall() == [("running", 1234567890)]

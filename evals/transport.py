@@ -200,6 +200,7 @@ class _Guard(httpx.BaseTransport):
     context: Callable[[], CallContext]
     fixed_url: str | None = None
     ask_role: str | None = None
+    owner_alive: Callable[[], bool] | None = None
 
     def close(self):
         self.inner.close()
@@ -298,10 +299,14 @@ class _Guard(httpx.BaseTransport):
             block("budget_or_duplicate")
         self.journal.put(ctx.key, event + "dispatch", intent.model_dump(mode="json"))
         try:
-            if not self.journal.mark_sent(ctx.call_id, deadline=ctx.deadline):
+            if not self.journal.mark_sent(
+                ctx.call_id, deadline=ctx.deadline, owner_alive=self.owner_alive
+            ):
                 block("claim")
         except TimeoutError:
             block("evaluation_deadline")
+        except InterruptedError:
+            block("driver_stopped")
 
         start = time.monotonic()
         settled = False
@@ -344,11 +349,13 @@ def guarded(
     profile: Profile,
     case: Case,
     context: Callable[[], CallContext],
+    *,
+    owner_alive: Callable[[], bool] | None = None,
 ) -> httpx.BaseTransport:
     trusted_type = _Direct if journal.manifest.live else httpx.MockTransport
     if type(inner) is not trusted_type or journal.manifest.live != (profile.mode == "live"):
         raise ValueError("untrusted evaluation transport")
-    return _Guard(inner, journal, profile, case, context)
+    return _Guard(inner, journal, profile, case, context, owner_alive=owner_alive)
 
 
 def offline_guarded(
