@@ -1,0 +1,254 @@
+"""Exercise protocol 3 via disposable ordinary-chat HTTP turns and fixed transports."""
+
+import json
+from contextlib import closing
+from dataclasses import replace
+
+import pytest
+from pydantic import BaseModel, ConfigDict
+from test_chat_read_tools import request_tool
+from test_chat_tool_planning import (
+    HIT,
+    WEB_PROMPT,
+    WEB_QUERY,
+    ModelScript,
+    calls,
+    counting_gateway,
+    loopback,
+    set_web,
+    setup,
+    submit,
+)
+from test_runtime_kernel import observed
+
+from study_route.activities.chat_turn import ChatGateway
+from study_route.db import connect
+from study_route.tools import ToolDefinition, ToolResult
+
+
+class Args(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    key: str
+
+
+def fixture_tool(channel, starts):
+    def execute(bound, execution):
+        key = bound.arguments["key"]
+
+        def invoke():
+            starts.append(key)
+            return {"status": key, "private": "receipt-only"}
+
+        if channel == "external":
+            saved = execution.external(bound.slot, authorized=bound.authorized, invoke=invoke)
+            return ToolResult(channel, receipt=saved, status=saved["status"], refs=("ref-" + key,))
+
+        def read(*args):
+            starts.append(key)
+            return {"information": {"text": "x" * 12000, "page": 42}, "refs": []}
+
+        saved = execution.read_tool(bound.slot, read)
+        return ToolResult(channel, information=saved["information"], refs=("p42",))
+
+    return ToolDefinition(
+        "fixture_" + channel,
+        "1.0.0",
+        "固定离线工具",
+        Args,
+        channel,
+        lambda view: channel != "external" or view.may_search_web,
+        lambda args, ctx: args.model_dump(),
+        lambda args, ctx: args,
+        execute,
+    )
+
+
+def resume(api, url, wait):
+    api.post(
+        url + "/commands",
+        json={
+            "action": "answer",
+            "answer": "继续",
+            "command_id": "reply",
+            "expected_revision": wait["revision"],
+            "wait_id": wait["wait_id"],
+        },
+    ).raise_for_status()
+
+
+@pytest.mark.parametrize(
+    "tamper", [None, "tool_version", "slot", "arguments.key", "step", "missing_slot"]
+)
+def test_continue_and_restore(tmp_path, monkeypatch, tamper):
+    pid, _, _ = setup(tmp_path, None)
+    starts = []
+    # Only the server can select the expanded grant in this fixture.
+    monkeypatch.setattr(ChatGateway, "public_web", lambda self, frozen: True, raising=False)
+    extra = tuple(fixture_tool(ch, starts) for ch in ("external", "read"))
+    plans = iter(
+        [
+            request_tool("fixture_external", key="empty"),
+            request_tool("fixture_read", key="book"),
+            request_tool("fixture_external", key="found"),
+            {"action": "clarify", "source_required": False, "question": "继续吗？"},
+            {"action": "answer", "source_required": False, "resolved_question": "继续"},
+        ]
+    )
+    script = ModelScript(lambda *_: next(plans))
+    with loopback(
+        tmp_path, counting_gateway(pid, [], script, {}), web=lambda _: [], protocol=3, extra=extra
+    ) as api:
+        set_web(api, True)
+        tid, url = submit(api, pid, prompt=WEB_PROMPT)
+        wait = observed(api, url, "waiting_input")
+        journal = calls(api, url)
+        assert [c["step"] for c in journal["calls"] if not c["step"].startswith("plan.")] == [
+            "external.1",
+            "read.1",
+            "external.2",
+        ]
+        assert starts == ["empty", "book", "found"]
+        results = script.packets[-1]["tool_results"]
+        assert [r["status"] for r in results] == ["empty", "ok", "found"]
+        assert (
+            results[1]["truncated"]
+            and results[1]["refs"] == ["p42"]
+            and results[1]["data"]["page"] == 42
+        )
+        assert "receipt-only" not in json.dumps([journal, script.packets])
+        if tamper:
+            with closing(connect(tmp_path)) as db, db:
+                if tamper == "step":
+                    db.execute(
+                        "UPDATE runtime_calls SET step='plan.7' WHERE turn_id=? AND step='plan.2'",
+                        (tid,),
+                    )
+                elif tamper == "missing_slot":
+                    db.execute(
+                        "DELETE FROM runtime_calls WHERE turn_id=? AND step='external.1'", (tid,)
+                    )
+                else:
+                    db.execute(
+                        "UPDATE runtime_calls SET checkpoint=json_set(checkpoint,?,?) WHERE turn_id=? AND step='plan.2'",
+                        ("$." + tamper, "2.0.0" if tamper == "tool_version" else "external.4", tid),
+                    )
+        resume(api, url, wait)
+        if tamper:
+            assert observed(api, url, "failed")["reason"] == "model_output_invalid"
+            assert script.plan_calls == 4
+        else:
+            observed(api, url, "completed")
+            assert script.packets[-2]["tool_results"] == results
+        assert starts == ["empty", "book", "found"]
+
+
+def test_repeat_reuses_and_finishes(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    starts = []
+    script = ModelScript(lambda *_: request_tool("fixture_read", key="same"))
+    with loopback(
+        tmp_path,
+        counting_gateway(pid, [], script, {}),
+        protocol=3,
+        extra=(fixture_tool("read", starts),),
+    ) as api:
+        _, url = submit(api, pid)
+        observed(api, url, "completed")
+    assert starts == ["same"] and script.stages == ["plan", "plan", "answer"]
+
+
+def test_summary_rights_remain_single_use(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    script = ModelScript(lambda *_: request_tool("search_web_summaries", query=WEB_QUERY))
+    with loopback(
+        tmp_path, counting_gateway(pid, [], script, {}), protocol=3, web=lambda _: [HIT]
+    ) as api:
+        set_web(api, True)
+        _, url = submit(api, pid, prompt=WEB_PROMPT)
+        assert observed(api, url, "completed")["external_sources"]
+    assert script.stages == ["plan", "answer", "verify"]
+
+
+def test_greeting_does_not_require_web_evidence(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    script = ModelScript(lambda *_: {"action": "answer", "source_required": False})
+    gate = replace(counting_gateway(pid, [], script, {}), max_model_calls=2)
+    with loopback(tmp_path, gate, protocol=3, web=lambda _: []) as api:
+        set_web(api, True)
+        _, url = submit(api, pid, prompt="你好")
+        assert observed(api, url, "completed")["text"] == "离线固定回答。"
+    assert script.stages == ["plan", "answer"]
+
+
+def test_two_call_greeting_with_default_library(tmp_path):
+    from test_library_revocation import setup_library
+    from test_source_library_workflow import finish
+    from test_source_library_workflow import submit as send_chat
+
+    pid, _, _ = setup_library(tmp_path)
+    base = f"/api/projects/{pid}"
+    script = ModelScript(lambda *_: {"action": "answer", "source_required": False})
+    gate = replace(counting_gateway(pid, [], script, {}), max_model_calls=2)
+    with loopback(tmp_path, gate, protocol=3) as api:
+        tid = send_chat(api, base, "hello", prompt="你好")
+        assert finish(api, base, tid)["text"] == "离线固定回答。"
+    assert script.stages == ["plan", "answer"]
+    assert script.packets[0]["selected_materials"] == 1
+
+
+def test_packet_retains_question_and_newest_evidence():
+    from study_route.activities.tool_steps import fit_packet
+    from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
+
+    packet = {
+        "prompt": "给我核对最新一页",
+        "tools": [{"description": "x" * 600} for _ in range(12)],
+        "history": ["earlier" * 750],
+        "tool_results": [
+            {"refs": [f"p{i}"], "data": {"page": i, "text": "y" * 3900}} for i in range(6)
+        ],
+        "passages": [{"text": "z" * 1600} for _ in range(5)],
+    }
+    fitted = fit_packet(packet, "plan")
+    assert len(encode_context(fitted | {"stage": "plan"})) <= MAX_CONTEXT_CHARS
+    assert fitted["prompt"] == packet["prompt"] and fitted["passages"] == packet["passages"]
+    assert fitted["tool_results"][0] == {"refs": ["p0"], "data": {"page": 0}, "truncated": True}
+    assert fitted["tool_results"][-1] == packet["tool_results"][-1]
+
+
+@pytest.mark.parametrize("channel", ["write", "interaction"])
+def test_new_channels_are_host_numbered_and_audited(channel):
+    from study_route.activities.chat_turn import _audit_tool_slots
+    from study_route.runtime.gateway import Failure
+    from study_route.tools import BindContext, ToolCatalog, TurnView
+
+    tool = fixture_tool(channel, [])
+    catalog = ToolCatalog((tool,))
+    context = BindContext(view=TurnView(), prompt="")
+    first = catalog.bind(tool, {"key": "first"}, context)
+    second = catalog.bind(tool, {"key": "second"}, replace(context, prior=(first,)))
+    assert (first.slot, second.slot) == (f"{channel}.1", f"{channel}.2")
+
+    class Orphan:
+        def plan_checkpoints(self):
+            return []
+
+        def local_slots(self):
+            return [{"step": first.slot}]
+
+    with pytest.raises(Failure, match="model_output_invalid"):
+        _audit_tool_slots(Orphan(), catalog, 3, "")
+
+
+def test_observation_is_bounded_even_with_multiple_lists():
+    from study_route.activities.tool_steps import observe
+    from study_route.agent.runtime import encode_context
+    from study_route.tools import BoundTool
+
+    bound = BoundTool("fixture_read", "1.0.0", "read", "read.1", {}, {})
+    data = {f"field_{i}": ["x" * 3900] for i in range(50)}
+    observation = observe(
+        bound, ToolResult("read", information=data, wait={"private": "secret"}, effect_id="secret")
+    )
+    assert len(encode_context(observation)) <= 4096 and observation["truncated"]
+    assert "secret" not in encode_context(observation)

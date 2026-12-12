@@ -152,6 +152,13 @@ def is_action(step: str) -> bool:
     return step.partition(".")[0] in ACTION_CHANNELS
 
 
+def action_slots(db: sqlite3.Connection, tid: str) -> list[dict]:
+    rows = db.execute(
+        "SELECT step,state,attempts FROM runtime_calls WHERE turn_id=? ORDER BY rowid", (tid,)
+    )
+    return [dict(row) for row in rows if row["step"] != "search.seed" and is_action(row["step"])]
+
+
 def action_counts(db: sqlite3.Connection, tid: str) -> tuple[int, int]:
     """External starts and distinct tool actions. A seed has no start, retries reuse a slot."""
     rows = db.execute("SELECT step FROM runtime_calls WHERE turn_id=? AND attempts>0", (tid,))

@@ -4,16 +4,19 @@ The package deliberately has no imports from the chat activity, its context, job
 application composition root. Callers inject trusted domain readers and executors.
 """
 
+import hashlib
+import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, get_args
 
 from pydantic import BaseModel, ValidationError
 
 _NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _VERSION = re.compile(r"^[1-9][0-9]*\.[0-9]+\.[0-9]+$")
-_CHANNELS = frozenset({"local", "read", "external"})
+ToolChannel = Literal["local", "read", "external", "interaction", "write"]
+_CHANNELS = frozenset(get_args(ToolChannel))
 _BLOCKED_REASONS = frozenset(
     {
         "budget_exhausted",
@@ -112,11 +115,17 @@ class BindContext:
 class BoundTool:
     tool: str
     version: str
-    channel: Literal["local", "read", "external"]
+    channel: ToolChannel
     slot: str
     arguments: dict[str, Any]
     plan_arguments: dict[str, Any]
     authorized: Callable[[Any], bool] | None = None
+
+    def digest(self) -> str:
+        canonical = json.dumps(
+            self.plan_fields(), sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+        return hashlib.sha256(canonical.encode()).hexdigest()
 
     def plan_fields(self) -> dict[str, Any]:
         return {
@@ -138,10 +147,14 @@ class ToolSpec:
 
 @dataclass(frozen=True)
 class ToolResult:
-    channel: Literal["local", "read", "external"]
+    channel: ToolChannel
     receipt: dict | None = None
     information: dict | None = None
     search_query: str | None = None
+    status: str = "ok"
+    refs: tuple[str, ...] = ()
+    effect_id: str | None = None
+    wait: dict | None = None
 
 
 class ToolExecution(Protocol):
@@ -170,7 +183,7 @@ class ToolDefinition:
     version: str
     description: str
     parameters: type[BaseModel]
-    channel: Literal["local", "read", "external"]
+    channel: ToolChannel
     visible: Callable[[TurnView], bool]
     normalize: Callable[[BaseModel, BindContext], dict[str, Any]]
     restore: Callable[[dict[str, Any], BindContext], dict[str, Any]]
@@ -239,11 +252,11 @@ class ToolCatalog:
             raise ToolRejected("budget_exhausted")
         starts = sum(prior.channel == definition.channel for prior in context.prior)
         if definition.channel == "external":
-            if starts or (enforce_budget and not context.max_external):
+            if starts >= context.max_external:
                 raise ToolRejected("web_search_not_allowed")
-            return "external.1"
-        if definition.channel == "read":
-            return f"read.{starts + 1}"
+            return f"external.{starts + 1}"
+        if definition.channel != "local":
+            return f"{definition.channel}.{starts + 1}"
         if enforce_budget and starts >= context.max_local_starts:
             raise ToolRejected("budget_exhausted")
         return f"search.{starts + 1}"

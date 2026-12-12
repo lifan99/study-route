@@ -105,7 +105,15 @@ class GatewayCapability:
     publish_external: (
         Callable[[sqlite3.Connection, str, str, str, dict], tuple[str, list[dict]]] | None
     ) = None
-    external_steps: frozenset[str] = frozenset({"external.1"})
+    external_steps: frozenset[str] | None = None
+
+    def __post_init__(self):
+        if self.external_steps is None:
+            general = getattr(self.ports, "tool_protocol_version", None) == GENERAL_TOOL_PROTOCOL
+            count = self.ports.limits.max_external if general else 1
+            object.__setattr__(
+                self, "external_steps", frozenset(f"external.{i + 1}" for i in range(count))
+            )
 
 
 class Execution:
@@ -202,24 +210,20 @@ class Execution:
             db.execute("BEGIN")
             self._owned(db)
             rows = db.execute(
-                """SELECT checkpoint FROM runtime_calls WHERE turn_id=? AND step GLOB 'plan.*'
+                """SELECT step,checkpoint FROM runtime_calls WHERE turn_id=? AND step GLOB 'plan.*'
                    AND state='completed' AND checkpoint IS NOT NULL ORDER BY rowid""",
                 (self.tid,),
             ).fetchall()
+            if any(row["step"] != f"plan.{i}" for i, row in enumerate(rows)):
+                raise Failure("model_output_invalid")
             return [json.loads(row["checkpoint"]) for row in rows]
 
     def local_slots(self) -> list[dict]:
-        """Return non-seed local and external receipts; a slot without a plan is invalid."""
+        """Enumerate every non-seed tool slot in dispatch order."""
         with closing(self.open_db()) as db:
             db.execute("BEGIN")
             self._owned(db)
-            rows = db.execute(
-                """SELECT step,state,attempts FROM runtime_calls WHERE turn_id=?
-                   AND (step='search' OR step GLOB 'search.*' OR step='external.1' OR step GLOB 'read.*')
-                   AND step<>'search.seed' ORDER BY rowid""",
-                (self.tid,),
-            ).fetchall()
-            return [dict(row) for row in rows]
+            return ledger.action_slots(db, self.tid)
 
     def check_action_budget(self, db: sqlite3.Connection, limits: Limits, step: str) -> None:
         """Check new tool starts inside the same transaction that records the debit."""
