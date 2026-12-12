@@ -298,3 +298,33 @@ def test_recipient_pinned_before_first_chat_including_shared_preferences(tmp_pat
         finish(api, base, submit(api, base, "granted", memory=True))
         assert "LOCAL-MARKER" in str(script.packets) and "SHARED-MARKER" in str(script.packets)
         assert not api.get(f"/api/projects/{b}/chat-recipient").json()["enabled"]
+
+
+@pytest.mark.parametrize("transition", ["different", "paused"])
+def test_returning_recipient_does_not_restore_shared_defaults_via_new_project(tmp_path, transition):
+    from test_agent_memory import create
+
+    a, _, _ = setup(tmp_path, None)
+    script = ModelScript(answer_plan)
+    original = replace(counting_gateway(a, [], script, {}), all_model_projects=True)
+    with loopback(tmp_path, original, protocol=3) as api:
+        create(api, a, "PRIVATE-FIRST", "personal")
+    changed = replace(
+        original,
+        model=replace(original.model, base_url="http://127.0.0.1:9001/v1")
+        if transition == "different"
+        else replace(original.model, enabled=False),
+    )
+    with loopback(tmp_path, changed, protocol=3) as api:
+        url = f"/api/projects/{a}/chat-recipient"
+        state = api.get(url).json()
+        assert not state["enabled"]
+        if transition == "different":
+            api.put(url, json={"enabled": True, "revision": state["revision"]}).raise_for_status()
+            create(api, a, "PRIVATE-SECOND", "personal")
+    with loopback(tmp_path, original, protocol=3) as api:
+        pid = api.post("/api/projects", json={"title": "new", "goal": "goal"}).json()["id"]
+        path = f"/api/projects/{pid}"
+        finish(api, path, submit(api, path, "fresh", memory=True))
+        assert script.packets and "PRIVATE-" not in str(script.packets)
+        assert not api.get(path + "/chat-recipient").json()["enabled"]

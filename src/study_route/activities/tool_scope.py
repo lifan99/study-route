@@ -61,11 +61,23 @@ def observe(db, gateway):
             AND s.dispatch_blocker IS NULL)""",
         (current, legacy),
     )
-    if gateway.model.enabled and not gateway.shared_demo:
+    # A later switch back must not silently share preferences created in
+    # between. An empty digest permanently retires the implicit default.
+    configured = (
+        gateway.model.enabled
+        and not gateway.shared_demo
+        and (gateway.all_model_projects or bool(gateway.allowed_projects))
+    )
+    db.execute(
+        "UPDATE chat_initial_recipient SET recipient='' WHERE recipient<>? OR NOT ?",
+        (current, configured),
+    )
+    if configured:
         db.execute(
             """INSERT OR IGNORE INTO chat_initial_recipient VALUES(
-            1,COALESCE((SELECT recipient FROM chat_recipients ORDER BY rowid LIMIT 1),?))""",
-            (current,),
+            1,CASE WHEN EXISTS(SELECT 1 FROM chat_recipients WHERE recipient<>?)
+                THEN '' ELSE ? END)""",
+            (current, current),
         )
         for (pid,) in db.execute("SELECT id FROM projects").fetchall():
             bind_project(db, pid, gateway)
