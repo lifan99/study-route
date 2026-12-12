@@ -25,6 +25,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi import Path as PathParam
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -252,6 +253,8 @@ def create_app(
                 chat_gateway.library_policy,
                 previous_route=chat_gateway.legacy_library_route if general else None,
             )
+    if general and chat_accepting:
+        tool_scope.discard_revoked_waits(open_db, chat_gateway)
     chat = gateway.GatewayCapability(
         chat_gateway,
         version=2,
@@ -381,6 +384,21 @@ def create_app(
             ):
                 return JSONResponse({"detail": "此请求来自其他网页"}, status_code=403)
         response = await call_next(request)
+        if (
+            general
+            and chat_accepting
+            and request.method in {"PUT", "PATCH", "DELETE"}
+            and 200 <= response.status_code < 300
+        ):
+            # Shared preferences can affect another project's active wait.
+            project = (
+                None
+                if "memories" in request.url.path.split("/")
+                else request.path_params.get("project_id")
+            )
+            await run_in_threadpool(
+                tool_scope.discard_revoked_waits, open_db, chat_gateway, project
+            )
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Frame-Options"] = "SAMEORIGIN"

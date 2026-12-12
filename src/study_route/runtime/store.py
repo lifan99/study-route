@@ -156,6 +156,12 @@ def transition(
             row["id"],
         ),
     ).fetchone()
+    if row["capability"] == "chat" and (
+        phase == "canceled" or (phase == "failed" and "retry" not in actions(updated))
+    ):
+        from . import effects
+
+        effects.discard(db, row["id"])
     legacy = projection.publish(db, updated)
     db.execute(
         """INSERT INTO runtime_events(turn_id,seq,phase,revision,legacy_seq,wait_id,artifact_revision)

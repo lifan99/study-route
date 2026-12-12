@@ -2,10 +2,11 @@
 
 import hashlib
 import json
+from contextlib import closing
 from dataclasses import asdict, dataclass
 
 from study_route.agent.model import endpoint_identity
-from study_route.runtime import ledger
+from study_route.runtime import effects, ledger
 from study_route.runtime.contracts import Conflict, Denied
 from study_route.runtime.gateway import Failure
 from study_route.source_library import selection
@@ -102,6 +103,34 @@ def observe(db, gateway):
                 revision=revision+1 WHERE project_id=?""",
                 (current, pid),
             )
+
+
+def discard_revoked_waits(open_db, gateway, pid=None):
+    """Recheck only pending write cards on policy edits and startup.
+
+    A temporarily unavailable writer or a target conflict does not prove
+    withdrawal. Never close an applied, staged or indeterminate operation.
+    """
+    pending = """SELECT t.project_id,t.id,w.step FROM runtime_turns t INDEXED BY runtime_work
+        JOIN runtime_waits w ON w.turn_id=t.id AND w.wait_id=t.wait_id
+        JOIN runtime_effects e ON e.turn_id=t.id AND e.step=w.step
+        JOIN runtime_calls c ON c.turn_id=t.id AND c.step=w.step
+        WHERE t.phase='waiting_input' AND t.capability='chat' AND e.staged=0
+        AND e.kind IN ('preview','confirm') AND c.state='prepared'
+        AND (? IS NULL OR t.project_id=?)"""
+    with closing(open_db()) as db, db:
+        if not db.execute(pending, (pid, pid)).fetchone():
+            return
+        db.execute("BEGIN IMMEDIATE")
+        for project, tid, step in db.execute(pending, (pid, pid)).fetchall():
+            try:
+                _, scope = gateway.checked_sources(db, project, tid, action="resume")
+                effects.check_pending(db, tid, scope, dependencies(db, tid), gateway)
+            except Failure as exc:
+                if exc.reason in {"scope_changed", "egress_denied"}:
+                    effects.discard(db, tid, step)
+            except Conflict:
+                continue
 
 
 def status(db, pid, gateway):

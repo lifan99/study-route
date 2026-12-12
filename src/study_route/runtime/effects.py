@@ -203,11 +203,18 @@ def _rejected(db, tid, change):
            JOIN runtime_answers a USING(turn_id,wait_id)
            WHERE e.turn_id=:tid AND json_extract(a.answer,'$.choice')='reject'
            AND json_extract(e.draft,'$.area')=:area
-           AND ((json_extract(e.draft,'$.target')=:target
+           AND (((json_extract(e.draft,'$.target')=:target
+                  OR json_extract(e.draft,'$.target_hash')=:target_hash)
                  AND json_extract(e.draft,'$.operation')=:operation)
              OR (:area='file' AND :operation IN ('create','overwrite')
                  AND json_extract(e.draft,'$.operation') IN ('create','overwrite')))""",
-        dict(tid=tid, area=change.area, target=change.target, operation=change.operation),
+        dict(
+            tid=tid,
+            area=change.area,
+            target=change.target,
+            operation=change.operation,
+            target_hash=hashlib.sha256(change.target.encode()).hexdigest(),
+        ),
     ).fetchone()
 
 
@@ -266,7 +273,50 @@ def propose(db, scope: ToolScope, change: Change) -> Decision:
     return Decision("preview", change)
 
 
+def discard(db, tid, step=None):
+    """Drop candidate copies together. Never rewrite an applied receipt or its binding."""
+    plans = db.execute(
+        """SELECT p.step, json_extract(p.checkpoint,'$.slot') AS slot, e.draft
+           FROM runtime_calls p LEFT JOIN runtime_effects e
+             ON e.turn_id=p.turn_id AND e.step=json_extract(p.checkpoint,'$.slot')
+           LEFT JOIN runtime_calls c ON c.turn_id=e.turn_id AND c.step=e.step
+           WHERE p.turn_id=? AND p.step GLOB 'plan.*' AND p.state='completed'
+           AND json_extract(p.checkpoint,'$.channel')='write'
+           AND (? IS NULL OR e.step=?)
+           AND coalesce(json_extract(c.checkpoint,'$.status'),'')!='applied'
+           AND coalesce(e.kind,'')!='discarded'""",
+        (tid, step, step),
+    ).fetchall()
+    for plan, slot, raw in plans:
+        if raw:
+            draft = json.loads(raw)
+            keep = {
+                k: draft[k]
+                for k in ("area", "operation", "effect_id", "digest", "instruction_span", "refs")
+                if k in draft
+            }
+            keep["target_hash"] = hashlib.sha256(draft["target"].encode()).hexdigest()
+            db.execute(
+                """UPDATE runtime_effects SET kind='discarded',draft=?
+                WHERE turn_id=? AND step=?""",
+                (json.dumps(keep), tid, slot),
+            )
+        db.execute(
+            """UPDATE runtime_waits SET card=json_remove(card,'$.preview')
+               WHERE turn_id=? AND step=?""",
+            (tid, slot),
+        )
+        db.execute(
+            """UPDATE runtime_calls SET checkpoint=json_set(checkpoint,'$.arguments',
+               json_object('$discarded',json_extract(checkpoint,'$.binding_digest')))
+               WHERE turn_id=? AND step=?""",
+            (tid, plan),
+        )
+
+
 def _draft(row) -> Change:
+    if row["kind"] == "discarded":
+        raise Conflict("操作内容已清除")
     change = Change.model_validate_json(row["draft"])
     if (
         change.effect_id != row["effect_id"]
@@ -358,6 +408,7 @@ def decide(db, tid: str, wait_id: str, command: ToolResponse, *, ports=None) -> 
         raise Conflict("操作预览已改变")
     change = _draft(row)
     if command.choice == "reject":
+        _finish(db, row, "rejected", {})
         return Decision("deny", change)
     writer = ports.tool_catalog.writer(row["tool"], row["version"]) if ports else None
     if not writer:
@@ -396,6 +447,8 @@ def _finish(db, row, status, result):
     )
     if changed.rowcount != 1:
         raise Conflict("操作已结束")
+    if status in {"rejected", "denied"}:
+        discard(db, row["turn_id"], row["step"])
     return data
 
 
@@ -455,6 +508,12 @@ def commit_once(
 def _reserve(db, execution, bound, writer, scope, refs, limits):
     tid, step = execution.tid, bound.slot
     call = ledger.call(db, tid, step)
+    if bound.receipt_only and (
+        not call
+        or call["state"] != "completed"
+        or json.loads(call["checkpoint"] or "{}").get("status") not in {"denied", "rejected"}
+    ):
+        raise Conflict("已清除的操作不能再次执行")
     if not call:
         execution.check_action_budget(db, limits, step)
         change = _read(db, writer.draft, scope, bound.arguments).model_copy(update={"refs": refs})
@@ -482,7 +541,12 @@ def _reserve(db, execution, bound, writer, scope, refs, limits):
     row = db.execute(
         "SELECT * FROM runtime_effects WHERE turn_id=? AND step=?", (tid, step)
     ).fetchone()
-    if not row or row["binding"] != bound.digest():
+    if (
+        not row
+        or row["binding"] != bound.digest()
+        or (row["tool"], row["version"]) != (bound.tool, bound.version)
+        or (row["kind"] == "discarded") != bound.receipt_only
+    ):
         raise Conflict("原操作已改变")
     return row, call
 

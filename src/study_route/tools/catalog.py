@@ -136,7 +136,13 @@ class BoundTool:
     plan_arguments: dict[str, Any]
     authorized: Callable[[Any], bool] | None = None
 
+    @property
+    def receipt_only(self) -> bool:
+        return self.channel == "write" and self.plan_arguments.keys() == {"$discarded"}
+
     def digest(self) -> str:
+        if self.receipt_only:
+            return self.plan_arguments["$discarded"]
         canonical = json.dumps(
             self.plan_fields(), sort_keys=True, separators=(",", ":"), allow_nan=False
         )
@@ -387,6 +393,13 @@ class ToolCatalog:
         arguments = plan.get("arguments")
         if not isinstance(arguments, dict):
             raise ToolInputInvalid("工具计划参数无效")
+        if definition.channel == "write" and arguments.keys() == {"$discarded"}:
+            # A settled write has no recoverable parameters. The runtime will
+            # accept only a matching, completed negative receipt for this slot.
+            slot = self._expected_slot(definition, context, enforce_budget=False)
+            if slot != plan.get("slot") or arguments["$discarded"] != plan.get("binding_digest"):
+                raise ToolInputInvalid("操作回执与计划不符")
+            return BoundTool(name, version, "write", slot, {}, arguments)
         bound = self._bound(definition, arguments, context, enforce_budget=False)
         if plan.get("slot") != bound.slot:
             raise ToolInputInvalid("工具计划槽与绑定不符")

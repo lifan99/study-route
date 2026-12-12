@@ -721,3 +721,78 @@ def test_versioned_cancel_only_reclaims_bound_candidate(tmp_path, monkeypatch, c
     with routine(tmp_path, pid, script) as c:
         assert not c.get(endpoint(pid)).json()["files"]
         assert obj.exists() == changed
+
+
+@pytest.mark.parametrize("action", ["reject", "cancel", "recipient", "access"])
+def test_closed_draft_loses_all_candidate_copies_before_restart(tmp_path, monkeypatch, action):
+    from test_tool_waits import ask, reply
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, NAME, "PREVIOUS-CONTENT")
+    script = plans(write(content="DISCARDED-SECRET"), ask())
+    with manual_worker(tmp_path, pid, script, monkeypatch) as (c, service):
+        run = submit(c, base(pid), spec("dispose", "保存为" + NAME))
+        claim = service.claim()
+        assert service.finish(claim, service.execute(claim))
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert "DISCARDED-SECRET" in card["preview"]["diff"]
+        if action == "reject":
+            response = c.post(run + "/tool-response", json=choice(card, "reject"))
+            response.raise_for_status()
+        elif action == "cancel":
+            c.post(run + "/cancel").raise_for_status()
+        elif action == "recipient":
+            settings = base(pid) + "/chat-recipient"
+            rev = c.get(settings).json()["revision"]
+            c.put(settings, json={"revision": rev, "enabled": False}).raise_for_status()
+        else:
+            set_access(c, pid, False)
+        with closing(connect(tmp_path)) as db:
+            for table, column in (
+                ("runtime_effects", "draft"),
+                ("runtime_waits", "card"),
+                ("runtime_calls", "checkpoint"),
+            ):
+                rows = db.execute(
+                    f"SELECT {column} FROM {table} WHERE turn_id=?", (claim.turn_id,)
+                ).fetchall()
+                saved = [row[0] for row in rows]
+                assert saved and "DISCARDED-SECRET" not in str(saved)
+                assert "PREVIOUS-CONTENT" not in str(saved)
+    with routine(tmp_path, pid, script) as c:
+        if action == "access":
+            set_access(c, pid, True)
+        if action == "recipient":
+            rev = c.get(settings).json()["revision"]
+            c.put(settings, json={"revision": rev, "enabled": True}).raise_for_status()
+        assert c.post(run + "/tool-response", json=choice(card)).status_code == 409
+        if action == "reject":
+            assert (
+                c.post(run + "/tool-response", json=choice(card, "reject")).json()
+                == response.json()
+            )
+            next_card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+            c.post(run + "/tool-response", json=reply(next_card)).raise_for_status()
+            observed(c, run, "completed")
+            assert script.packets[-1]["tool_results"][0]["status"] == "rejected"
+            assert script.stages == ["plan", "plan", "plan", "answer"]
+        assert "DISCARDED-SECRET" not in str(script.packets)
+        assert c.get(item(pid, fid)).text == "PREVIOUS-CONTENT"
+
+
+def test_revocation_only_discards_affected_waits(tmp_path):
+    from test_agent_memory import two
+
+    a, _, b = setup(tmp_path, None)
+    script = plans(write(content="TWO-UNSENT"))
+    with two(tmp_path, a, b, script) as c:
+        runs = [submit(c, base(pid), spec("preview", "比较一下")) for pid in (a, b)]
+        one, other = [observed(c, run, "waiting")["chat_runtime"]["pending"] for run in runs]
+        set_access(c, a, False)
+        assert c.post(runs[0] + "/tool-response", json=choice(one)).status_code == 409
+        assert c.get(runs[1]).json()["chat_runtime"]["pending"] == other
+    with two(tmp_path, a, b, script) as c:
+        c.post(runs[1] + "/tool-response", json=choice(other)).raise_for_status()
+        receipt = get_effect(c, runs[1])
+        assert c.get(item(b, receipt["file_id"])).text == "TWO-UNSENT"
+        assert not c.get(endpoint(a)).json()["files"]

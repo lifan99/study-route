@@ -80,7 +80,10 @@ def pending(db, snapshot: Snapshot) -> WaitCard | None:
     ).fetchone()
     if not row:
         return None
-    card = WaitCard.model_validate_json(row[0])
+    payload = json.loads(row[0])
+    if payload.get("kind") == "decision" and "preview" not in payload:
+        return None
+    card = WaitCard.model_validate(payload)
     if card.expected_revision != snapshot.revision or card.wait_id != snapshot.wait_id:
         raise Conflict("待答内容已改变")
     return card
@@ -139,14 +142,12 @@ def clarification(db, tid, wait_seq):
         """SELECT w.card,a.answer FROM runtime_waits w
        JOIN runtime_events e USING(turn_id,wait_id)
        JOIN runtime_answers a USING(turn_id,wait_id)
-       WHERE w.turn_id=? AND e.legacy_seq=?""",
+       WHERE w.turn_id=? AND e.legacy_seq=? AND json_extract(w.card,'$.kind')='answer'""",
         (tid, wait_seq),
     ).fetchone()
     if not row:
         return None
     card = WaitCard.model_validate_json(row[0])
-    if card.kind != "answer":
-        return None
     answers = {a["question_id"]: a for a in json.loads(row[1])["answers"]}
     lines = []
     for q in card.questions:
