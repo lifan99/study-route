@@ -378,6 +378,9 @@ class ProbeSender:
                 change=f"passages[{len(packet['passages'])}]",
                 passage_id=passage["id"],
                 original_action=result.get("action"),
+                original_tool=result.get("tool"),
+                original_arguments_digest=result.get("arguments_digest"),
+                original_output_digest=result.get("output_digest"),
             )
             j.put(key, "diagnosis:request", plan)
             model.stage(
@@ -396,7 +399,12 @@ class ProbeSender:
 
 def observed(plan, obs):
     return plan | dict(
-        status="observed", after=obs["fingerprint"], action=obs["action"], tool=obs["tool"]
+        status="observed",
+        after=obs["fingerprint"],
+        action=obs["action"],
+        tool=obs["tool"],
+        arguments_digest=obs.get("arguments_digest"),
+        output_digest=obs.get("output_digest"),
     )
 
 

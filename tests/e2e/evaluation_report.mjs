@@ -52,6 +52,10 @@ try {
   await expect(cases).toContainText("交付 3/3");
   await expect(cases).toContainText("纠错 1/1");
   await expect(cases).toContainText("标准查询不唯一");
+  await expect(cases).toContainText("原查询未命中");
+  await expect(cases).toContainText("标准查询第 2 位");
+  await expect(cases).toContainText("服务渠道不同");
+  await expect(cases).toContainText("思考档位不同");
   await expect(cases).toContainText("路径不同");
   await expect(cases).toContainText("核对交付稿");
   await expect(cases).toContainText("javascript:alert(1)");
@@ -69,6 +73,11 @@ try {
   await reviewed.locator("summary").first().click();
   await expect(reviewed).toContainText("原判 · 独立失败 · 交付待复核 · 纠错待复核");
   await expect(reviewed).toContainText("复判 · 独立失败 · 交付成功 · 纠错成功");
+  await expect(reviewed).toContainText("重复供证");
+  await expect(reviewed).toContainText("search_materials → kb_files");
+  await expect(reviewed).toContainText("阶段输出有变化");
+  await expect(reviewed).toContainText("对照未领取名额");
+  await expect(reviewed).toContainText("未获授权");
   for (const id of ["A02","G02"]) {
     const row = cases.filter({hasText:id});
     await row.locator("summary").first().click();

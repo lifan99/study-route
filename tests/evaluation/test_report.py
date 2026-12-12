@@ -118,7 +118,18 @@ def pair(root):
                                 evidence_ids=["G01-attempt-2"],
                             )
                         ],
-                        control=dict(comparable=False, outcome="pass", differences=[]),
+                        control=dict(
+                            comparable=False,
+                            outcome="pass",
+                            differences=["provider_changed", "effort_changed"],
+                        ),
+                        search=dict(
+                            original=0,
+                            standard=5,
+                            original_rank=None,
+                            standard_rank=2,
+                            same_query=False,
+                        ),
                     ),
                 )
                 probe = Key("G01", "v1", "probe", 1)
@@ -347,6 +358,29 @@ def revised_batch(root, fields=("delivered", "rescued")):
             **dict.fromkeys(fields, True),
         ),
     )
+    j.put(
+        key,
+        "diagnosis:final",
+        dict(
+            refs=["ranking"],
+            findings=[],
+            eligible=["probe", "control"],
+            supplement=dict(
+                call_id="probe",
+                stage="plan",
+                repeated=True,
+                original_tool="search_materials",
+                tool="kb_files",
+                action_changed=True,
+                output_changed=True,
+                arguments_changed=None,
+            ),
+        ),
+    )
+    j.put(key, "diagnosis:skipped", dict(control=["authorization"]))
+    slot = Key("G01", "v1", "probe", 1)
+    j.put(slot, "diagnosis:claim", dict(ordinal=1, token=PRIVATE))
+    j.put(slot, "diagnosis:result", dict(status="observed", call_id="probe"))
     observe(j, bank["G02"], 1, False, answer="损坏内容请勿显示", broken=True)
     save_reassessment(j, dict(revision="标准二", thresholds=dict(critical=2, optional=2)))
     return j.snapshot()
@@ -411,3 +445,47 @@ def test_remeasurement_visible_without_original_or_valid_seal(root, tmp_path):
         if case["id"] in ("A02", "G02"):
             assert "标准二" in str(case["attempts"][0]["sections"])
             assert "需重测" in str(case["attempts"][0]["sections"])
+
+
+def test_diagnostics_show_comparisons_absent_authorization_and_limits(root):
+    current, _ = pair(root)
+    body = json.dumps(report._view(current, None), ensure_ascii=False)
+    for phrase in (
+        "原查询未命中",
+        "标准查询第 2 位",
+        "服务渠道不同",
+        "思考档位不同",
+        "标准查询不唯一",
+    ):
+        assert phrase in body
+    revised = revised_batch(root)
+    body = json.dumps(report._view(revised, None), ensure_ascii=False)
+    for phrase in (
+        "规划阶段",
+        "重复供证",
+        "search_materials → kb_files",
+        "阶段输出有变化",
+        "对照未领取名额",
+        "未获授权",
+    ):
+        assert phrase in body
+    assert PRIVATE not in body
+    # Legacy rounds kept only an action label. Two absent actions cannot
+    # establish that either the answer text or the proposed tool stayed equal.
+    events = next(
+        row["events"]
+        for row in revised["attempts"]
+        if row["key"] == asdict(Key("G01", "v1", "primary", 1))
+    )
+    detail = next(e["value"] for e in events if e["event"] == "diagnosis:final")
+    detail["supplement"] = dict(
+        call_id="probe", stage="answer", repeated=False, action_changed=False
+    )
+    for event in events:
+        if event["event"].startswith("verdict:"):
+            event["value"].pop("semantic_ids", None)
+            event["value"].pop("remaining_nodes", None)
+    original = deepcopy(revised)
+    legacy = json.dumps(report._view(revised, None), ensure_ascii=False)
+    assert "回答阶段" in legacy and "阶段输出变化未知" in legacy and "阶段输出未变" not in legacy
+    assert revised == original

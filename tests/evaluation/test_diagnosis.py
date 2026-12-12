@@ -486,3 +486,57 @@ def test_ambiguous_missing_evidence_cannot_choose_first(root, case):
     assert search_pair(app, item, f) == dict(status="skipped", reason="ambiguous_evidence")
     free = explain(item, (f,), v, {})
     assert free["evidence_id"] is None and "probe" not in free["eligible"]
+
+
+@pytest.mark.parametrize("mode", ["tool", "arguments", "answer", "same", "restricted"])
+def test_probe_compares_safe_outputs_not_only_action_label(root, case, mode):
+    item = book(case)
+    j, (key,), profile = fixed_batch(root, item)
+    probe = Key("A01", "v1", "probe", 1)
+    tail = "仅在补证后给出的后半段"
+
+    def reply(packet):
+        if mode in ("tool", "arguments"):
+            if packet["stage"] == "plan" and packet["passages"]:
+                return (
+                    request_tool("kb_files")
+                    if mode == "tool"
+                    else request_tool(SEARCH, query=QUERY)
+                )
+            return miss(packet)
+        if packet["stage"] == "answer":
+            suffix = "原样"
+            if packet["passages"] and mode != "same":
+                suffix = "<think>private" if mode == "restricted" else tail
+            return dict(text="正文" * 150 + suffix, citations=[])
+        return simple(packet)
+
+    with fixed_model(reply) as model:
+        with instance(j, key, item, profile, fixed_endpoint=model.endpoint) as app:
+            f = run_chat(app)
+            v = seal(j, item, key, f)
+        free = explain(item, (f,), v, {})
+        j.put(key, "diagnosis:free", free)
+        assert probe in select(j.snapshot())
+        j.put(probe, "diagnosis:claim", dict(ordinal=1, token="only"))
+        size = len(model.packets)
+        result = supplement(item, f, ProbeSender(app))
+        assert len(model.packets) == size + 1 and result["status"] == "observed"
+        assert tail not in str(result) and "<think>" not in str(j.read(probe))
+        details = explain(item, (f,), v, dict(supplement=result))["supplement"]
+        assert details["stage"] == ("plan" if mode in ("arguments", "tool") else "answer")
+        if mode == "tool":
+            assert details["action_changed"] is True
+            assert (details["original_tool"], details["tool"]) == (SEARCH, "kb_files")
+        if mode == "arguments":
+            assert details["arguments_changed"] is True
+        expected = None if mode == "restricted" else mode != "same"
+        assert details["output_changed"] is expected
+        no_digest = result | dict(original_output_digest=None)
+        if mode == "answer":
+            assert (
+                explain(item, (f,), v, dict(supplement=no_digest))["supplement"]["output_changed"]
+                is None
+            )
+        wrong_stage = result | dict(stage="plan" if result["stage"] == "answer" else "answer")
+        assert "supplement" not in explain(item, (f,), v, dict(supplement=wrong_stage))

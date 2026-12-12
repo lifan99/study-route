@@ -91,6 +91,7 @@ class Observation(BaseModel):
     action: Id | None = None
     tool: Id | None = None
     arguments_digest: Digest | None = None
+    output_digest: Digest | None = None
     answer: str | None = None
     usage: dict[str, NonNegativeInt] | None = None
     fixed: bool = False
@@ -245,7 +246,13 @@ def receipt(
         if ask_role:
             check_auxiliary(reply, ask_role, case, secret)
         elif case.scene.entry == "chat" and stage in ("plan", "answer", "verify"):
-            _validated(stage, reply, packet)
+            public = _validated(stage, reply, packet)
+            # Compare complete validated public outputs, never a truncated excerpt
+            # or provider envelope. A withheld result has no comparable digest.
+            if stage in ("plan", "answer") and not restricted(
+                "\n".join(decoded_strings(public)), case, secret
+            ):
+                result["output_digest"] = _digest(_dump(public))
         elif case.scene.entry != "chat" and stage in WORKFLOW_SCHEMAS:
             WORKFLOW_SCHEMAS[stage].model_validate(reply)
         else:
@@ -254,7 +261,9 @@ def receipt(
         result["status"] = "ok"
         result["action"] = _name(reply.get("action", reply.get("kind")))
         result["tool"] = _name(reply.get("tool"))
-        if isinstance(reply.get("arguments"), dict):
+        if isinstance(reply.get("arguments"), dict) and not restricted(
+            "\n".join(decoded_strings(reply["arguments"])), case, secret
+        ):
             result["arguments_digest"] = _digest(_dump(reply["arguments"]))
         if (
             stage == "answer"

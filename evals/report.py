@@ -67,6 +67,36 @@ _REASONS = dict(
     unknown_call="请求结果未知",
     unresolved_block="拦截原因未确认",
     ambiguous_standard_query="标准查询不唯一",
+    ambiguous_evidence="目标依据不唯一",
+    ambiguous_original_query="原查询不唯一",
+    no_standard_query="缺少标准查询",
+    ambiguous_passage="原文段落不唯一",
+    missing_passage="缺少目标段落",
+    truncated_target="目标段落已截断",
+    unsupported_history_or_web="不支持已有历史或网页",
+    unsupported_tool_history="不支持该工具历史",
+    unsupported_tool="无法复用原工具",
+    ambiguous_stage="原请求阶段不唯一",
+    unmatched_model="模型身份不符",
+    changed_search_results="检索结果已变",
+    changed_evidence_target="目标依据已变",
+    unavailable_scope_or_query="检索范围或查询不可用",
+    unavailable_scope_or_input="原范围或输入不可用",
+    unavailable_or_claimed="条件不足或名额已占用",
+    input_budget="超出输入上限",
+    input_fingerprint="原始请求指纹不符",
+    source_revoked="来源许可已撤销",
+    model_unavailable="模型不可用",
+    authorization="未获授权",
+    credential="缺少凭据",
+    price="缺少有效价格",
+    unsupported_peak_price="无法核验分时计价",
+    bounds="缺少计费上限",
+    route="缺少接收方",
+    chat_endpoint="聊天端点不受支持",
+    json_object="缺少 JSON 对象能力",
+    json_schema="缺少结构化输出能力",
+    unsupported_workflow_effort="专项不支持该思考档位",
     original_unavailable="原始证据不可得",
     unresolved="待对账",
     identifier="关键标识不符",
@@ -226,10 +256,52 @@ def _reassessments(events, item):
     return lines
 
 
+def _rank(search, field):
+    rank = search.get(field + "_rank")
+    if type(rank) is int and rank > 0:
+        return f"第 {rank} 位"
+    if field + "_rank" in search and rank is None and type(search.get(field)) is int:
+        return "未命中"
+    return "排名未知"
+
+
+def _supplement(detail):
+    stage = {"plan": "规划阶段", "answer": "回答阶段"}.get(detail.get("stage"), "阶段未知")
+    repeated = detail.get("repeated")
+    basis = {True: "重复供证", False: "追加原文段落"}.get(repeated, "是否重复供证未知")
+    change = {True: "有变化", False: "未变"}.get(detail.get("output_changed"), "变化未知")
+    yield f"补证据　{stage} · {basis} · 阶段输出{change}"
+    old, new = detail.get("original_tool"), detail.get("tool")
+    if old in TOOLS and new in TOOLS:
+        yield f"模型提出的工具　{old} → {new}"
+        if old == new:
+            arguments = {True: "有变化", False: "未变"}.get(
+                detail.get("arguments_changed"), "变化未知"
+            )
+            yield "参数摘要" + arguments
+    elif detail.get("stage") == "plan" and detail.get("action_changed") is True:
+        yield "规划动作发生变化，未执行补证后的提议。"
+    if repeated is True:
+        yield "原请求已含该段落，不能推断此前未送达。"
+    yield "只比较一次阶段输出，无法据此判定全题交付或归因。"
+
+
 def _diagnostics(key, events, all_events):
     d = events.get("diagnosis:final", events.get("diagnosis:free", {}))
     control = d.get("control", {})
     lines = []
+    if search := d.get("search"):
+        page = search.get("page")
+        target = f"同版第 {page} 页" if type(page) is int else "同一版本与页码"
+        query = {True: "查询词相同", False: "查询词不同"}.get(
+            search.get("same_query"), "查询词是否相同未知"
+        )
+        lines.append(
+            f"检索对照　{target} · 原查询{_rank(search, 'original')} · 标准查询{_rank(search, 'standard')} · {query}"
+        )
+        lines.append("仅核对授权范围内的检索排序，不能说明原请求已包含目标段落。")
+    elif (row := events.get("diagnosis:search", {})).get("status") == "skipped":
+        lines.append("检索对照跳过　" + _REASONS.get(row.get("reason"), "原因未知"))
     if outcome := control.get("outcome"):
         note = (
             "同分支，仅作参考"
@@ -237,15 +309,35 @@ def _diagnostics(key, events, all_events):
             else "路径不同或条件不一致，不可直接归因"
         )
         lines.append(f"对照　{OUTCOME[outcome]} · {note}")
+        for field, label in (
+            ("provider_changed", "服务渠道不同"),
+            ("effort_changed", "思考档位不同"),
+        ):
+            if field in control.get("differences", ()):
+                lines.append(label)
+        lines.append("同系列模型可能共享局限，单次成败不能确定责任。")
     for role in ("probe", "control"):
         extra = all_events.get(Key(key.case_id, key.revision, role, 1), {})
-        if extra.get("diagnosis:claim", {}).get("ordinal") != key.ordinal:
+        owner = extra.get("diagnosis:claim", {}).get("ordinal")
+        if owner != key.ordinal:
+            reasons = events.get("diagnosis:skipped", {}).get(role, [])
+            if reasons:
+                labels = "、".join(_REASONS.get(r, "原因未知") for r in reasons)
+                lines.append(f"{_ROLES[role]}未领取名额　{labels}")
+            elif role in d.get("eligible", ()):
+                why = f"已用于第 {owner} 次" if type(owner) is int else "原因未知"
+                lines.append(f"{_ROLES[role]}未领取名额　{why}")
             continue
-        skipped = extra.get("attempt:skipped", extra.get("diagnosis:result", {}))
-        if reason := skipped.get("reason"):
-            lines.append(f"{_ROLES[role]}跳过　{_REASONS.get(reason, '条件不足或不适用')}")
-        elif role == "probe" and skipped.get("status") == "observed":
-            lines.append("补证据　已观察，仅作诊断")
+        result = extra.get("attempt:skipped", extra.get("diagnosis:result", {}))
+        if reason := result.get("reason"):
+            status = "待对账" if result.get("status") == "unresolved" else "跳过"
+            lines.append(f"{_ROLES[role]}{status}　{_REASONS.get(reason, '条件不足或不适用')}")
+        elif role == "probe" and result.get("status") == "observed":
+            detail = d.get("supplement", {})
+            if result.get("call_id") and result["call_id"] == detail.get("call_id"):
+                lines.extend(_supplement(detail))
+            else:
+                lines.append("补证据　已观察，缺少匹配的对照记录，阶段输出变化未知。")
     return lines
 
 

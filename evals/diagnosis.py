@@ -272,6 +272,31 @@ def permission_blocked(tools, product):
     )
 
 
+def _probe_comparison(probe):
+    """Distinguish a changed action, its arguments, and the whole stage output."""
+
+    def changed(field):
+        old, new = probe.get("original_" + field), probe.get(field)
+        return old != new if old and new else None
+
+    action = changed("action")
+    arguments = None
+    if probe.get("original_action") == probe.get("action") == "use_tool":
+        action = changed("tool")
+        if action is False:
+            arguments = changed("arguments_digest")
+    output = changed("output_digest")
+    if action or arguments:
+        output = True
+    return dict(
+        original_tool=probe.get("original_tool"),
+        tool=probe.get("tool"),
+        action_changed=action,
+        arguments_changed=arguments,
+        output_changed=output,
+    )
+
+
 def explain(case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: Obj) -> Obj:
     objective = assess(case, facts)
     stages = {s.node_id: s for s in case.rubric.stages}
@@ -392,6 +417,8 @@ def explain(case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: O
             standard=len(pair["standard"]),
             original_rank=rank(pair["original"]),
             standard_rank=rank(pair["standard"]),
+            page=location["page"],
+            same_query=pair.get("same_query"),
         )
         if (
             first == "retrieval"
@@ -408,11 +435,17 @@ def explain(case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: O
         and target
         and evidence_id
         and probe.get("evidence_id") == evidence_id
-        and any(s.get("fingerprint") == probe.get("before") for s in target.sent)
+        and probe.get("before")
+        and probe.get("stage") in ("plan", "answer")
+        and sum(
+            s.get("fingerprint") == probe["before"] and s.get("stage") == probe["stage"]
+            for s in target.sent
+        )
+        == 1
     ):
         result["supplement"] = dict(
             call_id=probe["call_id"],
-            action_changed=probe["action"] != probe["original_action"],
+            **_probe_comparison(probe),
             stage=probe["stage"],
             repeated=probe["repeated"],
             caveat="再次提供同一原文仅观察反应，不能推断此前未送达或据此归咎模型。"
