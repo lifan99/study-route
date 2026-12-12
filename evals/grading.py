@@ -88,6 +88,9 @@ def pending(verdict, reason):
     return verdict.model_copy(update=dict(independent="pending", reason=reason, needs_judge=False))
 
 
+SCORED_REASONS = {"graded", "judge_delivery"}
+
+
 def scored(objective: Verdict, detail: Obj, *, critical=2, optional=1) -> Verdict:
     """An aggregate score cannot settle delivery for a different turn."""
     scores, refs = detail["scores"], detail["references"]
@@ -106,6 +109,8 @@ def scored(objective: Verdict, detail: Obj, *, critical=2, optional=1) -> Verdic
             updates["pending_review"] = tuple(
                 k for k in objective.pending_review if k != "delivered"
             )
+    if outcome == "pass" and updates.get("delivered", objective.delivered) is not True:
+        return pending(objective, "judge_delivery")
     return objective.model_copy(update=updates)
 
 
@@ -346,6 +351,6 @@ def grade(
         else:
             result = pending(verdict, detail["status"])
     j.put(key, "verdict:original", result.model_dump(mode="json"))
-    if result.reason == "graded" and identity_conflict(j.snapshot()):
+    if result.reason in SCORED_REASONS and identity_conflict(j.snapshot()):
         return pending(verdict, "judge_conflict")
     return result

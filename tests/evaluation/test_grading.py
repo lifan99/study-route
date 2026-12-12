@@ -524,3 +524,34 @@ def test_missing_objective_facts_require_new_measurement(root, item):
     assert (
         revised["verdict"]["independent"] == "pending" and revised["verdict"]["delivered"] is None
     )
+
+
+def test_pass_requires_confirmed_final_delivery(root, item):
+    item = _two_turns(item, final=[REPLY, JUDGE])
+    j, _, last, v = _two_results(root, item, scores())
+    assert v.independent == "pending" and v.delivered is None
+    assert v.pending_review == ("delivered",) and not v.needs_judge
+    assert _regraded(j)["independent"] == "pending"
+    assert _regraded(j, optional=2)["independent"] == "fail"
+    record(j, last.key, decision(last, "pass", delivered=True))
+    reviewed = verdicts(j.snapshot(), basis="reviewed")[last.key]
+    assert reviewed.independent == "pass" and reviewed.delivered is True
+    assert not reviewed.pending_review
+
+
+@pytest.mark.parametrize("fields", [dict(delivered=False), {}])
+def test_manual_pass_cannot_bypass_delivery(root, item, fields):
+    item = _two_turns(item, final=[REPLY, JUDGE])
+    j, _, last, _ = _two_results(root, item, scores())
+    with pytest.raises(ValueError):
+        record(j, last.key, decision(last, "pass", **fields))
+    assert not any(e["event"].startswith("review:") for e in j.read(last.key))
+
+
+def test_regrading_cannot_promote_missing_delivery(root, item):
+    item = _two_turns(item, final=[REPLY, JUDGE])
+    j, _, _, v = _two_results(root, item, scores(content=1, outcome="fail"))
+    assert v.independent == "fail"
+    rules = dict(revision="r3", thresholds=dict(critical=1, optional=1))
+    revised = reassess(j.snapshot(), rules)["attempts"][0]["verdict"]
+    assert revised["independent"] == "pending" and revised["delivered"] is None

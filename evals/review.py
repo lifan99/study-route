@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .cases import Id, Key, Obj, Text, _dump
 from .checks import Verdict
-from .grading import identity_conflict, pending, scored
+from .grading import SCORED_REASONS, identity_conflict, pending, scored
 from .journal import Journal
 from .profile import _digest
 from .suites import is_partial
@@ -76,6 +76,9 @@ def _manual(original: Verdict, v: Verdict, d: _Decision) -> Verdict:
         if field not in original.pending_review and value != changes.get(field, getattr(v, field)):
             raise ValueError("cannot amend verified delivery or rescue")
         changes[field] = value
+    # An independent pass needs either verified delivery or a grounded manual decision.
+    if d.independent == "pass" and changes.get("delivered", original.delivered) is not True:
+        raise ValueError("independent pass requires confirmed delivery")
     changes["pending_review"] = tuple(name for name in v.pending_review if name not in changes)
     if v.independent != d.independent:
         changes["reason"] = "manual"
@@ -92,7 +95,7 @@ def verdicts(snapshot: Obj, *, basis: str = "original") -> dict[Key, Verdict]:
         if "verdict:original" not in events:
             continue
         v = Verdict.model_validate_json(_dump(events["verdict:original"]))
-        if conflict and v.reason == "graded":
+        if conflict and v.reason in SCORED_REASONS:
             v = pending(_objective(events, v), "judge_conflict")
         if basis == "reviewed":
             original = _objective(events, v)
@@ -200,7 +203,7 @@ def reassess(snapshot: Obj, rubric: Obj) -> Obj:
                 facts = [events["facts:" + run] for run in v.evidence_ids]
                 if not facts or events["grading:seal"]["facts_digest"] != _digest(facts):
                     raise ValueError("missing or changed evidence")
-                if v.reason == "graded":
+                if v.reason in SCORED_REASONS:
                     detail = events["grading:detail"]
                     refs = detail["references"]
                     if not refs or not {r["run_id"] for r in refs.values()} <= set(v.evidence_ids):
