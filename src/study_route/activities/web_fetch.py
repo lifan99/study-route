@@ -7,11 +7,11 @@ import socket
 import ssl
 import time
 from collections.abc import Callable
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from queue import Empty, Queue
-from threading import BoundedSemaphore, Thread
+from threading import BoundedSemaphore, Thread, Timer
 from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit
 
 from .chat_web import link_id, safe_url
@@ -143,6 +143,12 @@ def _check(allowed, deadline):
     return _remaining(deadline)
 
 
+def _interrupt(conn):
+    # close() alone does not wake HTTPResponse's buffered socket.makefile().
+    with suppress(OSError):
+        conn.shutdown(socket.SHUT_RDWR)
+
+
 class PublicTransport:
     """The HTTP parser has no client state. Only the already checked IP reaches connect."""
 
@@ -177,6 +183,12 @@ class PublicTransport:
                 "Connection: close\r\n\r\n"
             ).encode("ascii")
             conn.settimeout(_check(allowed, deadline))
+            # HTTPResponse.begin() can consume arbitrarily slow headers even with
+            # a per-read socket timeout. Interrupt this exact connection at expiry.
+            timer = Timer(_remaining(deadline), _interrupt, args=(conn,))
+            timer.daemon = True
+            timer.start()
+            stack.callback(timer.cancel)
             conn.sendall(request)
             response = stack.enter_context(closing(http.client.HTTPResponse(conn)))
             response.begin()
@@ -362,7 +374,8 @@ def fetch_public(url: str, *, transport: PublicTransport, allowed: Callable[[], 
     """Bound wall time including DNS, slow streams and all redirects under one deadline."""
     deadline = time.monotonic() + TIMEOUT
     result = Queue(maxsize=1)
-    if not _READERS.acquire(blocking=False):
+    slots = _READERS
+    if not slots.acquire(blocking=False):
         return Page("unavailable", "busy")
 
     def run():
@@ -373,12 +386,13 @@ def fetch_public(url: str, *, transport: PublicTransport, allowed: Callable[[], 
         except TimeoutError:
             page = Page("unavailable", "timeout")
         except (OSError, ValueError, http.client.HTTPException):
-            page = Page("unavailable", "network_or_response")
+            reason = "timeout" if time.monotonic() >= deadline else "network_or_response"
+            page = Page("unavailable", reason)
         except Exception as exc:
             result.put(exc)
             return
         finally:
-            _READERS.release()
+            slots.release()
         result.put(page)
 
     # getaddrinfo has no native timeout. Bound outstanding workers and recheck the
@@ -386,7 +400,7 @@ def fetch_public(url: str, *, transport: PublicTransport, allowed: Callable[[], 
     try:
         Thread(target=run, daemon=True).start()
     except RuntimeError:
-        _READERS.release()
+        slots.release()
         return Page("unavailable", "busy")
     try:
         page = result.get(timeout=_remaining(deadline))

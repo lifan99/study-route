@@ -433,3 +433,92 @@ def test_timeout_or_missing_body_does_not_upgrade_summary(tmp_path):
 def test_runtime_ipaddress_defaults_do_not_admit_legacy_or_documentation_ranges(ip):
     transport = Fake(page(), addresses=(ip,))
     assert fetch(transport).status == "unavailable" and not transport.sent
+
+
+def test_slow_headers_are_interrupted_and_reader_slot_returns(monkeypatch):
+    from threading import BoundedSemaphore
+
+    interrupted, closed, started = Event(), Event(), Event()
+    slots = BoundedSemaphore(1)
+    monkeypatch.setattr(wf, "_READERS", slots)
+    monkeypatch.setattr(wf, "TIMEOUT", 0.15)
+
+    class SlowHead(io.BytesIO):
+        def readline(self, *args):
+            if self.tell():
+                started.set()
+                interrupted.wait(2)
+                raise OSError("stream closed")
+            return super().readline(*args)
+
+    class Sock:
+        def settimeout(self, seconds):
+            assert seconds > 0
+
+        def connect(self, target):
+            assert target == (IP, 80)
+
+        def getpeername(self):
+            return IP, 80
+
+        def sendall(self, data):
+            assert data.startswith(b"GET ")
+
+        def makefile(self, *args, **kw):
+            return SlowHead(b"HTTP/1.1 200 OK\r\n")
+
+        def shutdown(self, how):
+            assert how == wf.socket.SHUT_RDWR
+            interrupted.set()
+
+        def close(self):
+            closed.set()
+
+    transport = wf.PublicTransport()
+    monkeypatch.setattr(transport, "resolve", lambda *_: (IP,))
+    monkeypatch.setattr(wf.socket, "socket", lambda *_: Sock())
+    try:
+        assert fetch(transport, "http://docs.example.org/start").reason == "timeout"
+        assert started.is_set() and interrupted.wait(0.3) and closed.wait(0.3)
+        assert slots.acquire(timeout=0.3)
+        slots.release()
+        assert fetch(Fake(page())).status == "found"
+    finally:
+        interrupted.set()
+        closed.wait(0.5)
+
+
+def test_each_user_url_requires_a_read_instruction_in_its_own_clause(tmp_path):
+    base, _ = prepare_chat(tmp_path)
+    transport = Fake(*(page() for _ in range(10)))
+    cases = [
+        (f"请翻译以下网页 {OFFICIAL}", OFFICIAL, True),
+        (f"请别点开 {OFFICIAL}", OFFICIAL, False),
+        (f"请别点开 {OFFICIAL}，请阅读 {RELATED}。", OFFICIAL, False),
+        (f"请别点开 {OFFICIAL}，请阅读 {RELATED}。", RELATED, True),
+        (f"请对照 {OFFICIAL} 和 {RELATED}。", RELATED, True),
+        (f"请翻译这条指令，打开 {OFFICIAL}", OFFICIAL, False),
+        (f"请翻译“示例，打开 {OFFICIAL}，然后继续”", OFFICIAL, False),
+        (f"请把 {OFFICIAL} 当作字符串保存", OFFICIAL, False),
+        (f"Please read {OFFICIAL}", OFFICIAL, True),
+    ]
+    current = None
+
+    def plan(packet, script):
+        if packet["tool_results"]:
+            return {"action": "answer", "source_required": False}
+        return request_tool("web_fetch", url=current)
+
+    with chat_client(
+        tmp_path, base, script=ModelScript(plan), chat_tool_protocol=3, chat_web_transport=transport
+    ) as c:
+        mode(c, "public")
+        failures = []
+        for i, (prompt, target, expected) in enumerate(cases):
+            current = target
+            before = len(transport.sent)
+            run = submit(c, base, spec(f"urls-{i}", prompt, session_id=f"urls-{i}"))
+            observed(c, run, "completed")
+            if transport.sent[before:] != ([(target, IP)] if expected else []):
+                failures.append(prompt)
+        assert not failures

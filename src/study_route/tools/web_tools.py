@@ -21,24 +21,62 @@ class PageRequest(BaseModel):
 _URL = re.compile(r'(?<![\w@:/?&=.%-])https?://[^\s<>"“”《》，。；、！？（）]+', re.ASCII | re.I)
 
 
-_INDIRECT = re.compile(
-    r"不要|不许|不可|请勿|别(?:打开|访问|阅读|联网)|禁止|不允许|不必|无需|这句话|这条指令|"
-    r"翻译(?:这句|下面|以下)|转述|复述|假设|"
-    r"\b(?:do not|don't|never|translate (?:this|the following)|suppose)\b",
+# Preserve URL positions while parsing the user's request. A quoted instruction
+# or another clause cannot turn an adjacent destination into a permitted one.
+_QUOTED = re.compile(r'“[^”]*”|"[^"]*"|「[^」]*」|‘[^’]*’|`[^`]*`')
+_REPORTED = re.compile(
+    r"(?:翻译|复述|转述|解释)(?:这句|下列|以下|这条|下面).{0,6}(?:话|指令|命令|句子)|\btranslate (?:this|the following) (?:command|sentence)\b",
     re.I,
 )
+_READ = re.compile(
+    r"(?:(?:请你?|麻烦)?(?:帮我)?(?:打开|点开|访问|阅读|读|查阅|查看|参考|分析|翻译|总结|对照|对比|比较|核对)"
+    r"(?:一下)?(?:以下|下面|这|这个|这些|两个|这两个)?(?:的)?(?:网页|链接|网址|页面|文档|内容|网站)?"
+    r"|(?:please\s+)?(?:open|visit|check|read|translate|summarize|compare|review)"
+    r"(?:\s+(?:this|the following|these))?(?:\s+(?:pages?|websites?|links?))?)\s*[:：]?\s*",
+    re.I,
+)
+_LIST = re.compile(r"\x00(?:\s*(?:和|与|及|、|and|vs\.?)\s*\x00)*", re.I)
+
+
+def _requested(prompt):
+    if "\x00" in prompt:
+        return []
+    urls = _URL.findall(prompt)
+    text = _URL.sub("\x00", prompt)
+    text = _QUOTED.sub(lambda match: "引文" + "\x00" * match[0].count("\x00"), text)
+    requested = []
+    index = 0
+    for sentence in re.split(r"[。！？；;\n]", text):
+        reported = _REPORTED.search(sentence)
+        for part in re.split(r"[，,]", sentence):
+            count = part.count("\x00")
+            if not count:
+                continue
+            part = part.strip()
+            lead = _READ.match(part)
+            bare = text.strip().rstrip("。!?！？") == part
+            if (
+                not reported
+                and (lead or bare)
+                and _LIST.fullmatch(part[lead.end() if lead else 0 :])
+            ):
+                requested.extend(urls[index : index + count])
+            index += count
+    return requested
 
 
 def _destination(source, context):
-    if context.public_sources is None or _INDIRECT.search(context.prompt):
+    if context.public_sources is None:
         raise ToolRejected("web_search_not_allowed")
     if type(source) is int:
-        urls = _URL.findall(context.prompt)
+        urls = _requested(context.prompt)
         if source < 0 or source >= len(urls):
             raise ToolRejected("web_search_not_allowed")
         raw = urls[source]
     elif isinstance(source, str):
         raw = context.public_sources.links.get(source)
+        if raw and raw in _URL.findall(context.prompt) and raw not in _requested(context.prompt):
+            raise ToolRejected("web_search_not_allowed")
     else:
         raw = None
     if not raw or not web_fetch.public_url(raw):
@@ -50,7 +88,7 @@ def _normalize(args, context):
     source = args.link_id
     if source is None:
         try:
-            source = _URL.findall(context.prompt).index(args.url)
+            source = _requested(context.prompt).index(args.url)
         except ValueError:
             raise ToolRejected("web_search_not_allowed") from None
     raw = _destination(source, context)
