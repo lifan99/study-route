@@ -804,3 +804,52 @@ def test_revocation_only_discards_affected_waits(tmp_path):
         receipt = get_effect(c, runs[1])
         assert c.get(item(b, receipt["file_id"])).text == "TWO-UNSENT"
         assert not c.get(endpoint(a)).json()["files"]
+
+
+@pytest.mark.parametrize("operation", ["delete", "overwrite"])
+def test_memory_tool_change_discards_other_project_drafts_before_restart(tmp_path, operation):
+    from test_agent_memory import chat, create, entries, proposal, two
+
+    a, _, b = setup(tmp_path, None)
+    script = plans(write(content="PRIVATE-DRAFT"))
+    with two(tmp_path, a, b, script) as c:
+        old = create(c, a, "使用小步提示", "personal")
+        run = chat(c, a, "dependent", "整理一下")
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert script.packets[0]["memories"][0]["memory_id"] == old["id"]
+
+        def copies():
+            with closing(connect(tmp_path)) as db:
+                return {
+                    table: [
+                        row[0]
+                        for row in db.execute(
+                            f"SELECT {column} FROM {table} WHERE turn_id=?",
+                            (run.rsplit("/", 1)[1],),
+                        )
+                    ]
+                    for table, column in (
+                        ("runtime_effects", "draft"),
+                        ("runtime_waits", "card"),
+                        ("runtime_calls", "checkpoint"),
+                    )
+                }
+
+        assert all("PRIVATE-DRAFT" in str(rows) for rows in copies().values())
+        independent = chat(c, a, "unrelated", "整理一下", memory=False, session_id="other")
+        untouched = observed(c, independent, "waiting")["chat_runtime"]["pending"]
+        text = "" if operation == "delete" else "先看例题"
+        script._plan = plans(
+            proposal(text, operation=operation, memory_id=old["id"], version=1, scope="personal")
+        )._plan
+        prompt = "删除个人记忆" + old["text"] if not text else "把个人记忆改为" + text
+        change = chat(c, b, "change", prompt)
+        decision = observed(c, change, "waiting")["chat_runtime"]["pending"]
+        c.post(change + "/tool-response", json=choice(decision)).raise_for_status()
+        receipt = get_effect(c, change, "failed")
+        assert receipt["operation"] == operation and receipt["memory_id"] == old["id"]
+        assert [item["text"] for item in entries(c, a)] == ([text] if text else [])
+        assert {table for table, rows in copies().items() if "PRIVATE-DRAFT" in str(rows)} == set()
+        assert c.post(run + "/tool-response", json=choice(card)).status_code == 409
+        assert c.get(independent).json()["chat_runtime"]["pending"] == untouched
+        assert not c.get(endpoint(a)).json()["files"]

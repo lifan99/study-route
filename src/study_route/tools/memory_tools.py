@@ -1,5 +1,6 @@
 """Read authorized preferences or propose the user's own words."""
 
+import sqlite3
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -66,6 +67,18 @@ def _restore(args, context):
     return args
 
 
+def _after_commit(open_db, gateway, pid, receipt):
+    """An edited preference can invalidate write previews in other workspaces."""
+    if receipt["operation"] not in {"delete", "overwrite"} or receipt["duplicate"]:
+        return
+    affected = None if receipt["area"] == "personal_memory" else pid
+    try:
+        tool_scope.discard_revoked_waits(open_db, gateway, affected)
+    except sqlite3.Error:
+        # The grant check still blocks resume. Startup repeats the sweep.
+        pass
+
+
 def definitions(gateway):
     def execute(bound, execution):
         def read(db, pid, editions, passage):
@@ -101,6 +114,12 @@ def definitions(gateway):
             lambda view: view.may_use_memory,
             _normalize,
             _restore,
-            WriteTool(tool_scope.for_write, memory.draft, memory.version, memory.save),
+            WriteTool(
+                tool_scope.for_write,
+                memory.draft,
+                memory.version,
+                memory.save,
+                after_commit=_after_commit,
+            ),
         ),
     )

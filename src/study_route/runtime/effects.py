@@ -609,7 +609,9 @@ def execute(execution, bound):
         result = _result(commit_once(db, change.effect_id, publish, change=change))
     # Deferred housekeeping cannot revoke a durable receipt. The domain retries at startup.
     if writer.after_commit:
-        writer.after_commit(execution.open_db, change.effect_id)
+        # Use the assembled gateway. Definition-time adapters do not yet have
+        # the final tool protocol, catalog and current policy.
+        writer.after_commit(execution.open_db, ports, pid, result["receipt"])
     return result
 
 

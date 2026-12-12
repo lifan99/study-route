@@ -105,7 +105,9 @@ def definitions(gateway):
                 writes.version,
                 writes.apply,
                 stage=writes.prepare,
-                after_commit=writes.after_commit,
+                after_commit=lambda open_db, _ports, _pid, receipt: writes.after_commit(
+                    open_db, receipt["effect_id"]
+                ),
             ),
         ),
         tool(
