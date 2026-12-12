@@ -14,7 +14,7 @@ from study_route.agent.chat_model import ChatModelGateway
 from study_route.app import create_app
 
 
-def app_for(root, provider=None, projects=(), materials=None):
+def app_for(root, provider=None, projects=(), materials=None, *, protocol=None):
     gateway = (
         ChatGateway(
             model=provider,
@@ -28,6 +28,7 @@ def app_for(root, provider=None, projects=(), materials=None):
         root,
         runtime_v2=bool(gateway),
         chat_gateway=gateway,
+        chat_tool_protocol=protocol,
         enabled_activities={"chat"},
         research_sources={},
     )
@@ -133,7 +134,10 @@ def test_reasoning_is_frozen_per_turn_and_reaches_every_provider_request(tmp_pat
         ("max", ({"type": "enabled"}, "max")),
     ],
 )
-def test_auto_off_and_max_keep_the_existing_output_budget(tmp_path, effort, wire):
+@pytest.mark.parametrize("protocol,plan_cap", [(2, 8000), (None, 4000)])
+def test_auto_off_and_max_share_the_same_stage_reservations(
+    tmp_path, effort, wire, protocol, plan_cap
+):
     sent = []
 
     def complete(req):
@@ -151,14 +155,14 @@ def test_auto_off_and_max_keep_the_existing_output_budget(tmp_path, effort, wire
         api_key="fixture",
         transport=httpx.MockTransport(complete),
     )
-    with TestClient(app_for(tmp_path, model, [pid]), base_url=BASE) as api:
+    with TestClient(app_for(tmp_path, model, [pid], protocol=protocol), base_url=BASE) as api:
         tid = (
             submit(api, pid, **({"reasoning_effort": effort} if effort else {}))
             .raise_for_status()
             .json()["run_id"]
         )
         observed(api, urls(pid)[1] + "/turns/" + tid, "completed")
-    assert sent == [(*wire, 8000)] * 2
+    assert sent == [(*wire, plan_cap), (*wire, 8000)]
 
 
 def test_unsupported_route_and_legacy_refuse_an_explicit_level_before_dispatch(tmp_path):

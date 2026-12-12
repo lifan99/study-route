@@ -6,6 +6,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -32,13 +33,14 @@ from study_route.activities.chat_turn import ChatGateway
 from study_route.agent.chat_model import ChatModelGateway
 from study_route.db import connect
 from study_route.runtime import gateway
+from study_route.tools.searches import chat_tool_catalog
 
 NOTE = "月标规程规定，积水时不得启动纸轮。"
 PROMPT = "请说明指定规程里纸轮的启动条件。"
 RESOLVED = "按指定规程，纸轮能否在积水时启动？"
 
 
-def serve(root, pid, mids, pipe, stop, scenario, starts, provider):
+def serve(root, pid, mids, pipe, stop, scenario, starts, provider, legacy):
     def reply(req):
         packet = json.loads(req.content)["messages"][-1]["content"]
         packet = json.loads(packet)
@@ -77,6 +79,11 @@ def serve(root, pid, mids, pipe, stop, scenario, starts, provider):
         model=model, allowed_projects=frozenset({pid}), model_materials={pid: frozenset(mids)}
     )
 
+    if legacy:
+        gate = replace(
+            gate, tool_protocol_version=2, tool_catalog=chat_tool_catalog(gate, None, protocol=2)
+        )
+
     def broken_search(*args, **kwargs):
         raise gateway.Failure("execution_failed")
 
@@ -94,11 +101,11 @@ def serve(root, pid, mids, pipe, stop, scenario, starts, provider):
 
 
 @contextmanager
-def worker(root, pid, mids, scenario, starts=None, provider=None):
+def worker(root, pid, mids, scenario, starts=None, provider=None, *, legacy=False):
     parent, child = CTX.Pipe(duplex=False)
     stop = CTX.Event()
     proc = CTX.Process(
-        target=serve, args=(root, pid, mids, child, stop, scenario, starts, provider)
+        target=serve, args=(root, pid, mids, child, stop, scenario, starts, provider, legacy)
     )
     proc.start()
     child.close()
@@ -141,14 +148,23 @@ def submit(api, pid, material=None, *, prompt=PROMPT):
 
 
 @pytest.mark.parametrize(
-    ("scenario", "expected_searches"),
-    [("direct", 0), ("once", 1), ("duplicate", 2), ("second", 2), ("repeat_hit", 2)],
+    ("scenario", "expected_searches", "legacy"),
+    [
+        ("direct", 0, False),
+        ("once", 1, False),
+        ("duplicate", 2, True),
+        ("duplicate", 1, False),
+        ("second", 2, False),
+        ("repeat_hit", 2, False),
+    ],
 )
-def test_ordinary_chat_decisions_and_verbatim_source(tmp_path, scope, scenario, expected_searches):
+def test_ordinary_chat_decisions_and_verbatim_source(
+    tmp_path, scope, scenario, expected_searches, legacy
+):
     pid, doc = scope
     starts = CTX.Value("i", 0)
     prompt = "请解释为什么会有影子。" if scenario == "direct" else PROMPT
-    with worker(tmp_path, pid, [doc["id"]], scenario, starts) as (api, _):
+    with worker(tmp_path, pid, [doc["id"]], scenario, starts, legacy=legacy) as (api, _):
         tid = submit(api, pid, doc, prompt=prompt)
         url = urls(pid)[1] + "/turns/" + tid
         answer = observed(api, url, "completed")
@@ -351,7 +367,7 @@ def test_independent_verifier_offline_frozen_cases_and_denied_scope(tmp_path):
             "offline_plan": ["search:月标", "answer"],
             "citations": ["memo"],
             "expect_history": True,
-            "expect_memory": False,
+            "expect_memory": True,
         },
         {
             "id": "memory_on",
@@ -453,7 +469,7 @@ def test_independent_verifier_offline_frozen_cases_and_denied_scope(tmp_path):
         cases_by_id = {case["id"]: case for case in data["cases"]}
         assert cases_by_id["cited"]["checks"]["stage_output_caps"]
         assert {d["stage"]: d["output_cap"] for d in cases_by_id["cited"]["dispatch"]} == {
-            "plan": 8000,
+            "plan": 4000,
             "answer": 8000,
             "verify": 8000,
         }
@@ -729,11 +745,12 @@ def test_chat_progress_keeps_actions_and_events_on_one_read_snapshot(tmp_path, s
             release_provider.set()
 
 
-def test_source_free_history_survives_chat_gateway_configuration(tmp_path, scope):
+@pytest.mark.parametrize("legacy", [True, False])
+def test_source_free_history_across_chat_gateway_configuration(tmp_path, scope, legacy):
     pid, _ = scope
     starts = CTX.Value("i", 0)
     old, new = urls(pid)
-    with worker(tmp_path, pid, [], "direct", starts) as (api, _):
+    with worker(tmp_path, pid, [], "direct", starts, legacy=legacy) as (api, _):
         other = project(api)
         tid = submit(api, pid, prompt="为什么会有影子？")
         url = new + "/turns/" + tid
@@ -741,7 +758,14 @@ def test_source_free_history_survives_chat_gateway_configuration(tmp_path, scope
         original_calls = calls(api, url)
         assert original_calls["evidence"] == []
 
-    # The configured project must not affect access to a different project's saved answer.
+    # V2 kept these answers local. V3 also recorded a private project goal, so
+    # withdrawing the receiver hides the result even after it is restored.
+    if not legacy:
+        from study_route.activities import tool_scope
+
+        with closing(connect(tmp_path)) as db:
+            assert "goal" in tool_scope.dependencies(db, tid)
+    expected = "离线固定回答。" if legacy else None
     for selected in (None, other, pid):
         manager = (
             local_api(tmp_path)
@@ -750,11 +774,14 @@ def test_source_free_history_survives_chat_gateway_configuration(tmp_path, scope
         )
         with manager as instance:
             api = instance if selected is None else instance[0]
-            assert api.get(url).raise_for_status().json()["text"] == "离线固定回答。"
+            assert api.get(url).raise_for_status().json()["text"] == expected
             detail = api.get(old + "/activities/" + tid).raise_for_status().json()
-            assert detail["output"]["text"] == "离线固定回答。"
+            if legacy:
+                assert detail["output"]["text"] == "离线固定回答。"
+            else:
+                assert "离线固定回答。" not in str(detail)
             (saved,) = api.get(old + "/chats/session").raise_for_status().json()["messages"]
-            assert saved["text"] == "离线固定回答。" and saved["notice"] == ""
+            assert saved["text"] == expected and bool(saved["notice"]) is not legacy
             assert calls(api, url) == original_calls
     assert starts.value == 0
 

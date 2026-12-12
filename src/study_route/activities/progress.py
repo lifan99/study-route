@@ -157,6 +157,14 @@ def page(db: sqlite3.Connection, row: sqlite3.Row, after: int, *, runtime=None) 
                 db, runtime, row["project_id"], run_id
             )
             chat_runtime = chat_status(db, turn, visible=visible, output=output)
+            if (
+                runtime is not None
+                and chat_runtime.allowed_actions
+                and chat_runtime.phase != "reconciliation_required"
+                and not runtime.can_resume_chat(db, turn)
+            ):
+                reason = "capability_changed"
+                chat_runtime.allowed_actions = ["cancel"]
     end = last_seq(db, run_id)
     if after > end:
         raise SubmissionConflict("事件位置超出本次运行，请重新载入")

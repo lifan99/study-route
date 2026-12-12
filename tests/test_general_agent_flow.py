@@ -1,0 +1,277 @@
+"""Exercise normal activity submissions and their durable receipts on the production route."""
+
+from contextlib import closing
+from dataclasses import replace
+
+import pytest
+from chat_activity_client import chat_client
+from e2e.general_tools_fixture import (
+    BODY,
+    BOOK,
+    CONFLICT,
+    NAME,
+    RESULT,
+    SUMMARY,
+    fixed_model,
+    pages,
+    seed,
+)
+from test_activity_runs import observed, submit
+from test_chat_clarifications import clarify, request
+from test_chat_read_tools import Directory, definition, request_tool
+from test_chat_tool_planning import ModelScript, answer_plan
+from test_chat_web_sources import spec
+from test_library_revocation import search, setup_library
+from test_mixed_evidence import history
+from test_public_search import PROMPT, mode
+from test_tool_effects import choice
+from test_tool_waits import ask, reply
+from test_web_fetch import IP, OFFICIAL, RELATED
+from test_workspace_files import base, endpoint, item
+from test_workspace_writes import upload
+
+from study_route.db import connect
+from study_route.materials import library
+from study_route.tools import ToolResult
+
+
+def select(c, url, lid):
+    c.put(
+        url + "/chat-library-selection/private-chat",
+        json={"mode": "selected", "library_ids": [lid]},
+    ).raise_for_status()
+    mode(c, "public")
+
+
+def test_production_chat_roundtrip(tmp_path):
+    pid, lid, doc = seed(tmp_path)
+    script, transport, queries = fixed_model(), pages(), []
+    body = spec("compare", PROMPT, tools=["materials"])
+    with chat_client(
+        tmp_path,
+        base(pid),
+        script=script,
+        web=lambda q: queries.append(q) or [SUMMARY],
+        chat_web_transport=transport,
+    ) as c:
+        select(c, base(pid), lid)
+        run = submit(c, base(pid), body)
+        result = observed(c, run, "completed")
+        tid = run.split("/")[-1]
+        message = history(c, base(pid))
+        assert message["engine"] == 2 and message["id"] == tid
+        assert message["text"] == RESULT
+        assert script.stages == ["plan"] * 6 + ["answer", "verify"]
+        assert all(p["tool_protocol"] == 3 for p in script.packets)
+        # The planning instructions must permit authorized workspace file quotes
+        # alongside textbook citations and their distinct versioned identities.
+        plan = script.systems[0]
+        assert "只有 passages 可作为本地引文" not in plan
+        assert "file_id" in plan and "version" in plan and "offset" in plan
+        url = f"/api/v2/projects/{pid}/turns/{tid}/calls"
+        calls = c.get(url).raise_for_status().json()["calls"]
+        assert [r["max_tokens"] for r in calls if r["max_tokens"]] == [4000] * 6 + [8000, 8000]
+        assert sum(r["max_tokens"] for r in calls) == 40000
+        assert queries == ["FastAPI"] and transport.sent == [(OFFICIAL, IP), (RELATED, IP)]
+        assert [r["tool"] for r in script.packets[5]["tool_results"]] == [
+            "search_materials",
+            "search_web_summaries",
+            "web_fetch",
+            "web_fetch",
+            "write_file",
+        ]
+        (book,) = message["sources"]
+        (site,) = message["web_sources"]
+        assert (book["page"], book["material_id"], book["version"]) == (
+            42,
+            doc.material_id,
+            doc.version,
+        )
+        assert (site["kind"], site["url"], site["web_id"]) == ("page", RELATED, "page-3")
+        (saved,) = result["chat_runtime"]["effects"]
+        assert (saved["target"], saved["operation"], saved["version"]) == (NAME, "create", 1)
+        mode(c, "off")
+        text = c.get(item(pid, saved["file_id"]) + "?download=true").raise_for_status().text
+        for field in (
+            RESULT,
+            BOOK,
+            BODY,
+            "database.pdf",
+            "第 42 页",
+            doc.version,
+            "已读正文",
+            RELATED,
+        ):
+            assert field in text
+        assert OFFICIAL not in text
+        assert submit(c, base(pid), body) == run
+        assert c.get(base(pid) + "/runs/activity/receipts/compare").json()["run_id"] == tid
+        assert len(c.get(endpoint(pid)).json()["files"]) == 1
+        assert len(script.stages) == 8 and len(transport.sent) == 2 and len(queries) == 1
+
+
+def test_clarification_and_rejected_overwrite_survive_restart(tmp_path):
+    pid, lid, _ = seed(tmp_path)
+    script, transport, queries = fixed_model(), pages(), []
+
+    def client():
+        return chat_client(
+            tmp_path,
+            base(pid),
+            script=script,
+            web=lambda q: queries.append(q) or [SUMMARY],
+            chat_web_transport=transport,
+        )
+
+    with client() as c:
+        select(c, base(pid), lid)
+        fid = upload(c, pid, NAME).raise_for_status().json()["file_id"]
+        run = submit(c, base(pid), spec("reject", CONFLICT))
+        first = observed(c, run, "waiting")["chat_runtime"]["pending"]
+    with client() as c:
+        cmd = reply(first, options=("a",), text="")
+        old = c.post(run + "/tool-response", json=cmd).raise_for_status().json()
+        second = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert second["preview"]["operation"] == "overwrite"
+        assert first["wait_id"] != second["wait_id"]
+    with client() as c:
+        assert c.post(run + "/tool-response", json=cmd).raise_for_status().json() == old
+        c.post(run + "/tool-response", json=choice(second, "reject")).raise_for_status()
+        assert not observed(c, run, "completed")["chat_runtime"].get("effects")
+        assert c.get(item(pid, fid)).text == "local"
+        assert history(c, base(pid))["text"] == RESULT
+        assert queries == ["FastAPI"] and transport.sent == [(OFFICIAL, IP)]
+        assert script.stages == ["plan"] * 6 + ["answer", "verify"]
+
+
+def test_simple_chat_without_sources_or_plan(tmp_path):
+    pid, _, _ = seed(tmp_path)
+    script = fixed_model()
+    with chat_client(tmp_path, base(pid), script=script) as c:
+        run = submit(c, base(pid), spec("normal", "你好", web_requested=False))
+        state = observed(c, run, "completed")
+        assert not (state.get("chat_runtime") or {}).get("plan")
+        assert history(c, base(pid))["text"] == "普通回答。"
+        assert script.stages == ["plan", "answer"]
+        assert {"ask_user", "update_plan"} <= {tool["name"] for tool in script.packets[0]["tools"]}
+        assert (
+            script.packets[0]["selected_materials"] == 0 and script.packets[0]["tool_protocol"] == 3
+        )
+
+
+def test_old_receipt_never_redispatched(tmp_path):
+    pid, _, doc = setup_library(tmp_path)
+    prior = spec("old", "旧教材 PRIVATE", tools=["materials"])
+
+    def legacy_plan(packet, script):
+        return (
+            clarify(packet, script)
+            if packet["prompt"] == request()["prompt"]
+            else search(packet, script)
+        )
+
+    with chat_client(
+        tmp_path, base(pid), script=ModelScript(legacy_plan), chat_tool_protocol=2
+    ) as c:
+        old = submit(c, base(pid), prior)
+        observed(c, old, "completed")
+        original = history(c, base(pid))
+        assert original["sources"][0]["material_id"] == doc.material_id
+        answered = submit(c, base(pid), request("answered"))
+        cursor = observed(c, answered, "waiting")["last_seq"]
+        accepted = {"after": cursor, "answer": "第一版"}
+        c.post(answered + "/answer", json=accepted).raise_for_status()
+        observed(c, answered, "completed")
+        waiting = submit(c, base(pid), request())
+        wait = observed(c, waiting, "waiting")
+    fresh = ModelScript(answer_plan)
+    with chat_client(tmp_path, base(pid), script=fresh) as c:
+        assert submit(c, base(pid), prior) == old
+        assert history(c, base(pid))["text"] == original["text"]
+        assert history(c, base(pid))["sources"] == original["sources"]
+        receipt = c.post(answered + "/answer", json=accepted).raise_for_status().json()
+        assert receipt["run_id"] == answered.split("/")[-1] and receipt["state"] == "completed"
+        stale = c.post(
+            waiting + "/answer", json={"after": wait["last_seq"], "answer": "保存为旧文件.md"}
+        )
+        assert stale.status_code == 409 and "新开对话" in stale.json()["detail"]
+        status = c.get(waiting).raise_for_status().json()
+        assert status["reason"] == "capability_changed" and status["last_seq"] == wait["last_seq"]
+        assert status["chat_runtime"]["allowed_actions"] == ["cancel"]
+        snapshot = (
+            c.get(
+                waiting.replace("/api/projects/", "/api/v2/projects/").replace(
+                    "/runs/activity/", "/turns/"
+                )
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert snapshot["reason"] == "capability_changed" and snapshot["allowed_actions"] == [
+            "cancel"
+        ]
+        assert not fresh.packets and not c.get(endpoint(pid)).json()["files"]
+        c.post(waiting + "/cancel").raise_for_status()
+        observed(c, submit(c, base(pid), spec("fresh", "你好")), "completed")
+        assert "PRIVATE" not in str(fresh.packets) and fresh.stages == ["plan", "answer"]
+
+
+@pytest.mark.parametrize("finish", ["resume", "revoke", "cancel"])
+def test_probe_tool_does_not_special_case_chat(tmp_path, finish):
+    pid, lid, doc = setup_library(tmp_path)
+    starts = []
+
+    def execute(bound, execution):
+        def inspect(db, pid, editions, passage):
+            starts.append(dict(editions))
+            return {"information": library.file_page(db, editions, "", 0), "refs": []}
+
+        saved = execution.read_tool(bound.slot, inspect)
+        return ToolResult("read", information=saved["information"])
+
+    probe = replace(
+        definition("inspect_titles", Directory, execute, "查询当前选书"),
+        visible=lambda view: view.has_library,
+    )
+    steps = iter([request_tool(probe.name), ask(), {"action": "answer", "source_required": False}])
+    script = ModelScript(lambda *_: next(steps))
+    options = dict(script=script, chat_tool_definitions=(probe,))
+    with chat_client(tmp_path, base(pid), **options) as c:
+        run = submit(c, base(pid), spec("probe", "使用当前选书"))
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert probe.name in [t["name"] for t in script.packets[0]["tools"]]
+        assert "private33.txt" in str(script.packets[-1]) and "private33.txt" not in c.get(run).text
+        assert starts == [{doc.material_id: doc.version}]
+    script.packets.clear()
+    with chat_client(tmp_path, base(pid), **options) as c:
+        if finish == "cancel":
+            c.post(run + "/cancel").raise_for_status()
+        if finish == "revoke":
+            selection = base(pid) + "/chat-library-selection/private-chat"
+            c.put(selection, json={"mode": "none", "library_ids": []}).raise_for_status()
+            c.put(selection, json={"mode": "selected", "library_ids": [lid]}).raise_for_status()
+        res = c.post(run + "/tool-response", json=reply(card))
+        if finish == "resume":
+            res.raise_for_status()
+            observed(c, run, "completed")
+            assert script.stages == ["plan"] * 3 + ["answer"]
+        else:
+            assert res.status_code == 409 and not script.packets
+        assert len(starts) == 1
+        with closing(connect(tmp_path)) as db:
+            calls = db.execute(
+                "SELECT step,state FROM runtime_calls WHERE step LIKE 'read.%'"
+            ).fetchall()
+            assert [tuple(row) for row in calls] == [("read.1", "completed")]
+
+
+def test_preswitch_restart_uses_the_assembled_route(tmp_path):
+    pid, _, _ = setup_library(tmp_path)
+    script = ModelScript(search)
+    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=2) as c:
+        run = submit(c, base(pid), spec("old", "旧教材"))
+        observed(c, run, "completed")
+        record = history(c, base(pid))
+        assert record["sources"]
+    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=2) as c:
+        assert history(c, base(pid))["sources"] == record["sources"]

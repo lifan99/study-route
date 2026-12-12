@@ -1,22 +1,23 @@
 import { expect, test, type Page } from '@playwright/test';
-import type { ActivityDraft } from '../../src/api/client';
-import type { components, paths } from '../../src/api/generated';
+import type { ActivityDraft, ChatSettingsUpdate as SettingChange } from '../../src/api/client';
+import type { components } from '../../src/api/generated';
 import { progressPage } from './runPage';
 
 type Schemas = components['schemas'];
 type Setting = Schemas['ChatWebSettings'];
-type SettingChange = paths['/api/chat-settings']['put']['requestBody']['content']['application/json'];
 const legacy: SettingChange = {web_search_enabled:true, revision:7};
 const modern: SettingChange = {web_mode:'public', revision:7};
 // @ts-expect-error No setting without an explicit permission level.
 const missing: SettingChange = {revision:7};
 // @ts-expect-error A null legacy setting is not an authorization.
 const invalid: SettingChange = {revision:7, web_search_enabled:null};
+// @ts-expect-error Conflicting grants cannot be submitted together.
+const ambiguous: SettingChange = {revision:7, web_mode:'public', web_search_enabled:false};
 const nonChat: Schemas['Request'] = {activity:'diagram', prompt:'画图', request_id:'d'};
 const chatOff: ActivityDraft = {activity:'chat', prompt:'概括', memory:false};
 // @ts-expect-error Only ordinary chat accepts a memory field.
 const invalidActivity: ActivityDraft = {activity:'diagram', prompt:'画图', memory:false};
-void [legacy, modern, missing, invalid, nonChat, chatOff, invalidActivity];
+void [legacy, modern, missing, invalid, ambiguous, nonChat, chatOff, invalidActivity];
 
 const chat = '/#/projects/p/chat?session=s';
 const settings = '/#/settings?' + new URLSearchParams({return:chat.slice(1)});

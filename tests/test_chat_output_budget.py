@@ -2,6 +2,7 @@
 
 import json
 from contextlib import closing
+from dataclasses import replace
 from decimal import Decimal
 
 import httpx
@@ -17,6 +18,7 @@ from study_route.activities.chat_turn import ChatGateway
 from study_route.activities.turn_tools import TurnGateway
 from study_route.agent.chat_model import ChatModelGateway
 from study_route.db import connect
+from study_route.tools.searches import chat_tool_catalog
 
 
 @pytest.fixture
@@ -26,7 +28,7 @@ def scope(tmp_path):
         return pid, upload(c, pid, "月标规程禁止雨天启动。", "规程.txt")
 
 
-def gateway(scope, actions, sent, *, truncated=False, **limits):
+def gateway(scope, actions, sent, *, truncated=False, legacy=False, **limits):
     """A local provider records only stage and max_tokens from the actual outgoing JSON."""
     pid, doc = scope
     plans = iter(actions)
@@ -50,18 +52,24 @@ def gateway(scope, actions, sent, *, truncated=False, **limits):
     model = ChatModelGateway(
         enabled=True, base_url=OFFLINE, model="fixture", transport=httpx.MockTransport(provider)
     )
-    return ChatGateway(
+    gate = ChatGateway(
         model=model,
         allowed_projects=frozenset({pid}),
         model_materials={pid: frozenset({doc["id"]})},
         **limits,
     )
+    if legacy:
+        return replace(
+            gate, tool_protocol_version=2, tool_catalog=chat_tool_catalog(gate, None, protocol=2)
+        )
+    return gate
 
 
-def test_all_six_chat_calls_use_full_output_budget(tmp_path, scope):
+@pytest.mark.parametrize("legacy,plan_cap,total", [(True, 8000, 48000), (False, 4000, 32000)])
+def test_chat_reserves_output_for_answer_and_review(tmp_path, scope, legacy, plan_cap, total):
     pid, doc = scope
     sent = []
-    gate = gateway(scope, ["clarify", "search:月标", "search:绒舟", "answer"], sent)
+    gate = gateway(scope, ["clarify", "search:月标", "search:绒舟", "answer"], sent, legacy=legacy)
     with local_api(tmp_path, chat_gateway=gate) as api:
         tid = submit(api, pid, doc)
         url = urls(pid)[1] + "/turns/" + tid
@@ -77,28 +85,43 @@ def test_all_six_chat_calls_use_full_output_budget(tmp_path, scope):
             },
         ).raise_for_status()
         assert observed(api, url, "completed")["sources"][0]["version"] == doc["version"]
-        assert sent == [(s, 8000) for s in ("plan", "plan", "plan", "plan", "answer", "verify")]
+        assert sent == [("plan", plan_cap)] * 4 + [("answer", 8000), ("verify", 8000)]
         calls = api.get(url + "/calls").raise_for_status().json()["calls"]
-        assert sum(r["max_tokens"] for r in calls) == gate.turn_output_tokens == 48000
+        assert sum(r["max_tokens"] for r in calls) == total
+        assert gate.turn_output_tokens == 48000
         assert gate.max_model_calls == 8 and gate.max_searches == 2
 
 
-def test_operator_stage_and_remaining_turn_budget_restrict_chat(tmp_path, scope):
+@pytest.mark.parametrize(
+    "legacy,expected",
+    [
+        (True, [("plan", 1100), ("plan", 1100), ("answer", 1100), ("verify", 156)]),
+        (False, [("plan", 1100), ("plan", 785), ("answer", 785), ("verify", 785)]),
+    ],
+)
+def test_operator_stage_and_remaining_turn_budget_restrict_chat(tmp_path, scope, legacy, expected):
     pid, doc = scope
     sent = []
     gate = gateway(
-        scope, ["search:月标", "answer"], sent, stage_output_tokens=1100, turn_output_tokens=3456
+        scope,
+        ["search:月标", "answer"],
+        sent,
+        stage_output_tokens=1100,
+        turn_output_tokens=3456,
+        legacy=legacy,
     )
     with local_api(tmp_path, chat_gateway=gate) as api:
         tid = submit(api, pid, doc)
         assert observed(api, urls(pid)[1] + "/turns/" + tid, "completed")["sources"]
-    assert sent == [("plan", 1100), ("plan", 1100), ("answer", 1100), ("verify", 156)]
+    assert sent == expected
 
 
 def test_pre_upgrade_chat_without_a_stage_policy_keeps_its_original_caps(tmp_path, scope):
     pid, doc = scope
     sent = []
-    old = gateway(scope, ["clarify"], sent, stage_output_tokens=384, turn_output_tokens=6144)
+    old = gateway(
+        scope, ["clarify"], sent, stage_output_tokens=384, turn_output_tokens=6144, legacy=True
+    )
     with local_api(tmp_path, chat_gateway=old) as api:
         tid = submit(api, pid, doc)
         url = urls(pid)[1] + "/turns/" + tid
@@ -114,7 +137,7 @@ def test_pre_upgrade_chat_without_a_stage_policy_keeps_its_original_caps(tmp_pat
             "UPDATE runtime_gateway_scopes SET limits_json=json_set(limits_json,'$.stage_output_tokens',768) WHERE turn_id=?",
             (tid,),
         )
-    upgraded = gateway(scope, ["search:月标", "answer"], sent)
+    upgraded = gateway(scope, ["search:月标", "answer"], sent, legacy=True)
     with local_api(tmp_path, chat_gateway=upgraded) as api:
         api.post(
             url + "/commands",
@@ -131,18 +154,21 @@ def test_pre_upgrade_chat_without_a_stage_policy_keeps_its_original_caps(tmp_pat
     assert (TurnGateway().stage_output_tokens, TurnGateway().turn_output_tokens) == (768, 1024)
 
 
-def test_truncated_chat_plan_preserves_usage_and_cannot_publish(tmp_path, scope):
+@pytest.mark.parametrize("legacy,plan_cap", [(True, 8000), (False, 4000)])
+def test_truncated_chat_plan_preserves_usage_and_cannot_publish(tmp_path, scope, legacy, plan_cap):
     pid, doc = scope
     sent = []
-    with local_api(tmp_path, chat_gateway=gateway(scope, [], sent, truncated=True)) as api:
+    with local_api(
+        tmp_path, chat_gateway=gateway(scope, [], sent, truncated=True, legacy=legacy)
+    ) as api:
         tid = submit(api, pid, doc)
         url = urls(pid)[1] + "/turns/" + tid
         view = observed(api, url, "failed")
         assert view["reason"] == "model_output_truncated" and not view["text"]
         assert edition_count(tmp_path, tid) == 0
-        assert sent == [("plan", 8000)]
+        assert sent == [("plan", plan_cap)]
         (receipt,) = api.get(url + "/calls").json()["calls"]
-        assert receipt["usage"]["completion_tokens"] == receipt["max_tokens"] == 8000
+        assert receipt["usage"]["completion_tokens"] == receipt["max_tokens"] == plan_cap
 
 
 def test_native_chat_rejects_foreign_selection_before_dispatch(tmp_path, scope):

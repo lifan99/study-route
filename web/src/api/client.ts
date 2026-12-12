@@ -1,6 +1,9 @@
 import type { components } from './generated';
 
 type Schemas = components['schemas'];
+export type ChatSettingsUpdate =
+  | (Schemas['ChatWebSettingsUpdate'] & {web_search_enabled?: never})
+  | (Schemas['LegacyChatWebSettingsUpdate'] & {web_mode?: never});
 export type ActivityDraft = Omit<Schemas['Request'], 'request_id' | 'memory' | 'activity'> & (
   | {activity:'chat'; memory?: Schemas['Request']['memory']}
   | {activity:string; memory?: never}

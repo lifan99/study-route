@@ -81,8 +81,10 @@ class Steps:
                 return self.hits.popleft()
 
         gate = Gate(model=self.model_api)
+        # Exercise the original pure policy against its own decoder and limits.
+        # Protocol 3 reopens the real ledger for verification in test_general_agent_flow.
         self.ports = replace(
-            gate, tool_protocol_version=2, tool_catalog=chat_tool_catalog(gate, None)
+            gate, tool_protocol_version=2, tool_catalog=chat_tool_catalog(gate, None, protocol=2)
         )
         self.cache, self.queries, self.visible = {}, [], []
         self.hits = deque(hits)

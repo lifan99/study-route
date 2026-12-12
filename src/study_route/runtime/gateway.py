@@ -233,6 +233,9 @@ class Execution:
 
     def check_action_budget(self, db: sqlite3.Connection, limits: Limits, step: str) -> None:
         """Check new tool starts inside the same transaction that records the debit."""
+        # Other activities (e.g. research retries) own their own authorized slots.
+        if getattr(self.ports, "tool_protocol_version", None) != GENERAL_TOOL_PROTOCOL:
+            return
         external, actions = ledger.action_counts(db, self.tid)
         if actions >= limits.max_actions or (
             step.startswith("external.") and external >= limits.max_external

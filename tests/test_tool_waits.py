@@ -142,10 +142,14 @@ def test_revocation_hides_questions_and_prior_receipts(tmp_path):
         archived = c.post(endpoint, json=answer).raise_for_status().json()
         current = c.get(run).raise_for_status().json()
         saved = history(c, url)
-        assert saved.get("chat_runtime") == current["chat_runtime"] == {
-            "phase": "waiting_input",
-            "allowed_actions": ["cancel"],
-        }
+        assert (
+            saved.get("chat_runtime")
+            == current["chat_runtime"]
+            == {
+                "phase": "waiting_input",
+                "allowed_actions": ["cancel"],
+            }
+        )
         assert saved["clarifications"] == []
         for page in [archived, current, saved]:
             assert not any(
@@ -221,7 +225,7 @@ def test_group_answers_revision_is_not_event_cursor_and_plan_can_change(tmp_path
 def test_plain_chat_status_shape_and_protocol_2_catalog_are_unchanged(tmp_path):
     url, _ = prepare_chat(tmp_path)
     script = ModelScript(lambda *_: {"action": "answer", "source_required": False})
-    with chat_client(tmp_path, url, script=script) as c:
+    with chat_client(tmp_path, url, script=script, chat_tool_protocol=2) as c:
         run = submit(c, url, request())
         state = observed(c, run, "completed")["chat_runtime"]
         assert state == {"phase": "completed", "allowed_actions": []}

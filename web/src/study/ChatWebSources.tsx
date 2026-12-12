@@ -42,7 +42,10 @@ export function ChatWebSources({sources}: {sources?: ChatWebSource[]}) {
               <small> · {source.kind === 'page' ? '已读正文' : '仅摘要'}
                 {source.truncated && '（已截断）'}{source.date && ' · ' + source.date}</small>
               <blockquote className="verbatim">{source.quote}</blockquote>
-              <small>检索服务 {source.provider} · 快照版本 <code>{source.version}</code></small>
+              <details>
+                <summary>快照详情</summary>
+                <small>检索服务 {source.provider} · 快照版本 <code>{source.version}</code></small>
+              </details>
             </li>
           );
         })}

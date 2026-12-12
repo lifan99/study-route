@@ -214,7 +214,13 @@ test('小屏历史展示混合来源编号与快照等级，教材、文件均�
   await page.locator('summary').filter({hasText:'本轮计划'}).click();
   await expect(page.getByText('整理差异')).toBeHidden();
   const sources = page.getByRole('listitem');
-  await expect(sources.filter({hasText:'官方文档'})).toContainText(/\[1\].*已读正文.*截断/);
+  const official = sources.filter({hasText:'官方文档'});
+  await expect(official).toContainText(/\[1\].*已读正文.*截断/);
+  await expect(official.getByText(/已读正文.*2026-12-12/)).toBeVisible();
+  const version = official.getByText('a'.repeat(64), {exact:true});
+  await expect(version).toBeHidden();
+  await official.getByText('快照详情', {exact:true}).click();
+  await expect(version).toBeVisible();
   await expect(sources.filter({hasText:'教材'})).toContainText('[2]');
   await expect(sources.filter({hasText:'旧笔记'})).toContainText('[3]');
   await expect(sources.filter({hasText:'旧搜索'})).toContainText(/\[4\].*仅摘要/);

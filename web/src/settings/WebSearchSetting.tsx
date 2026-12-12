@@ -1,11 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { ApiError, request } from '../api/client';
+import { ApiError, request, type ChatSettingsUpdate } from '../api/client';
 import type { paths } from '../api/generated';
 
 const endpoint = '/api/chat-settings';
 
 type ChatSettings = paths['/api/chat-settings']['get']['responses'][200]['content']['application/json'];
-type ChatSettingsUpdate = paths['/api/chat-settings']['put']['requestBody']['content']['application/json'];
 type Mode = ChatSettings['web_mode'];
 type State = 'loading' | 'unsupported' | 'unreadable' | { saved: ChatSettings; mode: Mode; draft: Mode };
 

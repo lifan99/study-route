@@ -61,14 +61,20 @@ class Planner:
         }
 
 
-def web_app(root, pid, planner, lookup, *, opted=True, material=None):
+def web_app(root, pid, planner, lookup, *, opted=True, material=None, protocol=None):
     gate = ChatGateway(
         model=planner,
         max_model_calls=3,
         allowed_projects=frozenset([pid] if opted else []),
         model_materials={pid: frozenset({material})} if material else {},
     )
-    return create_app(root, runtime_v2=True, chat_gateway=gate, research_sources={"web": lookup})
+    return create_app(
+        root,
+        runtime_v2=True,
+        chat_gateway=gate,
+        research_sources={"web": lookup},
+        chat_tool_protocol=protocol,
+    )
 
 
 def set_enabled(client, enabled):
@@ -442,30 +448,52 @@ def test_web_parent_cannot_grant_consent_or_project_access_to_a_followup(tmp_pat
         assert planner.packets == before and queries == [QUERY]
 
 
-@pytest.mark.parametrize("stage", ["answer", "verify"])
-def test_revoking_web_consent_before_web_model_send_blocks_that_stage(tmp_path, stage):
+@pytest.mark.parametrize(
+    "protocol,stage,phase,reason",
+    [
+        (2, "answer", "completed", "web_search_revoked"),
+        (2, "verify", "completed", "web_search_revoked"),
+        (None, "answer", "completed", "web_search_revoked"),
+        # Once the answer saw the summary, revocation also fences publication.
+        (None, "verify", "failed", "scope_changed"),
+    ],
+)
+def test_revoking_web_consent_before_web_model_send_blocks_that_stage(
+    tmp_path, protocol, stage, phase, reason
+):
     pid, planner, sent = init_project(tmp_path), PausedStage(stage), []
 
     def lookup(query):
         sent.append(query)
         return [HIT]
 
-    with TestClient(web_app(tmp_path, pid, planner, lookup), base_url="http://localhost") as client:
+    with TestClient(
+        web_app(tmp_path, pid, planner, lookup, protocol=protocol), base_url="http://localhost"
+    ) as client:
         set_enabled(client, True)
         _, url = submit_web(client, pid)
         assert planner.started.wait(5)
         set_enabled(client, False)
         set_enabled(client, True)
         planner.release.set()
-        result = observed(client, url, "completed")
-        assert result["reason"] == "web_search_revoked"
+        result = observed(client, url, phase)
+        assert result["reason"] == reason
         assert result["external_sources"] == [] and stage not in [
             name for name, _ in planner.packets
         ]
         assert sent == [QUERY]
 
 
-def test_late_web_model_response_keeps_usage_but_discards_payload(tmp_path):
+@pytest.mark.parametrize(
+    "protocol,phase,reason",
+    [
+        (2, "completed", "web_search_revoked"),
+        (None, "failed", "scope_changed"),
+    ],
+)
+def test_late_web_model_response_keeps_usage_but_discards_payload(
+    tmp_path, protocol, phase, reason
+):
     pid, started, release = init_project(tmp_path), Event(), Event()
 
     class LateModel(Planner):
@@ -477,15 +505,17 @@ def test_late_web_model_response_keeps_usage_but_discards_payload(tmp_path):
             return result
 
     with TestClient(
-        web_app(tmp_path, pid, LateModel(), lambda _: [HIT]), base_url="http://localhost"
+        web_app(tmp_path, pid, LateModel(), lambda _: [HIT], protocol=protocol),
+        base_url="http://localhost",
     ) as client:
         set_enabled(client, True)
         tid, url = submit_web(client, pid)
         assert started.wait(5)
         set_enabled(client, False)
         release.set()
-        result = observed(client, url, "completed")
-        assert result["reason"] == "web_search_revoked" and result["external_sources"] == []
+        result = observed(client, url, phase)
+        assert result["reason"] == reason and result["external_sources"] == []
+        assert QUOTE not in str(result)
         with closing(connect(tmp_path)) as db:
             row = db.execute(
                 "SELECT state,checkpoint,usage FROM runtime_calls WHERE turn_id=? AND step='answer'",

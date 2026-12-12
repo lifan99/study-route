@@ -342,9 +342,11 @@ def test_v3_from_workspace_to_page_two(tmp_path, model):
             exposed = json.dumps(packets[start:], ensure_ascii=False)
             assert marker in exposed
             assert "Neighbor text" not in exposed and "PRIVATE-33" not in exposed
-            assert all(p["tool_protocol"] == 2 for p in packets[start:])
+            assert all(p["tool_protocol"] == 3 for p in packets[start:])
+            assert packets[start]["stage"] == "plan"
+            assert all(("tools" in p) == (p["stage"] == "plan") for p in packets[start:])
             assert all(
-                "search_web_summaries" not in [t["name"] for t in p["tools"]]
+                "search_web_summaries" not in [t["name"] for t in p.get("tools", [])]
                 for p in packets[start:]
             )
         assert len(c.get(libs + "/" + first + "/files").json()) == 33

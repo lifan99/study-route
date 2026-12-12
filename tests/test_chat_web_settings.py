@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from study_route.activities.chat_turn import ChatGateway
@@ -5,11 +6,13 @@ from study_route.agent.chat_model import ChatModelGateway
 from study_route.app import create_app
 
 
-def test_workspace_web_setting_is_strict_cas_and_persists(tmp_path):
+@pytest.mark.parametrize("protocol,fetch", [(2, False), (None, True)])
+def test_workspace_web_setting_is_strict_cas_and_persists(tmp_path, protocol, fetch):
     def build(**overrides):
         options = {
             "research_sources": {"web": lambda q: []},
             "runtime_v2": True,
+            "chat_tool_protocol": protocol,
             "chat_gateway": ChatGateway(
                 model=ChatModelGateway(
                     enabled=True, base_url="http://localhost:1/v1", model="fixed"
@@ -24,7 +27,7 @@ def test_workspace_web_setting_is_strict_cas_and_persists(tmp_path):
     initial = {
         "web_search_enabled": False,
         "web_mode": "off",
-        "web_fetch_available": False,
+        "web_fetch_available": fetch,
         "revision": 0,
         "web_search_configured": True,
         "web_search_available": True,

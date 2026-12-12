@@ -231,8 +231,29 @@ class TurnService:
             return PublicVisibility("unavailable")
         return self._public_visibility(db, row, sources)
 
+    def can_resume_chat(self, db, row) -> bool:
+        """A worker can only claim the exact route pinned at admission, including tool protocol."""
+        chat = self.capabilities.get("chat")
+        pinned = ledger.scope(db, row["id"])
+        return bool(
+            isinstance(chat, gateway.GatewayCapability)
+            and chat.version == row["capability_version"]
+            and pinned is not None
+            and pinned["route_id"] == chat.ports.route_id
+        )
+
     def public_snapshot(self, db, row, snapshot: Snapshot | None = None) -> Snapshot:
         result = snapshot if snapshot is not None else store.snapshot(row)
+        if (
+            snapshot is None
+            and row["capability"] == "chat"
+            and result.allowed_actions
+            and result.phase != "reconciliation_required"
+            and not self.can_resume_chat(db, row)
+        ):
+            result = result.model_copy(
+                update={"reason": "capability_changed", "allowed_actions": ["cancel"]}
+            )
         if (
             result.text is not None
             or result.question is not None
@@ -358,10 +379,6 @@ class TurnService:
     def _apply(
         self, db: sqlite3.Connection, row: sqlite3.Row, cmd: TurnCommand | ToolResponse, origin: str
     ) -> Snapshot:
-        if row["capability"] == "chat" and cmd.action in {"answer", "retry"}:
-            chat = self.capabilities.get("chat")
-            if chat is None or chat.version != row["capability_version"]:
-                raise Conflict("旧聊天不能继续，请新开对话")
         tid = row["id"]
         request = cmd.model_dump_json()
         # Preserve historical receipts in their original namespace. Activity transports
@@ -398,6 +415,14 @@ class TurnService:
                 result = Snapshot.model_validate_json(prior["receipt"])
                 self._receipt(db, tid, origin, cmd, request, result)
                 return result
+        # Previously accepted commands above may return their receipt. A new answer
+        # or retry must never strand an old turn in a queue no worker can claim.
+        if (
+            row["capability"] == "chat"
+            and cmd.action in {"answer", "retry"}
+            and not self.can_resume_chat(db, row)
+        ):
+            raise Conflict("旧聊天不能继续，请新开对话")
         if cmd.expected_revision != row["revision"] or cmd.action not in store.actions(row):
             raise Conflict("回合阶段已改变或不可执行此命令")
         if isinstance(cmd, ToolResponse):

@@ -1691,7 +1691,7 @@ def _drill_child(root, pid, mids, sock, accepting, block_prompt, started, releas
             if block_prompt and packet["prompt"] == block_prompt and not packet["searches"]:
                 started.set()
                 assert release.wait(30)
-            assert packet["tool_protocol"] == 2
+            assert packet["tool_protocol"] == 3
             body = local_answer(packet) if not packet["searches"] else answer_plan(packet, None)
         elif packet["stage"] == "answer":
             with counters.get_lock():
@@ -2136,7 +2136,7 @@ def test_prior_capability_keeps_frozen_checkpoints_while_current_work_finishes(
         with closing(connect(tmp_path)) as db:
             return {
                 table: [
-                    tuple(row)
+                    dict(row)
                     for row in db.execute(
                         f"SELECT * FROM {table} WHERE {column} IN (SELECT value FROM json_each(?)) ORDER BY rowid",
                         (json.dumps(ids),),
@@ -2168,7 +2168,11 @@ def test_prior_capability_keeps_frozen_checkpoints_while_current_work_finishes(
                 .json()
             )
             assert prior["phase"] == phase
-        assert stored() == before
+        after = stored()
+        # The old fixture predates file citations. Compare every original column.
+        for row in after["runtime_turns"]:
+            assert row.pop("file_sources") == "[]"
+        assert after == before
 
 
 def test_unknown_model_receipt_is_not_resent_under_a_new_decoder(tmp_path):

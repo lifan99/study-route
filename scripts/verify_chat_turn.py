@@ -453,7 +453,8 @@ def run_suite(root, data, wire, model, key, report, show):
                 == case.searches,
                 # The runner installs the default chat policy and opens a fresh turn per case.
                 "stage_output_caps": all(
-                    d["output_cap"] == CHAT_STAGE_OUTPUT_TOKENS for d in wire.records
+                    d["output_cap"] == (4000 if d["stage"] == "plan" else CHAT_STAGE_OUTPUT_TOKENS)
+                    for d in wire.records
                 ),
                 "calls_reconciled": sum(
                     c["attempts"] for c in steps if not c["step"].startswith("search")

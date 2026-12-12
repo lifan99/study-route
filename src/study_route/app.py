@@ -229,9 +229,8 @@ def create_app(
         web_accepting=chat_accepting and "chat" in enabled,
         shared_demo=demo,
     )
-    initial_gateway = chat_gateway
     if chat_gateway.tool_catalog is None:
-        protocol = chat_tool_protocol or 2
+        protocol = GENERAL_TOOL_PROTOCOL if chat_tool_protocol is None else chat_tool_protocol
         catalog = chat_tool_catalog(
             chat_gateway,
             web_provider,
@@ -250,7 +249,7 @@ def create_app(
                 tool_scope.observe(db, chat_gateway)
             library_selection.observe_model_policy(
                 db,
-                (chat_gateway if general else initial_gateway).library_policy,
+                chat_gateway.library_policy,
                 previous_route=chat_gateway.legacy_library_route if general else None,
             )
     chat = gateway.GatewayCapability(
@@ -951,7 +950,7 @@ def main() -> None:
         create_app(
             runtime_v2=bool(projects or args.chat_model_all_projects),
             chat_gateway=chat_gateway,
-            chat_tool_protocol=2 if chat_gateway is not None else None,
+            chat_tool_protocol=GENERAL_TOOL_PROTOCOL,
             study_v2=args.study_v2,
             solve_v2=args.solve_v2,
             research_v2=args.research_v2,
