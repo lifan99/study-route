@@ -8,7 +8,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from uuid import uuid4
 
-from . import gateway, ledger, store
+from . import gateway, interactions, ledger, store
 from .contracts import (
     ActivitySubmission,
     Answer,
@@ -24,6 +24,7 @@ from .contracts import (
     StepInput,
     Stop,
     Submission,
+    ToolResponse,
     TurnCommand,
     Wait,
 )
@@ -236,6 +237,13 @@ class TurnService:
                 raise Denied("请使用此能力的专用入口")
             return self.public_snapshot(db, row, self._apply(db, row, cmd, "v2"))
 
+    def tool_response(self, project_id: str, tid: str, cmd: ToolResponse) -> Snapshot:
+        with self._write() as db:
+            row = store.load(db, project_id, tid)
+            if row["capability"] != "chat":
+                raise Conflict("请使用对应活动的命令")
+            return self._apply(db, row, cmd, "activity")
+
     def legacy_command(
         self,
         project_id: str,
@@ -325,7 +333,7 @@ class TurnService:
         return self._apply(db, row, cmd, "native")
 
     def _apply(
-        self, db: sqlite3.Connection, row: sqlite3.Row, cmd: TurnCommand, origin: str
+        self, db: sqlite3.Connection, row: sqlite3.Row, cmd: TurnCommand | ToolResponse, origin: str
     ) -> Snapshot:
         if row["capability"] == "chat" and cmd.action in {"answer", "retry"}:
             chat = self.capabilities.get("chat")
@@ -335,7 +343,7 @@ class TurnService:
         request = cmd.model_dump_json()
         # Preserve historical receipts in their original namespace. Activity transports
         # share the same key for every newly accepted command on a structured turn.
-        if row["artifact"] is not None:
+        if row["artifact"] is not None or isinstance(cmd, ToolResponse):
             origin = "activity"
             other = db.execute(
                 """SELECT 1 FROM runtime_commands c JOIN runtime_turns t ON t.id=c.turn_id
@@ -353,6 +361,10 @@ class TurnService:
                 raise Conflict("命令编号已用于不同内容")
             return Snapshot.model_validate_json(saved["receipt"])
         if isinstance(cmd, Answer):
+            if db.execute(
+                "SELECT 1 FROM runtime_waits WHERE turn_id=? AND wait_id=?", (tid, cmd.wait_id)
+            ).fetchone():
+                raise Conflict("请使用原问题卡回答")
             prior = db.execute(
                 "SELECT answer,receipt FROM runtime_answers WHERE turn_id=? AND wait_id=?",
                 (tid, cmd.wait_id),
@@ -365,7 +377,23 @@ class TurnService:
                 return result
         if cmd.expected_revision != row["revision"] or cmd.action not in store.actions(row):
             raise Conflict("回合阶段已改变或不可执行此命令")
+        if isinstance(cmd, ToolResponse):
+            cap = self.capabilities.get("chat")
+            if (
+                not isinstance(cap, gateway.GatewayCapability)
+                or cap.version != row["capability_version"]
+            ):
+                raise Conflict("此聊天不能继续")
+            scope = ledger.scope(db, tid)
+            if not scope or scope["route_id"] != cap.ports.route_id or scope["dispatch_blocker"]:
+                raise Conflict("聊天权限已改变")
+            try:
+                gateway.verified_editions(db, cap, row["project_id"], tid, scope, action="resume")
+            except gateway.Failure:
+                raise Conflict("聊天权限已改变") from None
+            answer = interactions.accept(db, store.snapshot(row), cmd)
         if isinstance(cmd, Answer):
+            answer = cmd.answer
             if cmd.wait_id != row["wait_id"]:
                 raise Conflict("等待问题已改变")
             db.execute("UPDATE runtime_turns SET answer=? WHERE id=?", (cmd.answer, tid))
@@ -396,13 +424,13 @@ class TurnService:
             reason="canceled" if cmd.action == "cancel" else None,
         )
         result = store.snapshot(updated)
-        if updated["artifact"] is not None:
-            self.projection.record_operation(db, updated)
-        if isinstance(cmd, Answer):
+        if isinstance(cmd, (Answer, ToolResponse)):
             db.execute(
                 "INSERT INTO runtime_answers VALUES(?,?,?,?)",
-                (tid, cmd.wait_id, cmd.answer, result.model_dump_json()),
+                (tid, cmd.wait_id, answer, result.model_dump_json()),
             )
+        if updated["artifact"] is not None or isinstance(cmd, ToolResponse):
+            self.projection.record_operation(db, updated)
         self._receipt(db, tid, origin, cmd, request, result)
         return result
 
@@ -411,7 +439,7 @@ class TurnService:
         db: sqlite3.Connection,
         tid: str,
         origin: str,
-        cmd: TurnCommand,
+        cmd: TurnCommand | ToolResponse,
         request: str,
         result: Snapshot,
     ) -> None:

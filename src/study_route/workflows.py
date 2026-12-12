@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, model_serializer
 
-from study_route.runtime.contracts import Action, Phase
+from study_route.runtime.contracts import Action, Phase, PlanProgress, WaitCard
 from study_route.turns.questions import SubmissionConflict
 
 RunKind = Literal["study", "activity"]
@@ -17,6 +17,7 @@ PUBLIC_REASONS = {
     "confirm_proposal",
     "confirm_outline",
     "clarification_required",
+    "tool_input_required",
     "interrupted",
     "worker_lost",
     "model_unavailable",
@@ -60,6 +61,13 @@ class RunEvent(BaseModel):
 class ChatRuntimeStatus(BaseModel):
     phase: Phase
     allowed_actions: list[Action]
+    plan: PlanProgress | None = None
+    pending: WaitCard | None = None
+    effects: list[dict] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        return {k: v for k, v in handler(self).items() if v is not None}
 
 
 class RunPage(BaseModel):

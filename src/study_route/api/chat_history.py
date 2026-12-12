@@ -5,8 +5,10 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Query
 
-from study_route.activities import chat_trace, chat_visibility, jobs, learning_handoff
+from study_route.activities import chat_trace, chat_visibility, jobs, learning_handoff, progress
 from study_route.agent import vision
+from study_route.runtime import interactions
+from study_route.runtime import store as runtime_store
 from study_route.runtime.contracts import PublicVisibility
 from study_route.source_library import selection
 from study_route.turns import questions, store
@@ -100,9 +102,22 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                 visible = (
                     show_question if output.get("kind") == "clarification" else read.answer_visible
                 )
+                status = {}
+                structured = row["engine_version"] == 2 and interactions.present(db, row["id"])
+                if (
+                    structured
+                    and show_question
+                    and progress.interaction_visible(db, runtime, project_id, row["id"], read=read)
+                ):
+                    status = {
+                        "chat_runtime": progress.chat_status(
+                            db, runtime_store.load(db, project_id, row["id"]), visible=True
+                        )
+                    }
                 history.append(
                     {
                         "id": row["id"],
+                        **status,
                         **(
                             {"learning_handoff": output["learning_handoff"]}
                             if visible and output.get("learning_handoff")
@@ -123,6 +138,7 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                                 "answer": c["answer"],
                             }
                             for c in jobs._clarifications(db, row["id"])
+                            if not structured or status
                         ],
                         "notice": "本轮资料权限或版本已变更，原答复暂不可展示。"
                         if not visible

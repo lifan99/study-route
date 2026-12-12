@@ -82,7 +82,7 @@ def turn_routes(open_db: Callable[[], sqlite3.Connection], service: TurnService)
             if kind == "study":
                 page = runs.page(db, project_id, turn_id, after)
             else:
-                page = progress.page(db, jobs.load(db, project_id, turn_id), after)
+                page = progress.page(db, jobs.load(db, project_id, turn_id), after, runtime=service)
             return BridgedRun(engine_version=alias[0], progress=page)
 
     return router

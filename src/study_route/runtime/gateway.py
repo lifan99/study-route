@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from typing import Protocol
 from uuid import uuid4
 
-from . import ledger, store
-from .contracts import Conflict, Publisher, StepInput, Submission
+from . import interactions, ledger, store
+from .contracts import Conflict, Publisher, StepInput, Submission, WaitCard
 from .ledger import Limits
 from .tool_budget import GENERAL_TOOL_PROTOCOL, stage_cap
 
@@ -83,6 +83,8 @@ class Outcome:
     question: str | None = None
     completion_reason: str | None = None
     external_step: str | None = None
+    wait: dict | None = None
+    wait_step: str | None = None
 
 
 @dataclass(frozen=True)
@@ -296,6 +298,53 @@ class Execution:
             )
             self._owned(db)
             return aggregated
+
+    def update_plan(self, revision: int, update: dict) -> int:
+        with self.write() as db:
+            self._owned(db)
+            self._scope(db, action="publish")
+            return interactions.set_plan(db, self.tid, revision=revision, **update)
+
+    def interaction(self, step: str, *, plan: dict | None = None) -> dict | None:
+        """Reserve a question once and resume it only from its own accepted answer."""
+        if not step.startswith("interaction."):
+            raise Failure("model_output_invalid")
+        with self.write() as db:
+            self._owned(db)
+            _, limits, _ = self._scope(db, action="resume")
+            saved = ledger.call(db, self.tid, step)
+            if saved:
+                if saved["state"] == "prepared" and plan is None:
+                    return None
+                if saved["state"] != "completed":
+                    raise Failure("model_output_invalid")
+                if plan is not None:
+                    return json.loads(saved["checkpoint"])
+                response = interactions.responses(db, self.tid).get(step)
+                if not response or response["kind"] != "answer":
+                    raise Failure("model_output_invalid")
+                return response
+            self.check_action_budget(db, limits, step)
+            result = None
+            if plan is not None:
+                revision = db.execute(
+                    "SELECT count(*) FROM runtime_calls WHERE turn_id=? AND step GLOB 'plan.*' AND state='completed'",
+                    (self.tid,),
+                ).fetchone()[0]
+                version = interactions.set_plan(db, self.tid, revision=revision, **plan)
+                result = {"revision": version, "steps": plan["steps"]}
+            db.execute(
+                """INSERT INTO runtime_calls(turn_id,step,state,generation,attempts,checkpoint)
+                VALUES(?,?,?,?,1,?)""",
+                (
+                    self.tid,
+                    step,
+                    "completed" if result else "prepared",
+                    self.generation,
+                    json.dumps(result) if result else None,
+                ),
+            )
+            return result
 
     def read_tool(self, step: str, start: Callable) -> dict:
         """Read a bounded observation and verified references under one ownership fence."""
@@ -551,7 +600,10 @@ class Execution:
         publication = None
         external_sources = None
         question = None
-        if reason is None and (result.reply is not None or result.question is not None):
+        card = None
+        if reason is None and (
+            result.reply is not None or result.question is not None or result.wait is not None
+        ):
             try:
                 if self.capability.workflow is not None and ledger.sent(db, self.tid):
                     raise Failure("external_result_unknown")
@@ -562,7 +614,17 @@ class Execution:
                     sent = ledger.call(db, self.tid, "answer")
                     if not sent or sent["state"] != "sent" or sent["generation"] != self.generation:
                         raise Failure("model_dispatch_unverified")
-                if result.question is not None:
+                if result.wait is not None:
+                    if self.generation >= store.MAX_CLAIMS:
+                        raise Failure("budget_exhausted")
+                    if not result.wait_step or result.wait.get("kind") != "answer":
+                        raise Failure("model_output_invalid")
+                    card = WaitCard(
+                        wait_id=uuid4().hex,
+                        expected_revision=store.snapshot(row).revision + 1,
+                        **result.wait,
+                    )
+                elif result.question is not None:
                     if (
                         not isinstance(result.question, str)
                         or not 0 < len(result.question.strip()) <= 2000
@@ -584,6 +646,12 @@ class Execution:
                 reason = exc.reason
         if not store.owns(row, self.generation):
             return False
+        if card is not None:
+            wait_id = interactions.park(db, self.tid, result.wait_step, card)
+            store.transition(
+                db, projection, row, "waiting_input", reason="tool_input_required", wait_id=wait_id
+            )
+            return True
         if question is not None:
             store.transition(
                 db,

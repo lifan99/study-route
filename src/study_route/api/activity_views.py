@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from study_route.activities import editions, jobs, lessons, progress
 from study_route.activities.runtime_bridge import from_legacy
-from study_route.runtime.contracts import ReasoningEffort
+from study_route.runtime.contracts import ReasoningEffort, ToolResponse
 from study_route.runtime.native import ActivityCapability
 from study_route.runtime.service import TurnService
 from study_route.turns import questions, store
@@ -166,11 +166,19 @@ def activity_routes(
                 row = jobs.load(db, project_id, turn.turn_id)
                 return visible_activity(db, project_id, jobs.view(row), row["engine_version"])
             if saved is None:
-                return progress.page(db, jobs.load(db, project_id, turn.turn_id), after)
+                return progress.page(
+                    db, jobs.load(db, project_id, turn.turn_id), after, runtime=runtime
+                )
             if shape == "activity":
                 job = json.loads(saved["activity"])
                 return visible_activity(db, project_id, job, 2)
             page = RunPage.model_validate_json(saved["progress"])
+            if page.chat_runtime and not progress.interaction_visible(
+                db, runtime, project_id, turn.turn_id
+            ):
+                page.chat_runtime = page.chat_runtime.model_copy(
+                    update={"plan": None, "pending": None, "effects": None}
+                )
             # The event tail belongs to the receipt cursor, even if work advanced.
             if after:
                 events = db.execute(
@@ -233,7 +241,7 @@ def activity_routes(
     def read_run(project_id: str, run_id: str, after: int = Query(0, ge=0)) -> RunPage:
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            return progress.page(db, jobs.load(db, project_id, run_id), after)
+            return progress.page(db, jobs.load(db, project_id, run_id), after, runtime=runtime)
 
     @r.post("/runs/activity/{run_id}/cancel")
     def cancel_run(
@@ -268,6 +276,11 @@ def activity_routes(
                 raise questions.SubmissionConflict("没有待回答的澄清问题")
         runtime.legacy_command(project_id, run_id, "answer", after=body.after, answer=body.answer)
         return read_run(project_id, run_id, body.after)
+
+    @r.post("/runs/activity/{run_id}/tool-response")
+    def tool_response(project_id: str, run_id: str, body: ToolResponse) -> RunPage:
+        turn = runtime.tool_response(project_id, run_id, body)
+        return receipt_view(project_id, turn, "progress")
 
     @r.post("/runs/activity/{run_id}/{action}")
     def resume_run(

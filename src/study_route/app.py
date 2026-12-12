@@ -223,10 +223,11 @@ def create_app(
     )
     initial_gateway = chat_gateway
     if chat_gateway.tool_catalog is None:
-        catalog = chat_tool_catalog(chat_gateway, web_provider, tuple(chat_tool_definitions))
-        chat_gateway = replace(
-            chat_gateway, tool_protocol_version=chat_tool_protocol or 2, tool_catalog=catalog
+        protocol = chat_tool_protocol or 2
+        catalog = chat_tool_catalog(
+            chat_gateway, web_provider, tuple(chat_tool_definitions), protocol=protocol
         )
+        chat_gateway = replace(chat_gateway, tool_protocol_version=protocol, tool_catalog=catalog)
     elif chat_tool_definitions or chat_tool_protocol is not None:
         raise ValueError("工具规划协议已经装配，不能二次派生")
     general = chat_gateway.tool_protocol_version == GENERAL_TOOL_PROTOCOL

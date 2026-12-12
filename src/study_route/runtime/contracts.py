@@ -20,7 +20,9 @@ Phase = Literal[
     "interrupted",
     "reconciliation_required",
 ]
-Action = Literal["answer", "cancel", "retry", "confirm-proposal", "confirm", "retry-partial"]
+Action = Literal[
+    "answer", "tool-response", "cancel", "retry", "confirm-proposal", "confirm", "retry-partial"
+]
 ReadScope = Literal["visible", "unavailable", "version_changed"]
 
 
@@ -118,6 +120,92 @@ class Answer(Command):
     action: Literal["answer"]
     wait_id: Identifier
     answer: Text
+
+
+class WaitOption(WireModel):
+    option_id: Identifier
+    label: str = Field(min_length=1, max_length=100)
+    recommendation: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class WaitQuestion(WireModel):
+    question_id: Identifier
+    text: str = Field(min_length=1, max_length=300)
+    options: list[WaitOption] = Field(default_factory=list, max_length=8)
+    multiple: bool = Field(default=False, strict=True)
+    allow_text: bool = Field(default=True, strict=True)
+
+    @model_validator(mode="after")
+    def unambiguous(self):
+        if not self.options and not self.allow_text:
+            raise ValueError("问题没有可用的回答方式")
+        if len({o.option_id for o in self.options}) != len(self.options):
+            raise ValueError("选项编号重复")
+        return self
+
+
+class Questions(WireModel):
+    questions: list[WaitQuestion] = Field(min_length=1, max_length=4)
+
+    @model_validator(mode="after")
+    def unique_questions(self):
+        if len({q.question_id for q in self.questions}) != len(self.questions):
+            raise ValueError("问题编号重复")
+        return self
+
+
+class WaitCard(WireModel):
+    wait_id: Identifier
+    expected_revision: int = Field(ge=1, strict=True)
+    kind: Literal["answer", "decision"]
+    questions: list[WaitQuestion] | None = None
+    preview: dict | None = None
+
+    @model_validator(mode="after")
+    def payload(self):
+        if self.kind == "answer":
+            if self.preview is not None or not self.questions:
+                raise ValueError("请提供问题")
+            Questions(questions=self.questions)
+        elif self.questions is not None or not self.preview:
+            raise ValueError("请提供预览")
+        return self
+
+
+class ToolAnswer(WireModel):
+    question_id: Identifier
+    option_ids: list[Identifier] = Field(default_factory=list, max_length=8)
+    text: str = Field(default="", max_length=1000)
+
+
+class ToolResponse(Command):
+    wait_id: Identifier
+    kind: Literal["answer", "decision"]
+    answers: list[ToolAnswer] | None = Field(default=None, min_length=1, max_length=4)
+    choice: Literal["approve", "reject", "save_as"] | None = None
+
+    @property
+    def action(self):
+        return "tool-response"
+
+    @model_validator(mode="after")
+    def payload(self):
+        if (self.kind == "answer") != (self.answers is not None) or (self.kind == "decision") != (
+            self.choice is not None
+        ):
+            raise ValueError("普通追问和操作决定不能混用")
+        return self
+
+
+class ProgressStep(WireModel):
+    text: str
+    status: Literal["pending", "running", "completed", "failed", "unknown"]
+
+
+class PlanProgress(WireModel):
+    revision: int
+    steps: list[ProgressStep]
+    reason: str | None = None
 
 
 class Stop(Command):

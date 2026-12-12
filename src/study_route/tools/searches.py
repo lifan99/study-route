@@ -5,12 +5,14 @@ from functools import partial
 from pydantic import BaseModel, ConfigDict, Field
 
 from study_route.activities import chat_web
+from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL
 from study_route.tools import (
     ToolCatalog,
     ToolDefinition,
     ToolRejected,
     ToolResult,
     TurnView,
+    interaction_tools,
     library_tools,
 )
 
@@ -26,6 +28,8 @@ def chat_tool_catalog(
     gateway,
     web_provider,
     extra: tuple[ToolDefinition, ...] = (),
+    *,
+    protocol: int = 2,
 ) -> ToolCatalog:
     """Compose the fixed production definitions with trusted domain readers."""
 
@@ -70,6 +74,7 @@ def chat_tool_catalog(
             restore=restore_web,
             execute=execute_web,
         ),
+        *(interaction_tools.definitions() if protocol == GENERAL_TOOL_PROTOCOL else ()),
         *extra,
     )
     return ToolCatalog(definitions)

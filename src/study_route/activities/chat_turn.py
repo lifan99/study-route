@@ -28,6 +28,7 @@ from study_route.tools import (
     ToolRejected,
     TurnView,
 )
+from study_route.tools.interaction_tools import PlanUpdate
 
 from . import chat_context, chat_web, tool_scope, tool_steps
 from .chat_support import SupportReview, answer_claims, supported_claims
@@ -108,6 +109,7 @@ class _ToolPlan(_StageData):
     arguments: dict[str, Any] | None = None
     question: str | None = Field(default=None, min_length=1, max_length=1000)
     resolved_question: str | None = Field(default=None, min_length=1, max_length=480)
+    update_plan: PlanUpdate | None = None
 
     @model_validator(mode="after")
     def check_action(self):
@@ -146,6 +148,7 @@ class _NormalizedToolPlan(_StageData):
     arguments: dict[str, Any] | None = None
     question: str | None = Field(default=None, min_length=1, max_length=1000)
     resolved_question: str | None = Field(default=None, min_length=1, max_length=480)
+    update_plan: PlanUpdate | None = None
     learning: _LearningIntent | None = None
     reason: (
         Literal[
@@ -159,6 +162,10 @@ class _NormalizedToolPlan(_StageData):
 
     @model_validator(mode="after")
     def check_shape(self):
+        if self.update_plan is not None and (
+            self.tool_protocol != GENERAL_TOOL_PROTOCOL or self.tool == "update_plan"
+        ):
+            raise ValueError("unsupported plan update")
         if (self.binding_digest is not None) != (
             self.action == "use_tool" and self.tool_protocol == GENERAL_TOOL_PROTOCOL
         ):
@@ -782,7 +789,17 @@ def _tool_plan_stage(
         return _validate_saved_tool_plan(saved, host, execution)
 
     def validator(inner_stage: str, raw: dict, packet: dict) -> dict:
-        return _normalize_tool_plan(_validated(inner_stage, raw, packet), host)
+        parsed = _validated(inner_stage, raw, packet)
+        plan = _normalize_tool_plan(parsed, host)
+        if "update_plan" in raw:
+            if (
+                host.protocol != GENERAL_TOOL_PROTOCOL
+                or plan.get("tool") == "update_plan"
+                or not parsed["update_plan"]
+            ):
+                raise Failure("model_output_invalid")
+            plan["update_plan"] = parsed["update_plan"]
+        return plan
 
     current_reads = set()
     if not context["source_required"]:
@@ -1108,6 +1125,8 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
             reasoning_effort=reasoning_effort,
         )
         round_number += 1
+        if plan.get("update_plan"):
+            execution.update_plan(round_number, plan["update_plan"])
         if clarification is not None:
             updated = resolved_question or plan.get("resolved_question")
             if updated is not None:
@@ -1143,6 +1162,10 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
                 raise Failure("model_output_invalid") from None
             result = catalog.execute(bound, execution)
             prior.append(bound)
+            if result.wait is not None:
+                if not general or bound.channel not in {"interaction", "write"}:
+                    raise Failure("model_output_invalid")
+                return Outcome(wait=result.wait, wait_step=bound.slot)
             if result.search_query is not None:
                 searches.append(result.search_query)
             if result.information is not None:

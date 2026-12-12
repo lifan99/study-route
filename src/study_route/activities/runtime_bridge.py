@@ -4,7 +4,7 @@ import json
 import sqlite3
 import time
 
-from study_route.runtime import ledger
+from study_route.runtime import interactions
 from study_route.runtime.contracts import ActivitySubmission, Denied, Submission
 
 from . import chat_context, learning_handoff
@@ -156,13 +156,29 @@ class ActivityProjection:
         from . import editions, jobs, progress
 
         run = jobs.load(db, row["project_id"], row["id"])
+        page = progress.page(db, run, 0)
+        activity = {}
+        if row["capability"] == "chat":
+            previous = db.execute(
+                """SELECT legacy_seq FROM runtime_events WHERE turn_id=?
+                AND phase='waiting_input' ORDER BY seq DESC LIMIT 1""",
+                (row["id"],),
+            ).fetchone()
+            if previous and (pair := interactions.clarification(db, row["id"], previous[0])):
+                db.execute(
+                    "INSERT INTO chat_clarifications VALUES(?,?,?,?)",
+                    (row["id"], previous[0], *pair),
+                )
+            page.chat_runtime = progress.chat_status(db, row, visible=True)
+        else:
+            activity = editions.read(db, row["project_id"], row["id"])
         db.execute(
             "INSERT INTO activity_operation_views VALUES(?,?,?,?)",
             (
                 row["id"],
                 progress.last_seq(db, row["id"]),
-                progress.page(db, run, 0).model_dump_json(),
-                json.dumps(editions.read(db, row["project_id"], row["id"]), ensure_ascii=False),
+                page.model_dump_json(),
+                json.dumps(activity, ensure_ascii=False),
             ),
         )
 
@@ -196,9 +212,15 @@ class ActivityProjection:
             if external := json.loads(row["external_sources"]):
                 output["external_sources"] = external
             if phase == "completed" and reason == "learning_proposal":
-                # A learning plan can follow one clarification, but never a source search.
-                step = "plan.1" if row["answer"] is not None else "plan.0"
-                plan = json.loads(ledger.call(db, row["id"], step)["checkpoint"])
+                # Questions and other tools may precede the actual learning proposal.
+                plan = json.loads(
+                    db.execute(
+                        """SELECT checkpoint FROM runtime_calls
+                    WHERE turn_id=? AND step GLOB 'plan.*' AND state='completed'
+                    ORDER BY rowid DESC LIMIT 1""",
+                        (row["id"],),
+                    ).fetchone()[0]
+                )
                 card = learning_handoff.propose(
                     db, row["project_id"], (row["prompt"], row["answer"] or ""), plan["learning"]
                 )

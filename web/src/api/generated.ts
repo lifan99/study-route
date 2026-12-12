@@ -393,6 +393,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/runs/activity/{run_id}/tool-response": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Tool Response */
+        post: operations["tool_response_api_projects__project_id__runs_activity__run_id__tool_response_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project_id}/runs/activity/{run_id}/{action}": {
         parameters: {
             query?: never;
@@ -2031,7 +2048,13 @@ export interface components {
              */
             phase: "queued" | "running" | "waiting_input" | "completed" | "failed" | "canceled" | "interrupted" | "reconciliation_required";
             /** Allowed Actions */
-            allowed_actions: ("answer" | "cancel" | "retry" | "confirm-proposal" | "confirm" | "retry-partial")[];
+            allowed_actions: ("answer" | "tool-response" | "cancel" | "retry" | "confirm-proposal" | "confirm" | "retry-partial")[];
+            plan?: components["schemas"]["PlanProgress"] | null;
+            pending?: components["schemas"]["WaitCard"] | null;
+            /** Effects */
+            effects?: {
+                [key: string]: unknown;
+            }[] | null;
         };
         /** ChatWebSettings */
         ChatWebSettings: {
@@ -2368,6 +2391,15 @@ export interface components {
             /** Modules */
             modules: components["schemas"]["Module"][];
         };
+        /** PlanProgress */
+        PlanProgress: {
+            /** Revision */
+            revision: number;
+            /** Steps */
+            steps: components["schemas"]["ProgressStep"][];
+            /** Reason */
+            reason?: string | null;
+        };
         /** Pointer */
         Pointer: {
             /** Material Id */
@@ -2388,6 +2420,16 @@ export interface components {
              * @enum {string}
              */
             state: "self_reported" | "deferred" | "continue";
+        };
+        /** ProgressStep */
+        ProgressStep: {
+            /** Text */
+            text: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "running" | "completed" | "failed" | "unknown";
         };
         /** Project */
         Project: {
@@ -2609,7 +2651,7 @@ export interface components {
             /** Engine Version */
             engine_version?: 2 | null;
             /** Allowed Actions */
-            allowed_actions?: ("answer" | "cancel" | "retry" | "confirm-proposal" | "confirm" | "retry-partial")[] | null;
+            allowed_actions?: ("answer" | "tool-response" | "cancel" | "retry" | "confirm-proposal" | "confirm" | "retry-partial")[] | null;
         };
         /** Settings */
         Settings: {
@@ -2718,6 +2760,36 @@ export interface components {
              * @enum {string}
              */
             question_type: "short_answer" | "concept" | "fill_in_blank" | "written" | "coding";
+        };
+        /** ToolAnswer */
+        ToolAnswer: {
+            /** Question Id */
+            question_id: string;
+            /** Option Ids */
+            option_ids?: string[];
+            /**
+             * Text
+             * @default
+             */
+            text: string;
+        };
+        /** ToolResponse */
+        ToolResponse: {
+            /** Command Id */
+            command_id: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Wait Id */
+            wait_id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "answer" | "decision";
+            /** Answers */
+            answers?: components["schemas"]["ToolAnswer"][] | null;
+            /** Choice */
+            choice?: ("approve" | "reject" | "save_as") | null;
         };
         /** Turn */
         Turn: {
@@ -2831,6 +2903,52 @@ export interface components {
             enabled: boolean;
             /** Revision */
             revision: string;
+        };
+        /** WaitCard */
+        WaitCard: {
+            /** Wait Id */
+            wait_id: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "answer" | "decision";
+            /** Questions */
+            questions?: components["schemas"]["WaitQuestion"][] | null;
+            /** Preview */
+            preview?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /** WaitOption */
+        WaitOption: {
+            /** Option Id */
+            option_id: string;
+            /** Label */
+            label: string;
+            /** Recommendation */
+            recommendation?: string | null;
+        };
+        /** WaitQuestion */
+        WaitQuestion: {
+            /** Question Id */
+            question_id: string;
+            /** Text */
+            text: string;
+            /** Options */
+            options?: components["schemas"]["WaitOption"][];
+            /**
+             * Multiple
+             * @default false
+             */
+            multiple: boolean;
+            /**
+             * Allow Text
+             * @default true
+             */
+            allow_text: boolean;
         };
         /** Edit */
         study_route__activities__editions__Edit: {
@@ -4042,6 +4160,51 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["ClarificationAnswer"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunPage"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    tool_response_api_projects__project_id__runs_activity__run_id__tool_response_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ToolResponse"];
             };
         };
         responses: {

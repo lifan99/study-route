@@ -4,7 +4,7 @@ import json
 import sqlite3
 import time
 
-from . import ledger
+from . import interactions, ledger
 from .contracts import Action, Conflict, EventPage, EventRecord, Phase, Publisher, Snapshot
 
 MAX_CLAIMS = 64
@@ -51,6 +51,7 @@ def migrate(db: sqlite3.Connection) -> None:
     if "artifact_revision" not in {r[1] for r in db.execute("PRAGMA table_info(runtime_events)")}:
         db.execute("ALTER TABLE runtime_events ADD COLUMN artifact_revision INTEGER")
     ledger.migrate(db)
+    interactions.migrate(db)
 
 
 def load(db: sqlite3.Connection, project_id: str, turn_id: str) -> sqlite3.Row:
@@ -77,6 +78,8 @@ def actions(row: sqlite3.Row) -> list[Action]:
         offered = json.loads(row["artifact_actions"] or "[]")
         return offered + (["cancel"] if phase == "waiting_input" else [])
     if phase == "waiting_input":
+        if row["reason"] == "tool_input_required":
+            return ["tool-response", "cancel"]
         return ["answer", "cancel"]
     if phase == "failed":
         return (

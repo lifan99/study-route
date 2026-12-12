@@ -8,7 +8,9 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 from study_route.agent.model import before_model_call, model_usage
+from study_route.runtime import interactions
 from study_route.runtime import store as runtime_store
+from study_route.runtime.gateway import Failure, GatewayCapability
 from study_route.turns.questions import SubmissionConflict
 from study_route.workflows import ChatRuntimeStatus, RunPage, make_page
 
@@ -77,7 +79,43 @@ def has_checkpoint(output: dict) -> bool:
     return any(key != "confirm_proposal" for key in output)
 
 
-def page(db: sqlite3.Connection, row: sqlite3.Row, after: int) -> RunPage:
+def interaction_visible(db, runtime, pid, tid, *, read=None) -> bool:
+    """All progress, history and command receipts use the same current scope."""
+    from . import tool_scope
+
+    if runtime is None:
+        return False
+    cap = runtime.capabilities.get("chat")
+    if not isinstance(cap, GatewayCapability) or not cap.ports.model:
+        return False
+    if read is None:
+        turn = runtime_store.load(db, pid, tid)
+        read = runtime.saved_visibility(db, pid, tid, json.loads(turn["sources"]))
+    if not read.answer_visible:
+        return False
+    try:
+        # The saved answer policy permits historical web citations. A live card
+        # additionally needs the full dependency set to remain usable now.
+        scope = tool_scope.pin(db, pid, tid, cap.ports.model.route_id)
+        tool_scope.require(db, scope, "resume", ())
+    except Failure:
+        return False
+    return True
+
+
+def chat_status(db, turn, *, visible: bool) -> ChatRuntimeStatus:
+    snapshot = runtime_store.snapshot(turn)
+    return ChatRuntimeStatus(
+        phase=snapshot.phase,
+        allowed_actions=[
+            action for action in snapshot.allowed_actions if visible or action != "tool-response"
+        ],
+        plan=interactions.progress(db, snapshot) if visible else None,
+        pending=interactions.pending(db, snapshot) if visible else None,
+    )
+
+
+def page(db: sqlite3.Connection, row: sqlite3.Row, after: int, *, runtime=None) -> RunPage:
     run_id = row["id"]
     output = json.loads(row["output"])
     current, reason = state(row, output)
@@ -102,9 +140,10 @@ def page(db: sqlite3.Connection, row: sqlite3.Row, after: int) -> RunPage:
         if turn["artifact"] is not None:
             artifact_actions = runtime_store.actions(turn)
         if row["activity"] == "chat":
-            chat_runtime = ChatRuntimeStatus(
-                phase=turn["phase"], allowed_actions=runtime_store.actions(turn)
+            visible = interactions.present(db, run_id) and interaction_visible(
+                db, runtime, row["project_id"], run_id
             )
+            chat_runtime = chat_status(db, turn, visible=visible)
     end = last_seq(db, run_id)
     if after > end:
         raise SubmissionConflict("事件位置超出本次运行，请重新载入")
