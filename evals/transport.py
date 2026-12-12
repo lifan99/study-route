@@ -295,7 +295,7 @@ class _Guard(httpx.BaseTransport):
                 block("price")
         if not self.journal.reserve(
             ctx.call_id, amount, key=ctx.key, role=ctx.role, phase=ctx.phase
-        ):
+        ) and not self.journal.registered(ctx.call_id, ctx.key, ctx.role, ctx.phase, amount):
             block("budget_or_duplicate")
         self.journal.put(ctx.key, event + "dispatch", intent.model_dump(mode="json"))
         if not self.journal.mark_sent(ctx.call_id):

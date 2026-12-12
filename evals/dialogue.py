@@ -263,7 +263,13 @@ class _Dialogue:
         self.app = chat.instance
         self.case = case
         self.simulate = simulate
-        self.deadline = time.monotonic() + case.user.timeout_s
+        # Keep the original wall-clock deadline across a driver restart.
+        events = {e["event"]: e["value"] for e in chat.journal.read(chat.key)}
+        end = events.get("dialogue:clock", {}).get("end")
+        if end is None:
+            end = time.time() + case.user.timeout_s
+            self.record("clock", dict(end=end))
+        self.deadline = time.monotonic() + min(case.user.timeout_s, end - time.time())
         self.waits = 0
         self.extra = 0
         self.simulations = 0
@@ -317,6 +323,11 @@ class _Dialogue:
         pending = sum(a["extra"] for a in staged.values())
         if not scripted and self.extra + pending >= 2:
             raise _Stop("simulation_limit")
+        if not answer and (sealed := self.chat._event("dialogue:simulated:" + key)):
+            answer = next((a for a in available if _sha(a) == sealed["digest"]), None)
+            if not answer:
+                raise _Stop("invalid_simulation")
+            self.simulations += 1
         if not answer:
             grant = grant_for(self.app.effective, self.app.profile, "simulator", "simulate")
             refs = sorted(_references(self.case))
@@ -344,8 +355,10 @@ class _Dialogue:
             answer = reply["answer"].strip()
             if answer not in available:
                 raise _Stop("invalid_simulation")
+            self.record("simulated:" + key, dict(digest=_sha(answer)))
         staged[text] = dict(
             question=key,
+            text_digest=_sha(text),
             digest=_sha(answer),
             reused=bool(reuse) and not scripted,
             extra=not scripted,
@@ -432,13 +445,13 @@ class _Dialogue:
         raise _Stop("revoked")
 
     def wait(self, node, run):
-        decisions = 0
-        visited = set()
+        decisions = len(self.decisions)
+        visited = set(self.prior_waits)
         while True:
             page = self.chat.page(run)
-            self.check_time()
             if page["state"] not in ("queued", "running", "waiting"):
                 return None
+            self.check_time()
             if page["state"] != "waiting":
                 time.sleep(0.04)
                 continue
@@ -446,9 +459,15 @@ class _Dialogue:
             index = self.waits + 1
             try:
                 decisions = self.handle_wait(node, run, page, visited, decisions)
-            finally:
-                elapsed = int(1000 * (time.monotonic() - start))
-                self.record(f"wait:{index}", dict(run_id=run, elapsed_ms=elapsed))
+            except _Stop:
+                self.record(
+                    f"wait:{index}",
+                    dict(run_id=run, elapsed_ms=int(1000 * (time.monotonic() - start))),
+                )
+                raise
+            self.record(
+                f"wait:{index}", dict(run_id=run, elapsed_ms=int(1000 * (time.monotonic() - start)))
+            )
 
     def handle_wait(self, node, run, page, visited, decisions):
         if self.waits >= self.case.user.max_waits:
@@ -487,6 +506,8 @@ class _Dialogue:
             if "command_id" not in command:
                 command["command_id"] = _digest([run, command])
         self.check_time()
+        if staged:
+            self.record("staged:" + command["command_id"], dict(answers=list(staged.values())))
         self.chat.respond(run, command)
         # A page can also be returned after a transport failure. Only the
         # durable HTTP result confirms delivery of the entire answer card.
@@ -497,29 +518,78 @@ class _Dialogue:
             for e in self.chat.journal.read(self.chat.key)
         ):
             raise _Stop("unknown_command")
-        for text, answer in staged.items():
+        self.accepted_answers(cid, staged.values())
+        return decisions
+
+    def accepted_answers(self, cid, answers):
+        for answer in answers:
             self.record("answer:" + answer["question"], answer | dict(command_id=cid))
             self.clarifications.append(dict(command_id=cid, digest=answer["digest"]))
-            self.answered.add(text)
+            self.answered.update(
+                q.strip()
+                for fact in self.case.user.facts
+                for q, _, a in (fact.partition("="),)
+                if _sha(q.strip()) == answer["text_digest"]
+            )
             self.extra += int(answer["extra"])
-        return decisions
 
     def turn(self, node):
         self.revocation = None
         self.decisions = []
         self.clarifications = []
-        self.revoke(node, "enter")
-        self.check_time()
+        self.prior_waits = set()
         request = _digest([self.app.session_id, node.node_id])
-        run = self.chat.send(node.prompt, request, node_id=node.node_id)
+        events = {e["event"]: e["value"] for e in self.chat.journal.read(self.chat.key)}
+        if "chat:submit:" + request in events:
+            run = self.chat._lookup(request)
+            self.revocation = events.get("dialogue:replay_result:" + node.node_id) or events.get(
+                "dialogue:revoke:" + node.node_id + ":wait"
+            )
+            for name, cmd in events.items():
+                if not name.startswith("chat:command:" + run + ":") or cmd["action"] == "cancel":
+                    continue
+                cid = cmd["command_id"]
+                self.prior_waits.add(cmd["wait_id"] or cmd["after"])
+                if decision := events.get("dialogue:decision:" + cid):
+                    self.decisions.append(decision)
+                if staged := events.get("dialogue:staged:" + cid):
+                    self.accepted_answers(cid, staged["answers"])
+            self.simulations = sum(
+                n.startswith("dialogue:simulate:") and "dialogue:answer:" + v["question"] in events
+                for n, v in events.items()
+            )
+            self.waits = max(
+                self.waits,
+                sum(
+                    n.startswith("chat:command:") and v["action"] != "cancel"
+                    for n, v in events.items()
+                ),
+            )
+            if self.revocation and (replay := self.revocation.get("command_id")):
+                self.decisions.append(events["dialogue:decision:" + replay])
+        else:
+            self.revoke(node, "enter")
+            self.check_time()
+            run = self.chat.send(node.prompt, request, node_id=node.node_id)
         try:
+            if halt := events.get("dialogue:halt:" + run):
+                raise _Stop(halt["reason"])
+            if self.revocation:
+                # The old card was already invalidated. Never toggle permissions or replay it again.
+                raise _Stop(
+                    "revoked" if self.revocation.get("status", 409) == 409 else "revocation_failed"
+                )
             stop = self.wait(node, run)
         except _Stop as exc:
             stop = str(exc)
+            self.record("halt:" + run, dict(reason=stop))
             page = self.chat.page(run)
             if "cancel" in (page.get("chat_runtime") or {}).get("allowed_actions", []):
                 self.chat.cancel(run, _digest([run, "stop"]))
             self.chat.recover(request)
+        return self.finish(run, stop)
+
+    def finish(self, run, stop):
         facts = collect(self.app, run, self.chat.journal.read(self.chat.key))
         product = facts.product | {
             "decisions": self.decisions,
@@ -531,12 +601,35 @@ class _Dialogue:
             product["revocation"] = self.revocation
         return facts.model_copy(update={"product": product}), stop
 
-    def run(self, on_turn):
+    def run(self, on_turn, sealed=()):
         nodes = {n.node_id: n for n in self.case.user.nodes}
         node = self.case.user.nodes[0]
-        turns = []
+        turns = list(sealed)
         before = None
-        for _ in range(self.case.user.max_turns):
+        if turns:
+            last = turns[-1]
+            if last.branch not in nodes:
+                return tuple(turns)
+            node = nodes[last.branch]
+            before = last.before_hint
+            self.extra = last.product["extra_answers"]
+            self.simulations = last.product["simulator_calls"]
+            events = self.chat.journal.read(self.chat.key)
+            self.waits = sum(
+                r["event"].startswith("chat:command:") and r["value"]["action"] != "cancel"
+                for r in events
+            )
+            self.answered.update(
+                q.strip()
+                for fact in self.case.user.facts
+                for q, _, a in (fact.partition("="),)
+                if any(
+                    r["event"].startswith("dialogue:answer:")
+                    and r["value"]["text_digest"] == _sha(q.strip())
+                    for r in events
+                )
+            )
+        for _ in range(len(turns), self.case.user.max_turns):
             try:
                 facts, stop = self.turn(node)
             except _Stop as exc:

@@ -5,12 +5,12 @@ import os
 import sqlite3
 import sys
 from collections.abc import Callable
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from time import monotonic_ns
 from uuid import uuid4
 
-from . import dialogue, workflow
+from . import dialogue, recovery, workflow
 from .cases import Case, Key, Obj, _dump
 from .chat import Chat
 from .checks import assess
@@ -145,25 +145,31 @@ def _paused(snapshot):
     return bool(snapshot["pending"] or snapshot["paused"])
 
 
+def uncertain(events: Obj) -> bool:
+    if not receipts_complete(events):
+        return True
+    if "attempt:unsettled" in events:
+        identity = events.get("sandbox:created", {}).get("digest")
+        if not identity or events.get("reconcile:instance", {}).get("digest") != identity:
+            return True
+    for name, fact in events.items():
+        if not name.startswith("facts:"):
+            continue
+        if fact["product"].get("unknown") or fact["branch"] == "unknown_command":
+            receipt = events.get("reconcile:turn:" + fact["run_id"], {})
+            if receipt.get("facts_digest") != _digest(fact):
+                return True
+    return False
+
+
 def unresolved(snapshot: Obj) -> bool:
     """Hold the batch until original effects, fees and owned slots are accounted for."""
     if _paused(snapshot):
         return True
     for row in snapshot["attempts"]:
         events = {r["event"]: r["value"] for r in row["events"]}
-        if not receipts_complete(events):
+        if uncertain(events):
             return True
-        if "attempt:unsettled" in events:
-            identity = events.get("sandbox:created", {}).get("digest")
-            if not identity or events.get("reconcile:instance", {}).get("digest") != identity:
-                return True
-        for name, fact in events.items():
-            if not name.startswith("facts:"):
-                continue
-            if fact["product"].get("unknown") or fact["branch"] == "unknown_command":
-                receipt = events.get("reconcile:turn:" + fact["run_id"], {})
-                if receipt.get("facts_digest") != _digest(fact):
-                    return True
         role = row["key"]["role"]
         if role == "primary" or "attempt:skipped" in events:
             continue
@@ -233,7 +239,7 @@ class _Batch:
             flush=True,
         )
 
-    def attempt(self, key):
+    def attempt(self, key, *, continuing=False):
         j = self.journal
         item = self.items[key.case_id]
         rows = _events(j, key)
@@ -247,21 +253,30 @@ class _Batch:
                 raise ValueError("unsealed attempt")
             endpoint = self.endpoint(item, key)
         else:
-            if any(
-                k.startswith(
-                    ("attempt:", "sandbox:", "chat:", "workflow:", "facts:", "observation:")
+            if not continuing and (
+                any(
+                    k.startswith(
+                        ("attempt:", "sandbox:", "chat:", "workflow:", "facts:", "observation:")
+                    )
+                    for k in rows
                 )
-                for k in rows
-            ) or any(c["key"] == asdict(key) for c in j.snapshot()["calls"].values()):
+                or any(c["key"] == asdict(key) for c in j.snapshot()["calls"].values())
+            ):
                 raise RuntimeError("reconcile before continuing")
-            j.put(key, "attempt:intent", dict(token=uuid4().hex))
+            if "attempt:intent" not in rows:
+                j.put(key, "attempt:intent", dict(token=uuid4().hex))
             endpoint = self.endpoint(item, key)
+            reopen = "sandbox:created" in rows
             with (
-                _timed(j, key, "task"),
-                instance(j, key, item, self.profile, fixed_endpoint=endpoint) as app,
+                nullcontext() if continuing else _timed(j, key, "task"),
+                instance(j, key, item, self.profile, fixed_endpoint=endpoint, reopen=reopen) as app,
             ):
                 self.apps[key] = app
-                if item.scene.entry == "chat":
+                if item.scene.entry == "chat" and reopen:
+                    chat = Chat(app, j, key)
+                    state = dialogue._Dialogue(chat, item, lambda payload: _simulate(app, payload))
+                    turns = state.run(self.seal, _facts(rows))
+                elif item.scene.entry == "chat":
                     turns = dialogue.play(
                         Chat(app, j, key),
                         item,
@@ -285,7 +300,9 @@ class _Batch:
                 and turns[0].delivery.get("answer")
             )
             j.put(key, "smoke:result", dict(ok=ok))
-        elif not _paused(j.snapshot()):
+        elif not _paused(j.snapshot()) or j.registered(
+            Judge(j, key).call_id, key, "judge", "grade"
+        ):
             with _timed(j, key, "grading"):
                 disabled = bool(issues(item, self.profile, "judge", fixed=self.fixed is not None))
                 grade(
@@ -359,12 +376,16 @@ class _Batch:
         item = self.items[slot.case_id]
         snap = j.snapshot()
         reason = None
-        if _paused(snap):
+        registered = slot.role == "probe" and j.registered(
+            _digest(["supplement", asdict(slot)]), slot, "probe", "chat"
+        )
+        if _paused(snap) and not registered:
             reason = "unresolved"
         elif issues(item, self.profile, slot.role, fixed=self.fixed is not None):
             reason = "configuration"
         elif (
             self.fixed is None
+            and not registered
             and (_price(self.profile.route(slot.role)) or 0) > j.cap - snap["spent"] - snap["held"]
         ):
             reason = "budget"
@@ -376,7 +397,14 @@ class _Batch:
             self.attempt(slot)
         else:
             target = next(t for t in _facts(_events(j, source)) if t.run_id == free["run_id"])
-            result = supplement(item, target, ProbeSender(self.apps[source]))
+            app = self.apps[source]
+            if (
+                self.fixed
+                and not app.base_url
+                and self.endpoint(item, source) != app.fixed_endpoint
+            ):
+                raise ValueError("changed fixed probe route")
+            result = supplement(item, target, ProbeSender(app))
             j.put(slot, "diagnosis:result", result)
             if result["status"] == "skipped":
                 j.put(slot, "attempt:skipped", dict(reason=result["reason"]))
@@ -454,7 +482,8 @@ class _Batch:
                 calibrate(j)
             else:
                 j.put(keys[0], "batch:calibration", dict(first=False))
-            j.put(keys[0], "batch:sample", dict(keys=[asdict(k) for k in sample(j.snapshot())]))
+            if "batch:sample" not in _events(j, keys[0]):
+                j.put(keys[0], "batch:sample", dict(keys=[asdict(k) for k in sample(j.snapshot())]))
         return completed
 
 
@@ -466,6 +495,23 @@ def execute(
     suite: str | None = None,
     fixed: Fixed | None = None,
     live: bool = False,
+    resuming: bool = False,
+) -> Obj:
+    with recovery.exclusive(journal):
+        return _execute(
+            journal, profile, bank, suite=suite, fixed=fixed, live=live, resuming=resuming
+        )
+
+
+def _execute(
+    journal: Journal,
+    profile: Profile,
+    bank: tuple[Case, ...],
+    *,
+    suite: str | None = None,
+    fixed: Fixed | None = None,
+    live: bool = False,
+    resuming: bool = False,
 ) -> Obj:
     """Run only after explicit live opt-in or via a test-supplied loopback factory."""
     j = journal
@@ -477,6 +523,8 @@ def execute(
     ):
         raise ValueError("unapproved or changed evaluation")
     rows = _events(j, keys[0])
+    if resuming and "batch:suite" not in rows:
+        raise ValueError("missing original suite")
     suite = suite or rows.get("batch:suite", {}).get("suite", "standard")
     if suite == "smoke":
         if bank != (smoke(),) or keys != (Key("SMOKE", "v1", "primary", 1),):
@@ -489,7 +537,6 @@ def execute(
         if keys != schedule(bank, suite, repeat=repeats, only=selected):
             raise ValueError("schedule does not match the selected suite")
     partial = is_partial(keys, suite) if suite != "smoke" else None
-    j.put(keys[0], "batch:suite", dict(suite=suite))
     info = inspect(bank, profile, keys, live, j.cap)
     before = j.snapshot()
     approved = (
@@ -502,10 +549,16 @@ def execute(
             if c.case_id in info["roles"][role]["cases"]
         )
     )
+    if resuming and not approved:
+        raise ValueError("resume preflight failed")
+    j.put(keys[0], "batch:suite", dict(suite=suite))
+    j.put(keys[0], "batch:budget", dict(cap=j.cap))
     completed = False
     if approved:
         with ExitStack() as stack:
-            completed = _Batch(j, {c.case_id: c for c in bank}, fixed, stack, suite).run()
+            batch = _Batch(j, {c.case_id: c for c in bank}, fixed, stack, suite)
+            if not resuming or recovery.prepare(batch):
+                completed = batch.run()
     after = j.snapshot()
     return dict(
         batch=j.batch,

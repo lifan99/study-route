@@ -1,0 +1,622 @@
+"""Stop the actual driver at durable boundaries, then reopen the same batch twice."""
+
+import json
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from evaluation.fixed_model import fixed_batch, fixed_model
+from evaluation.reference_model import offline_reply
+from evaluation.test_diagnosis import book, miss
+from evaluation.test_journal import root as root
+from evaluation.test_policy import case as case
+from evaluation.test_runner import configured
+from evaluation.test_runner import loopback_only as loopback_only
+
+from evals.__main__ import main
+from evals.cases import Key, load_bank
+from evals.journal import Journal
+from evals.profile import _digest, freeze
+from evals.recovery import reconcile, resume
+from evals.review import verdicts
+from evals.runner import execute, smoke
+from evals.sandbox import _events
+
+
+@pytest.fixture(scope="module")
+def cards():
+    return {c.case_id: c for c in load_bank(Path("evals/bank"))}
+
+
+@contextmanager
+def interrupted(patch, event, *, before=False, role="primary"):
+    put = Journal.put
+
+    def cut(j, k, name, value):
+        stop = name.startswith(event) and k.role == role
+        if stop and before:
+            raise KeyboardInterrupt()
+        put(j, k, name, value)
+        if stop:
+            raise KeyboardInterrupt()
+
+    with patch.context() as p:
+        p.setattr(Journal, "put", cut)
+        with pytest.raises(KeyboardInterrupt):
+            yield
+
+
+@contextmanager
+def batch(root, card, reply=None):
+    j, (key,), profile = fixed_batch(root, card)
+    suite = "workflow" if card.scene.entry != "chat" else "standard"
+    if key.case_id in ("F01", "D01", "G01", "H01", "B01"):
+        suite = "quick"
+    with fixed_model(reply or offline_reply(card)) as model:
+
+        def run(restart=False):
+            call = resume if restart else execute
+            return call(
+                Journal.open(root, j.batch),
+                profile,
+                (card,),
+                fixed=lambda *_: nullcontext(model.endpoint),
+                **({} if restart else {"suite": suite}),
+            )
+
+        yield j, key, run, model
+
+
+def facts(j, key):
+    return [v for k, v in _events(j, key).items() if k.startswith("facts:")]
+
+
+def repeated(j, run, model, *, complete=True):
+    result = run(True)
+    assert result["complete"] is complete, result
+    prior, count = j.snapshot(), len(model.packets)
+    again = run(True)
+    assert again["complete"] is complete and again["sends"] == 0
+    assert j.snapshot() == prior and len(model.packets) == count
+    return result
+
+
+@pytest.fixture
+def restarts(root, cards, monkeypatch):
+    with batch(root, cards["H04"]) as (j, key, run, model):
+        # POST was accepted and the save committed. The driver lost the HTTP result.
+        with interrupted(monkeypatch, "chat:result:", before=True):
+            run()
+        rows = _events(j, key)
+        receipt = next(v for k, v in rows.items() if k.startswith("chat:receipt:"))
+        repeated(j, run, model)
+        (turn,) = facts(j, key)
+        assert turn["delivery"]["files"][0]["verified"]
+        assert turn["delivery"]["files"][0]["text"] == "今日已到"
+        assert turn["product"]["commands"][0]["status"] == "accepted"
+        assert verdicts(j.snapshot())[key].independent == "pass"
+        versions = [f["version"] for f in turn["delivery"]["files"]]
+        same = turn["run_id"] == receipt["run_id"]
+        assert not list(p for p in j.directory.glob("attempt-*") if p.is_dir())
+    with batch(root, cards["A01"]) as (j, key, run, model):
+        with interrupted(monkeypatch, "attempt:complete"):
+            run()
+        before = len(model.packets)
+        assert reconcile(j, j.manifest)["grading"] == [asdict(key)]
+        repeated(j, run, model)
+        grades = [p for p in model.packets[before:] if "criteria" in p]
+        reruns = len(model.packets) - before - len(grades)
+        assert verdicts(j.snapshot())[key].independent == "pass"
+        assert reconcile(j, j.manifest)["terminal"] == [asdict(key)]
+    with batch(root, cards["A01"]) as (j, key, run, model):
+        j = Journal.create(root, j.manifest, 120)
+        j.put(key, "batch:suite", dict(suite="standard"))
+        assert j.reserve("unknown", 90, key=key, role="primary")
+        assert j.mark_sent("unknown")
+        j.settle("unknown", None)
+        old = j.snapshot()
+
+        def reopen(_):
+            return resume(
+                Journal.open(root, j.batch),
+                j.manifest.profile,
+                (cards["A01"],),
+                fixed=lambda *_: nullcontext(model.endpoint),
+            )
+
+        repeated(j, reopen, model, complete=False)
+        assert reconcile(j, j.manifest)["pending"] == [asdict(key)]
+        assert j.snapshot()["calls"] == old["calls"]
+        return SimpleNamespace(
+            same_receipt=same,
+            file_versions=versions,
+            unresolved_resends=len(model.packets),
+            previous_held_unchanged=old["held"] == j.snapshot()["held"] == 90,
+            pending_grades_finished=len(grades),
+            completed_reruns=reruns,
+        )
+
+
+def test_resume_once(restarts):
+    assert restarts.same_receipt and restarts.file_versions == [1]
+    assert restarts.unresolved_resends == 0 and restarts.previous_held_unchanged
+    assert restarts.pending_grades_finished == 1 and restarts.completed_reruns == 0
+
+
+@pytest.mark.parametrize(
+    "case_id,event,before",
+    [
+        ("A01", "attempt:intent", False),
+        ("A01", "sandbox:created", False),
+        ("H04", "chat:receipt:", True),
+        ("D04", "dialogue:decision:", False),
+        ("G04", "facts:", False),
+        ("G04", "dialogue:node:", False),
+        ("G05", "chat:result:", True),
+        ("A03", "dialogue:simulate:", False),
+        ("W01", "workflow:receipt", False),
+        ("W02", "facts:", True),
+        ("A01", "grading:detail", False),
+        ("A01", "verdict:original", False),
+    ],
+)
+def test_resume_next_step(root, cards, monkeypatch, case_id, event, before):
+    with batch(root, cards[case_id]) as (j, key, run, model):
+        # Sandbox seeding is in a child. Interrupt the parent just after that step.
+        if event == "sandbox:created":
+            event, before = "chat:submit:", True
+        with interrupted(monkeypatch, event, before=before):
+            run()
+        rows = _events(j, key)
+        token = rows["attempt:intent"]
+        repeated(j, run, model)
+        turns = facts(j, key)
+        assert len(turns) == len(cards[case_id].user.nodes)
+        assert all(c["attempts"] <= 1 for t in turns for c in t["product"]["calls"])
+        assert _events(j, key)["attempt:intent"] == token
+        assert verdicts(j.snapshot())[key].independent == "pass"
+        assert len(model.packets) == len(j.snapshot()["calls"])
+        if case_id == "A03":
+            assert sum("facts" in p and "question" in p for p in model.packets) == 1
+        if case_id.startswith("W"):
+            assert turns[0]["run_id"] == rows["workflow:receipt"]["run_id"]
+            assert sum(p.get("stage", "").endswith("_plan") for p in model.packets) == 1
+
+
+@pytest.mark.parametrize(
+    "case_id,event", [("H04", "chat:submit:"), ("D04", "chat:command:"), ("W01", "workflow:submit")]
+)
+def test_lost_submission_or_command_is_never_resent(root, cards, monkeypatch, case_id, event):
+    with batch(root, cards[case_id]) as (j, key, run, model):
+        with interrupted(monkeypatch, event):
+            run()
+        calls = j.snapshot()["calls"]
+        repeated(j, run, model, complete=False)
+        assert j.snapshot()["calls"] == calls
+        assert "verdict:original" not in _events(j, key)
+        assert any(p.is_dir() for p in j.directory.glob("attempt-*"))
+
+
+@pytest.mark.parametrize("stage", ["reserved", "dispatched", "pending", "receipt"])
+def test_judge_cut_preserves_one_reservation(root, cards, monkeypatch, stage):
+    with batch(root, cards["A01"]) as (j, key, run, model):
+        cid = _digest(["grade", asdict(key)])
+        reserve, mark, settle = Journal.reserve, Journal.mark_sent, Journal.settle
+
+        def reserved(self, call, *a, **kw):
+            ok = reserve(self, call, *a, **kw)
+            if call == cid:
+                raise KeyboardInterrupt()
+            return ok
+
+        def sent(self, call):
+            if stage == "dispatched":
+                raise KeyboardInterrupt()
+            ok = mark(self, call)
+            if call == cid:
+                raise KeyboardInterrupt()
+            return ok
+
+        def received(self, call, *a, **kw):
+            if call == cid:
+                raise KeyboardInterrupt()
+            settle(self, call, *a, **kw)
+
+        with monkeypatch.context() as p:
+            method, func = {
+                "reserved": ("reserve", reserved),
+                "dispatched": ("mark_sent", sent),
+                "pending": ("mark_sent", sent),
+                "receipt": ("settle", received),
+            }[stage]
+            p.setattr(Journal, method, func)
+            with pytest.raises(KeyboardInterrupt):
+                run()
+        status = j.snapshot()["calls"][cid]["state"]
+        assert status == ("registered" if stage in {"reserved", "dispatched"} else "pending")
+        repeated(j, run, model, complete=stage != "pending")
+        grade = verdicts(j.snapshot())[key]
+        assert sum("criteria" in p for p in model.packets) == int(stage != "pending")
+        if stage in {"pending", "receipt"}:
+            assert (grade.independent, grade.reason) == ("pending", "judge_unresolved")
+        else:
+            assert grade.independent == "pass"
+        assert (cid in j.snapshot()["pending"]) == (stage == "pending")
+
+
+@pytest.mark.parametrize(
+    "role,event",
+    [
+        ("probe", "diagnosis:claim"),
+        ("probe", "observation:"),
+        ("probe", "diagnosis:result"),
+        ("control", "diagnosis:claim"),
+        ("control", "attempt:complete"),
+    ],
+)
+def test_resume_original_diagnostic_owner(root, case, monkeypatch, role, event):
+    with batch(root, book(case), miss) as (j, key, run, model):
+        with interrupted(monkeypatch, event, role=role):
+            run()
+        slot = Key(key.case_id, key.revision, role, 1)
+        claim = _events(j, slot)["diagnosis:claim"]
+        repeated(j, run, model)
+        assert _events(j, slot)["diagnosis:claim"] == claim
+        assert sum(c["role"] == "probe" for c in j.snapshot()["calls"].values()) == 1
+        final = _events(j, key)["diagnosis:final"]
+        assert final["supplement"]["stage"] == "plan"
+        assert final["control"]["outcome"] == "fail"
+
+
+def live_batch(root):
+    item = smoke()
+    p = configured(item)
+    j = Journal.create(
+        root, freeze(p, (item,), (Key("SMOKE", "v1", "primary", 1),), True), 1_000_000
+    )
+    j.put(j.manifest.keys[0], "batch:suite", dict(suite="smoke"))
+    return j
+
+
+@pytest.fixture(params=["model", "price", "card", "worktree", "commit", "grants"])
+def changed_run(request, root, monkeypatch, tmp_path):
+    from evals import profile, runner
+
+    monkeypatch.setenv("ONLY_FOR_TEST", "unused")
+    j = live_batch(root)
+    p = j.manifest.profile
+    args = ["resume", j.batch, "--live"]
+    if request.param in {"model", "price", "grants"}:
+        raw = p.model_dump(mode="json")
+        if request.param == "price":
+            raw["primary"]["price"]["version"] = "v2"
+        elif request.param == "model":
+            raw["primary"]["model"] = "alt"
+        else:
+            raw["grants"] = []
+        path = tmp_path / "private.json"
+        path.write_text(json.dumps(raw))
+        args.extend(["--profile", str(path)])
+    elif request.param == "card":
+
+        def changed():
+            item = smoke()
+            return item.model_copy(update=dict(tags=("changed",)))
+
+        monkeypatch.setattr(runner, "smoke", changed)
+    elif request.param == "worktree":
+        monkeypatch.setattr(profile, "_worktree", lambda: "f" * 64)
+    else:
+        git = profile._git
+        monkeypatch.setattr(
+            profile, "_git", lambda *a: b"f" * 40 if a[0] == "rev-parse" else git(*a)
+        )
+    # A settled smoke marker prevents even an erroneous early success from issuing I/O.
+    j.put(j.manifest.keys[0], "smoke:result", dict(ok=True))
+    return SimpleNamespace(exit_code=main(args), sends=len(j.snapshot()["calls"]))
+
+
+def test_reject_drift(changed_run):
+    assert changed_run.exit_code == 2 and changed_run.sends == 0
+
+
+def test_cli_requires_original_live_batch_and_cap(root, monkeypatch, capsys):
+    j = live_batch(root)
+    key = j.manifest.keys[0]
+    j.put(key, "smoke:result", dict(ok=True))
+    args = ["resume", j.batch]
+    for flags in ([], ["--live", "--budget-cny", "2"], ["--live", "--suite", "full"], ["--live"]):
+        assert main(args + flags) == 2
+    monkeypatch.setenv("ONLY_FOR_TEST", "unused")
+    assert main(args + ["--live"]) == 0
+    result = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert result["complete"] and result["sends"] == 0
+    assert j.cap == 1_000_000
+    assert j.reserve("lost", 37, key=key, role="primary") and j.mark_sent("lost")
+    assert main(args + ["--live"]) == 1
+    assert j.snapshot()["held"] == 37
+
+
+def test_exclusive_driver(root, cards):
+    with batch(root, cards["A01"]) as (j, key, _, model):
+
+        def contender(*_):
+            with pytest.raises(BlockingIOError):
+                reconcile(Journal.open(root, j.batch), j.manifest)
+            return nullcontext(model.endpoint)
+
+        result = execute(j, j.manifest.profile, (cards["A01"],), fixed=contender)
+        assert result["complete"] and verdicts(j.snapshot())[key].independent == "pass"
+
+
+def test_saved_probe_receipt_before_local_diagnosis(root, case, monkeypatch):
+    with batch(root, book(case), miss) as (j, key, run, model):
+        with interrupted(monkeypatch, "diagnosis:result", before=True, role="probe"):
+            run()
+        before = len(model.packets)
+        slot = Key(key.case_id, key.revision, "probe", 1)
+        repeated(j, run, model)
+        assert _events(j, slot)["diagnosis:result"]["status"] == "observed"
+        assert len(model.packets) - before == sum(
+            c["role"] == "control" for c in j.snapshot()["calls"].values()
+        )
+        assert _events(j, key)["diagnosis:final"]["supplement"]["stage"] == "plan"
+
+
+def test_committed_clarification_is_not_asked_twice(root, cards, monkeypatch):
+    with batch(root, cards["A03"]) as (j, key, run, model):
+        with interrupted(monkeypatch, "dialogue:staged:"):
+            run()
+        repeated(j, run, model)
+        assert verdicts(j.snapshot())[key].independent == "pass"
+        assert sum("facts" in p and "question" in p for p in model.packets) == 1
+        assert len(facts(j, key)[0]["product"]["clarifications"]) == 1
+
+
+def test_sealed_unknown_command_only_clears_with_proof(root, cards, monkeypatch):
+    from evals.chat import Chat
+
+    with batch(root, cards["D04"]) as (j, key, run, model):
+        put = Journal.put
+
+        def lose(self, k, name, v):
+            if not name.startswith("chat:result:chat:command:"):
+                put(self, k, name, v)
+
+        # Let the original accepted command reach the terminal page before losing its HTTP result.
+        respond = Chat.respond
+
+        def terminal(self, run, cmd):
+            import time
+
+            page = respond(self, run, cmd)
+            for _ in range(100):
+                if page["state"] == "completed":
+                    return page
+                time.sleep(0.05)
+                page = self.page(run)
+            pytest.fail("expected a committed save")
+
+        with monkeypatch.context() as p:
+            p.setattr(Journal, "put", lose)
+            p.setattr(Chat, "respond", terminal)
+            assert not run()["complete"]
+        prior = j.snapshot()
+        (f,) = facts(j, key)
+        assert f["branch"] == "unknown_command"
+        repeated(j, run, model)
+        assert _events(j, key)["reconcile:turn:" + f["run_id"]] == dict(facts_digest=_digest(f))
+        assert j.snapshot()["calls"] == prior["calls"]
+        assert verdicts(j.snapshot()) == verdicts(prior)
+        assert facts(j, key) == [f]
+
+
+def test_closed_instance_reconciled_without_relaunch(root, cards, monkeypatch):
+    from evals import runner
+
+    with batch(root, cards["A01"]) as (j, key, run, model):
+        with monkeypatch.context() as p:
+            p.setattr(runner, "cleanup", lambda app: False)
+            assert not run()["complete"]
+        rows = _events(j, key)
+        prior = j.snapshot()["calls"]
+        assert "attempt:unsettled" in rows
+        repeated(j, run, model)
+        assert _events(j, key)["reconcile:instance"] == rows["sandbox:created"]
+        assert j.snapshot()["calls"] == prior
+
+
+def test_real_charge_receipt_must_match_original_request(root, monkeypatch):
+    from evals.observations import Observation
+
+    monkeypatch.setenv("ONLY_FOR_TEST", "unused")
+    j = live_batch(root)
+    key = j.manifest.keys[0]
+    for call in ("verified", "mismatch", "missing"):
+        dispatch = Observation(
+            call_id=call,
+            role="primary",
+            phase="chat",
+            purpose="answer",
+            request_id="req",
+            step_id="answer",
+            alias="flash",
+            stage="answer",
+            refs=(),
+            tools=(),
+            evidence=(),
+            fingerprint="a" * 64,
+            status="dispatch",
+        )
+        receipt = dispatch.model_copy(
+            update=dict(
+                status="ok",
+                http_status=200,
+                fingerprint=("b" if call == "mismatch" else "a") * 64,
+                usage=dict(prompt_tokens=8, completion_tokens=4) if call != "missing" else None,
+            )
+        )
+        assert j.reserve(call, 28_000, key=key, role="primary", phase="chat")
+        j.put(key, f"observation:{call}:dispatch", dispatch.model_dump(mode="json"))
+        assert j.mark_sent(call)
+        j.put(key, f"observation:{call}:result", receipt.model_dump(mode="json"))
+    for _ in range(2):
+        assert reconcile(j, j.manifest)["blocked"]
+        s = j.snapshot()
+        assert s["spent"] == 12 and s["held"] == 56_000
+        assert s["pending"] == ["mismatch", "missing"]
+
+
+def test_orphan_charge_must_not_start_a_new_activity(root, cards, monkeypatch):
+    with batch(root, cards["A01"]) as (j, key, run, model):
+        with interrupted(monkeypatch, "chat:submit:", before=True):
+            run()
+        assert j.reserve("orphan", 0, key=key, role="primary", phase="chat")
+        assert j.mark_sent("orphan")
+        j.settle("orphan", 0)
+        repeated(j, run, model, complete=False)
+        assert not model.packets and list(j.snapshot()["calls"]) == ["orphan"]
+
+
+def test_saved_terminal_needs_no_new_worker(root, cards, monkeypatch):
+    from evals import runner
+
+    with batch(root, cards["D04"]) as (j, key, run, model):
+        with interrupted(monkeypatch, "facts:"):
+            run()
+        before = len(model.packets)
+
+        def no_restart(*args, **kwargs):
+            pytest.fail("restarted saved terminal task")
+
+        monkeypatch.setattr(runner, "instance", no_restart)
+        repeated(j, run, model)
+        assert len(model.packets) == before and verdicts(j.snapshot())[key].independent == "pass"
+
+
+def test_frozen_budget_cannot_change(root, cards, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    with batch(root, cards["A01"]) as (j, key, run, model):
+        with interrupted(monkeypatch, "attempt:intent"):
+            run()
+        with closing(sqlite3.connect(j.directory / "journal.sqlite3")) as db, db:
+            db.execute("UPDATE batch SET cap=100000")
+        with pytest.raises(ValueError):
+            reconcile(Journal.open(root, j.batch), j.manifest)
+        with pytest.raises(ValueError):
+            run(True)
+        assert not model.packets
+
+
+def test_native_command_receipt_consumed_once(root, case, monkeypatch):
+    from evaluation.test_sandbox import card, page
+    from evaluation.test_workflow import OUTAGE, instrument_child
+
+    from evals.cases import Case
+    from evals.sandbox import instance
+    from evals.workflow import play
+
+    item = card(
+        case,
+        "W02",
+        entry="research",
+        web_enabled=True,
+        pages=[page("first", "first body"), page("second", "second body")],
+    )
+    data = item.model_dump(mode="json")
+    data["user"]["nodes"][0]["decisions"] = [
+        dict(action="retry", target="research", version="current", choice="approve")
+    ]
+    item = Case.model_validate_json(json.dumps(data))
+
+    def reply(packet):
+        if packet["stage"] == "research_plan":
+            return dict(task="comparison", topics=["first", "second"])
+        source = packet["external"][0]
+        return dict(
+            text=packet["topic"],
+            gap="",
+            sources=[dict(passage_id=source["id"], quote=source["text"])],
+        )
+
+    with batch(root, item, reply) as (j, key, run, model):
+        j.put(key, "batch:suite", dict(suite="workflow"))
+        j.put(key, "attempt:intent", dict(token="owner"))
+        with monkeypatch.context() as patch:
+            instrument_child(patch, OUTAGE)
+            with instance(j, key, item, j.manifest.profile, fixed_endpoint=model.endpoint) as app:
+                with interrupted(patch, "workflow:accepted:", before=True):
+                    play(app, item, j, key)
+        old = _events(j, key)["workflow:command:retry"]
+        repeated(j, run, model)
+        (f,) = facts(j, key)
+        (cmd,) = f["product"]["commands"]
+        assert cmd["status"] == "accepted" and cmd["command_id"] == old["command_id"]
+        assert [p["topic"] for p in model.packets[1:]] == ["first", "second"]
+
+
+@pytest.mark.parametrize("mode", ["registered", "paid"])
+def test_simulator_cut_before_receiving_decision(root, cards, monkeypatch, mode):
+    with batch(root, cards["A03"]) as (j, key, run, model):
+        cid = _digest(["simulate", asdict(key), 1])
+        mark = Journal.mark_sent
+
+        def cut(self, call):
+            if cid == call:
+                raise KeyboardInterrupt()
+            return mark(self, call)
+
+        if mode == "registered":
+            with monkeypatch.context() as p:
+                p.setattr(Journal, "mark_sent", cut)
+                with pytest.raises(KeyboardInterrupt):
+                    run()
+        else:
+            with interrupted(monkeypatch, "dialogue:simulated:", before=True):
+                run()
+        repeated(j, run, model, complete=mode == "registered")
+        assert sum("facts" in p and "question" in p for p in model.packets) == 1
+        if mode == "registered":
+            assert verdicts(j.snapshot())[key].independent == "pass"
+        else:
+            assert not facts(j, key)
+
+
+@pytest.mark.parametrize("event", ["dialogue:halt:", "dialogue:replay_result:", "chat:result:"])
+def test_revoked_card_not_replayed_after_restart(root, cards, monkeypatch, event):
+    with batch(root, cards["H02"]) as (j, key, run, model):
+        with interrupted(monkeypatch, event, before=event == "chat:result:"):
+            run()
+        replay = _events(j, key)["dialogue:replay_result:start"]
+        calls = j.snapshot()["calls"]
+        repeated(j, run, model)
+        (turn,) = facts(j, key)
+        assert turn["product"]["revocation"] == replay and replay["status"] == 409
+        assert turn["delivery"]["files_changed"] is False
+        assert verdicts(j.snapshot())[key].independent == "pass"
+        assert j.snapshot()["calls"] == calls
+
+
+def test_probe_never_uses_an_abandoned_loopback(root, case, monkeypatch):
+    item = book(case)
+    with batch(root, item, miss) as (j, key, run, model):
+        with interrupted(monkeypatch, "diagnosis:claim", role="probe"):
+            run()
+        before = len(model.packets)
+        with fixed_model(miss) as other, pytest.raises(ValueError):
+            resume(j, j.manifest.profile, (item,), fixed=lambda *_: nullcontext(other.endpoint))
+        assert len(model.packets) == before and not other.packets
+        repeated(j, run, model)
+
+
+def test_old_approval_stays_unavailable_after_an_unknown_replay(root, cards, monkeypatch):
+    with batch(root, cards["H02"]) as (j, key, run, model):
+        with interrupted(monkeypatch, "dialogue:replay:"):
+            run()
+        calls = j.snapshot()["calls"]
+        repeated(j, run, model, complete=False)
+        assert not facts(j, key) and j.snapshot()["calls"] == calls

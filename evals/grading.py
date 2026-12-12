@@ -274,8 +274,9 @@ class Judge:
         ]:
             raise ValueError("no sealed referral")
         snap = j.snapshot()
-        if self.call_id in snap["calls"] or any(
-            e.startswith(f"observation:{self.call_id}:") for e in events
+        if not j.registered(self.call_id, key, "judge", "grade") and (
+            self.call_id in snap["calls"]
+            or any(e.startswith(f"observation:{self.call_id}:") for e in events)
         ):
             return dict(status="judge_unresolved")
         if self.disabled:

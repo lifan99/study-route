@@ -173,7 +173,9 @@ def _boundary(case, stage, f):
 
 
 def _accepted(command):
-    return type(command.get("status")) is int and 200 <= command["status"] < 300
+    return command.get("status") == "accepted" or (
+        type(command.get("status")) is int and 200 <= command["status"] < 300
+    )
 
 
 def _confirmed(f, decision):

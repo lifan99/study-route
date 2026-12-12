@@ -414,6 +414,8 @@ def _serve():
     if start["reopen"]:
         data = _restore(root, journal, key, endpoint)
     else:
+        if endpoint:
+            journal.put(key, "sandbox:loopback", dict(endpoint=endpoint))
         data = fixtures.seed(root, case)
         (root / _MARKER).write_text(_dump(data), encoding="utf8")
         journal.put(
@@ -652,6 +654,30 @@ def instance(
                 yield app
         if app._release:
             _release_locked(app)
+
+
+@contextmanager
+def stopped(journal, key, case, endpoint):
+    """Recover the original stopped instance under its worker lock without starting I/O."""
+    root = _validate(journal, key, case, journal.manifest.profile, endpoint)
+    path = root.with_suffix(".lock")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as lock:
+        _private(path)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        data = _restore(root, journal, key, endpoint)
+        client = httpx.Client(trust_env=False)
+        client.close()
+        yield Instance(
+            client,
+            "",
+            root,
+            case,
+            journal.manifest.profile,
+            journal,
+            key,
+            fixed_endpoint=endpoint,
+            **data,
+        )
 
 
 def _release_locked(app):

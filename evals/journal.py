@@ -218,6 +218,29 @@ class Journal:
             )
             return allowed and cursor.rowcount == 1
 
+    def registered(
+        self, call: str, key: Key, role: str, phase: str, amount: int | None = None
+    ) -> bool:
+        """An exclusive restart may adopt only this exact, never handed-off reservation."""
+        if role not in {"probe", "judge", "simulator"}:
+            return False
+        with self._transaction() as db:
+            row = db.execute(
+                """SELECT amount FROM calls WHERE id=? AND attempt=? AND role=? AND phase=?
+                   AND state='registered' AND actual IS NULL""",
+                (call, self._attempt(key), role, phase),
+            ).fetchone()
+            return (
+                row is not None
+                and (amount is None or row[0] == amount)
+                and bool(
+                    db.execute(
+                        "SELECT 1 FROM events WHERE attempt=? AND event=?",
+                        (self._attempt(key), "reconcile:registered:" + call),
+                    ).fetchone()
+                )
+            )
+
     def mark_sent(self, call: str) -> bool:
         """Claim the single handoff to transport. A crash after this point is pending."""
         _id(call)

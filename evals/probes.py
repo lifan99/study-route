@@ -306,11 +306,12 @@ class ProbeSender:
         rows = _events(j, app.key)
         probe = _events(j, key)
         snap = j.snapshot()
+        registered = j.registered(cid, key, "probe", "chat")
         free = rows.get("diagnosis:free", {})
         v = verdicts(snap).get(app.key)
         refs = _references(case)
         if (
-            snap["pending"]
+            (snap["pending"] and not (registered and snap["pending"] == [cid]))
             or snap["paused"]
             or rows.get("diagnosis:final", {}).get("product_bug")
             or permission_blocked(f.tools, f.product)
@@ -321,8 +322,10 @@ class ProbeSender:
             or "probe" not in free.get("eligible", [])
             or free.get("run_id") != f.run_id
             or probe.get("diagnosis:claim", {}).get("ordinal") != app.key.ordinal
-            or any(k.startswith("observation:") for k in probe)
-            or cid in snap["calls"]
+            or (
+                not registered
+                and (any(k.startswith("observation:") for k in probe) or cid in snap["calls"])
+            )
         ):
             return dict(status="skipped", reason="unavailable_or_claimed")
         with _stopped(app, case, f, action="send") as (db, gateway, editions):
@@ -366,6 +369,17 @@ class ProbeSender:
                 transport=_OnePassage(transport, s["fingerprint"], passage),
                 api_key=os.environ[profile.primary.key_env] if j.manifest.live else "",
             )
+            plan = dict(
+                call_id=cid,
+                stage=s["stage"],
+                evidence_id=evidence_id,
+                repeated=passage in packet["passages"],
+                before=s["fingerprint"],
+                change=f"passages[{len(packet['passages'])}]",
+                passage_id=passage["id"],
+                original_action=result.get("action"),
+            )
+            j.put(key, "diagnosis:request", plan)
             model.stage(
                 s["stage"],
                 packet,
@@ -377,20 +391,13 @@ class ProbeSender:
             obs = _events(j, key)["observation:" + cid + ":result"]
             if obs["status"] != "ok":
                 return dict(status="unresolved", call_id=cid)
-            return dict(
-                status="observed",
-                call_id=cid,
-                stage=s["stage"],
-                evidence_id=evidence_id,
-                repeated=passage in packet["passages"],
-                before=s["fingerprint"],
-                after=obs["fingerprint"],
-                change=f"passages[{len(packet['passages'])}]",
-                passage_id=passage["id"],
-                action=obs["action"],
-                tool=obs["tool"],
-                original_action=result.get("action"),
-            )
+            return observed(plan, obs)
+
+
+def observed(plan, obs):
+    return plan | dict(
+        status="observed", after=obs["fingerprint"], action=obs["action"], tool=obs["tool"]
+    )
 
 
 def supplement(case: Case, facts: Facts, send: Callable[[Obj], Obj]) -> Obj:

@@ -54,6 +54,10 @@ def _parser():
         p.add_argument("--profile", type=Path)
         p.add_argument("--budget-cny", type=_budget)
         p.add_argument("--live", action="store_true", help="仅 run 可实际发送请求")
+    p = commands.add_parser("resume", allow_abbrev=False)
+    p.add_argument("batch")
+    p.add_argument("--live", action="store_true", required=True)
+    p.add_argument("--profile", type=Path)
     for command in ("report", "export-review", "review"):
         p = commands.add_parser(command, allow_abbrev=False)
         p.add_argument("batch")
@@ -136,6 +140,25 @@ def main(argv: list[str]) -> int:
             print("请核对批次、题号、证据权限和本地复核文件。", file=sys.stderr)
             return 2
         return 0
+    if args.command == "resume":
+        from .recovery import published, resume
+
+        journal = None
+        try:
+            journal = Journal.open(Path(os.environ["STUDYROUTE_EVAL_HOME"]), args.batch)
+            profile = load_profile(args.profile) if args.profile else journal.manifest.profile
+            result = resume(journal, profile, published(journal.manifest), live=args.live)
+        except (KeyError, ValueError, OSError, TypeError):
+            print("请核对原批次、授权、价格、代码和题包。禁止变更配置续测。", file=sys.stderr)
+            return 2
+        except (Exception, KeyboardInterrupt):
+            print(
+                _dump(dict(batch=journal.batch if journal else None, error="incomplete")),
+                file=sys.stderr,
+            )
+            return 1
+        print(_dump(result))
+        return 0 if result["complete"] else 1
     try:
         bank, keys, partial = _selection(args)
         profile = load_profile(args.profile)
