@@ -243,13 +243,19 @@ def edit(db, pid, rid, body: Edit):
         raise Conflict("记忆已改变，请刷新后重试")
     data = body.model_dump(exclude_none=True)
     new = record.model_copy(update=data)
-    new.text = _text(new.text)
+    if body.text is not None:
+        new.text = _text(body.text)
     new.state = "enabled" if new.enabled else "disabled"
     if new.scope == "personal":
         new.source = "本人"
     if new == record:
         return record
-    if _match(db, pid, new.scope, new.text, exclude=rid):
+    # Older workspaces can already contain conflicting or identical entries.
+    # Switching one off never introduces a conflict, even in such a workspace.
+    disabling = (
+        record.enabled and not new.enabled and new.scope == record.scope and new.text == record.text
+    )
+    if not disabling and _match(db, pid, new.scope, new.text, exclude=rid):
         raise Conflict("目标范围内已有相关偏好")
     _withdraw(db, pid, rid)
     if record.enabled and record.scope == "workspace":

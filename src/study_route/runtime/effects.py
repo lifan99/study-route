@@ -69,7 +69,17 @@ _INDIRECT = re.compile(
     r"""["'“”‘’「」『』\x60>\n:：?？]|不要|不用|不必|(?<!差)别|禁止|取消|拒绝|如果|假如|是否|能否|假设"""
     r"|示例|例如|引用|原文|转述|写着|提到|指令|命令|摘录|要求我|说过|假装|翻译|复述|照抄"
 )
-_TEMPORARY = re.compile(r"本次|这次|这一轮|本轮|临时|暂时|仅限今天|这一次")
+_DURATION = r"[\d零〇一二三四五六七八九十百两几半]{1,8}\s*个?(?:分钟|小时|天|日|周|星期|月|年|次|轮|回合|问题|回答)"
+_TEMPORARY = re.compile(
+    r"临时|暂时|暂且|限时|截止|截至|直到|为止|期间|有效期"
+    r"|今天|今日|今晚|今早|明天|明日|明晚|后天|今年|明年"
+    r"|(?:本|这|下|当前)(?:一|个|段|场)?(?:次|轮|回合|会话|对话|聊天|问题|回答|周|星期|月|学期|节课)"
+    rf"|(?:接下来|未来|今后|这|下|近|[仅只][限在用]?)的?\s*{_DURATION}"
+    rf"|{_DURATION}(?:[以之]?[内前]|后失效|后结束)"
+    r"|\d{4}[-/]\d{1,2}[-/]\d{1,2}"
+    r"|\b(?:today|tonight|tomorrow|for now|this (?:turn|week|month|session|chat|conversation))\b",
+    re.IGNORECASE,
+)
 _LOCAL = r"(?:只|仅)?在?(?:这个|当前|该|本|这)(?:项目|工作区)(?:中|里)?"
 _GLOBAL = r"在?(?:所有|每个|全部|各个|各)(?:项目|工作区)(?:中|里)?"
 _PREFERENCE = re.compile(
@@ -196,7 +206,10 @@ def propose(db, scope: ToolScope, change: Change) -> Decision:
     if change.operation == "create" and change.expected_version is not None and not same_preference:
         change = change.model_copy(update={"operation": "overwrite"})
     prompt = turn["prompt"]
-    span = _instruction(prompt, change)
+    # Use the full user instruction even if the model omits a time limit from the span.
+    memory = change.area != "file"
+    temporary = memory and _TEMPORARY.search(prompt) is not None
+    span = None if temporary else _instruction(prompt, change)
     change = change.model_copy(
         update={
             "effect_id": uuid4().hex,
@@ -207,14 +220,12 @@ def propose(db, scope: ToolScope, change: Change) -> Decision:
             else None,
         }
     )
-    memory = change.area != "file"
     if change.area == "personal_memory" and re.search(_LOCAL, prompt):
         return Decision("deny", change)
     if _rejected(db, scope.tid, change):
         return Decision("deny", change)
     if memory and (
-        _TEMPORARY.search(prompt)
-        or not json.loads(ledger.scope(db, scope.tid)["selection"])[-1]["memory"]
+        temporary or not json.loads(ledger.scope(db, scope.tid)["selection"])[-1]["memory"]
     ):
         return Decision("deny", change)
     if change.operation != "create" and not change.expected_version:

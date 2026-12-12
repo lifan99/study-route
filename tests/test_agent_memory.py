@@ -524,3 +524,56 @@ def test_ownerless_legacy_record_is_not_a_shared_preference(tmp_path):
         assert not entries(c, a) and not entries(c, b)
         observed(c, chat(c, b, "unknown-owner"), "completed")
         assert "UNKNOWN-OWNER" not in str(script.packets)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "text"),
+    [
+        ("记住只在今天用中文回答", "只在今天用中文回答"),
+        ("记住只在今天用中文回答", "用中文回答"),
+        ("记住接下来三天用中文回答", "用中文回答"),
+        ("记住仅本周使用英文回复", "使用英文回复"),
+        ("记住只在这段对话用中文回答", "用中文回答"),
+        ("记住仅 3 天用中文回答", "用中文回答"),
+        ("记住两小时之内用中文回答", "用中文回答"),
+        ("记住未来两轮用中文回答", "用中文回答"),
+        ("记住2026年12月31日前用中文回答", "用中文回答"),
+    ],
+)
+def test_time_bound_instructions_never_persist(tmp_path, prompt, text):
+    pid, _, other = setup(tmp_path, None)
+    script = plans(proposal(text))
+    with routine(tmp_path, pid, script) as c:
+        page = observed(c, chat(c, pid, "limited", prompt), "completed")
+        assert not page["chat_runtime"].get("effects")
+        assert not entries(c, pid) and not entries(c, other)
+        assert script.packets[-1]["tool_results"][0]["status"] == "denied"
+
+
+@pytest.mark.parametrize("older", ["用中文回答", "用英文回答"])
+def test_legacy_conflicts_can_be_disabled_independently(tmp_path, older):
+    pid, _, _ = setup(tmp_path, None)
+    with closing(connect(tmp_path)) as db, db:
+        for rid, text in [("a" * 32, older), ("b" * 32, "用中文回答")]:
+            db.execute(
+                "INSERT INTO organizer_records VALUES(?,?,'memories',NULL,?,'enabled')",
+                (rid, pid, json.dumps({"source": "旧版", "text": text, "enabled": True})),
+            )
+    script = plans()
+    with routine(tmp_path, pid, script) as c:
+        observed(c, chat(c, pid, "initial", "示例旧问题"), "completed")
+        assert [p["memory_id"] for p in script.packets[0]["memories"]] == ["b" * 32]
+        for rid, remaining in [("b" * 32, ["a" * 32]), ("a" * 32, [])]:
+            path = url(pid) + "/" + rid
+            disabled = (
+                c.patch(path, json={"version": 1, "enabled": False}).raise_for_status().json()
+            )
+            assert disabled["version"] == 2 and not disabled["enabled"]
+            assert c.patch(path, json={"version": 1, "enabled": True}).status_code == 409
+            if remaining:
+                assert c.patch(path, json={"version": 2, "enabled": True}).status_code == 409
+            script.packets.clear()
+            observed(c, chat(c, pid, "after-" + rid[0], "继续"), "completed")
+            assert script.packets[0]["history"] == []
+            assert [p["memory_id"] for p in script.packets[0]["memories"]] == remaining
+        assert not any(r["enabled"] for r in entries(c, pid))
