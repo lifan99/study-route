@@ -259,3 +259,42 @@ def test_same_recipient_upgrade_preserves_legacy_citation_only_for_local_reads(t
             rev = api.get(settings).json()["revision"]
             api.put(settings, json={"enabled": enabled, "revision": rev}).raise_for_status()
         assert not finish(api, base, sibling).get("text")
+
+
+def test_recipient_pinned_before_first_chat_including_shared_preferences(tmp_path):
+    from test_agent_memory import create
+    from test_workspace_writes import upload
+
+    a, _, b = setup(tmp_path, None)
+    script = ModelScript(answer_plan)
+    gate = replace(counting_gateway(a, [], script, {}), all_model_projects=True)
+    base = f"/api/projects/{a}"
+    with loopback(tmp_path, gate, protocol=3) as api:
+        previous = api.get(base + "/chat-recipient").raise_for_status().json()
+        assert previous["enabled"]
+        create(api, a, "LOCAL-MARKER")
+        create(api, a, "SHARED-MARKER", "personal")
+        upload(api, a, "PRIVATE-FILE.md").raise_for_status()
+        new = api.post("/api/projects", json={"title": "c", "goal": "c"}).json()["id"]
+    with loopback(tmp_path, gate, protocol=3) as api:
+        assert api.get(base + "/chat-recipient").json() == previous
+    assert not script.packets
+    changed = replace(gate, model=replace(gate.model, base_url="http://127.0.0.1:9999/v1"))
+    with loopback(tmp_path, changed, protocol=3) as api:
+        later = api.post("/api/projects", json={"title": "d", "goal": "d"}).json()["id"]
+        for pid in (a, b, new, later):
+            path = f"/api/projects/{pid}"
+            script.packets.clear()
+            finish(api, path, submit(api, path, "first", memory=True))
+            assert script.packets and "MARKER" not in str(script.packets)
+            assert all(not p.get("memories") and not p.get("goal") for p in script.packets)
+            assert "list_files" not in str(script.packets)
+            assert not api.get(path + "/chat-recipient").json()["enabled"]
+        settings = base + "/chat-recipient"
+        current = api.get(settings).json()
+        api.put(
+            settings, json={"enabled": True, "revision": current["revision"]}
+        ).raise_for_status()
+        finish(api, base, submit(api, base, "granted", memory=True))
+        assert "LOCAL-MARKER" in str(script.packets) and "SHARED-MARKER" in str(script.packets)
+        assert not api.get(f"/api/projects/{b}/chat-recipient").json()["enabled"]

@@ -16,6 +16,8 @@ from . import chat_web, memory
 
 
 def migrate(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS chat_initial_recipient(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), recipient TEXT NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS chat_recipients(
         project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
         recipient TEXT NOT NULL, enabled INTEGER NOT NULL, revision INTEGER NOT NULL)""")
@@ -26,6 +28,20 @@ def migrate(db):
 
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def bind_project(db, pid, gateway):
+    """A project must have its own grant before displaying or using private defaults."""
+    if gateway.shared_demo or gateway.dispatch_blocker(pid, {}):
+        return
+    current = _digest(gateway.model.route_id)
+    # A new project can inherit personal memory, even when it has no history.
+    # Only the instance's original recipient gets implicit defaults.
+    db.execute(
+        """INSERT OR IGNORE INTO chat_recipients
+        SELECT ?,?,recipient=?,0 FROM chat_initial_recipient WHERE singleton=1""",
+        (pid, current, current),
+    )
 
 
 def observe(db, gateway):
@@ -45,6 +61,14 @@ def observe(db, gateway):
             AND s.dispatch_blocker IS NULL)""",
         (current, legacy),
     )
+    if gateway.model.enabled and not gateway.shared_demo:
+        db.execute(
+            """INSERT OR IGNORE INTO chat_initial_recipient VALUES(
+            1,COALESCE((SELECT recipient FROM chat_recipients ORDER BY rowid LIMIT 1),?))""",
+            (current,),
+        )
+        for (pid,) in db.execute("SELECT id FROM projects").fetchall():
+            bind_project(db, pid, gateway)
     for pid, recipient, enabled in db.execute(
         "SELECT project_id,recipient,enabled FROM chat_recipients"
     ).fetchall():
@@ -71,7 +95,7 @@ def status(db, pid, gateway):
         host = f"[{host}]" if ":" in host else host
         display = f"{scheme}://{host}:{port}{path} / {model.model}"
     return {
-        "enabled": bool(allowed and (not row or (row[0] == target and row[1]))),
+        "enabled": bool(allowed and row and row[0] == target and row[1]),
         "recipient": display,
         "revision": _digest(f"{pid}:{target}:{row[2] if row else 0}"),
     }
@@ -116,8 +140,6 @@ class ToolScope:
 def freeze(db, pid, tid, gateway, *, memories=False):
     current = status(db, pid, gateway)
     recipient = _digest(gateway.model.route_id)
-    if current["enabled"]:
-        db.execute("INSERT OR IGNORE INTO chat_recipients VALUES(?,?,1,0)", (pid, recipient))
     return asdict(
         ToolScope(
             pid,

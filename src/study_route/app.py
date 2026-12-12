@@ -520,7 +520,10 @@ def create_app(
     @app.post("/api/projects", status_code=201, response_model=schemas.Project)
     def create_project(body: ProjectRequest):
         with closing(open_db()) as db, db:
-            return service.create_project(db, body.title, body.goal)
+            project = service.create_project(db, body.title, body.goal)
+            if general and chat_accepting:
+                tool_scope.bind_project(db, project["id"], chat_gateway)
+            return project
 
     @app.get(
         "/api/projects/{project_id}",
