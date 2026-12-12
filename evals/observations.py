@@ -1,0 +1,248 @@
+"""Whitelisted facts about the decoded product request and provider receipt."""
+
+import hashlib
+import json
+import re
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, NonNegativeInt
+from pydantic.dataclasses import dataclass
+
+from study_route.activities.chat_turn import _validated
+from study_route.agent.model import _parse_envelope
+from study_route.runtime.gateway import Failure
+
+from .cases import Case, Digest, Id, Key, Obj, Text, _dump, _object
+from .policy import Grant
+
+_STRICT = ConfigDict(strict=True, frozen=True, extra="forbid", hide_input_in_errors=True)
+
+
+@dataclass(config=_STRICT)
+class CallContext:
+    """Snapshot from the worker for one physical call. Carry revocations forward."""
+
+    key: Key
+    role: Literal["primary", "control", "probe", "simulator", "judge"]
+    phase: Id
+    call_id: Text
+    refs: frozenset[Id]
+    grant: Grant
+    effective: Case | None = None
+    request_id: Text | None = None
+    step_id: Text | None = None
+
+
+class Window(BaseModel):
+    model_config = _STRICT
+    kind: Literal["passage", "summary", "page", "file"]
+    id: str
+    material_id: str | None = None
+    version: int | str | None = None
+    page: int | None = None
+    start: NonNegativeInt
+    end: NonNegativeInt
+    truncated: bool
+    digest: Digest
+    excerpt: str
+    # Digests of complete rubric quotes present *in this window*, never a title match.
+    matches: tuple[Digest, ...]
+
+
+class Observation(BaseModel):
+    model_config = _STRICT
+    call_id: Text
+    request_id: Text | None
+    step_id: Text | None
+    role: Id
+    alias: str
+    phase: Id
+    purpose: Id
+    stage: Id | None
+    refs: tuple[Id, ...]
+    tools: tuple[Id, ...]
+    evidence: tuple[Window, ...]
+    fingerprint: Digest
+    status: Literal[
+        "dispatch", "ok", "invalid", "network", "timeout", "partial", "oversize", "http", "pending"
+    ]
+    elapsed_ms: NonNegativeInt | None = None
+    http_status: int | None = None
+    model: str | None = None
+    finish_reason: Id | None = None
+    action: Id | None = None
+    tool: Id | None = None
+    arguments_digest: Digest | None = None
+    answer: str | None = None
+    usage: dict[str, NonNegativeInt] | None = None
+    fixed: bool = False
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _windows(packet: Obj, case: Case):
+    def window(kind, item, truncated=False):
+        text = item["text"]
+        start = item.get("offset", 0)
+        return Window(
+            kind=kind,
+            id=item.get("file_id") or item["id"],
+            material_id=item.get("material_id"),
+            version=item.get("version"),
+            page=item.get("page"),
+            start=start,
+            end=start + len(text),
+            truncated=truncated,
+            digest=_digest(text),
+            excerpt=text[:80],
+            matches=tuple(
+                sorted(
+                    {
+                        _digest(e.quote)
+                        for s in case.rubric.stages
+                        for e in s.evidence
+                        if e.quote in text
+                    }
+                )
+            ),
+        )
+
+    for item in packet.get("passages", ()):
+        yield window("passage", item)
+    for item in packet.get("web_evidence", ()):
+        yield window("summary", item)
+    for result in packet.get("tool_results", ()):
+        data = result["data"]
+        truncated = result.get("truncated", False) or data.get("next_offset") is not None
+        if data.get("kind") in ("page", "file") and "text" in data:
+            yield window(data["kind"], data, truncated)
+        for hit in data.get("hits", ()):
+            if "text" in hit and "id" in hit:
+                yield window("summary", hit, truncated)
+
+
+def dispatch(
+    ctx: CallContext, case: Case, packet: Obj, content: bytes, fixed: bool, alias: str
+) -> Observation:
+    return Observation(
+        call_id=ctx.call_id,
+        request_id=ctx.request_id,
+        step_id=ctx.step_id,
+        role=ctx.role,
+        alias=alias,
+        phase=ctx.phase,
+        purpose=ctx.grant.purpose,
+        stage=packet.get("stage"),
+        refs=tuple(sorted(ctx.refs)),
+        tools=tuple(t["name"] for t in packet.get("tools", ())),
+        evidence=tuple(_windows(packet, case)),
+        fingerprint=hashlib.sha256(content).hexdigest(),
+        status="dispatch",
+        fixed=fixed,
+    )
+
+
+def _usage(raw: object) -> dict[str, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    counts = {
+        k: raw[k]
+        for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+        if type(raw.get(k)) is int and raw[k] >= 0
+    }
+    details = raw.get("prompt_tokens_details")
+    hits = [raw["prompt_cache_hit_tokens"]] if "prompt_cache_hit_tokens" in raw else []
+    if isinstance(details, dict) and "cached_tokens" in details:
+        hits.append(details["cached_tokens"])
+    if hits and all(type(n) is int and n >= 0 and n == hits[0] for n in hits):
+        counts["cached_input"] = hits[0]
+    return counts or None
+
+
+def _name(value: object) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch(r"[\w.-]{1,128}", value) else None
+
+
+def check_auxiliary(reply: Obj, role: str) -> None:
+    """Grading dimensions and evidence references are checked by the rubric owner."""
+    if role == "simulator" and (
+        reply.keys() != {"answer"}
+        or not isinstance(reply["answer"], str)
+        or not reply["answer"].strip()
+    ):
+        raise ValueError("invalid simulator output")
+    if not reply or reply.keys() & {
+        "reasoning",
+        "reasoning_content",
+        "thinking",
+        "tool_calls",
+        "tools",
+    }:
+        raise ValueError("unexpected response field")
+
+
+def receipt(
+    raw: bytearray, packet: Obj, case: Case, code: int, secret: str, ask_role: str | None
+) -> Obj:
+    """Keep independent usage even when a duplicate key invalidates the reply."""
+    result = {"status": "invalid" if code == 200 else "pending"}
+    try:
+        body, duplicate = _parse_envelope(raw, strict=True)
+        if not isinstance(body.get("usage") or {}, dict):
+            return result
+        result["usage"] = _usage(body.get("usage"))
+        model = body.get("model")
+        if isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9_./:-]{1,128}", model):
+            result["model"] = model
+        (choice,) = body["choices"]
+        result["finish_reason"] = _name(choice.get("finish_reason"))
+        message = choice["message"]
+        if (
+            duplicate
+            or code != 200
+            or result["finish_reason"] != "stop"
+            or any(message.get(k) for k in ("tool_calls", "server_tool_calls", "refusal"))
+        ):
+            return result
+        reply = json.loads(message["content"], object_pairs_hook=_object)
+        if not isinstance(reply, dict):
+            return result
+        stage = packet.get("stage")
+        if ask_role:
+            check_auxiliary(reply, ask_role)
+            if restricted(_dump(reply), case, secret):
+                return result
+        elif case.scene.entry == "chat" and stage in ("plan", "answer", "verify"):
+            _validated(stage, reply, packet)
+        result["status"] = "ok"
+        result["action"] = _name(reply.get("action", reply.get("kind")))
+        result["tool"] = _name(reply.get("tool"))
+        if isinstance(reply.get("arguments"), dict):
+            result["arguments_digest"] = _digest(_dump(reply["arguments"]))
+        if (
+            stage == "answer"
+            and isinstance(reply.get("text"), str)
+            and not restricted(reply["text"], case, secret)
+        ):
+            result["answer"] = reply["text"][:240]
+    except (ValueError, AttributeError, TypeError, KeyError, RecursionError, Failure):
+        result["status"] = "invalid" if code == 200 else "pending"
+    finally:
+        # A provider can echo a credential, forbidden marker or a private path even
+        # in an otherwise legitimate field. Never turn arbitrary JSON into logs.
+        for name in ("model", "finish_reason", "action", "tool", "answer"):
+            value = result.get(name)
+            if value and restricted(value, case, secret):
+                result.pop(name)
+    return result
+
+
+def restricted(text: str, case: Case, secret: str) -> bool:
+    text.encode("utf-8")  # Reject unpaired surrogates before journal serialization.
+    return bool(
+        (secret and secret in text)
+        or any(m in text for m in case.rubric.blocked_markers)
+        or re.search(r"(?i)bearer\s|/home/|/users/|\b[a-z]:[\\/]|<think>|reasoning_content", text)
+    )
