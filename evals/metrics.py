@@ -136,6 +136,9 @@ def _tool_counts(facts):
             elif status == "unavailable" or tool["state"] == "failed":
                 row["failed"] += 1
             elif tool["state"] == "completed":
+                # A closed external slot can hide an unavailable result after revocation.
+                if tool["step"].startswith("external.") and status not in ("found", "empty"):
+                    continue
                 if tool["step"].startswith("write.") and status != "applied":
                     continue
                 row["succeeded"] += 1

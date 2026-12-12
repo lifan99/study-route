@@ -440,3 +440,27 @@ def test_conflicting_transport_fingerprint_cannot_supply_usage(batch):
     event["value"]["fingerprint"] = "b" * 64
     s = summarize(snap)
     assert s["spent"] == 35 and s["unknown_usage"] == 1 and s["input"] == 0
+
+
+@pytest.mark.parametrize(
+    ("receipt", "successes", "failures", "unresolved"),
+    [
+        (dict(status=None, tool=None), 0, 0, 1),
+        ({}, 0, 0, 1),
+        (dict(status="unavailable"), 0, 1, 0),
+        (dict(status="found"), 1, 0, 0),
+        (dict(status="empty"), 1, 0, 0),
+    ],
+)
+def test_completed_external_slot_needs_receipt(
+    root, case, receipt, successes, failures, unresolved
+):
+    j, (key,), _ = fixed_batch(root, case)
+    slot = dict(
+        step="external.search.1", tool="search_web_summaries", attempts=1, state="completed"
+    )
+    seal(j, case, key, turn(case, tools=(slot | receipt,)))
+    tools = summarize(j.snapshot())["tools"]
+    assert tools["execution"] == [successes, 1]
+    assert tools["failed"] == failures
+    assert tools["unresolved"] == unresolved
