@@ -282,9 +282,10 @@ class ChatModelGateway(ModelGateway):
             model_usage.reset(receipt)
             before_model_call.reset(guard)
         if isinstance(reply, NativeCall):
+            proposal = asdict(reply)
             if scope and (not thinking or thoughts):
                 exchange.remember(scope, history, reply, thoughts[0] if thoughts else None)
-            return {"call": asdict(reply)}
+            return {"call": proposal}
         return {"text": reply.text}
 
     def stage(

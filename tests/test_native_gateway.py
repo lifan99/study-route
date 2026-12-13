@@ -305,3 +305,20 @@ def test_old_results_do_not_survive_unusable_continuation(transition):
     ask(model, resume)
     assert "secret material" in json.dumps(script.requests[1])
     assert "secret" not in json.dumps(script.requests[2])
+
+
+@pytest.mark.parametrize(("opening", "closing"), [("[", "]"), ('{"k":', "}")])
+def test_deep_arguments_charge_without_leaving_a_continuation(opening, closing):
+    raw = '{"n":' + opening * 600 + "0" + closing * 600 + "}"
+    call = choice(proposal(arguments=raw), reasoning_content="discarded reasoning")
+    script = NativeScript([call, ANSWER])
+    model = route(script, True)
+    packet = task()
+    usage = []
+    with pytest.raises(ModelFailure, match="model_output_invalid"):
+        ask(model, packet, usage=usage.append)
+    assert [counts["total_tokens"] for counts in usage] == [18]
+    packet["pair"] = (NativeCall("c1", "kb_files", json.loads(raw)), {"secret": True})
+    assert ask(model, packet) == {"text": "One file."}
+    assert [m["role"] for m in script.requests[1]["messages"]] == ["system", "user"]
+    assert "discarded reasoning" not in json.dumps(script.requests[1])

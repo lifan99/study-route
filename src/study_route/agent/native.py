@@ -41,6 +41,18 @@ def _finite(value: str) -> float:
     return number
 
 
+def _check_argument_depth(arguments: dict) -> None:
+    # JSON decoding can accept deeper structures than a subsequent dataclass
+    # copy or checkpoint comparison. Bound containers before any recursive use.
+    pending = [(arguments, 1)]
+    while pending:
+        node, depth = pending.pop()
+        if depth > 64:
+            raise ModelFailure("model_output_invalid")
+        children = node.values() if isinstance(node, dict) else node
+        pending.extend((v, depth + 1) for v in children if isinstance(v, (list, dict)))
+
+
 def decode(
     choice: dict, visible: tuple[ToolSpec, ...], seen: frozenset[str]
 ) -> NativeCall | NativeText:
@@ -95,6 +107,7 @@ def decode(
         arguments = None
     if not isinstance(arguments, dict):
         raise ModelFailure(invalid)
+    _check_argument_depth(arguments)
     return NativeCall(call_id, name, arguments)
 
 
