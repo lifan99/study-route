@@ -11,7 +11,7 @@ from test_mixed_evidence import history
 from test_runtime_kernel import observed as runtime_observed
 from test_tool_effects import choice
 from test_workspace_files import base, endpoint, item, seed, set_access
-from test_workspace_writes import NAME, interrupt, plans, routine, write
+from test_workspace_writes import NAME, interrupt, manual_worker, plans, routine, write
 
 from study_route.db import connect
 
@@ -138,3 +138,44 @@ def test_repeated_save_cannot_send_a_receipt_after_file_access_was_revoked(tmp_p
         assert status["reason"] == "scope_changed"
         assert script.stages == ["plan", "plan"]
         assert len(c.get(endpoint(pid)).json()["files"]) == 2
+
+
+def saved_copy(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid, ORIGINAL, "原文")
+    with routine(tmp_path, pid, plans(write(path=ORIGINAL, content=BODY), answer=report)) as c:
+        observed(c, start(c, pid), "completed")
+        assert COPY in history(c, base(pid))["text"]
+    return pid
+
+
+def test_follow_up_cannot_relay_a_revoked_save_as_name_to_a_later_turn(tmp_path):
+    pid = saved_copy(tmp_path)
+
+    def repeat(packet):
+        return {"text": "回顾上次答复。" + packet["history"][-1]["reply"], "citations": []}
+
+    second = plans(answer=repeat)
+    with routine(tmp_path, pid, second) as c:
+        observed(c, submit(c, base(pid), spec("relay", "再说一次。")), "completed")
+        assert COPY in second.packets[-1]["history"][-1]["reply"]
+        set_access(c, pid, False)
+        set_access(c, pid, True)
+
+    third = plans()
+    with routine(tmp_path, pid, third) as c:
+        observed(c, submit(c, base(pid), spec("later", "继续。")), "completed")
+        assert COPY not in str(third.packets)
+
+
+def test_revocation_after_history_freeze_blocks_the_first_follow_up_send(tmp_path, monkeypatch):
+    pid = saved_copy(tmp_path)
+    script = plans()
+    with manual_worker(tmp_path, pid, script, monkeypatch) as (c, service):
+        follow_up = submit(c, base(pid), spec("queued", "继续。"))
+        set_access(c, pid, False)
+        set_access(c, pid, True)
+        claim = service.claim()
+        assert service.finish(claim, service.execute(claim))
+        assert observed(c, follow_up, "failed")["reason"] == "scope_changed"
+        assert not script.packets

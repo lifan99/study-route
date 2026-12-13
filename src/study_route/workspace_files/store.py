@@ -11,6 +11,7 @@ from study_route.turns.store import get_project
 from . import paths
 
 PAGE_SIZE = 8
+_ACCESS_REF = "file_access"
 
 
 def migrate(db):
@@ -283,7 +284,7 @@ def input_refs(db, scope, packet, trail):
         data = item["data"]
         if item.get("tool") == "write_file" and item.get("status") == "applied":
             # A receipt shares its target name. It never grants a read of the new version.
-            refs.add("file_access")
+            refs.add(_ACCESS_REF)
         elif data.get("kind") == "file_list":
             for hit in data.get("files", ()):
                 refs.add(f"file:{hit['file_id']}:{hit['version']}")
@@ -297,14 +298,21 @@ def input_refs(db, scope, packet, trail):
     return refs
 
 
+def history_refs(refs):
+    """Carry file permissions and versions across replies without granting new citable slices."""
+    return tuple(ref for ref in refs if ref == _ACCESS_REF or ref.startswith("file:"))
+
+
 def check_refs(db, scope, refs, trail=None):
     validation = trail or Validation(scope)
     if validation.viewer is not scope:
         raise Failure("scope_changed")
-    files = [ref for ref in refs if ref.startswith("file:")]
-    if files or "file_access" in refs:
+    files = history_refs(refs)
+    if files:
         require_access(db, scope)
     for ref in files:
+        if ref == _ACCESS_REF:
+            continue
         try:
             _, fid, version = ref.split(":")
             validation.verify(db, fid, int(version))

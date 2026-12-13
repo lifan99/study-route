@@ -342,7 +342,7 @@ def packet_refs(db, tid, packet):
         for previous in ctx["history_ids"][-count:]:
             refs.add("history:" + previous)
             prior_refs = dependencies(db, previous)
-            previous_files = tuple(ref for ref in prior_refs if ref.startswith("file:"))
+            previous_files = file_store.history_refs(prior_refs)
             refs.update(ref for ref in prior_refs if ref.startswith(("memory:", "saved_memory:")))
             if previous_files:
                 check_origin(db, viewer, previous, previous_files, trail)
