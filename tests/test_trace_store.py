@@ -3,7 +3,6 @@
 import base64
 import hashlib
 import json
-import os
 from contextlib import closing
 from pathlib import Path
 from stat import S_IMODE
@@ -228,6 +227,9 @@ def test_redaction_nested_secret_binary_and_provider_fields():
 
 
 def test_path_private_and_isolated(tmp_path, monkeypatch):
+    eval_home = tmp_path / "eval-home"
+    eval_home.mkdir()
+    monkeypatch.setenv("STUDYROUTE_EVAL_HOME", str(eval_home))
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
     root = tmp_path / "business"
@@ -236,7 +238,7 @@ def test_path_private_and_isolated(tmp_path, monkeypatch):
     assert store.path != TraceStore(tmp_path / "other").path
     assert S_IMODE(store.path.stat().st_mode) == 0o600
     assert S_IMODE(store.path.parent.stat().st_mode) == 0o700
-    for parent in (root, root / "backups", Path(os.environ["STUDYROUTE_EVAL_HOME"])):
+    for parent in (root, root / "backups", eval_home):
         with pytest.raises((ValueError, OSError)):
             TraceStore(root, state_home=parent)
     link = tmp_path / "redirect"
@@ -291,3 +293,66 @@ def test_opaque_credentials_in_nested_fields_and_private_reasoning():
         detail=True,
     )
     assert token not in str(result)
+
+
+def test_nested_structured_credentials_and_thoughts_are_never_retained():
+    opaque = {
+        "access_key": "elm142",
+        "accessKeyId": "elm143",
+        "thought": "elm144",
+        "thoughts": ["elm145"],
+        "chain-of-thought": "elm146",
+        "privateKey": "elm147",
+        "bearer": "elm148",
+        "credentials": ["elm149"],
+        "auth": "elm150",
+        "api_key": "elm151",
+        "signing-key": "elm152",
+        "internal_reasoning": "elm153",
+    }
+    tool = {"data": {"hits": [opaque | {"title": "visible"}]}}
+    packet = {"prompt": "query", "tool_results": [tool]}
+    result = project_call(
+        {
+            "request": {
+                "messages": [
+                    {"role": "system", "content": "rules"},
+                    {"role": "user", "content": json.dumps(packet)},
+                ]
+            },
+            "response": {"arguments": {"items": [opaque | {"query": "visible"}]}},
+        },
+        detail=True,
+    )
+    assert result["response"]["arguments"]["items"] == [{"query": "visible"}]
+    results = result["request"]["messages"][1]["content"]["tool_results"]
+    assert results == [{"data": {"hits": [{"title": "visible"}]}}]
+
+
+@pytest.mark.parametrize("saved", ["summary", "detail"], indirect=True)
+@pytest.mark.parametrize("remove", ["slot", "ref"])
+def test_lost_tool_receipt_hides_summary_even_without_snapshot(saved, remove):
+    s = saved
+    s.now += 7 * 86400
+    s.store.prune()
+    events = s.view()["events"]
+    assert all("detail" not in event for event in events)
+    step, tool = next(
+        (event["step"], tool)
+        for event in events
+        for tool in event["summary"].get("tool_results", [])
+        if tool["refs"]
+    )
+    refs = json.loads(
+        s.db.execute(
+            "SELECT refs FROM chat_model_inputs WHERE turn_id=? AND step=?", (s.tid, step)
+        ).fetchone()[0]
+    )
+    slot = tool["slot"]
+    refs.remove(f"slot:{slot}" if remove == "slot" else f"ref:{slot}:{tool['refs'][0]}")
+    with s.db:
+        s.db.execute(
+            "UPDATE chat_model_inputs SET refs=? WHERE turn_id=? AND step=?",
+            (json.dumps(refs), s.tid, step),
+        )
+    assert not s.view()["events"]

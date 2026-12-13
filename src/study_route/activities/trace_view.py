@@ -170,8 +170,14 @@ def _event(row, inputs, passages, lineage, record):
     event["summary"] = summary
     if record["conflict"]:
         return event | {"state": "unknown"}
+    # Never borrow a receipt from another model step, even after snapshot expiry.
+    step_refs = set(inputs.get(record["step"], ()))
+    for result in summary.get("tool_results", []):
+        slot = result["slot"]
+        _require(f"slot:{slot}" in step_refs)
+        _require(all(f"ref:{slot}:{ref}" in step_refs for ref in result["refs"]))
     for hit in summary.get("passages", []):
-        _require("passage:" + hit["id"] in inputs[record["step"]])
+        _require("passage:" + hit["id"] in step_refs)
         actual = passages[hit["id"]]
         for key in ("material_id", "version", "page"):
             _require(hit.get(key, actual[key]) == actual[key])

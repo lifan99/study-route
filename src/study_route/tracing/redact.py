@@ -6,10 +6,12 @@ import json
 import re
 
 _LABEL = re.compile(r"[\w.:-]{1,256}", re.ASCII)
+# Compare structured field names independently of their values. Unify camel
+# case and separator variants, including provider-specific prefixes.
 _PRIVATE = re.compile(
-    r"(?i)(?:authorization|headers?|cookie|password|passwd|secret|token|api[_-]?key|"
-    r"credential|private[_-]?key|signature|reasoning|chain[_-]?of[_-]?thought|thinking|"
-    r"^key$|^auth$|^error|^exception|^stacktrace)"
+    r"authorization|headers?|cookie|password|passwd|secret|token|credential|bearer|"
+    r"(?:api|access|private|signing|auth|encryption)key|signature|reasoning|thought|thinking|"
+    r"^key$|^auth$|^error|^exception|^stacktrace|密钥|密码|令牌|思维链"
 )
 _SENSITIVE = re.compile(
     r"(?i)(?:\b(?:basic|bearer)\s+\S+|(?:api[_ -]?key|access[_ -]?key|token|secret|password|"
@@ -118,7 +120,7 @@ def _clean(value):
         return {
             k: _clean(v)
             for k, v in value.items()
-            if not _PRIVATE.search(k) and not _SENSITIVE.search(k)
+            if not _PRIVATE.search(re.sub(r"[\W_]", "", k.casefold())) and not _SENSITIVE.search(k)
         }
     if isinstance(value, list):
         return [_clean(v) for v in value]
