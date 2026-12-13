@@ -12,7 +12,10 @@ from urllib.parse import urlsplit
 import httpx
 
 from study_route.runtime.contracts import ReasoningEffort
+from study_route.tools import ToolSpec
 from study_route.tracing.calls import attempted, observe, received
+
+from .native import ModelFailure, NativeCall, NativeText, decode
 
 # A synchronous model request can report tokens before validation or a competing cancellation.
 model_usage: ContextVar[Callable[[dict[str, int]], None] | None] = ContextVar(
@@ -249,9 +252,9 @@ def complete(
         return result
 
 
-def _decode_reply(
+def _read_choice(
     status: int, raw: bytearray | None, *, strict: bool
-) -> tuple[str, dict[str, int]]:
+) -> tuple[dict, dict[str, int]]:
     # The synchronous JSON-object API specifies HTTP 200 for a completed response.
     # A 202 receipt can report cost before the result exists; only reconciliation
     # can resolve that dispatch. Legacy schema clients retain their 2xx handling.
@@ -283,6 +286,34 @@ def _decode_reply(
         if strict and len(choices) != 1:
             raise ValueError
         choice = choices[0]
+        if not isinstance(choice, dict):
+            raise ValueError
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise ModelUnavailable(invalid, reason="model_output_invalid", usage=counts) from None
+    return choice, counts
+
+
+def _decode_native_reply(
+    status: int,
+    raw: bytearray | None,
+    visible: tuple[ToolSpec, ...],
+    seen: frozenset[str],
+) -> tuple[NativeCall | NativeText, dict[str, int]]:
+    choice, counts = _read_choice(status, raw, strict=True)
+    try:
+        return decode(choice, visible, seen), counts
+    except ModelFailure as exc:
+        raise ModelUnavailable(
+            "模型未返回完整的判读，请重试。", reason=exc.reason, usage=counts
+        ) from None
+
+
+def _decode_reply(
+    status: int, raw: bytearray | None, *, strict: bool
+) -> tuple[str, dict[str, int]]:
+    choice, counts = _read_choice(status, raw, strict=strict)
+    invalid = "模型未返回完整的判读，请重试。"
+    try:
         if choice["finish_reason"] == "length":
             raise ModelUnavailable(invalid, reason="model_output_truncated", usage=counts)
         message = choice["message"]
