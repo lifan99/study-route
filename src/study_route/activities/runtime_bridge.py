@@ -155,6 +155,25 @@ class ActivityProjection:
                 defer_history=tasks.is_task_turn(db, turn_id),
             )
 
+    def continue_chat(self, db, tid, successor):
+        """Copy only the frozen admission. Never refresh history or expand a task grant."""
+        db.execute(
+            """INSERT INTO activity_runs(id,project_id,request_id,activity,spec,editions,state,engine_version)
+               SELECT ?,project_id,?,activity,json_set(spec,'$.request_id',?),editions,'queued',2
+               FROM activity_runs WHERE id=?""",
+            (successor, successor, successor, tid),
+        )
+        db.execute(
+            """INSERT INTO runtime_chat_context
+               SELECT ?,parent,memory,epoch,json_set(context,'$.tool_scope.tid',?)
+               FROM runtime_chat_context WHERE turn_id=?""",
+            (successor, successor, tid),
+        )
+        db.execute(
+            "INSERT INTO chat_epochs SELECT ?,epoch FROM chat_epochs WHERE run_id=?",
+            (successor, tid),
+        )
+
     def record_operation(self, db, row):
         from . import editions, jobs, progress
 
@@ -195,6 +214,9 @@ class ActivityProjection:
             and phase == "running"
             and row["generation"] == 1
             and tasks.is_task_turn(db, row["id"])
+            and not db.execute(
+                "SELECT 1 FROM agent_task_segments WHERE turn_id=?", (row["id"],)
+            ).fetchone()
         ):
             chat_context.bind_history(db, row["project_id"], row["id"], self.chat_gateway)
         text, question = row["result"], row["question"]

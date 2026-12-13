@@ -91,6 +91,7 @@ class Outcome:
     completion_reason: str | None = None
     wait: dict | None = None
     wait_step: str | None = None
+    continuation: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -230,6 +231,83 @@ class Execution:
             self._owned(db)
             row = ledger.call(db, self.tid, step)
             return dict(state=row["state"], attempts=row["attempts"]) if row else None
+
+    def native_history(self, db, task_id: str) -> list[dict]:
+        """Reconstruct normalized decisions, never provider conversations or credentials."""
+        task = task_commands.boundary(db, self.tid, self.generation)
+        if task_id != task["id"]:
+            raise Conflict("任务执行权已失效")
+        if (
+            task_budget.billing(db, task_id)[2]
+            or db.execute(
+                """SELECT 1 FROM runtime_calls JOIN agent_task_turns USING(turn_id)
+            WHERE task_id=? AND state IN ('unknown','sent')""",
+                (task_id,),
+            ).fetchone()
+        ):
+            raise Failure("external_result_unknown")
+        return [
+            dict(row)
+            for row in db.execute(
+                """SELECT p.turn_id,p.step,p.state,p.checkpoint,c.state AS action_state,
+                c.checkpoint AS result,e.binding,e.effect_id
+                FROM agent_task_turns a JOIN runtime_calls p USING(turn_id)
+                LEFT JOIN runtime_calls c ON c.turn_id=p.turn_id
+                    AND c.step=json_extract(p.checkpoint,'$.slot')
+                LEFT JOIN runtime_effects e ON e.turn_id=c.turn_id AND e.step=c.step
+                WHERE a.task_id=? AND (p.step GLOB 'plan.*' OR p.step GLOB 'answer.*')
+                ORDER BY a.rowid,p.rowid""",
+                (task_id,),
+            )
+        ]
+
+    def prior_goal(self, revision):
+        """Re-open an old binding under its own user text, never as a new instruction."""
+        with closing(self.open_db()) as db:
+            db.execute("BEGIN")
+            task = task_commands.boundary(db, self.tid, self.generation)
+            tid = task["scope_turn_id"]
+            if revision == 1:
+                return store.load(db, self.pid, tid)["prompt"]
+            row = db.execute(
+                """SELECT json_extract(request,'$.text') FROM runtime_commands
+                   WHERE turn_id=? AND origin='task' AND json_extract(receipt,'$.kind')='amend'
+                   AND json_extract(receipt,'$.goal_revision')=?""",
+                (tid, revision),
+            ).fetchone()
+            if not row:
+                raise Failure("scope_changed")
+            return row[0]
+
+    def require_settled(self):
+        """An adapter may accept late usage. A task cannot act on it until then."""
+        with closing(self.open_db()) as db:
+            db.execute("BEGIN")
+            task = task_commands.boundary(db, self.tid, self.generation)
+            if task_budget.billing(db, task["id"])[2]:
+                raise Failure("external_result_unknown")
+
+    def next_segment(self, receipts, *, verify):
+        """Allow a successor only for earned progress and explicitly extended credit."""
+        with closing(self.open_db()) as db:
+            db.execute("BEGIN")
+            task = task_commands.boundary(db, self.tid, self.generation)
+            remaining = task_budget.remaining(db, task["id"])
+            limits = task_budget.effective(db, self.tid, self._scope(db)[1])
+            _, calls, _ = ledger.spent(db, self.tid)
+            if (
+                remaining.max_model_calls <= limits.max_model_calls - calls
+                or min(remaining.max_model_calls, self.ports.limits.max_model_calls) < 2 + verify
+                or not remaining.max_actions
+            ):
+                return None
+            used = {
+                r[0]
+                for r in db.execute(
+                    "SELECT receipt FROM agent_task_segments WHERE task_id=?", (task["id"],)
+                )
+            }
+            return next((progress for progress in receipts if progress[1] not in used), None)
 
     def plan_checkpoints(self) -> list[dict]:
         """Return completed plan receipts in their original order for a binding audit."""

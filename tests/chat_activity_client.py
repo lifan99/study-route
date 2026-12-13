@@ -35,7 +35,16 @@ def search_index(packet, script):
 
 @contextmanager
 def chat_client(
-    root, url, materials=(), *, script=None, web=None, private=False, start_worker=True, **options
+    root,
+    url,
+    materials=(),
+    *,
+    script=None,
+    web=None,
+    private=False,
+    start_worker=True,
+    gateway_options=None,
+    **options,
 ):
     pid = url.rsplit("/", 1)[1]
     if script is None:
@@ -43,6 +52,8 @@ def chat_client(
     if isinstance(script, NativeScript):
         options.setdefault("chat_tool_protocol", NATIVE_TOOL_PROTOCOL)
     gate = counting_gateway(pid, materials, script, {"local": 0})
+    if gateway_options:
+        gate = replace(gate, **gateway_options)
     if private:
         gate = replace(gate, private_input_projects=frozenset({pid}))
     app = create_app(

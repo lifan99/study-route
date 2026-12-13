@@ -156,6 +156,10 @@ def _file_complete(item, facts):
         if fact.kind != "file_slice" or data.get("path") != path:
             continue
         key = f"{data['file_id']}:{data['version']}"
+        if data["offset"] == 0 and identity == key:
+            # A preview followed by a new full window is valid only for
+            # the same immutable file. Never join two editions or paths.
+            cursor = 0
         size = len(data["text"])
         if (
             fact.status not in ("ok", "empty")

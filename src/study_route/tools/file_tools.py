@@ -66,6 +66,14 @@ def _repeated_save_as(proposed: dict, original: dict, receipt: dict) -> bool:
     )
 
 
+def _same_intent(proposed, original, receipt):
+    """Changing the model's proposed wording does not renew a user's write instruction."""
+    return _repeated_save_as(proposed, original, receipt) or (
+        proposed["operation"] == original["operation"]
+        and proposed["path"] in {original["path"], receipt["target"]}
+    )
+
+
 def _execute(gateway, operation, bound, execution):
     def read(db, pid, editions, passage):
         scope = tool_scope.pin(db, pid, execution.tid, gateway.model.route_id)
@@ -149,7 +157,7 @@ def _list_fact(bound, result):
     return ToolFact("file_list", "ok" if files else "empty", refs, data, not data["next_cursor"])
 
 
-def definitions(gateway):
+def definitions(gateway, *, native=False):
     def tool(name, description, params, operation):
         return ToolDefinition(
             name=name,
@@ -181,7 +189,7 @@ def definitions(gateway):
                 writes.version,
                 writes.apply,
                 stage=writes.prepare,
-                matches_receipt=_repeated_save_as,
+                matches_receipt=_same_intent if native else _repeated_save_as,
                 after_commit=lambda open_db, _ports, _pid, receipt: writes.after_commit(
                     open_db, receipt["effect_id"]
                 ),

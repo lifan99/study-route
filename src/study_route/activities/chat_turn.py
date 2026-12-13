@@ -1,6 +1,7 @@
 """Ordinary chat chooses bounded actions. The runtime owns every dispatch, receipt and publication."""
 
 import hashlib
+import json
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
@@ -428,7 +429,10 @@ class ChatGateway(TurnGateway):
             ):
                 raise Failure(blocked)
         else:
-            if legacy_view and self.tool_protocol_version == GENERAL_TOOL_PROTOCOL:
+            if legacy_view and self.tool_protocol_version in (
+                GENERAL_TOOL_PROTOCOL,
+                NATIVE_TOOL_PROTOCOL,
+            ):
                 # Local snapshots may reopen a V2 pin. Execution still requires the
                 # exact V3 ledger route, tool scope and current recipient revision.
                 policy = replace(policy, route=self.legacy_library_route)
@@ -543,7 +547,7 @@ class ChatGateway(TurnGateway):
     @property
     def web_fetch_available(self) -> bool:
         return bool(
-            self.tool_protocol_version == GENERAL_TOOL_PROTOCOL
+            self.tool_protocol_version in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL)
             and self.web_accepting
             and self.tool_catalog.get("web_fetch")
         )
@@ -560,7 +564,7 @@ class ChatGateway(TurnGateway):
         ):
             return False
         try:
-            if self.tool_protocol_version == GENERAL_TOOL_PROTOCOL:
+            if self.tool_protocol_version in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL):
                 authority = tool_scope.pin(db, pid, tid, self.model.route_id)
                 tool_scope.checked(
                     db,
@@ -578,7 +582,10 @@ class ChatGateway(TurnGateway):
         return chat_web.has_consent(db, pin, self.web_route)
 
     def publish_evidence(self, db, pid, tid, reply, passages) -> Publication:
-        if self.tool_protocol_version == GENERAL_TOOL_PROTOCOL and reply.get("citations"):
+        if self.tool_protocol_version in (
+            GENERAL_TOOL_PROTOCOL,
+            NATIVE_TOOL_PROTOCOL,
+        ) and reply.get("citations"):
             pinned = tool_scope.pin(db, pid, tid, self.model.route_id)
             return chat_evidence.publish(db, pinned, reply)
         if reply.get("citations") and "web_id" in reply["citations"][0]:
@@ -632,6 +639,9 @@ def _eligible_passages(passages: list[dict], context: dict) -> list[dict]:
     """A click binds to one original paragraph even when other saved references share its edition."""
     if not context.get("material_required", context["source_required"]):
         return []
+    if context.get("tool_protocol") == NATIVE_TOOL_PROTOCOL and "passages" in context:
+        visible = {p["id"] for p in context["passages"]}
+        passages = [p for p in passages if p["id"] in visible]
     selected = context["selected_passage"]
     if selected is None:
         return passages
@@ -675,7 +685,7 @@ class _ToolHost:
             max_local_starts=self.max_local_starts,
             max_actions=self.max_actions,
             max_external=self.max_external,
-            reuse_reads=self.protocol == GENERAL_TOOL_PROTOCOL,
+            reuse_reads=self.protocol in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL),
             authorized=self.authorized,
             public_sources=self.public_sources,
         )
@@ -976,6 +986,8 @@ def _stage(
     reasoning_effort: ReasoningEffort | None,
     validator: Callable[[str, dict, dict], dict] | None = None,
     current_reads: set[str] | None = None,
+    parents: tuple[str, ...] = (),
+    goal: dict | None = None,
 ) -> dict:
     def invoke(
         passages: list[dict],
@@ -1000,13 +1012,11 @@ def _stage(
         previous = [q for q in saved_quotes if q["quote"] in by_id.get(q["passage_id"], "")]
         if previous and context["source_required"]:
             packet["previous_quotes"] = previous
-        if context.get("tool_protocol") == GENERAL_TOOL_PROTOCOL:
+        if context.get("tool_protocol") in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL):
             packet = tool_steps.fit_packet(packet, stage)
 
             def record(db):
-                tool_scope.remember_inputs(
-                    db, execution.tid, step, tool_scope.packet_refs(db, execution.tid, packet)
-                )
+                tool_steps.record_inputs(db, execution.tid, step, packet, parents=parents)
 
             before_send = partial(before_send, record=record)
         if len(encode_context(packet)) > MAX_CONTEXT_CHARS:
@@ -1027,6 +1037,13 @@ def _stage(
         # A sent call's complete checkpoint contains only the bounded, validated domain response.
         return (validator or _validated)(stage, reply, packet)
 
+    if goal is not None:
+        return execution.model(
+            step,
+            invoke,
+            max_tokens=max_tokens,
+            authorized=lambda db: execution.review_goal(db) == goal,
+        )
     if context.get("web_evidence") or any(
         o.get("slot", "").startswith("external.") for o in context.get("tool_results", ())
     ):
@@ -1050,11 +1067,16 @@ def _finish(
     reasoning_effort: ReasoningEffort | None,
     answer_policy: str,
     web_hits: list[dict] | None = None,
+    draft: dict | None = None,
+    goal: dict | None = None,
+    parent: str | None = None,
 ) -> Outcome:
-    general = execution.ports.tool_protocol_version == GENERAL_TOOL_PROTOCOL
+    general = execution.ports.tool_protocol_version in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL)
     material_required = packet["source_required"] and not web_hits
     public_hits = (
-        list(chat_web.observations(packet)) if general and packet.get("public_web") else []
+        list(chat_web.observations(packet))
+        if general and (packet.get("public_web") or goal is not None)
+        else []
     )
     passages = _eligible_passages(execution.passages(), packet)
     observations = [o["data"] for o in packet.get("tool_results", [])]
@@ -1073,7 +1095,7 @@ def _finish(
         return _gap()
     file_evidence = general and _file_evidence(packet)
     web_gap = (
-        packet.get("public_web")
+        (packet.get("public_web") or goal is not None)
         and not public_hits
         and any(
             item["slot"].startswith("external.")
@@ -1110,7 +1132,7 @@ def _finish(
         )
         if not output_cap:
             return _gap()
-    draft = _stage(
+    draft = draft or _stage(
         execution,
         "answer",
         "answer",
@@ -1142,7 +1164,10 @@ def _finish(
         if draft["citations"]:
             return _gap(_UNSUPPORTED)
         text = draft["text"] + ("\n" + _WEB_NO_EVIDENCE if web_gap else "")
-        return Outcome(reply={"kind": "general", "text": text, "citations": []})
+        return Outcome(
+            reply={"kind": "general", "text": text, "citations": []},
+            completion_reason="partial" if goal is not None and web_gap else None,
+        )
 
     # Normalize quotes against the same visible text that the model saw. Publication
     # independently reopens the original rows and rechecks the final reference identities.
@@ -1190,12 +1215,16 @@ def _finish(
         return _gap(_UNSUPPORTED)
     decision = _stage(
         execution,
-        "verify",
+        "verify." + parent if parent else "verify",
         "verify",
         packet | {"claims": claims, "citations": citations},
+        parents=(parent,) if parent else (),
+        goal=goal,
         max_tokens=output_cap,
         reasoning_effort=reasoning_effort,
     )
+    if goal is not None:
+        execution.require_settled()
     review = SupportReview.model_validate(decision)
     if not review.covers(len(claims), len(citations)):
         # A received but unusable review is not evidence that the claim was unsupported.
@@ -1214,7 +1243,10 @@ def _finish(
     if checked is not None and material_required and not any(levels[n] == "material" for n in used):
         return _gap(_UNSUPPORTED)
     partial = draft["partial"] or web_gap
-    limitation = _WEB_NO_EVIDENCE if web_gap else _WEB_PARTIAL if web_hits else _PARTIAL
+    web_only = web_hits or (
+        goal is not None and public_hits and not material_required and not file_evidence
+    )
+    limitation = _WEB_NO_EVIDENCE if web_gap else _WEB_PARTIAL if web_only else _PARTIAL
     if len(supported) < len(claims):
         text = "\n".join(claim for i, claim in enumerate(claims) if i in supported)
         partial = True
@@ -1228,6 +1260,7 @@ def _finish(
                 {"indices": sorted(used), "material_required": material_required} if general else {}
             ),
         },
+        completion_reason="partial" if goal is not None and partial else None,
     )
 
 
@@ -1508,4 +1541,306 @@ def workflow(execution: Execution, request: StepInput) -> Outcome:
 
     with closing(execution.open_db()) as db:
         frozen = chat_context.load(db, execution.pid, execution.tid)
+    if execution.ports.tool_protocol_version == NATIVE_TOOL_PROTOCOL:
+        from study_route.agent.loop import run
+
+        return run(execution, request, frozen)
     return decide_tools(execution, request, frozen)
+
+
+@dataclass(frozen=True)
+class NativeWindow:
+    """The authorized observations actually supplied to a decision or final review."""
+
+    host: _ToolHost
+    snapshot: dict
+    packet: dict
+    facts: tuple
+    parents: tuple[str, ...]
+    trimmed: bool
+
+    @property
+    def verify(self):
+        return bool(
+            self.packet["source_required"]
+            or _file_evidence(self.packet)
+            or any(chat_web.observations(self.packet))
+        )
+
+
+class NativeHost:
+    """Activity adapters for a single execution. No provider call may hold a DB handle."""
+
+    def __init__(self, execution, frozen):
+        self.execution = execution
+        self.frozen = frozen
+        self.ports = execution.ports
+        self.catalog = self.ports.tool_catalog
+        self.model = self.ports.model
+
+    def resume(self):
+        from . import task_inputs
+
+        ex = self.execution
+        with closing(ex.open_db()) as db:
+            db.execute("BEGIN")
+            goal = ex.review_goal(db)
+            history = ex.native_history(db, goal["task_id"])
+            recovery = task_inputs.recover(db, goal["task_id"])
+            return goal, history, recovery
+
+    def scope_revision(self, goal):
+        data = [
+            goal["task_id"],
+            goal["revision"],
+            self.ports.route_id,
+            self.frozen.get("tool_scope"),
+            self.frozen.get("library_pin"),
+            self.frozen.get("web"),
+            self.frozen["editions"],
+        ]
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+    def tools(self, state, prior, results, required, prompt):
+        web = bool(self.frozen.get("web")) and _web_authorized_now(self.execution)
+        public = self.ports.public_web(self.frozen)
+        searches = [r.bound.arguments["query"] for r in results if r.bound.channel == "local"]
+        view = _tool_view(
+            self.frozen, state, searches, prior, required, None, len(prior), web, public
+        )
+        return _ToolHost(
+            catalog=self.catalog,
+            # Model may declare compound work on its first decision. Only accepted
+            # requirements (including deterministic domain obligations) are binding.
+            view=replace(view, compound=True),
+            prompt=prompt,
+            required=required,
+            prior=prior,
+            results=[r.observation for r in results],
+            max_local_starts=sum(b.channel == "local" for b in prior) + state.remaining_searches,
+            max_actions=len(prior) + state.remaining_actions,
+            max_external=state.limits.max_external if public else min(1, state.limits.max_external),
+            public_web=public,
+            public_sources=chat_web.public_sources(self.execution, prior) if public else None,
+            web_authorized=web,
+            protocol=NATIVE_TOOL_PROTOCOL,
+            authorized=lambda db: self.ports.web_authorized(
+                db, self.execution.pid, self.execution.tid
+            ),
+        )
+
+    def window(self, state, prior, results, required, missing, problem):
+        from study_route.agent.completion import review_input
+
+        from . import task_inputs
+
+        ex = self.execution
+        with closing(ex.open_db()) as db:
+            db.execute("BEGIN")
+            snapshot = ex.review_goal(db)
+            recovery = task_inputs.recover(db, snapshot["task_id"])
+            if recovery.pending or recovery.needs_revision:
+                raise Failure("scope_changed")
+        # A retired file can invalidate a search phrase, a summary or an earlier
+        # question. Rebuild from live inputs, preserving only verified effects.
+        results = [
+            r
+            for r in results
+            if r.node in recovery.reused or (r.fact.kind == "effect" and r.fact.status == "applied")
+        ]
+        confirmed = {
+            ref.removeprefix("effect:")
+            for r in results
+            if r.fact.kind == "effect"
+            for ref in r.fact.refs
+            if ref.startswith("effect:")
+        }
+        if confirmed != recovery.applied:
+            raise Failure("external_result_unknown")
+        host = self.tools(state, prior, results, required, snapshot["current"])
+        packet = {
+            k: self.frozen[k]
+            for k in (
+                "history",
+                "previous_quotes",
+                "memories",
+                "goal",
+                "question",
+                "style",
+                "attachments",
+                "external_conversation",
+            )
+            if k in self.frozen
+        } | dict(
+            prompt=host.prompt,
+            source_required=required,
+            selected_passage=self.frozen["source"]["passage_id"] if self.frozen["source"] else None,
+            selected_materials=len(state.editions),
+            searches=list(host.view.searches),
+            tool_protocol=host.protocol,
+            tool_results=host.results,
+            missing=list(missing),
+            public_web=host.public_web and host.web_authorized,
+        )
+        if problem:
+            packet["blocked"] = problem
+        original = review_input(snapshot, tuple(r.fact for r in results))
+        if original is None:
+            raise Failure("egress_denied")
+        packet.update(original)
+        # Fit after adding the same capped originals the gateway reads at send time.
+        passages = _eligible_passages(ex.passages(), packet)
+        eligible = {
+            ref.removeprefix("passage:")
+            for result in results
+            for ref in result.fact.refs
+            if ref.startswith("passage:")
+        }
+        eligible.add(packet["selected_passage"])
+        eligible.update(q["passage_id"] for q in packet.get("previous_quotes", ()))
+        packet["passages"] = [_model_passage(p) for p in passages if p["id"] in eligible]
+        quotes = packet.pop("previous_quotes", [])
+        texts = {p["id"]: p["text"] for p in packet["passages"]}
+        if quotes and required:
+            packet["previous_quotes"] = [
+                q for q in quotes if q["quote"] in texts.get(q["passage_id"], "")
+            ]
+        fitted, facts = tool_steps.fit_facts(packet, results)
+        fitted.update(review_input(snapshot, facts))
+        if len(encode_context(fitted)) > MAX_CONTEXT_CHARS:
+            raise Failure("model_input_budget_exhausted")
+        parents = tuple(r.node for r in results if r.node in recovery.reused)
+        return NativeWindow(
+            host, snapshot, fitted, facts, parents, fitted != packet or len(parents) != len(results)
+        )
+
+    def decide(self, step, window, tools, seen, exchange, pair, normalize, cap, verify):
+        ex = self.execution
+
+        def invoke(passages, *, max_tokens, before_send, on_usage):
+            def record(db):
+                tool_steps.record_inputs(db, ex.tid, step, window.packet, parents=window.parents)
+
+            try:
+                proposal = self.model.decide(
+                    dict(
+                        facts=window.packet,
+                        tools=tools,
+                        requires_tools=bool(tools),
+                        seen=seen,
+                        scope_revision=self.scope_revision(window.snapshot),
+                        exchange=exchange,
+                        pair=None if window.trimmed else pair,
+                        reasoning_effort=self.frozen.get("reasoning_effort"),
+                    ),
+                    max_tokens=max_tokens,
+                    before_send=partial(before_send, record=record),
+                    on_usage=on_usage,
+                )
+            except ModelFailure as exc:
+                raise Failure(
+                    "external_result_unknown"
+                    if exc.reason == "model_result_unknown"
+                    else exc.reason
+                ) from None
+            if proposal.get("state") == "waiting_model":
+                raise Failure("model_configuration")
+            return normalize(proposal)
+
+        return ex.model(
+            step,
+            invoke,
+            max_tokens=cap,
+            verify=verify,
+            authorized=lambda db: ex.review_goal(db) == window.snapshot,
+        )
+
+    def execute(self, bound, prompt):
+        result = self.catalog.execute(bound, self.execution)
+        if result.information and result.information.get("page_ref"):
+            try:
+                data = page_vision.observation(self.execution, result.information, bound, prompt)
+            except Failure as exc:
+                if exc.reason != "budget_exhausted":
+                    raise
+                data = result.information | {"status": "vision_unavailable"}
+            result = replace(result, information=data)
+        return result
+
+    def finish(self, window, draft, step):
+        return _finish(
+            self.execution,
+            window.packet,
+            output_cap=self.frozen["stage_output_cap"],
+            reasoning_effort=self.frozen.get("reasoning_effort"),
+            answer_policy=self.frozen["answer_policy"],
+            draft=draft,
+            parent=step,
+            goal=window.snapshot,
+        )
+
+    def retire(self, results, receipt):
+        self.frozen = self.frozen | {"history": [], "previous_quotes": []}
+        projected = tool_scope.after_file_change([r.observation for r in results], receipt)
+        return [
+            replace(
+                entry,
+                fact=replace(
+                    entry.fact, refs=(), data=item["data"], status=item["status"], complete=False
+                ),
+            )
+            if item != entry.observation
+            else entry
+            for entry, item in zip(results, projected, strict=True)
+        ]
+
+    def historical(self, row, bound):
+        """Read a previous segment's receipt. No replay of a tool or earlier approval."""
+        from study_route.runtime import interactions
+        from study_route.tools import ToolResult
+
+        from . import effect_visibility
+
+        tid = row["turn_id"]
+        ex = self.execution
+        with closing(ex.open_db()) as db:
+            db.execute("BEGIN")
+            ex.review_goal(db)
+            self.ports.guard(db, ex.pid, tid, action="send")
+            raw = json.loads(row["result"])
+            if bound.channel == "write":
+                receipt = raw["receipt"]
+                if (
+                    receipt.get("area") == "file"
+                    and not effect_visibility.project(db, ex.pid, tid, row["effect_id"])["visible"]
+                ):
+                    raise Failure("scope_changed")
+                return ToolResult(
+                    "write", status=raw["status"], receipt=receipt, effect_id=row["effect_id"]
+                )
+            if bound.channel == "interaction":
+                response = interactions.responses(db, tid).get(bound.slot)
+                if response and response.get("kind") == "answer":
+                    return ToolResult(
+                        "interaction",
+                        information={
+                            "answers": response["answers"],
+                            "questions": bound.arguments["questions"],
+                        },
+                    )
+                return None
+            if bound.channel == "local":
+                return ToolResult(
+                    "local",
+                    refs=tuple(r["passage_id"] for r in raw),
+                    search_query=bound.arguments["query"],
+                )
+            if bound.channel == "read":
+                info = raw.get("information", {})
+                return ToolResult(
+                    "read",
+                    information=info,
+                    status=info.get("status", "ok"),
+                    refs=tuple(r["passage_id"] for r in raw["refs"]),
+                )
+            return None

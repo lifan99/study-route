@@ -767,6 +767,15 @@ def _satisfies(request, proposed, change, revision):
     return request["target"] in (None, proposed.target, change.target)
 
 
+def replaces_prior_output(db, tid, prompt):
+    """A new user goal can replace the very result a previous reply depended on."""
+    targets = [item["target"] for item in _requirements(prompt) if item["area"] == "file"]
+    return bool(targets) and any(
+        None in targets or receipt["target"] in targets
+        for _, receipt in applied(db, tid, tool="write_file")
+    )
+
+
 def obligations(db, task_id, revision, prompt):
     """Return private receipt links. Only live ToolFacts can redeem these links."""
     requests = _requirements(prompt)
@@ -806,9 +815,12 @@ def obligations(db, task_id, revision, prompt):
 
 def receipts(db, tid, *, local_only=False):
     rows = db.execute(
-        """SELECT checkpoint FROM runtime_calls WHERE turn_id=? AND step GLOB 'write.*'
+        """SELECT checkpoint FROM runtime_calls WHERE turn_id IN (
+            SELECT ? UNION SELECT b.turn_id FROM agent_task_turns a
+            JOIN agent_task_turns b USING(task_id) WHERE a.turn_id=? AND b.rowid<=a.rowid
+        ) AND step GLOB 'write.*'
         AND state='completed' ORDER BY rowid""",
-        (tid,),
+        (tid, tid),
     )
     calls = (json.loads(data) for (data,) in rows)
     items = [call["receipt"] for call in calls if call["status"] == "applied"]

@@ -40,7 +40,7 @@ def is_directory(item):
 
 def directory_refs(item):
     if is_directory(item):
-        for entry in item["data"]["files"]:
+        for entry in item["data"].get("files", ()):
             yield "material:" + entry["id"]
 
 

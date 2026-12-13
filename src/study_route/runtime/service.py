@@ -647,8 +647,16 @@ class TurnService:
         with self._write() as db:
             # A peer may have taken the hinted job or its session. Re-run the full
             # selection while holding the write lock, including pinned route checks.
-            if self._renew_at and not tasks.instance_valid(db, self._instance):
+            if (
+                self._task_chat
+                and not tasks.instance_valid(db, self._instance)
+                and (
+                    self._renew_at or db.execute("SELECT 1 FROM agent_instances LIMIT 1").fetchone()
+                )
+            ):
+                # A direct claim outside running() must not adopt a dead cohort.
                 self._renew(db)
+                self._renew_at = time.monotonic() + tasks.INSTANCE_LEASE / 3
             selected = select(db, locked=True)
             if selected is None:
                 return None
@@ -735,6 +743,47 @@ class TurnService:
                     refs = []
             return ledger.history(db, tid, refs)
 
+    def _continue_chat(self, db, claim, row, continuation):
+        """End one segment and queue its charged successor in a single fenced write."""
+        tid = claim.turn_id
+        task = task_commands.boundary(db, tid, claim.generation)
+        progress, receipt = continuation
+        execution = self._gateway(claim)
+        goal = execution.review_goal(db)
+        if not goal["original_allowed"] or goal["needs_input"]:
+            raise gateway.Failure("scope_changed")
+        if progress == "subgoal" and not any(
+            receipt == "effect:" + e["effect_id"] for e in goal["effects"]
+        ):
+            raise gateway.Failure("external_result_unknown")
+        successor = uuid4().hex
+        new = db.execute(
+            """INSERT INTO runtime_turns(id,project_id,capability,capability_version,replay_safe,prompt,phase)
+               SELECT ?,project_id,capability,capability_version,replay_safe,?,'queued'
+               FROM runtime_turns WHERE id=? RETURNING *""",
+            (successor, task["goal"], tid),
+        ).fetchone()
+        db.execute(
+            """INSERT INTO runtime_gateway_scopes
+               SELECT ?,selection,editions,limits_json,route_id,dispatch_blocker
+               FROM runtime_gateway_scopes WHERE turn_id=?""",
+            (successor, tid),
+        )
+        db.execute("INSERT INTO agent_task_turns VALUES(?,?)", (successor, task["id"]))
+        self.projection.continue_chat(db, tid, successor)
+        if refs := ledger.evidence(db, tid):
+            db.execute(
+                """INSERT INTO runtime_calls(turn_id,step,state,generation,checkpoint)
+                          VALUES(?,'search.seed','completed',0,?)""",
+                (successor, json.dumps(refs)),
+            )
+        db.execute("UPDATE agent_tasks SET current_turn_id=? WHERE id=?", (successor, task["id"]))
+        if not task_budget.release(db, task["id"], successor, progress=progress, receipt=receipt):
+            raise gateway.Failure("budget_exhausted")
+        store.transition(db, self, row, "completed", reason="continued")
+        store.transition(db, self, new, "queued")
+        return True
+
     def finish(
         self, claim: Claim, decision: Finish | Wait | gateway.Outcome | NativeResult | None
     ) -> bool:
@@ -790,6 +839,15 @@ class TurnService:
                 return True
             if isinstance(claim.capability, gateway.GatewayCapability):
                 result = decision if isinstance(decision, gateway.Outcome) else gateway.Outcome()
+                if self._task_chat and row["capability"] == "chat" and result.continuation:
+                    db.execute("SAVEPOINT successor")
+                    try:
+                        return self._continue_chat(db, claim, row, result.continuation)
+                    except gateway.Failure as exc:
+                        db.execute("ROLLBACK TO successor")
+                        result = gateway.Outcome(reason=exc.reason)
+                    finally:
+                        db.execute("RELEASE successor")
                 return self._gateway(claim).publish(db, self, row, result)
             if (
                 isinstance(decision, Wait)

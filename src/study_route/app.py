@@ -72,7 +72,7 @@ from study_route.materials import library, ocr
 from study_route.runtime import bridge, contracts, gateway, worker
 from study_route.runtime import store as runtime_store
 from study_route.runtime.service import TurnService
-from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL
+from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL
 from study_route.source_library import catalog as library_catalog
 from study_route.source_library import folders, management
 from study_route.source_library import selection as library_selection
@@ -247,7 +247,7 @@ def create_app(
         chat_gateway = replace(chat_gateway, tool_protocol_version=protocol, tool_catalog=catalog)
     elif chat_tool_definitions or chat_tool_protocol is not None:
         raise ValueError("工具规划协议已经装配，不能二次派生")
-    general = chat_gateway.tool_protocol_version == GENERAL_TOOL_PROTOCOL
+    general = chat_gateway.tool_protocol_version in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL)
     if chat_accepting:
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")

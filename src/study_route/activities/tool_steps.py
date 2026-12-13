@@ -124,3 +124,16 @@ def fit_packet(packet: dict, stage: str) -> dict:
             results[i] = item | {"data": locators, "truncated": True}
     packet.pop("stage")
     return packet
+
+
+def fit_facts(packet: dict, results) -> tuple[dict, tuple[ToolFact, ...]]:
+    """Reduce completeness and identities together when a displayed window shrinks."""
+    window = fit_packet(packet, "decide")
+    shown = []
+    for entry, item in zip(results, window["tool_results"], strict=True):
+        fact = entry.fact
+        if item.get("truncated") or item["data"] != fact.data:
+            refs = tuple(library_tools.directory_refs(item)) if item.get("data") else ()
+            fact = ToolFact(fact.kind, item["status"], refs, item["data"], False)
+        shown.append(fact)
+    return window, tuple(shown)

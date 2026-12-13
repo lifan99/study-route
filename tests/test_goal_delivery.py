@@ -457,3 +457,18 @@ def test_nested_filename_cannot_reuse_root_file_coverage():
     assert assess(wrong, (root, backup), done(*names)).state == "partial"
     assert assess(goal, (root,), done(*names)).state == "partial"
     assert assess(goal, (root, backup), done(*names)).state == "complete"
+
+
+def test_rereading_same_file_from_zero_can_supersede_an_incomplete_preview():
+    from study_route.agent.completion import assess
+
+    goal = {
+        "original": "读完甲.md",
+        "items": [dict(quote="甲.md", kind="file_slice", check="甲.md")],
+        "answer": "已读",
+    }
+    first = file_fact("甲.md", "a", next_offset=2)
+    full = file_fact("甲.md", "a")
+    assert assess(goal, (first, full), done("甲.md")).state == "complete"
+    for other in (file_fact("甲.md", "a", version=2), file_fact("甲.md", "b"), first):
+        assert assess(goal, (first, other), done("甲.md")).state != "complete"

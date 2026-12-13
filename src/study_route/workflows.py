@@ -24,6 +24,8 @@ PUBLIC_REASONS = {
     "invalid_output",
     "budget_exhausted",
     "conditions_unresolved",
+    "partial",
+    "continued",
     "source_gap",
     "chapter_gap",
     "canceled",

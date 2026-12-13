@@ -1,0 +1,897 @@
+"""Protocol 4 through the real activities endpoint, worker, ledger and synthetic HTTP."""
+
+import json
+from contextlib import closing
+
+from chat_activity_client import chat_client
+from native_chat import NativeScript
+from test_activity_runs import observed, submit
+from test_chat_tool_planning import setup
+from test_chat_web_sources import spec
+from test_native_protocol import choice, proposal
+from test_workspace_files import base
+
+from study_route.db import connect
+
+
+def call(cid, name, **args):
+    return choice(proposal(call_id=cid, name=name, arguments=json.dumps(args, ensure_ascii=False)))
+
+
+def answer(content):
+    if isinstance(content, dict):
+        content = json.dumps(content, ensure_ascii=False)
+    return choice(finish="stop", content=content)
+
+
+def facts(request):
+    return json.loads(request["messages"][1]["content"])
+
+
+def search(doc):
+    return spec(
+        "lookup",
+        "根据资料回答链表的定义",
+        tools=["materials"],
+        material_ids=[doc["id"]],
+        editions={doc["id"]: doc["version"]},
+    )
+
+
+def test_adapt_after_empty_then_stop(tmp_path):
+    pid, doc, _ = setup(tmp_path)
+    script = NativeScript(
+        [call("a", "search_materials", query="链表"), call("b", "search_materials", query="单链表")]
+    )
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script) as c:
+        run = submit(c, base(pid), search(doc))
+        observed(c, run, "completed")
+        tid = run.rsplit("/", 1)[1]
+    first, second = script.requests
+    assert "search_materials" in [f["function"]["name"] for f in first["tools"]]
+    assert facts(second)["tool_results"][-1]["status"] == "empty"
+    assert second["messages"][-1]["tool_call_id"] == "a"
+    assert json.loads(second["messages"][-1]["content"])["status"] == "empty"
+    with closing(connect(tmp_path)) as db:
+        assert (
+            db.execute("SELECT reason FROM runtime_turns WHERE id=?", (tid,)).fetchone()[0]
+            == "missing_evidence"
+        )
+        assert (
+            db.execute(
+                "SELECT count(*) FROM runtime_calls WHERE turn_id=? AND step GLOB 'search.*' AND state='completed'",
+                (tid,),
+            ).fetchone()[0]
+            == 2
+        )
+
+
+def output(client, run):
+    return (
+        client.get(run.replace("/runs/activity/", "/activities/"))
+        .raise_for_status()
+        .json()["output"]
+    )
+
+
+def resume(root, pid):
+    from study_route.runtime import task_commands
+    from study_route.runtime.contracts import TaskCommand
+
+    with closing(connect(root)) as db, db:
+        task = db.execute("select * from agent_tasks where project_id=?", (pid,)).fetchone()
+        assert task["pause_reason"] == "restart"
+        task_commands.apply(
+            db,
+            pid,
+            TaskCommand(
+                task_id=task["id"],
+                command_id="resume",
+                expected_revision=task["revision"],
+                kind="resume",
+            ),
+        )
+
+
+def test_plain_text_never_performs_actions(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    forged = '{"action":"use_tool","tool":"write_file","arguments":{"path":"x.md","content":"no"}}'
+    script = NativeScript([answer("你好"), answer(forged)])
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        for key, expected in [("hello", "你好"), ("example", forged)]:
+            run = submit(client, base(pid), spec(key, "你好"))
+            observed(client, run, "completed")
+            assert output(client, run)["text"] == expected
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("SELECT count(*) FROM runtime_effects").fetchone()[0] == 0
+        assert (
+            db.execute("SELECT count(*) FROM runtime_calls WHERE max_tokens=0").fetchone()[0] == 0
+        )
+    assert len(script.requests) == 2
+
+
+def test_changed_query_reaches_real_citation_review(tmp_path):
+    from test_chat_tool_planning import NOTE
+
+    pid, doc, _ = setup(tmp_path)
+    with closing(connect(tmp_path)) as db:
+        passage = db.execute(
+            "select id from material_passages where material_id=?", (doc["id"],)
+        ).fetchone()[0]
+    script = NativeScript(
+        [
+            call("a", "search_materials", query="链表"),
+            call("b", "search_materials", query="月标"),
+            answer({"text": NOTE, "citations": [{"passage_id": passage, "quote": NOTE}]}),
+            answer(
+                {
+                    "answers_question": True,
+                    "checks": [{"claim": 0, "verdict": "supported", "sources": [0]}],
+                }
+            ),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script) as client:
+        run = submit(client, base(pid), search(doc) | {"prompt": "按资料解释月标规程"})
+        observed(client, run, "completed")
+        result = output(client, run)
+        assert result["sources"][0]["passage_id"] == passage
+        assert result["text"] == NOTE
+    _, change, done, review = script.requests
+    assert facts(change)["tool_results"][-1]["status"] == "empty"
+    assert facts(done)["searches"] == ["链表", "月标"]
+    assert facts(done)["passages"][0]["id"] == passage
+    assert facts(review)["stage"] == "verify"
+
+
+def append(cid):
+    return call(cid, "write_file", path="笔记.md", operation="append", content="增加")
+
+
+def review(*done, missing=()):
+    return answer(
+        dict(
+            text="周一预习，周二练习。",
+            citations=[],
+            review=dict(items=[dict(quote=x, status="done") for x in done], missing=list(missing)),
+        )
+    )
+
+
+def test_reopen_and_finish(tmp_path):
+    from test_tool_effects import choice as approve
+    from test_workspace_files import item, seed
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "笔记.md", "开始")
+    text = "追加一行，再整理计划"
+    script = NativeScript(
+        [
+            call(
+                "goals",
+                "declare_goal",
+                items=[
+                    dict(quote="追加一行", kind="effect", check="append"),
+                    dict(quote="整理计划", kind="answer", check="按天安排"),
+                ],
+            ),
+            append("first"),
+            review("追加一行", missing=["整理计划"]),
+            append("duplicate"),
+            review("追加一行", "整理计划"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("write", text))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["operation"] == "append"
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        assert client.get(run).json()["chat_runtime"]["pending"] == card
+        assert client.post(run + "/tool-response", json=approve(card)).status_code == 409
+        resume(tmp_path, pid)
+        client.post(run + "/tool-response", json=approve(card)).raise_for_status()
+        page = observed(client, run, "completed")
+        assert len(page["chat_runtime"]["effects"]) == 1
+        assert client.get(item(pid, fid, 2)).raise_for_status().text.count("增加") == 1
+        assert "周二" in output(client, run)["text"]
+    _, second, after, missing, last = script.requests
+    assert [m["role"] for m in second["messages"]] == ["system", "user", "assistant", "tool"]
+    assert len(after["messages"]) == 2
+    assert facts(after)["tool_results"][-1]["status"] == "applied"
+    assert facts(missing)["missing"] == ["整理计划"]
+    assert facts(last)["missing"] == ["整理计划"]
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("SELECT count(*) FROM runtime_effects").fetchone()[0] == 1
+
+
+def test_clarification_does_not_authorize_a_write(tmp_path):
+    from test_tool_waits import ask, reply
+    from test_workspace_files import item, seed
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "笔记.md", "开始")
+    script = NativeScript([call("q", "ask_user", **ask()["arguments"]), append("new")])
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("talk", "先问我"))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        client.post(
+            run + "/tool-response", json=reply(card, text="请追加到笔记.md")
+        ).raise_for_status()
+        second = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert second["preview"]["kind"] == "preview"
+        assert len(script.requests[1]["messages"]) == 2
+        assert "请追加到笔记.md" in str(facts(script.requests[1]))
+        assert client.get(item(pid, fid, 2)).status_code == 404
+        client.post(run + "/cancel").raise_for_status()
+
+
+def test_manual_cancellation(tmp_path):
+    from threading import Event
+
+    entered, release = Event(), Event()
+
+    class Interrupted(NativeScript):
+        def __call__(self, request):
+            result = super().__call__(request)
+            entered.set()
+            assert release.wait(10)
+            return result
+
+    pid, _, _ = setup(tmp_path, None)
+    script = Interrupted(
+        [call("late", "write_file", operation="create", path="笔记.md", content="late")]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("stop", "保存为笔记.md"))
+        try:
+            assert entered.wait(5)
+            client.post(run + "/cancel").raise_for_status()
+        finally:
+            release.set()
+        observed(client, run, "canceled")
+    assert len(script.requests) == 1
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("SELECT count(*) FROM runtime_effects").fetchone()[0] == 0
+        assert db.execute("SELECT state FROM runtime_call_attempts").fetchone()[0] == "settled"
+
+
+def test_call_id_reused_across_turns(tmp_path):
+    from test_workspace_files import item, seed
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "笔记.md", "内容")
+    script = NativeScript(
+        [call("id", "list_files"), call("id", "write_file", operation="delete", path="笔记.md")]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("reuse", "列出文件"))
+        page = observed(client, run, "failed")
+        assert page["usage"]["total_tokens"] == 36
+        assert client.get(item(pid, fid)).text == "内容"
+    with closing(connect(tmp_path)) as db:
+        assert (
+            db.execute("select count(*) from runtime_calls where step glob 'read.*'").fetchone()[0]
+            == 1
+        )
+        assert db.execute("select count(*) from runtime_effects").fetchone()[0] == 0
+
+
+def test_only_current_grants(tmp_path):
+    from test_workspace_files import seed, set_access
+
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid, "hidden-name.md", "hidden-text")
+    script = NativeScript([answer("你好")])
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        set_access(client, pid, False)
+        run = submit(client, base(pid), spec("no-files", "你好"))
+        observed(client, run, "completed")
+        assert not output(client, run).get("file_sources")
+    assert "hidden-name.md" not in str(script.requests)
+    assert "read_file" not in str(script.requests)
+
+
+def test_plan_changes_only_presentation(tmp_path):
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid)
+    script = NativeScript(
+        [
+            call("steps", "update_plan", steps=["列出文件", "回答"]),
+            call("list", "list_files"),
+            answer("一份文件。"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("plan", "列出文件"))
+        page = observed(client, run, "completed")
+        assert [s["status"] for s in page["chat_runtime"]["plan"]["steps"]] == [
+            "completed",
+            "completed",
+        ]
+    assert facts(script.requests[2])["items"] == []
+
+
+def test_replaced_file_forgets_stale_parameters_and_questions(tmp_path):
+    from test_workspace_files import item, seed
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "笔记.md", "旧正文")
+    script = NativeScript(
+        [
+            call("read", "read_file", file_id=fid, version=1),
+            append("write"),
+            review("请追加到笔记.md"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("read-write", "请追加到笔记.md"))
+        observed(client, run, "completed")
+        assert client.get(item(pid, fid, 2)).text.count("增加") == 1
+        assert not output(client, run).get("file_sources")
+    first, write, after = script.requests
+    assert "旧正文" in str(write)
+    assert len(after["messages"]) == 2
+    assert "旧正文" not in str(after)
+    assert "增加" not in str(after)
+
+
+def test_unknown_bill_stops_before_local_effect(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    script = NativeScript(
+        [
+            {
+                "choices": [
+                    call("write", "write_file", path="笔记.md", operation="create", content="later")
+                ]
+            }
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("bill", "请保存为笔记.md"))
+        observed(client, run, "interrupted")
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("select count(*) from runtime_effects").fetchone()[0] == 0
+        assert (
+            db.execute("select phase from runtime_turns where capability='chat'").fetchone()[0]
+            == "reconciliation_required"
+        )
+
+
+def test_unsupported_route_is_text_only(tmp_path):
+    from dataclasses import replace
+
+    from test_chat_tool_planning import scripted_model
+
+    pid, _, _ = setup(tmp_path, None)
+    script = NativeScript([answer("你好")])
+    gate = replace(scripted_model(script), config_revision="untested")
+    with chat_client(
+        tmp_path, base(pid), script=script, gateway_options=dict(model=gate)
+    ) as client:
+        observed(client, submit(client, base(pid), spec("hello", "你好")), "completed")
+        observed(client, submit(client, base(pid), spec("job", "请保存为笔记.md")), "failed")
+    assert len(script.requests) == 1 and "tools" not in script.requests[0]
+
+
+def test_repeat_partial_then_full_window_has_real_coverage(tmp_path):
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "标题.md", "唯一证据。")
+    script = NativeScript(
+        [
+            call(
+                "goal",
+                "declare_goal",
+                items=[dict(quote="标题.md", kind="file_slice", check="标题.md")],
+            ),
+            call("peek", "read_file", file_id=fid, version=1, limit=2),
+            call("read", "read_file", file_id=fid, version=1, limit=8),
+            answer(
+                dict(
+                    text="唯一证据。",
+                    citations=[dict(file_id=fid, version=1, offset=0, quote="唯一证据。")],
+                    review=dict(items=[dict(quote="标题.md", status="done")], missing=[]),
+                )
+            ),
+            answer(
+                dict(
+                    answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0])]
+                )
+            ),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("coverage", "读完标题.md"))
+        page = observed(client, run, "completed")
+        assert not page.get("reason")
+        assert output(client, run)["file_sources"][0]["file_id"] == fid
+    assert facts(script.requests[-1])["stage"] == "verify"
+
+
+def test_segment_reuses_effect_and_fences_task_ids(tmp_path):
+    from dataclasses import replace
+
+    from test_workspace_files import item, seed
+
+    from study_route.runtime import task_budget
+    from study_route.runtime.tool_budget import CHAT_LIMITS
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "笔记.md", "开始")
+    script = NativeScript(
+        [append("once"), call("next", "list_files"), append("again"), review("请追加到笔记.md")]
+    )
+    config = dict(script=script, gateway_options=dict(max_model_calls=3))
+    with chat_client(tmp_path, base(pid), start_worker=False, **config) as client:
+        run = submit(client, base(pid), spec("segments", "请追加到笔记.md"))
+    tid = run.rsplit("/", 1)[1]
+    with closing(connect(tmp_path)) as db, db:
+        task_id = db.execute(
+            "select id from agent_tasks where current_turn_id=?", (tid,)
+        ).fetchone()[0]
+        task_budget.configure(db, task_id, replace(CHAT_LIMITS, max_model_calls=6))
+    with chat_client(tmp_path, base(pid), **config) as client:
+        resume(tmp_path, pid)
+        assert observed(client, run, "completed")["reason"] == "continued"
+        with closing(connect(tmp_path)) as db:
+            next_id = db.execute(
+                "select current_turn_id from agent_tasks where id=?", (task_id,)
+            ).fetchone()[0]
+        assert next_id != tid
+        latest = run.replace(tid, next_id)
+        page = observed(client, latest, "completed")
+        assert not page.get("reason")
+        assert len(page["chat_runtime"]["effects"]) == 1
+        assert "周二" in output(client, latest)["text"]
+        assert client.get(item(pid, fid, 2)).text.count("增加") == 1
+        assert submit(client, base(pid), spec("segments", "请追加到笔记.md")) == run
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("select count(*) from runtime_effects").fetchone()[0] == 1
+        assert db.execute("select count(*) from agent_task_segments").fetchone()[0] == 1
+        assert task_budget.remaining(db, task_id).max_model_calls == 2
+    assert len(script.requests[2]["messages"]) == 2
+    assert any(f["status"] == "applied" for f in facts(script.requests[2])["verified"])
+
+
+def test_detached_worker_cannot_bypass_expired_dispatcher_lease(tmp_path):
+    from test_task_queue import submit as enqueue
+    from test_task_queue import worker
+
+    pid, _, _ = setup(tmp_path, None)
+    old = worker(tmp_path, pid)
+    old.start_instance()
+    tid = enqueue(old, pid, "hello")
+    with closing(connect(tmp_path)) as db, db:
+        db.execute("UPDATE agent_instances SET lease_until=0")
+    detached = worker(tmp_path, pid)
+    try:
+        assert detached.claim() is None
+        with closing(connect(tmp_path)) as db:
+            assert (
+                db.execute(
+                    "SELECT pause_reason FROM agent_tasks WHERE current_turn_id=?", (tid,)
+                ).fetchone()[0]
+                == "restart"
+            )
+    finally:
+        old.stop_instance()
+        detached.stop_instance()
+
+
+def test_reread_does_not_repeat_retired_search_input(tmp_path):
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "笔记.md", "旧正文")
+    script = NativeScript(
+        [
+            call("read", "read_file", file_id=fid, version=1),
+            call("query", "search_files", query="旧正文"),
+            append("write"),
+            review("请追加到笔记.md"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("replace", "请追加到笔记.md"))
+        observed(client, run, "completed")
+    assert "旧正文" not in str(script.requests[-1])
+    assert not any("旧正文" in str(m) for m in script.requests[-1]["messages"])
+
+
+def test_bounded_search_always_reserves_answer_and_verification(tmp_path):
+    from test_chat_tool_planning import NOTE
+
+    pid, doc, _ = setup(tmp_path)
+    with closing(connect(tmp_path)) as db:
+        passage = db.execute(
+            "select id from material_passages where material_id=?", (doc["id"],)
+        ).fetchone()[0]
+    script = NativeScript(
+        [
+            call("a", "search_materials", query="月标"),
+            answer({"text": NOTE, "citations": [{"passage_id": passage, "quote": NOTE}]}),
+            answer(
+                {
+                    "answers_question": True,
+                    "checks": [{"claim": 0, "verdict": "supported", "sources": [0]}],
+                }
+            ),
+        ]
+    )
+    with chat_client(
+        tmp_path,
+        base(pid),
+        [doc["id"]],
+        script=script,
+        gateway_options={"max_model_calls": 3, "turn_output_tokens": 60},
+    ) as client:
+        run = submit(client, base(pid), search(doc) | {"prompt": "按资料解释月标规程"})
+        observed(client, run, "completed")
+        assert output(client, run)["sources"][0]["passage_id"] == passage
+    assert [r["max_tokens"] for r in script.requests] == [20, 20, 20]
+    assert "tools" not in script.requests[1]
+
+
+def test_separate_user_goal_can_repeat_an_append(tmp_path):
+    from test_workspace_files import item, seed
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "笔记.md", "开始")
+    script = NativeScript([append("same"), review("请追加到笔记.md")] * 2)
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        for key in ("one", "two"):
+            observed(client, submit(client, base(pid), spec(key, "请追加到笔记.md")), "completed")
+        assert client.get(item(pid, fid, 3)).text.count("增加") == 2
+
+
+def test_declared_missing_goals_block_fabricated_completion(tmp_path):
+    from test_goal_delivery import APPEND, PLAN
+    from test_tool_effects import choice as approve
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid, "笔记.md", "开始")
+    script = NativeScript(
+        [
+            call("goals", "declare_goal", items=[APPEND, PLAN]),
+            append("save"),
+            review("追加一行"),
+            review("追加一行"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("partial", "追加一行，再整理计划"))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        client.post(run + "/tool-response", json=approve(card)).raise_for_status()
+        observed(client, run, "completed")
+        assert "周二" not in output(client, run)["text"]
+    assert facts(script.requests[-1])["missing"] == ["整理计划"]
+    with closing(connect(tmp_path)) as db:
+        assert (
+            db.execute(
+                "SELECT reason FROM runtime_turns WHERE id=?", (run.rsplit("/", 1)[1],)
+            ).fetchone()[0]
+            == "partial"
+        )
+
+
+def test_reused_id_after_reopening_never_pairs_an_approval(tmp_path):
+    from test_tool_waits import ask, reply
+
+    pid, _, _ = setup(tmp_path, None)
+    script = NativeScript(
+        [
+            call("id", "ask_user", **ask()["arguments"]),
+            call("id", "write_file", operation="create", path="笔记.md", content="不能执行"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("duplicate", "保存为笔记.md"))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        resume(tmp_path, pid)
+        client.post(run + "/tool-response", json=reply(card)).raise_for_status()
+        page = observed(client, run, "failed")
+        assert page["usage"]["total_tokens"] == 36
+    assert len(script.requests[-1]["messages"]) == 2
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("select count(*) from runtime_effects").fetchone()[0] == 0
+
+
+def test_summary_grant_cites_only_the_reviewed_excerpt(tmp_path):
+    from test_chat_tool_planning import set_web
+    from test_chat_web_sources import LINK, PROMPT, QUOTE, ROW
+
+    pid, _, _ = setup(tmp_path, None)
+    requests = []
+    script = NativeScript(
+        [
+            call("summary", "search_web_summaries", query="North Quay"),
+            answer(dict(text=QUOTE, citations=[dict(web_id="web-1", quote=QUOTE)])),
+            answer(
+                dict(
+                    answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0])]
+                )
+            ),
+        ]
+    )
+    with chat_client(
+        tmp_path, base(pid), script=script, web=lambda query: requests.append(query) or [ROW]
+    ) as client:
+        set_web(client, True)
+        run = submit(client, base(pid), spec("summary", PROMPT, tools=["web"]))
+        observed(client, run, "completed")
+        source = output(client, run)["external_sources"][0]
+        assert (source["url"], source["kind"], source["quote"]) == (LINK, "summary", QUOTE)
+    assert requests == ["North Quay"]
+    assert facts(script.requests[-1])["stage"] == "verify"
+
+
+def test_scope_shrink_after_send_stops_new_calls_and_publication(tmp_path):
+    from threading import Event
+
+    from test_workspace_files import seed, set_access
+
+    entered, release = Event(), Event()
+
+    class Blocked(NativeScript):
+        def __call__(self, request):
+            result = super().__call__(request)
+            if len(self.requests) == 2:
+                entered.set()
+                assert release.wait(10)
+            return result
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "private.md", "旧内容。")
+    script = Blocked(
+        [
+            call("read", "read_file", file_id=fid, version=1),
+            answer(
+                dict(
+                    text="旧内容。",
+                    citations=[dict(file_id=fid, version=1, offset=0, quote="旧内容。")],
+                )
+            ),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("scope", "请读文件"))
+        try:
+            assert entered.wait(5)
+            set_access(client, pid, False)
+        finally:
+            release.set()
+        observed(client, run, "interrupted")
+    assert len(script.requests) == 2
+    with closing(connect(tmp_path)) as db:
+        row = db.execute(
+            "SELECT result,file_sources FROM runtime_turns WHERE id=?", (run.rsplit("/", 1)[1],)
+        ).fetchone()
+        assert row["result"] is None and json.loads(row["file_sources"]) == []
+        assert (
+            db.execute("SELECT count(*) FROM runtime_call_attempts WHERE state='held'").fetchone()[
+                0
+            ]
+            == 0
+        )
+
+
+def test_official_reasoning_is_only_in_the_ephemeral_pair(tmp_path):
+    from test_native_gateway import route
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid)
+    thought = "SYNTHETIC-THOUGHT"
+    script = NativeScript(
+        [
+            choice(proposal(call_id="r", name="list_files"), reasoning_content=thought),
+            answer("目录中只有一份文件。"),
+        ]
+    )
+    with chat_client(
+        tmp_path, base(pid), script=script, gateway_options={"model": route(script, official=True)}
+    ) as client:
+        run = submit(client, base(pid), spec("thinking", "请列出文件"))
+        observed(client, run, "completed")
+    assistant, tool = script.requests[1]["messages"][-2:]
+    assert assistant["reasoning_content"] == thought
+    assert assistant["tool_calls"][0]["id"] == tool["tool_call_id"] == "r"
+    with closing(connect(tmp_path)) as db:
+        assert all(thought not in line for line in db.iterdump())
+
+
+def test_review_wait_uses_tool_and_consumes_the_users_own_reply(tmp_path):
+    from test_tool_waits import ask, reply
+
+    pid, _, _ = setup(tmp_path, None)
+    script = NativeScript(
+        [
+            answer(
+                dict(
+                    text="需要澄清。",
+                    citations=[],
+                    review=dict(items=[dict(quote="教材", status="wait")], missing=[]),
+                )
+            ),
+            call("ask", "ask_user", **ask()["arguments"]),
+            answer("从第一章开始。"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("wait", "帮我选择教材"))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        client.post(run + "/tool-response", json=reply(card)).raise_for_status()
+        observed(client, run, "completed")
+        assert output(client, run)["text"] == "从第一章开始。"
+    assert "先讲第一章" in str(facts(script.requests[-1]))
+
+
+def test_amend_abandons_old_declaration_pending_write_and_approval(tmp_path):
+    from threading import Event
+
+    from test_goal_delivery import APPEND, PLAN
+    from test_tool_effects import choice as approve
+    from test_workspace_files import item, seed
+
+    from study_route.runtime import task_commands
+    from study_route.runtime.contracts import TaskCommand
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "笔记.md", "开始")
+    sent = Event()
+
+    class Edited(NativeScript):
+        def __call__(self, request):
+            result = super().__call__(request)
+            if len(self.requests) == 3:
+                sent.set()
+            return result
+
+    script = Edited(
+        [
+            call("goals", "declare_goal", items=[APPEND, PLAN]),
+            append("pending"),
+            answer("只整理计划。"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("edit", "追加一行，再整理计划"))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        with closing(connect(tmp_path)) as db, db:
+            task = db.execute("SELECT * FROM agent_tasks WHERE project_id=?", (pid,)).fetchone()
+            task_commands.apply(
+                db,
+                pid,
+                TaskCommand(
+                    task_id=task["id"],
+                    expected_revision=task["revision"],
+                    command_id="change",
+                    kind="amend",
+                    text="请只整理计划",
+                ),
+            )
+        assert sent.wait(5), client.get(run).json()
+        observed(client, run, "completed")
+        assert client.post(run + "/tool-response", json=approve(card)).status_code == 409
+        assert output(client, run)["text"] == "只整理计划。"
+        assert client.get(item(pid, fid, 2)).status_code == 404
+    updated = facts(script.requests[2])
+    assert (
+        updated["revision"] == 2 and updated["current"] == "请只整理计划" and not updated["items"]
+    )
+    assert len(script.requests[2]["messages"]) == 2 and not updated["tool_results"]
+
+
+def test_no_progress_on_one_goal_still_allows_independent_work(tmp_path):
+    from test_tool_waits import ask
+
+    pid, doc, _ = setup(tmp_path)
+    script = NativeScript(
+        [
+            call(
+                "goal",
+                "declare_goal",
+                items=[
+                    dict(quote="链表", kind="passages", check="passage:1"),
+                    dict(quote="教材", kind="answer", check="询问"),
+                ],
+            ),
+            call("a", "search_materials", query="链表"),
+            call("b", "search_materials", query="单链表"),
+            call("ask", "ask_user", **ask()["arguments"]),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script) as client:
+        run = submit(client, base(pid), search(doc) | {"prompt": "查询链表，再问我选哪一套教材"})
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert card["kind"] == "answer"
+        client.post(run + "/cancel").raise_for_status()
+    assert all(t["function"]["name"] != "search_materials" for t in script.requests[-1]["tools"])
+    assert "blocked" in facts(script.requests[-1])
+
+
+def test_retired_input_cannot_leave_a_derived_material_query_or_passage(tmp_path):
+    from test_workspace_files import seed
+
+    pid, doc, _ = setup(tmp_path, "海港独有的检索短语和私有结果。")
+    fid = seed(tmp_path, pid, "笔记.md", "海港")
+    script = NativeScript(
+        [
+            call("read", "read_file", file_id=fid, version=1),
+            call("derived", "search_materials", query="海港"),
+            append("save"),
+            review("请追加到笔记.md"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script) as client:
+        run = submit(client, base(pid), search(doc) | {"prompt": "请追加到笔记.md"})
+        observed(client, run, "completed")
+    assert "海港" in str(script.requests[2])
+    assert len(script.requests) == 4
+    assert "海港" not in str(script.requests[-1])
+    assert "私有结果" not in str(script.requests[-1])
+
+
+def test_empty_then_same_query_stops_without_a_third_decision(tmp_path):
+    pid, doc, _ = setup(tmp_path)
+    script = NativeScript(
+        [call("a", "search_materials", query="链表"), call("b", "search_materials", query="链表")]
+    )
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script) as client:
+        run = submit(client, base(pid), search(doc))
+        observed(client, run, "completed")
+        assert output(client, run)["kind"] == "insufficient_evidence"
+    assert len(script.requests) == 2
+
+
+def test_web_receipt_stays_in_its_turn_and_only_partial_is_published(tmp_path):
+    from dataclasses import replace
+
+    from test_chat_tool_planning import set_web
+    from test_chat_web_sources import PROMPT, QUOTE, ROW
+
+    from study_route.runtime import task_budget
+    from study_route.runtime.tool_budget import CHAT_LIMITS
+
+    pid, _, _ = setup(tmp_path, None)
+    script = NativeScript(
+        [
+            call("web", "search_web_summaries", query="North Quay"),
+            answer(dict(text=QUOTE, citations=[dict(web_id="web-1", quote=QUOTE)], partial=True)),
+            answer(
+                dict(
+                    answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0])]
+                )
+            ),
+        ]
+    )
+    requests = []
+    config = dict(
+        script=script,
+        gateway_options={"max_model_calls": 3},
+        web=lambda q: requests.append(q) or [ROW],
+    )
+    with chat_client(tmp_path, base(pid), start_worker=False, **config) as client:
+        set_web(client, True)
+        run = submit(client, base(pid), spec("partial-web", PROMPT, tools=["web"]))
+    tid = run.rsplit("/", 1)[1]
+    with closing(connect(tmp_path)) as db, db:
+        task_id = db.execute(
+            "select id from agent_tasks where current_turn_id=?", (tid,)
+        ).fetchone()[0]
+        task_budget.configure(db, task_id, replace(CHAT_LIMITS, max_model_calls=6))
+    with chat_client(tmp_path, base(pid), **config) as client:
+        resume(tmp_path, pid)
+        page = observed(client, run, "completed")
+        assert output(client, run)["external_sources"][0]["quote"] == QUOTE
+        assert "网页摘要" in output(client, run)["text"]
+        assert page.get("reason") == "partial"
+    assert requests == ["North Quay"] and "tools" not in script.requests[1]
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("SELECT count(*) FROM agent_task_segments").fetchone()[0] == 0
+        assert task_budget.remaining(db, task_id).max_model_calls == 3

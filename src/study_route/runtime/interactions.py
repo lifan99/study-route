@@ -24,8 +24,10 @@ def present(db, tid: str) -> bool:
         db.execute(
             """SELECT EXISTS(SELECT 1 FROM runtime_plans WHERE turn_id=?)
         OR EXISTS(SELECT 1 FROM runtime_waits WHERE turn_id=?)
-        OR EXISTS(SELECT 1 FROM runtime_effects WHERE turn_id=?)""",
-            (tid, tid, tid),
+        OR EXISTS(SELECT 1 FROM runtime_effects WHERE turn_id IN
+          (SELECT ? UNION SELECT b.turn_id FROM agent_task_turns a
+          JOIN agent_task_turns b USING(task_id) WHERE a.turn_id=?))""",
+            (tid, tid, tid, tid),
         ).fetchone()[0]
     )
 
@@ -293,12 +295,17 @@ def progress(db, snapshot: Snapshot, *, learning_published: bool = False) -> Pla
     statuses = [None] * len(labels)
     for step, checkpoint in db.execute(
         """SELECT step,checkpoint FROM runtime_calls
-        WHERE turn_id=? AND step GLOB 'plan.*' AND state='completed' ORDER BY rowid""",
+        WHERE turn_id=? AND (step GLOB 'plan.*' OR step GLOB 'answer.*')
+        AND state='completed' AND checkpoint IS NOT NULL ORDER BY rowid""",
         (tid,),
     ):
         if int(step.split(".")[1]) < int(plan["step"].split(".")[1]):
             continue
         action = json.loads(checkpoint)
+        if "native_id" in action or "draft" in action:
+            if action.get("blocked"):
+                continue
+            action["action"] = "answer" if "draft" in action else "use_tool"
         if action.get("channel") == "interaction" and "steps" in action["arguments"]:
             continue
         row = ledger.call(db, tid, action.get("slot", "answer"))
@@ -310,7 +317,13 @@ def progress(db, snapshot: Snapshot, *, learning_published: bool = False) -> Pla
         )
         if index is None:
             continue
-        if action.get("action") == "clarify":
+        if "draft" in action:
+            status = (
+                "completed"
+                if snapshot.phase == "completed" and snapshot.reason is None
+                else _status(None, snapshot, {})
+            )
+        elif action.get("action") == "clarify":
             status = (
                 "completed"
                 if db.execute("SELECT answer FROM runtime_turns WHERE id=?", (tid,)).fetchone()[0]

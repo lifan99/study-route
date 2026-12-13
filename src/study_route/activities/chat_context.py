@@ -7,7 +7,7 @@ from dataclasses import asdict
 
 from study_route.materials import library, turn_evidence
 from study_route.materials.quotes import original_quote
-from study_route.runtime import ledger
+from study_route.runtime import effects, ledger
 from study_route.runtime.contracts import Conflict, Submission
 from study_route.runtime.gateway import Failure
 from study_route.source_library import scope, selection
@@ -201,6 +201,10 @@ def _history(
             # questions and labels predate the safe, post-write final answer.
             clarifications = []
         same_sources = _same_sources(spec, saved, parent, editions)
+        if route and effects.replaces_prior_output(db, parent["id"], spec.prompt):
+            # Its former receipt will cease to be current when this operation
+            # succeeds. Keep user context without inheriting the model's claim.
+            same_sources = False
         if reply.get("external_sources"):
             same_sources = False
         if same_sources:

@@ -110,7 +110,11 @@ def chat_tool_catalog(
             if general
             else ()
         ),
-        *(file_tools.definitions(gateway) if general else ()),
+        *(
+            file_tools.definitions(gateway, native=protocol == NATIVE_TOOL_PROTOCOL)
+            if general
+            else ()
+        ),
         *(memory_tools.definitions(gateway) if general else ()),
         *(web_tools.definitions(transport=web_transport) if general else ()),
         *extra,
