@@ -1,0 +1,187 @@
+"""Allow-list local call facts. No provider envelope or exception is serializable here."""
+
+import base64
+import hashlib
+import json
+import re
+
+_LABEL = re.compile(r"[\w.:-]{1,256}", re.ASCII)
+_PRIVATE = re.compile(
+    r"(?i)(?:authorization|headers?|cookie|password|passwd|secret|token|api[_-]?key|"
+    r"credential|private[_-]?key|signature|reasoning|chain[_-]?of[_-]?thought|thinking|"
+    r"^key$|^auth$|^error|^exception|^stacktrace)"
+)
+_SENSITIVE = re.compile(
+    r"(?i)(?:\b(?:basic|bearer)\s+\S+|(?:api[_ -]?key|access[_ -]?key|token|secret|password|"
+    r"passwd|authorization|cookie|credential|signature|密钥|密码|令牌)[\s'\"\\:=_-]+\S+|"
+    r"\b(?:sk-|gh[pousr]_|github_pat_|AKIA|xox[baprs]-)\S+|-----BEGIN .*PRIVATE KEY|"
+    r"://[^/\s]+:[^/\s]+@|eyJ[\w-]+\.[\w-]+\.[\w-]+|<think\b|data:[^,]*;base64,)"
+)
+_ANSWER = (
+    "action",
+    "tool",
+    "arguments",
+    "source_required",
+    "question",
+    "text",
+    "citations",
+    "update_plan",
+    "resolved_question",
+    "learning",
+    "status",
+    "kind",
+    "partial",
+    "checks",
+    "answers_question",
+    "query",
+    "description",
+)
+_PACKET = (
+    "stage",
+    "prompt",
+    "history",
+    "tools",
+    "tool_results",
+    "passages",
+    "previous_quotes",
+    "memories",
+    "goal",
+    "question",
+    "style",
+    "attachments",
+    "external_conversation",
+    "clarification",
+    "source_required",
+    "selected_passage",
+    "selected_materials",
+    "searches",
+    "may_clarify",
+    "tool_protocol",
+    "public_web",
+    "resolved_question",
+    "material_required",
+    "claims",
+    "citations",
+    "web_evidence",
+)
+
+
+def _only(data, names):
+    return {name: data[name] for name in names if name in data}
+
+
+def _label(value):
+    if not isinstance(value, str) or not _LABEL.fullmatch(value) or _SENSITIVE.search(value):
+        raise ValueError("invalid trace label")
+    return value
+
+
+def _numbers(data, names):
+    return {k: n for k, n in _only(data, names).items() if type(n) is int and n >= 0}
+
+
+def _summary(data):
+    out = _numbers(data, ("elapsed_ms",))
+    if "usage" in data:
+        out["usage"] = _numbers(
+            data["usage"], ("prompt_tokens", "completion_tokens", "total_tokens")
+        )
+    for k, v in _only(data, ("action", "tool")).items():
+        out[k] = _label(v)
+    if "tools" in data:
+        out["tools"] = [_label(name) for name in data["tools"]]
+    for collection, fields in (
+        ("tool_results", ("tool", "slot", "status")),
+        ("passages", ("id", "material_id", "version", "sha256")),
+    ):
+        if collection not in data:
+            continue
+        out[collection] = []
+        for item in data[collection]:
+            record = {k: _label(v) for k, v in _only(item, fields).items()}
+            if collection == "tool_results":
+                record["refs"] = [_label(ref) for ref in item.get("refs", ())]
+            else:
+                record.update(_numbers(item, ("page", "length", "offset")))
+            if isinstance(item.get("truncated"), bool):
+                record["truncated"] = item["truncated"]
+            out[collection].append(record)
+    return out
+
+
+def _binary(raw, mime):
+    return {"type": mime, "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _clean(value):
+    if isinstance(value, dict):
+        return {
+            k: _clean(v)
+            for k, v in value.items()
+            if not _PRIVATE.search(k) and not _SENSITIVE.search(k)
+        }
+    if isinstance(value, list):
+        return [_clean(v) for v in value]
+    if isinstance(value, bytes):
+        return _binary(value, "application/octet-stream")
+    if isinstance(value, str):
+        if value.startswith("data:"):
+            header, sep, body = value.partition(",")
+            if sep and re.fullmatch(r"data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64", header):
+                return _binary(base64.b64decode(body, validate=True), header[5:-7])
+            return "[redacted]"
+        if _SENSITIVE.search(value):
+            return "[redacted]"
+    return value
+
+
+def packet_for(data):
+    system, user = data["request"]["messages"]
+    if (
+        system["role"] != "system"
+        or user["role"] != "user"
+        or not isinstance(system["content"], str)
+    ):
+        raise ValueError("unexpected chat request")
+    content = user["content"]
+    packet = json.loads(content if isinstance(content, str) else content[0]["text"])
+    if not isinstance(packet, dict):
+        raise ValueError("unexpected chat packet")
+    return packet
+
+
+def _request(data):
+    request = data["request"]
+    system, user = request["messages"]
+    content = user["content"]
+    packet = _only(packet_for(data), _PACKET)
+    if isinstance(content, list):
+        if content[0]["type"] != "text":
+            raise ValueError("unexpected media")
+        images = []
+        for part in content[1:]:
+            image = _clean(part["image_url"]["url"])
+            if not isinstance(image, dict):
+                raise ValueError("unrecognized media")
+            images.append(image)
+        packet["media"] = images
+    return _only(request, ("model", "temperature", "max_tokens", "stream")) | {
+        "messages": [
+            {"role": "system", "content": system["content"]},
+            {"role": "user", "content": packet},
+        ]
+    }
+
+
+def project_call(data: dict, *, detail: bool) -> dict:
+    """Drop all fields on malformed input. Callers must independently prove access."""
+    try:
+        out = _summary(data)
+        if detail and "request" in data:
+            out["request"] = _clean(_request(data))
+        if detail and "response" in data:
+            out["response"] = _clean(_only(data["response"], _ANSWER))
+        json.dumps(out, allow_nan=False)
+        return out
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
+        return {}

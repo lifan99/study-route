@@ -12,6 +12,17 @@ if TYPE_CHECKING:
     from .chat_turn import ChatGateway
 
 
+def checked_read(db, pid, tid, gateway, pinned, refs):
+    """Verify complete receipt fingerprints for both projections, without reranking."""
+    return gateway.read(
+        db,
+        pid,
+        gateway.guard(db, pid, tid, check_memory=False) or json.loads(pinned["editions"]),
+        refs,
+        for_model=False,
+    )
+
+
 def process(
     db: sqlite3.Connection,
     pid: str,
@@ -34,13 +45,7 @@ def process(
     try:
         # Verify precisely what the shared ledger persisted; do not rerank or return the
         # text/metadata from model checkpoints, or present raw queries as public reasoning.
-        gateway.read(
-            db,
-            pid,
-            gateway.guard(db, pid, tid, check_memory=False) or json.loads(pinned["editions"]),
-            [ref for _, refs in rows for ref in refs],
-            for_model=False,
-        )
+        checked_read(db, pid, tid, gateway, pinned, [ref for _, refs in rows for ref in refs])
         steps = []
         seen: set[tuple[str, str, str]] = set()
         count = 0

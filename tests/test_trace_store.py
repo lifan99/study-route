@@ -1,0 +1,293 @@
+"""A disposable chat server, fixed HTTP model and private trace directory."""
+
+import base64
+import hashlib
+import json
+import os
+from contextlib import closing
+from pathlib import Path
+from stat import S_IMODE
+from types import SimpleNamespace
+
+import pytest
+from test_chat_tool_planning import ModelScript, counting_gateway, loopback
+from test_library_revocation import search, setup_library
+from test_source_library_workflow import finish, submit
+from test_workspace_files import file_script, seed
+
+from study_route.activities.trace_view import prune_invalid, read_turn, sink_for_turn
+from study_route.db import connect
+from study_route.materials.editions import put
+from study_route.runtime.service import TurnService
+from study_route.source_library import selection
+from study_route.tracing.calls import CallKey
+from study_route.tracing.redact import project_call
+from study_route.tracing.store import TraceStore
+
+SECRET = "SECRET_CANARY"
+
+
+@pytest.fixture
+def saved(tmp_path, monkeypatch, request):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    root = tmp_path / "workspace"
+    pid, lid, doc = setup_library(root)
+    state = SimpleNamespace(root=root, pid=pid, lid=lid, doc=doc, now=10, enabled=True)
+    store = state.store = TraceStore(root, lambda: state.now)
+    original = TurnService._gateway
+    script = ModelScript(search)
+    mode = getattr(request, "param", "detail")
+    if mode == "files":
+        state.fid = seed(root, pid)
+        script = file_script(state.fid)
+    active = {}
+
+    def inject(service, claim):
+        execution = original(service, claim)
+        state.runtime = service
+        with closing(service.open_db()) as db:
+            rid = db.execute(
+                "SELECT request_id FROM activity_runs WHERE id=?", (claim.turn_id,)
+            ).fetchone()[0]
+        sink = sink_for_turn(
+            service,
+            store,
+            pid,
+            "session",
+            rid,
+            detail=(lambda: state.enabled) if mode != "summary" else None,
+        )
+        active[rid] = execution.trace_sink = sink
+        return execution
+
+    monkeypatch.setattr(TurnService, "_gateway", inject)
+    base = f"/api/projects/{pid}"
+    with loopback(root, counting_gateway(pid, [], script, {"local": 0}), protocol=None) as client:
+        if mode == "history":
+            state.previous = submit(
+                client, base, "prior", session_id="session", prompt="prior-marker"
+            )
+            finish(client, base, state.previous)
+        tid = state.tid = submit(
+            client,
+            base,
+            "current",
+            session_id="session",
+            prompt=f"Find quartzsignal. Bearer {SECRET}",
+        )
+        finish(client, base, tid)
+        assert (
+            client.get(base + "/chats/session")
+            .raise_for_status()
+            .json()["messages"][-1]["retrieval"]["status"]
+            == "recorded"
+        )
+    state.sink = active["current"]
+    with closing(connect(root)) as db:
+        state.db = db
+        state.view = lambda: read_turn(db, state.runtime, state.store, pid, "session", tid)
+        yield state
+
+
+def test_retention_before_pruning_and_restart(saved):
+    s = saved
+    before = list(s.db.iterdump())
+    s.store = TraceStore(s.root, lambda: s.now)
+    s.now += 604799
+    view = s.view()
+    assert view["schema"] == 1 and view["status"] == "recorded"
+    assert view["delivery"]["phase"] == "completed" and view["steps"]
+    hit = next(e for e in view["events"] if e["summary"].get("passages"))
+    assert hit["summary"]["passages"][0]["material_id"] == s.doc.material_id
+    assert "REV-TEXT" in str(hit["detail"]["request"]["messages"])
+    assert any("REV-TEXT" in str(e.get("detail", {}).get("response")) for e in view["events"])
+    assert SECRET not in str(view) and SECRET.encode() not in s.store.path.read_bytes()
+    s.now += 1
+    assert s.view()["events"] and "REV-TEXT" not in str(s.view())
+    assert all("detail" not in e for e in s.view()["events"])
+    assert s.store.prune() > 0 and b"REV-TEXT" not in s.store.path.read_bytes()
+    s.now += 22 * 86400 + 86399
+    assert s.view()["events"]
+    s.now += 1
+    assert s.view()["events"] == []
+    assert s.store.prune() > 0 and s.store.prune() == 0
+    assert list(s.db.iterdump()) == before
+
+
+@pytest.mark.parametrize("saved", ["summary"], indirect=True)
+def test_summary_never_persists_bodies(saved):
+    events = saved.view()["events"]
+    assert any(e["summary"].get("tools") for e in events)
+    assert any(e["summary"].get("usage") for e in events)
+    assert all("detail" not in e for e in events)
+    for marker in [b"REV-TEXT", b"private33.txt", SECRET.encode()]:
+        assert marker not in saved.store.path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "change", ["replace", "revoke", "delete_session", "missing_input", "tamper_passage"]
+)
+def test_invalidated_even_for_uncited_dependencies(saved, change):
+    s = saved
+    assert "REV-TEXT" in str(s.view())
+    with s.db:
+        match change:
+            case "replace":
+                put(s.db, s.root, s.lid, "private33.txt", b"OTHER")
+            case "revoke":
+                selection.set_selection(s.db, s.pid, "session", "none", [])
+            case "delete_session":
+                s.db.execute("DELETE FROM session_libraries WHERE project_id=?", (s.pid,))
+            case "missing_input":
+                s.db.execute("DELETE FROM chat_model_inputs WHERE turn_id=?", (s.tid,))
+            case "tamper_passage":
+                s.db.execute(
+                    """UPDATE runtime_calls SET checkpoint=json_set(checkpoint,'$[0].summary','other')
+                                WHERE turn_id=? AND step GLOB 'search.*'""",
+                    (s.tid,),
+                )
+    assert "REV-TEXT" not in str(s.view()) and s.view()["events"] == []
+    assert b"REV-TEXT" not in s.store.path.read_bytes()
+
+
+@pytest.mark.parametrize("saved", ["history"], indirect=True)
+def test_prior_hidden_after_request_even_if_current_turn_still_exists(saved):
+    s = saved
+    assert "prior-marker" in str(s.view())
+    with s.db:
+        s.db.execute("UPDATE runtime_chat_context SET epoch=epoch+1 WHERE turn_id=?", (s.previous,))
+    assert "prior-marker" not in str(s.view()) and not s.view()["events"]
+    assert prune_invalid(s.db, s.runtime, s.store) > 0
+    assert b"prior-marker" not in s.store.path.read_bytes()
+
+
+def test_wrong_identity_does_not_clear_valid_turn_and_clear_fences_late_events(saved):
+    s = saved
+    for project, session in [("wrong", "session"), (s.pid, "wrong")]:
+        assert read_turn(s.db, s.runtime, s.store, project, session, s.tid)["events"] == []
+    assert "REV-TEXT" in str(s.view())
+    assert s.store.clear(s.pid, "other") == 0
+    assert s.store.clear(s.pid, "session") > 0
+    s.sink.record(CallKey(s.tid, "answer", 1, 1), "prepared", {})
+    assert s.view()["events"] == []
+
+
+def test_duplicate_conflict_and_state_only_errors(saved):
+    s = saved
+    event = next(e for e in s.view()["events"] if e["state"] == "prepared")
+    key = CallKey(s.tid, event["step"], event["generation"], event["attempt"])
+    count = len(s.view()["events"])
+    s.sink.record(key, "prepared", {})
+    assert len(s.view()["events"]) == count
+    s.sink.record(key, "prepared", {"elapsed_ms": 42})
+    assert any(e["state"] == "unknown" for e in s.view()["events"])
+    s.sink.record(key, "invalid", {"response": {"text": SECRET}, "error": SECRET})
+    assert SECRET.encode() not in s.store.path.read_bytes()
+
+
+def test_redaction_nested_secret_binary_and_provider_fields():
+    raw = SECRET.encode()
+    packet = {
+        "prompt": "safe",
+        "history": [{"reply": "authorization: Bearer " + SECRET}],
+        "passages": [],
+        "tool_results": [{"data": {"password": SECRET, "text": "api_key=" + SECRET}}],
+    }
+    data = {
+        "request": {
+            "headers": {"X": SECRET},
+            "messages": [
+                {"role": "system", "content": "instructions"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": json.dumps(packet)},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": "data:image/png;base64," + base64.b64encode(raw).decode()
+                            },
+                        },
+                    ],
+                },
+            ],
+        },
+        "response": {
+            "reasoning_content": SECRET,
+            "arguments": {"nested": {"access_token": SECRET}, "query": "safe"},
+        },
+        "usage": {"total_tokens": 12, "extra": SECRET},
+        "error": SECRET,
+    }
+    projected = project_call(data, detail=True)
+    assert SECRET not in str(projected)
+    assert "safe" in str(projected) and "instructions" in str(projected)
+    assert hashlib.sha256(raw).hexdigest() in str(projected)
+    assert base64.b64encode(raw).decode() not in str(projected)
+    assert project_call(data, detail=False) == {"usage": {"total_tokens": 12}}
+
+
+def test_path_private_and_isolated(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    root = tmp_path / "business"
+    store = TraceStore(root)
+    assert store.path.parent.parent == Path.home() / ".local/state/study-route/traces"
+    assert store.path != TraceStore(tmp_path / "other").path
+    assert S_IMODE(store.path.stat().st_mode) == 0o600
+    assert S_IMODE(store.path.parent.stat().st_mode) == 0o700
+    for parent in (root, root / "backups", Path(os.environ["STUDYROUTE_EVAL_HOME"])):
+        with pytest.raises((ValueError, OSError)):
+            TraceStore(root, state_home=parent)
+    link = tmp_path / "redirect"
+    link.symlink_to(home, target_is_directory=True)
+    with pytest.raises((ValueError, OSError)):
+        TraceStore(root, state_home=link)
+    store.path.rename(tmp_path / "moved")
+    store.path.symlink_to(tmp_path / "moved")
+    with pytest.raises((ValueError, OSError)):
+        store.prune()
+
+
+@pytest.mark.parametrize("saved", ["files"], indirect=True)
+def test_workspace_file_replacement_revokes_original_body(saved):
+    s = saved
+    assert "第二段" in str(s.view()["events"])
+    seed(s.root, s.pid, version=2, file_id=s.fid, text="replacement")
+    assert not s.view()["events"]
+    assert "第二段".encode() not in s.store.path.read_bytes()
+
+
+@pytest.mark.parametrize("saved", ["history"], indirect=True)
+def test_missing_earlier_step_dependencies_cannot_restore_history(saved):
+    s = saved
+    assert "prior-marker" in str(s.view())
+    with s.db:
+        assert (
+            s.db.execute(
+                """UPDATE chat_model_inputs SET refs='[]' WHERE turn_id=? AND
+                      step=(SELECT step FROM chat_model_inputs WHERE turn_id=? ORDER BY rowid LIMIT 1)""",
+                (s.previous, s.previous),
+            ).rowcount
+            == 1
+        )
+    assert not s.view()["events"]
+
+
+def test_opaque_credentials_in_nested_fields_and_private_reasoning():
+    token = "opaque123"
+    result = project_call(
+        {
+            "response": {
+                "arguments": {
+                    "message": "Authorization: Basic " + token,
+                    "nested": {"apiKey": token, "auth_token": token, "reasoning": token},
+                    "content": "<think>" + token + "</think>",
+                },
+                "text": "https://anon:" + token + "@example.com",
+                "thought": token,
+            }
+        },
+        detail=True,
+    )
+    assert token not in str(result)
