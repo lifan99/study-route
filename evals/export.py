@@ -274,6 +274,8 @@ def project_attempt(snapshot, key, item, events, profile: Profile, *, grant=None
     for rid, turn in zip(ids, turns, strict=True):
         if turn.run_id != rid or turn.batch != snapshot["batch"] or turn.key != key:
             raise ValueError("unrelated evidence")
+        if not isinstance(turn.permissions.get("changes"), list):
+            raise ValueError("missing permission history")
     diagnosis = events.get("diagnosis:final", events.get("diagnosis:free"))
     try:
         effective, refs = review_scope(item, turns, events)

@@ -239,6 +239,19 @@ def test_detail_expires_while_rendering(tmp_path, monkeypatch):
         assert "Private question" not in trace.handle(command)
 
 
+def test_existing_details_are_filtered_again_before_console_display():
+    from study_route.tracing.console import _safe
+
+    opaque = token_hex(9)
+    legacy = {
+        "usage": {"prompt_tokens": 7},
+        "detail": {"arguments": [{"ＡＰＩ＿ＫＥＹ": opaque}], "text": "密码：" + opaque},
+    }
+    result = _safe(legacy)
+    assert result["usage"]["prompt_tokens"] == 7
+    assert opaque not in str(result)
+
+
 def test_chinese_credentials_stay_out_of_trace_storage_and_show(tmp_path):
     root = tmp_path / "workspace"
     pid, _, _ = setup(root, None)

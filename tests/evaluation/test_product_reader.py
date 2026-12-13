@@ -257,7 +257,8 @@ def test_verified_delivery_without_optional_diagnostics(root, case):
         assert seal(j, item, key, no_diagnostics).independent == "pass"
 
 
-def test_same_fingerprint_on_unrelated_dispatch_is_not_evidence(root, case):
+@pytest.mark.parametrize("corruption", ["changed", "missing", "malformed_result"])
+def test_same_fingerprint_on_unrelated_dispatch_is_not_evidence(root, case, corruption):
     item = card(case)
     j, (key,), profile = fixed_batch(root, item)
     with (
@@ -267,7 +268,12 @@ def test_same_fingerprint_on_unrelated_dispatch_is_not_evidence(root, case):
         f = run_chat(app)
         events = {r["event"]: r["value"] for r in j.read(key)}
         cid = f.sent[-1]["call_id"]
-        events[f"observation:{cid}:dispatch"]["request_id"] = "different"
+        if corruption == "changed":
+            events[f"observation:{cid}:dispatch"]["request_id"] = "different"
+        elif corruption == "missing":
+            del events[f"observation:{cid}:dispatch"]["request_id"]
+        else:
+            del events[f"observation:{cid}:result"]["step_id"]
         sent, responses, _, unknown = evidence._transport(
             app, f.request_id, f.run_id, f.product["calls"], events, True, [], []
         )

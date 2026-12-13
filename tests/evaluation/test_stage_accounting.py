@@ -362,13 +362,18 @@ def test_denied_earlier_stage_permission_applies_to_every_later_stage(root, card
         assert not model.packets
 
 
-def test_unrelated_dispatch_cannot_be_adopted(root, card, monkeypatch):
+@pytest.mark.parametrize("malformed", [False, True])
+def test_unrelated_dispatch_cannot_be_adopted(root, card, monkeypatch, malformed):
     j, f = attempt(root, card)
     put = Journal.put
 
     def cut(self, key, event, value):
         if event.endswith(":dispatch"):
-            put(self, key, event, value | dict(alias="foreign"))
+            if malformed:
+                value = {k: v for k, v in value.items() if k != "request_id"}
+            else:
+                value = value | dict(alias="foreign")
+            put(self, key, event, value)
             raise KeyboardInterrupt()
         put(self, key, event, value)
 

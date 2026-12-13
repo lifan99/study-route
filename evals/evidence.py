@@ -224,17 +224,24 @@ def _window(app, w, hits, passages):
     return item
 
 
+def read_observation(raw: Obj) -> Observation | None:
+    """A malformed journal entry cannot prove a dispatch, a charge or a response."""
+    try:
+        return Observation.model_validate_json(_dump(raw))
+    except ValidationError:
+        return None
+
+
 def verified_observation(j, cid, call, events):
     prefix = f"observation:{cid}:"
     if not (raw := events.get(prefix + "result")) or not (sent := events.get(prefix + "dispatch")):
         return None
-    try:
-        obs = Observation.model_validate_json(_dump(raw))
-        original = Observation.model_validate_json(_dump(sent))
-    except ValidationError:
-        return None
+    obs = read_observation(raw)
+    original = read_observation(sent)
     if (
-        obs.call_id != cid
+        obs is None
+        or original is None
+        or obs.call_id != cid
         or obs.role != call["role"]
         or obs.phase != call["phase"]
         or obs.fixed == j.manifest.live

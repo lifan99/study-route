@@ -126,11 +126,12 @@ def _binary(raw, mime):
     return {"type": mime, "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def _clean(value):
+def clean_detail(value):
+    """Filter new snapshots and previously saved detail using the same rules."""
     if isinstance(value, dict):
-        return {k: _clean(v) for k, v in value.items() if not _private_field(k)}
+        return {k: clean_detail(v) for k, v in value.items() if not _private_field(k)}
     if isinstance(value, list):
-        return [_clean(v) for v in value]
+        return [clean_detail(v) for v in value]
     if isinstance(value, bytes):
         return _binary(value, "application/octet-stream")
     if isinstance(value, str):
@@ -169,7 +170,7 @@ def _request(data):
             raise ValueError("unexpected media")
         images = []
         for part in content[1:]:
-            image = _clean(part["image_url"]["url"])
+            image = clean_detail(part["image_url"]["url"])
             if not isinstance(image, dict):
                 raise ValueError("unrecognized media")
             images.append(image)
@@ -187,9 +188,9 @@ def project_call(data: dict, *, detail: bool) -> dict:
     try:
         out = _summary(data)
         if detail and "request" in data:
-            out["request"] = _clean(_request(data))
+            out["request"] = clean_detail(_request(data))
         if detail and "response" in data:
-            out["response"] = _clean(_only(data["response"], _ANSWER))
+            out["response"] = clean_detail(_only(data["response"], _ANSWER))
         json.dumps(out, allow_nan=False)
         return out
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):

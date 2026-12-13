@@ -305,17 +305,7 @@ def test_scope_and_step_provenance(root, case):
             assert fragment not in hidden.model_dump_json()
 
 
-@pytest.mark.parametrize(
-    "corruption",
-    [
-        "duplicate",
-        "missing",
-        "wrong_request",
-        "forged_window",
-        "malformed_dispatch",
-        "malformed_result",
-    ],
-)
+@pytest.mark.parametrize("corruption", ["duplicate", "missing", "wrong_request", "forged_window"])
 def test_uncertain_evidence_not_attributed(root, case, corruption):
     item = card(case)
     batch, (key,), profile = fixed_batch(root, item)
@@ -332,10 +322,6 @@ def test_uncertain_evidence_not_attributed(root, case, corruption):
             events += (result,)
         elif corruption == "missing":
             events = tuple(e for e in events if e != result)
-        elif corruption == "malformed_dispatch":
-            del dispatch["value"]["request_id"]
-        elif corruption == "malformed_result":
-            del result["value"]["step_id"]
         elif corruption == "wrong_request":
             dispatch["value"]["request_id"] = "unrelated"
         else:

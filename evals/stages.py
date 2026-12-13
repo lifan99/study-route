@@ -10,10 +10,9 @@ from study_route.agent.turn_gateway import ModelFailure
 
 from .cases import Case, Key, Obj, _dump
 from .checks import TEXT_RULES, Verdict, _score
-from .evidence import Facts, verified_observation
+from .evidence import Facts, read_observation, verified_observation
 from .grading import Judge, identity_conflict, pending, restrictions, review_scope, scored
 from .journal import Journal, _private
-from .observations import Observation
 from .policy import allowed
 from .profile import _digest
 from .sandbox import _events
@@ -262,9 +261,10 @@ def adoptable(j, case, events, cid, attempt):
     dispatch = events.get(f"observation:{cid}:dispatch")
     if dispatch is None:
         return True
-    obs = Observation.model_validate_json(_dump(dispatch))
+    obs = read_observation(dispatch)
     return (
-        obs.call_id == cid
+        obs is not None
+        and obs.call_id == cid
         and obs.role == "judge"
         and obs.alias == profile.judge.model
         and obs.phase == obs.purpose == "grade"

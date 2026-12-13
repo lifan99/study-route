@@ -12,7 +12,7 @@ from study_route.activities.trace_view import prune_invalid, read_turn, sink_for
 from study_route.runtime import effects, ledger
 
 from .calls import CallKey, TraceSink
-from .redact import sensitive
+from .redact import clean_detail, sensitive
 from .store import TraceStore
 
 _HELP = "on PROJECT SESSION | off | show PROJECT SESSION TURN | mark PROJECT SESSION TURN | clear PROJECT SESSION"
@@ -21,7 +21,7 @@ _PATH = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|/(?!/)[^\s/])")
 
 def _safe(value):
     if isinstance(value, dict):
-        return {_safe(k): _safe(v) for k, v in value.items()}
+        return {_safe(k): _safe(clean_detail(v) if k == "detail" else v) for k, v in value.items()}
     if isinstance(value, list):
         return [_safe(v) for v in value]
     if isinstance(value, str):

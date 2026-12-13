@@ -244,13 +244,15 @@ def test_g05_report_and_export_verify_the_created_version(root, tmp_path, capsys
     ):
         assert "场次-2.md" in text and "刚存的副本写着下午场" in text
     grant = grant_for(card, j.manifest.profile, "export", "review")
-    for changed in ("version", "revoked"):
+    for changed in ("version", "revoked", "missing_changes"):
         snapshot = j.snapshot()
         primary = next(a for a in snapshot["attempts"] if a["key"]["role"] == "primary")
         events = {e["event"]: e["value"] for e in primary["events"]}
         turns = [events["facts:" + rid] for rid in events["verdict:original"]["evidence_ids"]]
         if changed == "version":
             turns[-1]["delivery"]["citations"][0]["version"] += 1
+        elif changed == "missing_changes":
+            del turns[-1]["permissions"]["changes"]
         else:
             turns[-1]["permissions"]["granted"] = []
         events["grading:seal"]["facts_digest"] = _digest(turns)
