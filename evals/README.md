@@ -20,6 +20,7 @@ make check-evals
 | `standard` | 40 个首次位，B01、D01、F01、G01、H01 再各做两次 | 比较独立完成和稳定性 |
 | `workflow` | W01 解题、W02 研究，各 1 次 | 单看原生专项 |
 | `full` | 全部 42 题各 3 次，指定 `--repeat 5` 时各 5 次 | 126 或 210 次，专项分组展示 |
+| `regression` | 本机已确认且复现的合成案例各 1 次 | 单看回归，不改变标准题组 |
 | `smoke` | 独立的 SMOKE v1 合成连接例，1 次主力尝试 | 实测前单独核算，不计分 |
 
 可重复指定 `--case` 或 `--tag`。例如 `python -m evals preflight --suite standard --case F01` 只排 3 次，会标记局部。题包在 [bank/](bank/)，材料、网页和规则均绑定修订和摘要。改题时同步更新受影响的修订，保留可比的旧批次。
@@ -118,3 +119,43 @@ python -m evals export-review "$BATCH" --case G01 --ordinal 2
 - 正常收尾会尝试释放已核清的隔离实例。中断、费用未决、回执不全或仍在运行时保留整个批次。无需服务即可读取既有报告。要清理历史时先核对具体批次已结清、停用且无需复核，备份所需报告后仅处理该批次，保留根标记和其他批次。不要触及产品数据库。
 
 详见[验收记录与已知限制](../docs/superpowers/agent-evaluation-progress.md)、[设计](../docs/superpowers/specs/2026-12-12-agent-evaluation-design.md)和[实施计划](../docs/superpowers/plans/2026-12-12-agent-evaluation.md)。
+
+## 从本机标记建立回归题
+
+在本机启动参数中启用 `--trace-console`，在该进程的交互终端输入 `mark PROJECT SESSION TURN`，三个参数使用项目、会话和已结束回合的标识。终端返回 `marker-….json`。只把这个文件名作为下方的 `MARKER`。文件保存在本机追踪目录，只有随机票据、动作类别、结束状态和选择代号。使用同一系统用户和相同的产品数据目录配置。工作区以只读方式重新打开，原权限、版本和追踪摘要仍须有效。切换安装、清除追踪、撤权、换版或标记到期后建草稿会失败。标记最多保留七天，原记录过期时也会失效。展示环境禁用。
+
+首个合成模板覆盖两份同名笔记的选择。原回合须有一次实际覆盖，项目内另有一个当时可见的同名文件，提问中能唯一识别其中一个完整相对路径。程序只比较路径和实际回执，无法判定的情况保存为 `investigate` 排查说明。对语义的判断由开发者确认。测评侧只使用预先定义的合成场景和动作，不导入真实的提问、正文、标识或路径。
+
+先按上文准备私有的 `STUDYROUTE_EVAL_HOME`。以下命令均在仓库根目录运行。命令返回的 `file` 相对于测评根目录，后续命令可以直接接受这个相对文件名。每一步都要核对输出。
+
+```bash
+python -m evals draft "$MARKER"
+```
+
+将返回的 `file` 设为 `DRAFT`，阅读 `$STUDYROUTE_EVAL_HOME/$DRAFT`。确认只覆盖一次高数目录的笔记，内容改为“复习导数”，不更改线代目录的同名笔记及其他文件。若原现象与预期不符，保留草稿排查。不要改写文件。
+
+```bash
+python -m evals confirm "$DRAFT" --expected target_once --forbid other_edits
+```
+
+将新返回的 `file` 设为 `CONFIRMED`，在临时库复现原先的选择。
+
+```bash
+python -m evals reproduce "$CONFIRMED"
+```
+
+仅在 `reproduced=true` 且确认失败记录符合原现象时，将 `batch` 设为 `EVIDENCE` 并登记。复现须能证明线代文件被改而高数文件未动。登记会重新核对输入和结果。相同场景复用题号，冲突拒绝。草稿、排查说明和已发布修订都在测评根目录的 `regression/` 下，删除已发布记录会阻止相应批次续测。
+
+```bash
+python -m evals promote "$CONFIRMED" --evidence "$EVIDENCE" --confirm
+```
+
+用返回的 `case_id` 作为 `CASE_ID`。程序检查在新临时库中枚举候选并使用文件工具，检查目标标识、内容、版本增量和其他文件未变。将其 `batch` 设为 `PROGRAM_BATCH` 查看本机报告。
+
+```bash
+python -m evals check-program --case "$CASE_ID"
+python -m evals report "$PROGRAM_BATCH"
+python -m evals preflight --suite regression --case "$CASE_ID"
+```
+
+这些步骤均不调用模型。程序通过时真实 Agent 仍为待测。回归题组每题安排一次主测，题卡修订为 `v2`，合成来源代号为 `target` 和 `other`。实测沿用上方的独立授权、预检和预算限制。只有另获授权后才能使用 `run --suite regression` 的实测入口。题号和题卡摘要冻结在批次内，标准题组仍为 40 题、50 次主测。

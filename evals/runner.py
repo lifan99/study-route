@@ -590,7 +590,7 @@ def _execute(
         selected = frozenset(k.case_id for k in keys)
         if keys != schedule(bank, suite, repeat=repeats, only=selected):
             raise ValueError("schedule does not match the selected suite")
-    partial = is_partial(keys, suite) if suite != "smoke" else None
+    partial = is_partial(keys, suite, (c.case_id for c in bank)) if suite != "smoke" else None
     info = inspect(bank, profile, keys, live, j.cap)
     before = j.snapshot()
     approved = (
@@ -608,6 +608,13 @@ def _execute(
     j.put(keys[0], "batch:suite", dict(suite=suite))
     completed = False
     if approved:
+        if suite == "regression":
+            from .regression import record_program
+
+            cards = {c.case_id: c for c in bank}
+            for key in keys:
+                if "regression:program" not in _events(j, key):
+                    record_program(j, key, cards[key.case_id])
         with ExitStack() as stack:
             batch = _Batch(j, {c.case_id: c for c in bank}, fixed, stack, suite)
             if not resuming or recovery.prepare(batch):

@@ -498,7 +498,7 @@ def select(snapshot: Obj) -> tuple[Key, ...]:
             (
                 g
                 for name, g in summary["groups"].items()
-                if name in ("chat", "workflow", "resilience") and cid in g
+                if name in ("chat", "workflow", "resilience", "regression") and cid in g
             ),
             {},
         )

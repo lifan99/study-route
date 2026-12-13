@@ -3,11 +3,12 @@
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 import time
 from collections.abc import Callable
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from copy import copy
 from pathlib import Path
 
@@ -72,10 +73,14 @@ class TraceStore:
         clock: Callable[[], int] = lambda: int(time.time()),
         *,
         state_home: Path | None = None,
+        existing: bool = False,
     ):
         self.root = root.absolute()
         self.clock = clock
         self.path = _location(root, state_home)
+        if existing:
+            with self._db():
+                return
         self.path.parents[2].mkdir(parents=True, exist_ok=True, mode=0o700)
         for parent in (self.path.parents[1], self.path.parent):
             parent.mkdir(exist_ok=True, mode=0o700)
@@ -89,6 +94,8 @@ class TraceStore:
         with self._db() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS scopes(
                 scope TEXT PRIMARY KEY, epoch INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS markers(
+                ticket TEXT PRIMARY KEY, scope TEXT, turn TEXT, route TEXT, proof TEXT, expires INTEGER)""")
             db.execute("""CREATE TABLE IF NOT EXISTS events(
                 scope TEXT, request TEXT, turn TEXT, step TEXT, generation INTEGER, attempt INTEGER,
                 state TEXT, created INTEGER, summary TEXT, detail TEXT, proof TEXT, conflict INTEGER DEFAULT 0,
@@ -186,6 +193,56 @@ class TraceStore:
                 ),
             )
 
+    def marker_path(self, ticket):
+        if not isinstance(ticket, str) or not re.fullmatch("[0-9a-f]{32}", ticket):
+            raise ValueError("无效标记")
+        return self.path.parent / f"marker-{ticket}.json"
+
+    def issue(self, ticket, project, session, turn, route, proof, scene):
+        scope = _digest([project, session])
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            created = db.execute(
+                "SELECT min(created) FROM events WHERE scope=? AND turn=?", (scope, turn)
+            ).fetchone()[0]
+            if created is None or created + _SUMMARY <= self.clock():
+                raise ValueError("追踪已清除或过期")
+            db.execute(
+                "INSERT INTO markers VALUES(?,?,?,?,?,?)",
+                (
+                    ticket,
+                    scope,
+                    turn,
+                    route,
+                    proof,
+                    min(self.clock() + _DETAIL, created + _SUMMARY),
+                ),
+            )
+            with os.fdopen(
+                os.open(self.marker_path(ticket), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(_encode(dict(scene, ticket=ticket)))
+
+    def ticket(self, ticket):
+        self.marker_path(ticket)
+        with self._db() as db:
+            row = db.execute(
+                "SELECT * FROM markers WHERE ticket=? AND expires>?", (ticket, self.clock())
+            ).fetchone()
+            if not row:
+                raise ValueError("无效标记或标记已过期")
+            return dict(row)
+
+    def _forget(self, db, clause, args):
+        for (ticket,) in db.execute(
+            "DELETE FROM markers WHERE " + clause + " RETURNING ticket", args
+        ):
+            # A damaged sidecar must never block clearing the trace or revoking its ticket.
+            with suppress(OSError, ValueError):
+                self.marker_path(ticket).unlink(missing_ok=True)
+
     def clear(self, project: str, session: str) -> int:
         scope = _digest([project, session])
         with self._db() as db:
@@ -193,11 +250,13 @@ class TraceStore:
                 """INSERT INTO scopes VALUES(?,1) ON CONFLICT DO UPDATE SET epoch=epoch+1""",
                 (scope,),
             )
+            self._forget(db, "scope=?", (scope,))
             return db.execute("DELETE FROM events WHERE scope=?", (scope,)).rowcount
 
     def prune(self) -> int:
         now = self.clock()
         with self._db() as db:
+            self._forget(db, "expires<=?", (now,))
             count = db.execute("DELETE FROM events WHERE created<=?", (now - _SUMMARY,)).rowcount
             return (
                 count
@@ -214,6 +273,7 @@ class TraceStore:
 
     def _discard(self, scope, turn):
         with self._db() as db:
+            self._forget(db, "scope=? AND turn=?", (scope, turn))
             return db.execute("DELETE FROM events WHERE scope=? AND turn=?", (scope, turn)).rowcount
 
     def still_current(self, project, session, turn, events) -> bool:

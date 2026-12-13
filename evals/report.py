@@ -28,6 +28,7 @@ _GROUPS = dict(
     F="多工具协作",
     G="多轮连续任务",
     H="异常与权限",
+    R="回归",
     W="专项工作流",
 )
 _ROLES = dict(primary="主测", control="对照", simulator="模拟用户", judge="盲评", probe="补证据")
@@ -149,7 +150,7 @@ _SCORE = (
 def _cases(summary):
     return {
         name: data
-        for group in ("chat", "workflow", "resilience")
+        for group in ("chat", "workflow", "resilience", "regression")
         for name, data in summary["groups"].get(group, {}).items()
         if isinstance(data, dict) and "sequence" in data
     }
@@ -588,8 +589,24 @@ def _view(snapshot, old):
                     k: updated[k] for k in ("independent", "delivered", "rescued", "pending_review")
                 }
             attempts.append(attempt)
+        layers = {}
+        if summary["suite"] == "regression":
+            event = events.get(Key(cid, row["revision"], "primary", 1), {})
+            program = event.get("regression:program", {}).get("program")
+            layers = dict(
+                program=program if program in ("pass", "fail") else "pending",
+                rehearsal=attempts[0]["independent"]
+                if not manifest["live"] and "verdict:original" in event
+                else None,
+                agent=attempts[0]["independent"]
+                if manifest["live"] and "verdict:original" in event
+                else "pending",
+                measured=manifest["live"] and "verdict:original" in event,
+                program_only="regression:program-only" in event,
+            )
         results.append(
             dict(
+                **layers,
                 id=cid,
                 category=_GROUPS[cid[0]],
                 goal=goal or "目标摘录不可用",
@@ -617,7 +634,7 @@ def _view(snapshot, old):
     data["groups"] = {
         group: {k: s[k] for k in _SCORE}
         for group, s in summary["groups"].items()
-        if group in ("chat", "workflow", "resilience")
+        if group in ("chat", "workflow", "resilience", "regression")
     }
     if revised:
         data["reviewed"] = {k: revised[k] for k in _SCORE}

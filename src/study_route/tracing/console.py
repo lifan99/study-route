@@ -15,7 +15,7 @@ from .calls import CallKey, TraceSink
 from .redact import _SENSITIVE
 from .store import TraceStore
 
-_HELP = "on PROJECT SESSION | off | show PROJECT SESSION TURN | clear PROJECT SESSION"
+_HELP = "on PROJECT SESSION | off | show PROJECT SESSION TURN | mark PROJECT SESSION TURN | clear PROJECT SESSION"
 _PATH = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|/(?!/)[^\s/])")
 
 
@@ -152,6 +152,10 @@ class TraceConsole:
                             self.selected = None
                     self.store.clear(project, session)
                     return "已清除该会话的本机追踪"
+                case ["mark", project, session, turn]:
+                    from .markers import mark
+
+                    return mark(self.runtime, self.store, project, session, turn)
                 case ["show", project, session, turn]:
                     return self._show(project, session, turn)
                 case _:

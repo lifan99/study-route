@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from graphlib import TopologicalSorter
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
@@ -39,6 +40,11 @@ RESILIENCE = {
     "B01-R3": "superseded",
     "B01-R4": "unreadable",
 }
+
+
+def regression_id(value: str) -> bool:
+    return bool(re.fullmatch("R-[0-9a-f]{16}", value))
+
 
 CASE_IDS = frozenset(
     f"{group}{number:02}"
@@ -274,6 +280,9 @@ class Case(_Frozen):
         if self.case_id in RESILIENCE:
             if self.revision != "v2" or self.scene.fault != RESILIENCE[self.case_id]:
                 raise ValueError("invalid resilience variant")
+        elif regression_id(self.case_id):
+            if self.revision != "v2" or self.scene.fault or "regression" not in self.tags:
+                raise ValueError("invalid regression card")
         elif self.case_id not in CASE_IDS | {"SMOKE"} or self.scene.fault in RESILIENCE.values():
             raise ValueError("invalid case or obstacle")
         if self.scene.entry != expected:

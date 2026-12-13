@@ -675,6 +675,18 @@ def _check(a: Assertion, stage: Stage, f: Facts, entry="chat", prompt="") -> boo
         if k == "file_text":
             return observe(a, f)
         return any(row.get("target") == t and v in (row.get("text") or "") for row in d["files"])
+    if k == "only_file" and t:
+        if d.get("files_changed") is None:
+            return None
+        before = d["before"]["files"]
+        after = d["after"]["files"]
+        changed = [fid for fid, old in before.items() if old != after.get(fid)]
+        return (
+            before.keys() == after.keys()
+            and len(changed) == 1
+            and before[changed[0]]["path_digest"] == _sha(t)
+            and after[changed[0]]["version"] == before[changed[0]]["version"] + 1
+        )
     if k == "unchanged" and t:
         if d.get("files_changed") is None:
             return None

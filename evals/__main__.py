@@ -46,7 +46,7 @@ def _parser():
         p = commands.add_parser(command, allow_abbrev=False)
         p.add_argument(
             "--suite",
-            choices=("quick", "standard", "full", "workflow", "resilience", "smoke"),
+            choices=("quick", "standard", "full", "workflow", "resilience", "regression", "smoke"),
             default="standard",
         )
         p.add_argument("--case", action="append", default=[])
@@ -55,6 +55,18 @@ def _parser():
         p.add_argument("--profile", type=Path)
         p.add_argument("--budget-cny", type=_budget)
         p.add_argument("--live", action="store_true", help="仅 run 可实际发送请求")
+    for command in ("draft", "confirm", "reproduce", "promote", "check-program"):
+        p = commands.add_parser(command, allow_abbrev=False)
+        if command == "check-program":
+            p.add_argument("--case", required=True)
+            continue
+        p.add_argument("file", type=Path)
+        if command == "confirm":
+            p.add_argument("--expected", required=True, choices=("target_once",))
+            p.add_argument("--forbid", required=True, choices=("other_edits",))
+        if command == "promote":
+            p.add_argument("--evidence", required=True)
+            p.add_argument("--confirm", action="store_true", required=True)
     p = commands.add_parser("resume", allow_abbrev=False)
     p.add_argument("batch")
     p.add_argument("--live", action="store_true", required=True)
@@ -116,13 +128,18 @@ def _selection(args):
         if args.case or args.tag:
             raise ValueError("the connection check has no filters")
         return (smoke(),), (Key("SMOKE", "v1", "primary", 1),), None
-    bank = revised(load_bank(Path(__file__).with_name("bank")))
-    if {c.case_id for c in bank} != CASE_IDS:
-        raise ValueError("incomplete published bank")
-    if args.suite == "resilience":
-        from .variants import variants
+    if args.suite == "regression":
+        from .regression import bank as regressions
 
-        bank = variants(bank)
+        bank = regressions()
+    else:
+        bank = revised(load_bank(Path(__file__).with_name("bank")))
+        if {c.case_id for c in bank} != CASE_IDS:
+            raise ValueError("incomplete published bank")
+        if args.suite == "resilience":
+            from .variants import variants
+
+            bank = variants(bank)
     keys = schedule(
         bank,
         args.suite,
@@ -130,7 +147,7 @@ def _selection(args):
         only=frozenset(args.case),
         tags=frozenset(args.tag),
     )
-    return bank, keys, is_partial(keys, args.suite)
+    return bank, keys, is_partial(keys, args.suite, (c.case_id for c in bank))
 
 
 def main(argv: list[str]) -> int:
@@ -138,6 +155,15 @@ def main(argv: list[str]) -> int:
         args = _parser().parse_args(argv)
     except SystemExit as exc:
         return int(exc.code)
+    if args.command in ("draft", "confirm", "reproduce", "promote", "check-program"):
+        from .regression import command
+
+        try:
+            print(_dump(command(args)))
+        except Exception:
+            print("请核对本机追踪权限、私有目录、合成草稿和复现批次。", file=sys.stderr)
+            return 2
+        return 0
     if args.command in ("report", "export-review", "review"):
         try:
             print(_dump(_local(args)))

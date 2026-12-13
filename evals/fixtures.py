@@ -3,8 +3,9 @@
 import hashlib
 import io
 import os
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from reportlab.pdfbase import pdfmetrics
@@ -133,6 +134,21 @@ def seed(root: Path, case: Case) -> Obj:
     Journal.open(root.parent.parent, root.parent.name)
     if root.is_symlink() or root.exists():
         raise ValueError("existing synthetic workspace")
+    return _populate(root, case)
+
+
+@contextmanager
+def temporary_fixture(journal: Journal, case: Case):
+    """Same seeder, new disposable directory directly under the verified journal."""
+    current = Journal.open(journal.directory.parent, journal.batch)
+    if current != journal or os.getenv("ZHIBU_SHARED_DEMO") == "1":
+        raise ValueError("unsafe synthetic workspace")
+    with TemporaryDirectory(dir=current.directory) as tmp:
+        root = Path(tmp) / "app"
+        yield root, _populate(root, case)
+
+
+def _populate(root, case):
     root.mkdir(mode=0o700)
     create_app(
         root,

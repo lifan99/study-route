@@ -401,7 +401,11 @@ def summarize(snapshot: Obj, *, basis: str = "original") -> Obj:
     for key in keys:
         events.setdefault(key, {})
     suite = events[keys[0]].get("batch:suite", {}).get("suite")
-    partial = is_partial(keys, suite) if suite and suite != "smoke" else None
+    partial = (
+        is_partial(keys, suite, (c["case_id"] for c in manifest["cards"]))
+        if suite and suite != "smoke"
+        else None
+    )
     entries = {(c["case_id"], c["revision"]): c["entry"] for c in manifest["cards"]}
     grouped = defaultdict(list)
     for key in events:
@@ -410,6 +414,8 @@ def summarize(snapshot: Obj, *, basis: str = "original") -> Obj:
         elif suite != "smoke" and key in keys:
             entry = entries[key.case_id, key.revision]
             group = "chat" if entry == "chat" else "workflow"
+            if suite == "regression":
+                group = "regression"
             grouped["resilience" if key.case_id in RESILIENCE else group].append(key)
     ledger = defaultdict(list)
     for cid, call in snapshot["calls"].items():
@@ -419,6 +425,8 @@ def summarize(snapshot: Obj, *, basis: str = "original") -> Obj:
     main = "workflow" if "workflow" in grouped and "chat" not in grouped else "chat"
     if "resilience" in grouped:
         main = "resilience"
+    if "regression" in grouped:
+        main = "regression"
     grouped.setdefault(main, [])
     groups = {
         name: _table(group, events, results, ledger, conflict) for name, group in grouped.items()

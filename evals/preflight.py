@@ -9,7 +9,7 @@ from study_route.activities.durable import Inputs
 from study_route.agent.model import endpoint_identity
 from study_route.runtime.tool_budget import CHAT_LIMITS, GENERAL_TOOL_PROTOCOL
 
-from .cases import RESILIENCE, Case, Key, Obj, load_bank
+from .cases import RESILIENCE, Case, Key, Obj, load_bank, regression_id
 from .cost import differential_rates, dispatch_quote
 from .journal import _money
 from .policy import allowed
@@ -81,16 +81,22 @@ def inspect(
         _money(cap)
     if profile.mode == "live" and any(c.case_id != "SMOKE" for c in bank):
         # Re-read pinned recipes before live use, including when called without the CLI.
-        from .revisions import revised
+        if all(regression_id(c.case_id) for c in bank):
+            from .regression import published as registered
 
-        base = load_bank(Path(__file__).with_name("bank"))
-        published = {
-            c.case_id: c for c in (revised(base) if all(c.revision == "v2" for c in bank) else base)
-        }
-        if any(c.case_id in RESILIENCE for c in bank):
-            from .variants import variants
+            published = {c.case_id: registered(c.case_id) for c in bank}
+        else:
+            from .revisions import revised
 
-            published = {c.case_id: c for c in variants(base)}
+            base = load_bank(Path(__file__).with_name("bank"))
+            published = {
+                c.case_id: c
+                for c in (revised(base) if all(c.revision == "v2" for c in bank) else base)
+            }
+            if any(c.case_id in RESILIENCE for c in bank):
+                from .variants import variants
+
+                published = {c.case_id: c for c in variants(base)}
         if any(published.get(c.case_id) != c for c in bank):
             raise ValueError("unpublished or changed live card")
     manifest = freeze(profile, bank, keys, profile.mode == "live")

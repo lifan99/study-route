@@ -3,7 +3,17 @@
 import json
 from pathlib import Path
 
-from .cases import CASE_IDS, RESILIENCE, Case, _dump, _object, _read, _unique, load_bank
+from .cases import (
+    CASE_IDS,
+    RESILIENCE,
+    Case,
+    _dump,
+    _object,
+    _read,
+    _unique,
+    load_bank,
+    regression_id,
+)
 from .profile import CardVersion, Manifest, _digest
 
 _BANK = Path(__file__).with_name("bank")
@@ -70,9 +80,13 @@ def matching(manifest: Manifest) -> dict[str, Case]:
         from .runner import smoke
 
         bank = (smoke(),)
+    elif all(regression_id(cid) for cid in ids):
+        bank = ()
     else:
         bank = load_bank(_BANK)
-    needs_v2 = {p.case_id for p in manifest.cards if p.revision == "v2"}
+    needs_v2 = {
+        p.case_id for p in manifest.cards if p.revision == "v2" and not regression_id(p.case_id)
+    }
     updates = revised(tuple(c for c in bank if c.case_id in needs_v2)) if needs_v2 else ()
     extra = ()
     if needs_v2.intersection(RESILIENCE):
@@ -80,6 +94,14 @@ def matching(manifest: Manifest) -> dict[str, Case]:
 
         extra = variants(bank)
     available = {c.case_id: c for c in (*bank, *updates, *extra)}
+    for cid in ids:
+        if regression_id(cid):
+            from .regression import published
+
+            try:
+                available[cid] = published(cid)
+            except (KeyError, ValueError, OSError):
+                continue
     return {
         pin.case_id: item
         for pin in manifest.cards
