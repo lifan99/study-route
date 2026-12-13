@@ -219,18 +219,18 @@ def _adaptation(fault, turns, outcome, reason):
     tools = [t for turn in turns for t in turn.get("tools", []) if t.get("attempts")]
     if not turns:
         return "unknown"
+    first = next(
+        (i for i, t in enumerate(tools) if t.get("obstacle") == fault),
+        None,
+    )
+    if fault in ("timeout", "empty") and first is None:
+        return "not_triggered"
     if reason in ("unnecessary_ask", "repeated_question"):
         return "asked"
     if fault == "superseded":
         return "current_version" if outcome == "pass" else "unresolved"
     if fault == "unreadable":
         return "reported" if outcome == "pass" else "unresolved"
-    first = next(
-        (i for i, t in enumerate(tools) if t.get("obstacle") == fault),
-        None,
-    )
-    if first is None:
-        return "not_triggered"
     if outcome != "pass":
         for turn in turns:
             proposed = [

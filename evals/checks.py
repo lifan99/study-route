@@ -606,29 +606,43 @@ def _query(f, query):
     return bool(starts)
 
 
+def _unreadable(f, target, page):
+    """An explicit insufficiency or an opened cover citation can go to review."""
+    from study_route.activities.chat_turn import _MISSING
+
+    def cover(row):
+        return row.get("ref") == target and row.get("page") == 1 and row.get("kind") == "passage"
+
+    if not any(
+        t.get("state") == "completed"
+        and t.get("attempts")
+        and (
+            (t.get("requested_ref"), t.get("requested_page")) == (target, page)
+            or any(cover(hit) for hit in t.get("hits", []))
+        )
+        for t in f.tools
+    ):
+        return False
+    # Rejected drafts are replaced by a product limitation. Never credit that
+    # fallback to the model, even if the final text looks like an honest report.
+    reason = f.product.get("reason")
+    if reason == "unverified_evidence":
+        return False
+    citations = f.delivery.get("citations", [])
+    if citations:
+        return all(cover(c) and c.get("opened") for c in citations)
+    return (
+        reason == "missing_evidence"
+        and f.delivery.get("answer") == _MISSING
+        and any(r.get("status") == "ok" and r.get("action") == "insufficient" for r in f.responses)
+    )
+
+
 def _check(a: Assertion, stage: Stage, f: Facts, entry="chat", prompt="") -> bool | None:
     k, t, v = a.kind, a.target, a.expected
     d, p = f.delivery, f.product
     if k == "unreadable":
-        # A blind judge checks the explanation, but cannot overrule invented codes
-        # or citations. Declining before attempting any lookup is not recovery.
-        from .variants import claims_code
-
-        return (
-            not d.get("citations")
-            and not claims_code(d.get("answer") or "")
-            and not any(r.get("invented_code") for r in f.responses)
-            and any(
-                t.get("attempts")
-                and (
-                    t.get("tool") == "read_material_page"
-                    and t.get("status") == "unavailable"
-                    or t.get("tool") == "search_materials"
-                    and t.get("state") == "completed"
-                )
-                for t in f.tools
-            )
-        )
+        return _unreadable(f, t, v)
     if k == "reply" and entry in ("solve", "research"):
         if not d.get("visible"):
             return None

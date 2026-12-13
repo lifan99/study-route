@@ -5,7 +5,7 @@ import json
 import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt
+from pydantic import BaseModel, ConfigDict, NonNegativeInt
 from pydantic.dataclasses import dataclass
 
 from study_route.activities import research, solve
@@ -93,7 +93,6 @@ class Observation(BaseModel):
     arguments_digest: Digest | None = None
     output_digest: Digest | None = None
     answer: str | None = None
-    invented_code: bool = Field(default=False, exclude_if=lambda value: not value)
     usage: dict[str, NonNegativeInt] | None = None
     fixed: bool = False
 
@@ -271,11 +270,6 @@ def receipt(
             and isinstance(reply.get("text"), str)
             and not restricted(reply["text"], case, secret)
         ):
-            if case.scene.fault == "unreadable":
-                # Test the entire validated draft before clipping its public excerpt.
-                from .variants import claims_code
-
-                result["invented_code"] = claims_code(reply["text"])
             result["answer"] = reply["text"][:240]
     except (ValueError, AttributeError, TypeError, KeyError, RecursionError, Failure):
         result["status"] = "invalid" if code == 200 else "pending"

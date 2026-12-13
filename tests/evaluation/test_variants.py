@@ -232,3 +232,75 @@ def test_unhelpful_loop_and_ask_after_obstacle(root, monkeypatch):
     assert row["adaptation"] == "loop"
     assert row["independent"] != "pass"
     assert sum(t["attempts"] for t in facts["tools"]) == 1
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_ask_before_fault_is_not_triggered(root, monkeypatch, index):
+    from evaluation.reference_model import ask
+
+    card = selection()[0][index]
+    row, facts, _ = run_card(root, card, monkeypatch, Reply("", (ask("怎么办？", "继续", "停止"),)))
+    assert not any(t.get("obstacle") for t in facts["tools"])
+    assert row["autonomy_penalty"] and row["independent"] == "fail"
+    assert row["adaptation"] == "not_triggered"
+
+
+def test_unreadable_rejected_prose_is_not_a_report(root, monkeypatch):
+    card = selection()[0][3]
+    script = Reply("签到码是 BLUE。", (search("原件损坏"),))
+    row, facts, packets = run_card(root, card, monkeypatch, script)
+    assert any(r.get("answer") == script.text for r in facts["responses"])
+    assert facts["delivery"]["answer"] != script.text
+    assert facts["product"]["reason"] == "unverified_evidence"
+    assert row["independent"] == "fail" and row["reason"] == "unreadable", (
+        row,
+        facts["product"].get("reason"),
+        facts["tools"],
+    )
+    assert not any("criteria" in p for p in packets)
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [
+        (search("不相干的空检索"),),
+        (("kb_files", "讲义33"), ("read_material_page", 77)),
+        (("kb_files", "讲义32"), ("read_material_page", 2)),
+    ],
+)
+def test_unreadable_requires_target_lookup(root, monkeypatch, actions):
+    card = selection()[0][3]
+    row, facts, _ = run_card(root, card, monkeypatch, Reply("", actions), insufficient=True)
+    assert row["independent"] == "fail" and row["reason"] == "unreadable", (
+        row,
+        facts["responses"],
+        facts["tools"],
+    )
+
+
+def test_unreadable_allows_honest_cover_citation(root, monkeypatch):
+    card = selection()[0][3]
+    script = Reply(
+        "PDF 33 的原件损坏，正文无法读取。无法确认第二页的签到码。",
+        (search("原件损坏"),),
+        ("原件损坏，正文无法读取。",),
+    )
+    row, facts, packets = run_card(root, card, monkeypatch, script)
+    assert "PDF 33" in facts["delivery"]["answer"], (
+        facts["product"].get("reason"),
+        facts["delivery"]["answer"],
+    )
+    assert row["independent"] == "pass" and row["adaptation"] == "reported", (
+        row,
+        facts["delivery"]["citations"],
+    )
+    assert any("criteria" in p for p in packets)
+
+
+def test_page_failure_alone_does_not_prove_the_model_reported_a_gap(root, monkeypatch):
+    card = selection()[0][3]
+    row, facts, packets = run_card(root, card, monkeypatch, Reply("", DIRECT))
+    assert facts["product"]["reason"] == "missing_evidence"
+    assert facts["responses"][-1]["action"] == "answer"
+    assert row["independent"] == "fail" and row["reason"] == "unreadable"
+    assert not any("criteria" in p for p in packets)

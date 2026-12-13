@@ -308,7 +308,6 @@ def _transport(app, request, run, calls, events, visible, hits, passages):
                 "action",
                 "tool",
                 "arguments_digest",
-                "invented_code",
             )
             | dict(answer=result.answer if visible else None, accounting=charge["state"])
         )
@@ -499,6 +498,26 @@ def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
     sent, responses, blocked, unknown = _transport(
         app, request, run_id, calls, journal, visible, hits, passages
     )
+    if visible and app.case.scene.fault == "unreadable":
+        # An unavailable page has no locator. Match the actual slot to the
+        # verified proposal and the pinned fixture, without exposing arguments.
+        rule = next(a for a in app.case.rubric.stages[0].assertions if a.kind == "unreadable")
+        target = dict(material_id=app.materials[rule.target]["material_id"], page=rule.expected)
+        digests = {_digest(target | extra) for extra in ({}, {"view": "text"}, {"view": "image"})}
+        reads = {
+            r["step_id"]
+            for r in responses
+            if r.get("status") == "ok"
+            and r.get("tool") == "read_material_page"
+            and r.get("arguments_digest") in digests
+        }
+        for tool in tools:
+            if (
+                tool["tool"] == "read_material_page"
+                and tool["status"] == "unavailable"
+                and tool["plan_step"] in reads
+            ):
+                tool.update(requested_ref=rule.target, requested_page=rule.expected)
     commands = [
         _only(
             v,
