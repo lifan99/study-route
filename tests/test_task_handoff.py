@@ -214,12 +214,15 @@ def test_task_authority_not_revived_by_regrant(tmp_path):
         target = app.seed("代数", "original")
         run = submit(app.client, app.api, spec("auth", "继续练习"))
         observed(app.client, run, "completed")
-        assert handoff(app, run, target).is_success
+        original = handoff(app, run, target).raise_for_status()
+        link = str(original.url) + "&receipt=" + message(app, run)["learning_handoff"]["receipt"]
+        assert app.client.get(link).is_success
         with closing(connect(tmp_path)) as db, db:
             for mode in ("none", "inherit"):
                 selection.set_selection(db, app.pid, "private-chat", mode, [])
         assert handoff(app, run, target).status_code == 409
         assert not message(app, run).get("learning_handoff")
+        assert app.client.get(link).status_code == 409
         assert manual(app, target).is_success
 
 
@@ -320,3 +323,116 @@ def test_second_call_cannot_retarget_the_first_link(tmp_path):
         observed(app.client, run, "completed")
         assert handoff(app, run, target).is_success
         assert handoff(app, run, other).status_code == 409
+
+
+def practice(app, target, session):
+    mid = app.upload(session + ".txt", TEXT.encode())
+    paper = app.post(
+        "/quizzes",
+        dict(
+            request_id="quiz-" + session,
+            objective_id=target["objective_id"],
+            material_ids=[mid],
+            count=1,
+            difficulty="medium",
+            question_types=["choice"],
+        ),
+    )
+    exam = target | dict(question_id=paper["questions"][0]["question_id"], session_id=session)
+    app.post("/questions", exam | dict(request_id="issue-" + session))
+    return exam, mid
+
+
+def test_old_link_after_amend_on_the_same_path(tmp_path):
+    from test_runtime_kernel import observed as observed_turn
+    from test_tool_waits import ask
+
+    from study_route.runtime import task_commands
+    from study_route.runtime.contracts import TaskCommand
+
+    with workspace(
+        tmp_path,
+        call("a", "resume_learning", session="alpha"),
+        call("wait", "ask_user", **ask()["arguments"]),
+        call("b", "resume_learning", session="beta"),
+        answer("可继续新原题。"),
+    ) as (app, _):
+        target = app.seed("index")
+        first, _ = practice(app, target, "alpha")
+        second, beta_mid = practice(app, target, "beta")
+        assert first["question_id"] != second["question_id"]
+        c = app.client
+        run = submit(c, app.api, spec("change", "继续 alpha"))
+        observed(c, run, "waiting")
+        old = handoff(app, run, first).raise_for_status()
+        assert old.json()["next"]["issue_id"] == "issue-alpha"
+        old_card = message(app, run)["learning_handoff"]
+        with closing(connect(tmp_path)) as db, db:
+            task = task_commands.current(db, run.split("/")[-1])
+            task_commands.apply(
+                db,
+                app.pid,
+                TaskCommand(
+                    task_id=task["id"],
+                    expected_revision=task["revision"],
+                    command_id="amend",
+                    kind="amend",
+                    text="继续 beta",
+                ),
+            )
+        observed_turn(c, f"/api/v2/projects/{app.pid}/turns/" + run.split("/")[-1], "completed")
+        assert c.get(str(old.url)).status_code == 409
+        new_card = message(app, run)["learning_handoff"]
+        assert new_card["receipt"] != old_card["receipt"]
+        for token in (old_card["receipt"], "forged"):
+            assert c.get(str(old.url) + "&receipt=" + token).status_code == 409
+        fresh = c.get(str(old.url) + "&receipt=" + new_card["receipt"]).raise_for_status()
+        assert fresh.json()["next"]["issue_id"] == "issue-beta"
+        app.post(
+            "/turns",
+            second | dict(submission_id="answer-beta", answer="A", material_ids=[beta_mid]),
+        )
+        assert c.get(str(fresh.url)).status_code == 409
+
+
+def test_anonymous_and_named_sessions_do_not_settle_each_other(tmp_path):
+    for has_session in [True, False]:
+        with workspace(tmp_path / str(has_session)) as (app, _):
+            target = app.seed("index")
+            named, mid = practice(app, target, "named")
+            anonymous = named.copy()
+            anonymous.pop("session_id")
+            app.post("/questions", anonymous | dict(request_id="anonymous"))
+            app.post(
+                "/turns",
+                (named if has_session else anonymous)
+                | dict(submission_id="explicit", answer="A", material_ids=[mid]),
+            )
+            item = manual(app, target).raise_for_status().json()["next"]
+            assert item.get("issue_id") == ("anonymous" if has_session else "issue-named")
+
+
+def test_invalid_head_does_not_hide_another_pending_question(tmp_path):
+    with workspace(
+        tmp_path,
+        call("a", "resume_learning", session="alpha"),
+        answer("继续甲。"),
+        call("b", "resume_learning"),
+        answer("继续乙。"),
+    ) as (app, _):
+        target = app.seed("index")
+        first, _ = practice(app, target, "alpha")
+        second, _ = practice(app, target, "beta")
+        c = app.client
+        old = submit(c, app.api, spec("old", "继续 alpha"))
+        observed(c, old, "completed")
+        assert handoff(app, old, first).is_success
+        app.upload("alpha.txt", b"An alternative index maps to other data.")
+        assert handoff(app, old, first).status_code == 409
+        new = submit(c, app.api, spec("new", "继续待答题"))
+        observed(c, new, "completed")
+        item = handoff(app, new, second).raise_for_status().json()["next"]
+        assert item["issue_id"] == "issue-beta"
+        assert manual(app, target).raise_for_status().json()["next"] == item
+        queue = c.get(app.api + "/paths/" + target["path_id"] + "/queue").raise_for_status().json()
+        assert queue["next"]["issue_id"] == item["issue_id"]

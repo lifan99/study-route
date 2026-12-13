@@ -62,7 +62,9 @@ export function StudyHome({project, modelStatus, origin, path, handoff}: {projec
   const unavailable = currentSelection.length !== Object.keys(selectedEditions).length;
   const search = path ? '?path_id=' + encodeURIComponent(path) : '';
   const url = handoff
-    ? (origin?.message && path ? base + '/learning-handoffs/' + encodeURIComponent(origin.message) + search + '&session_id=' + encodeURIComponent(origin.session) : '')
+    ? (origin?.message && path ? base + '/learning-handoffs/' + encodeURIComponent(origin.message) + search +
+      '&session_id=' + encodeURIComponent(origin.session) +
+      (origin.receipt === undefined ? '' : '&receipt=' + encodeURIComponent(origin.receipt)) : '')
     : base + '/learning-home' + search;
   useEffect(() => {
     const controller = new AbortController();

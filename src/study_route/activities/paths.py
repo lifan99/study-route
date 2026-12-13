@@ -127,8 +127,8 @@ def pending_issues(
         ON c.project_id=r.project_id AND c.request_id=r.request_id WHERE r.project_id=? AND c.path_id=?
         AND NOT EXISTS (SELECT 1 FROM study_turns t JOIN attempt_paths a ON a.turn_id=t.id WHERE t.question_id=r.question_id
         AND a.path_id=c.path_id AND t.seq>c.after_seq
-        AND (c.session_id IS NULL OR NOT EXISTS (
-            SELECT 1 FROM turn_sessions ts WHERE ts.turn_id=t.id AND ts.session_id<>c.session_id)) AND t.state='completed') ORDER BY c.issued_at,c.rowid""",
+        AND (SELECT session_id FROM turn_sessions WHERE turn_id=t.id) IS c.session_id
+        AND t.state='completed') ORDER BY c.issued_at,c.rowid""",
         (project_id, path_id),
     )
 

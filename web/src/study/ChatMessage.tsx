@@ -17,7 +17,7 @@ export type SavedChat = {
   sources: Citation[]; web_sources: ChatWebSource[]; notice: string;
   clarifications: {question: string; answer: string}[];
   editions: Record<string, string>; engine: number; can_link: boolean;
-  learning_handoff?: {mode: 'resume' | 'new'; goal: string; path_name: string; path_id: string};
+  learning_handoff?: {mode: 'resume' | 'new'; goal: string; path_name: string; path_id: string; receipt?: string};
   retrieval?: RetrievalTrace; reason?: string | null;
 };
 

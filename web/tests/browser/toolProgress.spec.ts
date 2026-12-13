@@ -406,3 +406,28 @@ test('重新打开历史时不再提供失效版本的撤销按钮', async ({pag
   await expect(page.getByText(/个人记忆/)).toBeVisible();
   await expect(button(page, '撤销')).toHaveCount(0);
 });
+
+test('同一消息修订后旧学习链接仍发送原回执，不能跳去新题', async ({page}) => {
+  const card = {mode:'resume', goal:'继续原题', path_name:'代数', path_id:'same', receipt:'a'.repeat(64)};
+  await scenario(page, complete, {learning_handoff:card});
+  const seen: string[] = [];
+  await page.route('**/learning-handoffs/run?*', route => {
+    const params = new URL(route.request().url()).searchParams;
+    seen.push(params.get('receipt') ?? '');
+    return route.fulfill({status:409, json:{detail:'学习目标已变化，请重新选择。'}});
+  });
+  await page.goto(chat);
+  const link = page.getByRole('link', {name:'查看学习建议'});
+  await link.click();
+  await expect(page.getByRole('alert')).toContainText('学习目标已变化');
+  expect(seen[0]).toEqual('a'.repeat(64));
+  const old = page.url();
+  card.receipt = 'b'.repeat(64);
+  await page.goto(chat);
+  await link.click();
+  await expect(page.getByRole('alert')).toContainText('学习目标已变化');
+  expect(page.url()).not.toBe(old);
+  await page.goto(old);
+  await expect.poll(() => seen.at(-1)).toEqual('a'.repeat(64));
+  expect(seen).toContain('b'.repeat(64));
+});

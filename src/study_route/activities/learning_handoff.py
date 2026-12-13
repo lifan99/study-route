@@ -138,6 +138,18 @@ def _conflict():
     raise questions.SubmissionConflict("学习目标已变化，请重新选择。")
 
 
+def pending_head(db, pid, path):
+    """Skip expired issues without offering a new round for an entirely stale queue."""
+    current = next(candidates(db, store.get_project(db, pid), "resume", path_id=path), None)
+    if current:
+        return {
+            key: current[key] for key in ("issue_id", "objective_id", "session_id", "question_id")
+        }
+    if next(paths.pending_issues(db, pid, path), None):
+        _conflict()
+    return None
+
+
 def issued(db, pid, path, issue_id):
     """The queue and both kinds of links are keyed by issuance, not just question."""
     for item in candidates(db, store.get_project(db, pid), "resume", path_id=path):
@@ -244,16 +256,26 @@ def task_target(db, pid, chat, message):
     if not receipt:
         return None
     try:
-        return _reopen(db, task, receipt)
+        item = _reopen(db, task, receipt)
+        return item | {"receipt": receipt["refs"][0].removeprefix("issue:")}
     except questions.SubmissionConflict:
         return None
 
 
-def resolve(db, pid, chat, message, path):
+def resolve(db, pid, chat, message, path, *, receipt=None):
     if item := task_target(db, pid, chat, message):
+        # A previous client may have bookmarked an unversioned first handoff.
+        # After an amendment the message ID alone cannot identify an issuance.
         if item["path_id"] != path:
             _conflict()
+        if receipt is None:
+            if task_commands.current(db, message)["goal_revision"] != 1:
+                _conflict()
+        elif receipt != item["receipt"]:
+            _conflict()
         return item
+    if receipt is not None:
+        _conflict()
     row = db.execute(
         """SELECT output FROM activity_runs WHERE project_id=? AND activity='chat'
         AND state='completed' AND json_extract(spec,'$.session_id')=? AND id=?""",

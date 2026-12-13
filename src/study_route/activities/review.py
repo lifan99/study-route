@@ -6,7 +6,7 @@ import sqlite3
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import paths
+from . import learning_handoff, paths
 
 # Cold-start priors for the retention scheduler.
 PRIORS = {
@@ -115,11 +115,8 @@ def queue(conn: sqlite3.Connection, project_id: str, path_id: str, now: float) -
             }
         )
     reviews.sort(key=lambda item: (-item["forgetting_risk"], item["due_at"], item["objective_id"]))
-    next_item = None
-    for row in paths.pending_questions(conn, project_id, path_id):
-        if row["objective_id"] in goals:
-            next_item = {"reason": "answer_pending", **dict(row)}
-            break
+    pending = learning_handoff.pending_head(conn, project_id, path_id)
+    next_item = {"reason": "answer_pending", **pending} if pending else None
     if next_item is None:
         due = next(
             (

@@ -42,10 +42,14 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
         }
 
     @router.get("/learning-handoffs/{message_id}")
-    def learning_target(project_id: str, session_id: str, message_id: str, path_id: str):
+    def learning_target(
+        project_id: str, session_id: str, message_id: str, path_id: str, receipt: str | None = None
+    ):
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            item = learning_handoff.resolve(db, project_id, session_id, message_id, path_id)
+            item = learning_handoff.resolve(
+                db, project_id, session_id, message_id, path_id, receipt=receipt
+            )
             if not runtime.saved_visibility(db, project_id, message_id, []).answer_visible:
                 raise questions.SubmissionConflict("学习目标已变化，请重新选择。")
             return learning_handoff.home(db, item)

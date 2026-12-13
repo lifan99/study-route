@@ -183,7 +183,8 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     {error && <p className="error" role="alert">{error} <button onClick={() => setGeneration(n => n + 1)}>刷新历史</button></p>}
     {history?.before && <button onClick={() => void earlier()}>更早的消息</button>}
     {history?.messages.map(item => <ChatMessage key={item.id} project={project} item={item} refresh={refresh}
-      handoffHref={item.learning_handoff && studyLink(project, 'learn', {project, session, message: item.id},
+      handoffHref={item.learning_handoff && studyLink(project, 'learn',
+        {project, session, message: item.id, receipt: item.learning_handoff.receipt},
         {pathId: item.learning_handoff.path_id, handoff: true})}
       isOrigin={anchor === item.id} learnHref={studyLink(project, 'learn', {project, session, message: item.id})} />)}
     {archivedPage && <a href={chatLink(project, session)}>回到最新消息</a>}

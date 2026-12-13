@@ -5149,6 +5149,7 @@ export interface operations {
             query: {
                 session_id: string;
                 path_id: string;
+                receipt?: string | null;
             };
             header?: never;
             path: {
