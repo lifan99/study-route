@@ -2,7 +2,7 @@
 const data = JSON.parse(document.querySelector("#data").textContent);
 const root = document.querySelector("main");
 const outcomes = { pass:"通过", fail:"失败", pending:"待复核", invalid:"样本无效", skipped:"跳过", not_started:"未开始" };
-const groups = { quick:"快速", standard:"标准", full:"完整", workflow:"专项", smoke:"连通检查" };
+const groups = { quick:"快速", standard:"标准", full:"完整", workflow:"专项",resilience:"应变", smoke:"连通检查" };
 const deltaNames = {
   regressed:"首试退步", fixed:"首试修复", newly_unstable:"本次出现波动", still_unstable:"仍不稳定",
   incomparable:"不可比", unmeasured:"首试未决", added:"新增", removed:"移除",
@@ -67,7 +67,7 @@ function headline() {
   if (offline) node(root,"p","固定模型用于核对流程。以下结果不能代表真实模型能力。","muted");
   if (data.suite === "smoke") node(root,"p","本批只检查连通性，不计入成绩。");
   const cards = node(root,"section",null,"metrics");
-  const group = data.groups.chat ? "普通聊天" : "专项";
+  const group = data.groups.resilience ? "应变" : data.groups.chat ? "普通聊天" : "专项";
   metric(cards,"首次独立完成率",ratio(data.first),group+" · 通过 / 可判首试"+percent(data.rates.success),data.first);
   const pending = data.coverage[1] - data.coverage[0];
   metric(cards,"首试覆盖率",ratio(data.coverage),pending + " 题未决 · 可判 / 计划"+percent(data.rates.coverage),data.coverage);
@@ -85,7 +85,7 @@ function headline() {
   if (data.groups.workflow && data.groups.chat || data.reviewed) {
     const rows = [];
     for (const [key,s] of Object.entries({...data.groups,reviewed:data.reviewed})) {
-      if (s) rows.push([{chat:"普通聊天",workflow:"专项",reviewed:group+" · 人工复核后"}[key],
+      if (s) rows.push([{chat:"普通聊天",workflow:"专项",resilience:"应变",reviewed:group+" · 人工复核后"}[key],
         ...[s.first,s.coverage,s.stable,s.delivery,s.assisted,s.correction].map(ratio)]);
     }
     table(root,["口径","首试","覆盖","稳定","交付","提示后交付","纠错"],rows);

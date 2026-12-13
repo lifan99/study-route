@@ -46,7 +46,7 @@ def _parser():
         p = commands.add_parser(command, allow_abbrev=False)
         p.add_argument(
             "--suite",
-            choices=("quick", "standard", "full", "workflow", "smoke"),
+            choices=("quick", "standard", "full", "workflow", "resilience", "smoke"),
             default="standard",
         )
         p.add_argument("--case", action="append", default=[])
@@ -119,6 +119,10 @@ def _selection(args):
     bank = revised(load_bank(Path(__file__).with_name("bank")))
     if {c.case_id for c in bank} != CASE_IDS:
         raise ValueError("incomplete published bank")
+    if args.suite == "resilience":
+        from .variants import variants
+
+        bank = variants(bank)
     keys = schedule(
         bank,
         args.suite,

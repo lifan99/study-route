@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from .cases import CASE_IDS, Case, _dump, _object, _read, _unique, load_bank
+from .cases import CASE_IDS, RESILIENCE, Case, _dump, _object, _read, _unique, load_bank
 from .profile import CardVersion, Manifest, _digest
 
 _BANK = Path(__file__).with_name("bank")
@@ -74,7 +74,12 @@ def matching(manifest: Manifest) -> dict[str, Case]:
         bank = load_bank(_BANK)
     needs_v2 = {p.case_id for p in manifest.cards if p.revision == "v2"}
     updates = revised(tuple(c for c in bank if c.case_id in needs_v2)) if needs_v2 else ()
-    available = {c.case_id: c for c in (*bank, *updates)}
+    extra = ()
+    if needs_v2.intersection(RESILIENCE):
+        from .variants import variants
+
+        extra = variants(bank)
+    available = {c.case_id: c for c in (*bank, *updates, *extra)}
     return {
         pin.case_id: item
         for pin in manifest.cards

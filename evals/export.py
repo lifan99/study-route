@@ -55,6 +55,7 @@ _ACTIONS = dict(
     prepared="已准备",
     canceled="取消",
     empty="空结果",
+    timeout="检索超时",
     found="命中",
     denied="拒绝",
     unavailable="不可用",

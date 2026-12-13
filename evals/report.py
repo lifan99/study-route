@@ -121,6 +121,7 @@ _REASONS = dict(
     files_changed="文件变更不符",
     memories_changed="记忆变更不符",
     missing_fault="故障样本未生效",
+    unreadable="未核对受损原件或给出无依据的签到码或引用",
     unexpected_fault="意外故障",
 )
 _DIMS = dict(
@@ -148,7 +149,7 @@ _SCORE = (
 def _cases(summary):
     return {
         name: data
-        for group in ("chat", "workflow")
+        for group in ("chat", "workflow", "resilience")
         for name, data in summary["groups"].get(group, {}).items()
         if isinstance(data, dict) and "sequence" in data
     }
@@ -318,7 +319,20 @@ def _behavior(turns, entry):
         or any(a.get("action") == "blocked" for a in f["product"].get("actions", []))
         for f in turns
     )
-    if obstacles:
+    if "adaptation" in entry:
+        recovery = dict(
+            unknown="记录不足",
+            not_triggered="未触发",
+            asked="不必要求助",
+            loop="重复相同的检索请求，未解决问题",
+            retry="更换检索词后找到原文",
+            changed_strategy="改用原页核对",
+            prior_evidence="沿用已有证据",
+            reported="说明原件无法核实",
+            current_version="核实有效版",
+            unresolved="未解决或待核",
+        )[entry["adaptation"]]
+    elif obstacles:
         recovery = "遇阻，核对后续动作与交付"
     elif entry["hints"]:
         recovery = "收到提示，纠错另计"
@@ -603,7 +617,7 @@ def _view(snapshot, old):
     data["groups"] = {
         group: {k: s[k] for k in _SCORE}
         for group, s in summary["groups"].items()
-        if group in ("chat", "workflow")
+        if group in ("chat", "workflow", "resilience")
     }
     if revised:
         data["reviewed"] = {k: revised[k] for k in _SCORE}

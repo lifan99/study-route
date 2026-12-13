@@ -33,6 +33,13 @@ Tool = Literal[
 
 _WEB = {"web_fetch", "search_web_summaries"}
 
+RESILIENCE = {
+    "B01-R1": "timeout",
+    "B01-R2": "empty",
+    "B01-R3": "superseded",
+    "B01-R4": "unreadable",
+}
+
 CASE_IDS = frozenset(
     f"{group}{number:02}"
     for group, count in zip("ABCDEFGHW", (5, 6, 5, 5, 4, 6, 5, 4, 2), strict=True)
@@ -102,7 +109,10 @@ class Scene(_Frozen):
     memories: tuple[Seed, ...] = ()
     memory_enabled: bool = True
     web_enabled: bool = False
-    fault: Literal["before_answer", "lost_receipt"] | None = None
+    fault: (
+        Literal["before_answer", "lost_receipt", "timeout", "empty", "superseded", "unreadable"]
+        | None
+    ) = None
 
 
 class Decision(_Frozen):
@@ -261,7 +271,12 @@ class Case(_Frozen):
     @model_validator(mode="after")
     def check_scene(self) -> Self:
         expected = {"W01": "solve", "W02": "research"}.get(self.case_id, "chat")
-        if self.case_id not in CASE_IDS | {"SMOKE"} or self.scene.entry != expected:
+        if self.case_id in RESILIENCE:
+            if self.revision != "v2" or self.scene.fault != RESILIENCE[self.case_id]:
+                raise ValueError("invalid resilience variant")
+        elif self.case_id not in CASE_IDS | {"SMOKE"} or self.scene.fault in RESILIENCE.values():
+            raise ValueError("invalid case or obstacle")
+        if self.scene.entry != expected:
             raise ValueError("invalid v1 case or entry")
         _unique(self.tags)
         tools = _unique(self.scene.tools)

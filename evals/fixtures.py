@@ -22,8 +22,9 @@ from study_route.source_library import catalog, selection
 from study_route.turns import store
 from study_route.workspace_files import writes
 
-from .cases import Case, Obj
+from .cases import Case, Material, Obj
 from .journal import Journal
+from .profile import _digest
 
 
 def _pdf(pages: tuple[str, ...]) -> bytes:
@@ -42,6 +43,30 @@ def _pdf(pages: tuple[str, ...]) -> bytes:
         canvas.showPage()
     canvas.save()
     return output.getvalue()
+
+
+def obstacle_materials(materials: tuple[Material, ...], fault: str, data: Obj) -> list[Obj]:
+    """Build pinned inputs for the ordinary PDF and edition seeder."""
+    base = materials[-1]
+
+    def edition(ref, **change):
+        recipe = base.model_dump(mode="json", exclude={"ref", "sha256"}) | change
+        return dict(recipe, ref=ref, sha256=_digest(recipe))
+
+    if fault == "superseded":
+        # Two editions of one file. Only the new edition retains the granted ref.
+        return [
+            edition("previous33", access="superseded"),
+            edition(
+                base.ref,
+                revision="v2",
+                pages=[p.replace("MICA730", data["current"]) for p in base.pages],
+            ),
+        ]
+    if fault == "unreadable":
+        # An intact cover, no original text: real page 2 and index lookups cannot recover it.
+        return [edition(base.ref, revision="damaged", pages=[data["unreadable"]])]
+    raise ValueError("unknown material obstacle")
 
 
 def _materials(db, root, case, pid):

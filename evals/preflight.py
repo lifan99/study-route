@@ -9,7 +9,7 @@ from study_route.activities.durable import Inputs
 from study_route.agent.model import endpoint_identity
 from study_route.runtime.tool_budget import CHAT_LIMITS, GENERAL_TOOL_PROTOCOL
 
-from .cases import Case, Key, Obj, load_bank
+from .cases import RESILIENCE, Case, Key, Obj, load_bank
 from .cost import differential_rates, dispatch_quote
 from .journal import _money
 from .policy import allowed
@@ -87,6 +87,10 @@ def inspect(
         published = {
             c.case_id: c for c in (revised(base) if all(c.revision == "v2" for c in bank) else base)
         }
+        if any(c.case_id in RESILIENCE for c in bank):
+            from .variants import variants
+
+            published = {c.case_id: c for c in variants(base)}
         if any(published.get(c.case_id) != c for c in bank):
             raise ValueError("unpublished or changed live card")
     manifest = freeze(profile, bank, keys, profile.mode == "live")

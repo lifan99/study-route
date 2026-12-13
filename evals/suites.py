@@ -1,6 +1,6 @@
 """Round-major primary attempts for the published v1 groups."""
 
-from .cases import CASE_IDS, Case, Key
+from .cases import CASE_IDS, RESILIENCE, Case, Key
 
 _WORKFLOW = {"W01", "W02"}
 _STABLE = {"B01", "D01", "F01", "G01", "H01"}
@@ -9,6 +9,7 @@ _GROUPS = {
     "standard": CASE_IDS - _WORKFLOW,
     "workflow": _WORKFLOW,
     "full": CASE_IDS,
+    "resilience": frozenset(RESILIENCE),
 }
 
 

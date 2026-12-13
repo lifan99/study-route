@@ -494,7 +494,14 @@ def select(snapshot: Obj) -> tuple[Key, ...]:
         if not v or v.independent != "fail":
             continue
         cid = key.case_id
-        group = summary["groups"].get("workflow" if cid.startswith("W") else "chat", {})
+        group = next(
+            (
+                g
+                for name, g in summary["groups"].items()
+                if name in ("chat", "workflow", "resilience") and cid in g
+            ),
+            {},
+        )
         if cid not in group or not (group[cid]["unstable"] or "fail" in group[cid]["sequence"]):
             continue
         rows = events[key]

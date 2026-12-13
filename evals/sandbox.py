@@ -388,6 +388,40 @@ async def _drain(root):
             await asyncio.sleep(0.04)
 
 
+def _search_obstacle(gateway, journal, key, fault, pages):
+    """Replace only this instance's local reader. The product owns receipts and limits."""
+    from study_route.tools import ToolResult
+    from study_route.tools.searches import chat_tool_catalog
+
+    from .variants import fault_once
+
+    def search(bound, execution):
+        query = bound.arguments["query"]
+        step = f"{execution.tid}:{bound.slot}"
+
+        def start(db, pid, editions):
+            if fault_once(journal, key, step, fault):
+                return []
+            return gateway.search(db, pid, editions, query)
+
+        execution.local(bound.slot, start)
+        # The product restores completed slots without invoking start again.
+        receipt = _events(journal, key).get("resilience:search", {})
+        timed_out = receipt.get("step") == step and fault == "timeout"
+        return ToolResult(
+            "local", search_query=query, information={"status": "timeout"} if timed_out else None
+        )
+
+    catalog = chat_tool_catalog(gateway, None, protocol=3, web_transport=pages)
+    definitions = tuple(
+        replace(d, execute=search) if d.name == "search_materials" else d
+        for d in catalog.definitions
+    )
+    return replace(
+        gateway, tool_catalog=replace(catalog, definitions=definitions), tool_protocol_version=3
+    )
+
+
 def _application(root, journal, key, case, data, endpoint, owner_fd):
     profile = journal.manifest.profile
     route = profile.route(key.role)
@@ -449,6 +483,8 @@ def _application(root, journal, key, case, data, endpoint, owner_fd):
         sources["web"].route_id = "snapshot:" + _digest(
             [p.model_dump(mode="json") for p in case.scene.pages]
         )
+    if case.scene.fault in ("timeout", "empty"):
+        gateway = _search_obstacle(gateway, journal, key, case.scene.fault, pages)
     app = create_app(
         root,
         model=tutor,
@@ -458,7 +494,7 @@ def _application(root, journal, key, case, data, endpoint, owner_fd):
         research_v2=entry == "research",
         activity_permits=permits,
         chat_gateway=gateway,
-        chat_tool_protocol=3,
+        chat_tool_protocol=None if gateway.tool_catalog else 3,
         research_sources=sources,
         chat_web_transport=pages,
         voice_renderer=_disabled_voice,

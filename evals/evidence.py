@@ -308,6 +308,7 @@ def _transport(app, request, run, calls, events, visible, hits, passages):
                 "action",
                 "tool",
                 "arguments_digest",
+                "invented_code",
             )
             | dict(answer=result.answer if visible else None, accounting=charge["state"])
         )
@@ -484,6 +485,16 @@ def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
     calls = history["calls"]
     passages = history["evidence"] if visible else []
     tools = tuple(_tools(app, calls, ledger, passages))
+    obstacle = journal.get("resilience:search")
+    if obstacle and app.case.scene.fault == obstacle["fault"]:
+        for tool in tools:
+            if (
+                tool.get("tool") == "search_materials"
+                and tool["status"] == "empty"
+                and obstacle["step"] == f"{run_id}:{tool['step']}"
+            ):
+                tool["status"] = obstacle["fault"]
+                tool["obstacle"] = obstacle["fault"]
     hits = [h for tool in tools for h in tool.get("hits", [])]
     sent, responses, blocked, unknown = _transport(
         app, request, run_id, calls, journal, visible, hits, passages

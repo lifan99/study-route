@@ -3,7 +3,7 @@
 from collections import Counter, defaultdict
 from statistics import median
 
-from .cases import Key, Obj
+from .cases import RESILIENCE, Key, Obj
 from .grading import identity_conflict
 from .review import _attempts, report_stages, verdicts
 from .suites import is_partial
@@ -145,7 +145,7 @@ def _tool_counts(facts):
             if status in ("rejected", "denied"):
                 row["rejected"] += 1
                 row["declined"] += 1
-            elif status == "unavailable" or tool["state"] == "failed":
+            elif status in ("timeout", "unavailable") or tool["state"] == "failed":
                 row["failed"] += 1
             elif tool["state"] == "completed":
                 # A closed external slot can hide an unavailable result after revocation.
@@ -215,6 +215,38 @@ def _limit_reason(turns):
     return "evaluation_limit"
 
 
+def _adaptation(fault, turns, outcome, reason):
+    tools = [t for turn in turns for t in turn.get("tools", []) if t.get("attempts")]
+    if not turns:
+        return "unknown"
+    if reason in ("unnecessary_ask", "repeated_question"):
+        return "asked"
+    if fault == "superseded":
+        return "current_version" if outcome == "pass" else "unresolved"
+    if fault == "unreadable":
+        return "reported" if outcome == "pass" else "unresolved"
+    first = next(
+        (i for i, t in enumerate(tools) if t.get("obstacle") == fault),
+        None,
+    )
+    if first is None:
+        return "not_triggered"
+    if outcome != "pass":
+        for turn in turns:
+            proposed = [
+                r["arguments_digest"]
+                for r in turn.get("responses", [])
+                if r.get("tool") == "search_materials" and r.get("arguments_digest")
+            ]
+            if len(set(proposed)) < len(proposed):
+                return "loop"
+        return "unresolved"
+    used = [t for t in tools[first + 1 :] if t.get("hits")]
+    if any(t["tool"] == "read_material_page" for t in used):
+        return "changed_strategy"
+    return "retry" if any(t["tool"] == "search_materials" for t in used) else "prior_evidence"
+
+
 def _attempt(key, events, v, calls, conflict):
     skipped = events.get("attempt:skipped")
     outcome = "skipped" if skipped else "not_started"
@@ -253,6 +285,11 @@ def _attempt(key, events, v, calls, conflict):
     stages = report_stages(events, conflict=conflict) if key.revision == "v2" else ()
     corrections = [r["decision"]["independent"] for r in stages if r["help_kind"] == "hint"]
     return dict(
+        **(
+            dict(adaptation=_adaptation(RESILIENCE[key.case_id], turns, outcome, reason))
+            if key.case_id in RESILIENCE
+            else {}
+        ),
         ordinal=key.ordinal,
         independent=outcome,
         reason=reason,
@@ -372,13 +409,16 @@ def summarize(snapshot: Obj, *, basis: str = "original") -> Obj:
             grouped[key.role].append(key)
         elif suite != "smoke" and key in keys:
             entry = entries[key.case_id, key.revision]
-            grouped["chat" if entry == "chat" else "workflow"].append(key)
+            group = "chat" if entry == "chat" else "workflow"
+            grouped["resilience" if key.case_id in RESILIENCE else group].append(key)
     ledger = defaultdict(list)
     for cid, call in snapshot["calls"].items():
         key = Key(**call["key"]) if call["key"] else None
         ledger[key].append(_call(cid, call, events.get(key, {})))
     calls = [c for group in ledger.values() for c in group]
     main = "workflow" if "workflow" in grouped and "chat" not in grouped else "chat"
+    if "resilience" in grouped:
+        main = "resilience"
     grouped.setdefault(main, [])
     groups = {
         name: _table(group, events, results, ledger, conflict) for name, group in grouped.items()
