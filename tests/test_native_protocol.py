@@ -148,3 +148,13 @@ def test_usage_precedes_rejection(status, raw, reason):
     assert failure.value.usage == reports[0]
     assert failure.value.reason == reason
     assert "private" not in repr(failure.value)
+
+
+@pytest.mark.parametrize("suffix", [b"", b"\xff}"], ids=["truncated", "invalid-encoding"])
+def test_unreadable_envelope_does_not_retain_raw_arguments(suffix):
+    raw = envelope(choice(proposal(arguments='{"value":"private"}')))[:-1] + suffix
+    with pytest.raises(ModelUnavailable) as failure:
+        _decode_native_reply(200, raw, specs, frozenset())
+    assert failure.value.reason == "model_output_invalid"
+    assert failure.value.__context__ is None
+    assert "private" not in repr(failure.value)

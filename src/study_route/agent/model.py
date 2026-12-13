@@ -272,7 +272,10 @@ def _read_choice(
             if type(usage.get(name)) is int and usage[name] >= 0
         }
     except (ValueError, TypeError, AttributeError, RecursionError):
-        raise ModelUnavailable(invalid, reason=invalid_reason) from None
+        # JSON and Unicode decoding errors retain the entire response in their context.
+        counts = None
+    if counts is None:
+        raise ModelUnavailable(invalid, reason=invalid_reason)
     if counts and (report := model_usage.get()):
         report(counts)
     if pending:
