@@ -321,6 +321,11 @@ def dependencies(db, tid: str) -> tuple[str, ...]:
     from . import task_inputs
 
     task_inputs.require_current(db, tid)
+    return recorded_refs(db, tid)
+
+
+def recorded_refs(db, tid):
+    """Read the original window union after its task or history proof has been checked."""
     saved = memory.saved_refs(db, tid)
     collected = {
         row[0]
@@ -370,9 +375,11 @@ def check_origin(db, scope, tid, refs, trail):
     ctx, _ = checked(db, owner, "history", refs, trail=trail, viewer=scope)
     required = ctx["editions"]
     if tasks.is_task_turn(db, tid):
-        from . import chat_context
+        from . import chat_context, task_inputs
 
-        required = chat_context.check_task_editions(db, ctx, refs) or required
+        bound = chat_context.check_task_editions(db, ctx, refs)
+        if bound or task_inputs.WINDOW in refs:
+            required = bound
         chat_web.check_inputs(db, tid, refs)
     # Both the original grant and the requesting session have to admit private sources.
     # Reopening a saved file does not require live web access.
@@ -429,9 +436,18 @@ def packet_refs(db, tid, packet):
     if packet.get("external_conversation"):
         refs.add("import:" + ctx["import_id"])
     if count := len(packet.get("history", ())):
-        for previous in ctx["history_ids"][-count:]:
+        from . import task_inputs
+
+        previous_ids = ctx["history_ids"][-count:]
+        if len(previous_ids) != count:
+            raise Failure("scope_changed")
+        for previous, pair in zip(previous_ids, packet["history"], strict=True):
             refs.add("history:" + previous)
             prior_refs = dependencies(db, previous)
+            if task and (
+                pair.get("reply") or any(c.get("question") for c in pair.get("clarifications", ()))
+            ):
+                refs.add(task_inputs.history_ref(db, previous))
             previous_files = file_store.history_refs(prior_refs)
             refs.update(ref for ref in prior_refs if ref.startswith(("memory:", "saved_memory:")))
             if previous_files:
@@ -506,6 +522,8 @@ def checked(
         raise Failure("scope_changed")
     if action != "history":
         file_writes.require_known(db, tid)
+    for origin, historical in task_inputs.history_inputs(db, refs):
+        check_origin(db, viewer or scope, origin, historical, trail)
     for origin, inherited in task_inputs.inherited_inputs(db, tid, refs):
         check_origin(db, viewer or scope, origin, inherited, trail)
     memory.check_refs(db, viewer or scope, refs)

@@ -12,6 +12,9 @@ from study_route.workspace_files import writes
 
 from . import chat_context, chat_web, tool_scope
 
+# Distinguish an explicitly empty window from legacy refs without task provenance.
+WINDOW = "task_window"
+
 
 def key(tid: str, step: str) -> str:
     return json.dumps([tid, step], separators=(",", ":"))
@@ -38,7 +41,7 @@ def record(
     # The file writer snapshots only the current turn's refs. Carry earlier
     # roots by identity, never by copying their evidence or citation grants.
     inherited = {"upstream:" + p for p in edges if json.loads(p)[0] != tid}
-    refs = json.dumps(sorted(set(inputs) | inherited))
+    refs = json.dumps(sorted(set(inputs) | inherited | {WINDOW}))
     upstream = json.dumps(sorted(edges))
     db.execute("INSERT INTO chat_model_inputs VALUES(?,?,?)", (tid, step, refs))
     db.execute(
@@ -131,6 +134,39 @@ def _scan(db, task_id, changed, *, live=False, projection=False):
 
 def invalidated(db: sqlite3.Connection, task_id: str, changed: set[str]) -> set[str]:
     return _scan(db, task_id, changed)[0]
+
+
+def history_ref(db, tid):
+    """Pin the source ledger of an actual assistant reply, even across task boundaries."""
+    rows = [
+        tuple(row)
+        for row in db.execute(
+            """SELECT i.step,i.refs,g.parents,g.digest FROM chat_model_inputs i
+           LEFT JOIN agent_task_inputs g USING(turn_id,step)
+           WHERE i.turn_id=? ORDER BY i.step""",
+            (tid,),
+        )
+    ]
+    if not rows or any(digest is None for _, _, _, digest in rows):
+        raise Failure("scope_changed")
+    return "assistant_history:" + tid + ":" + sha256(json.dumps(rows).encode()).hexdigest()
+
+
+def history_inputs(db, refs):
+    """Walk prior replies once per lineage. Avoid recursively replaying overlapping windows."""
+    pending = {r for r in refs if r.startswith("assistant_history:")}
+    seen = set()
+    while pending:
+        ref = pending.pop()
+        if ref in seen:
+            continue
+        seen.add(ref)
+        tid = ref.split(":")[1]
+        if history_ref(db, tid) != ref:
+            raise Failure("scope_changed")
+        previous = tool_scope.recorded_refs(db, tid)
+        pending.update(r for r in previous if r.startswith("assistant_history:"))
+        yield tid, tuple(r for r in previous if not r.startswith("assistant_history:"))
 
 
 def inherited_inputs(db, tid, refs):

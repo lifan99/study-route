@@ -23,6 +23,7 @@ from study_route.materials.editions import put
 from study_route.runtime import effects
 from study_route.runtime.contracts import Conflict, Submission
 from study_route.runtime.gateway import Failure
+from study_route.workspace_files import store as file_store
 from study_route.workspace_files import writes
 
 
@@ -454,14 +455,11 @@ def test_stale_version_in_parent_cannot_be_reassigned_to_current_library(tmp_pat
         assert not task_inputs.recover(db, task_id).reused
 
 
-def test_public_snapshot_hides_summary_when_its_inputs_are_lost(tmp_path):
+def bind_public_reader(service):
     from functools import partial
     from types import SimpleNamespace
 
     from study_route.activities import chat_visibility
-    from study_route.runtime import store
-
-    service, _, docs, tid, _ = admitted(tmp_path)
 
     def check(db, pid, tid, **kwargs):
         scope = tool_scope.stored_scope(db, tid)
@@ -475,6 +473,13 @@ def test_public_snapshot_hides_summary_when_its_inputs_are_lost(tmp_path):
             gateway_version=2,
         )
     }
+
+
+def test_public_snapshot_hides_summary_when_its_inputs_are_lost(tmp_path):
+    from study_route.runtime import store
+
+    service, _, docs, tid, _ = admitted(tmp_path)
+    bind_public_reader(service)
     with service._write() as db:
         scope = tool_scope.stored_scope(db, tid)
         tool_scope.remember_inputs(db, tid, "summary", ("material:" + docs["A"].material_id,))
@@ -507,12 +512,21 @@ def test_file_keeps_earlier_turn_inputs_but_not_unrelated_siblings(tmp_path):
         owner = tool_scope.stored_scope(db, "next")
         origins = tool_scope.dependencies(db, "next")
         assert not any("original" in ref for ref in origins)
+    fid = seed(tmp_path, owner.pid, text="based on A", origins=("next",))
     with closing(connect(tmp_path)) as db, db:
         put(db, tmp_path, lid, "B.txt", b"new B")
         tool_scope.check_origin(db, owner, "next", origins, None)
+    third = submit(service, owner.pid, "read result", "third")
+    with closing(connect(tmp_path)) as db, db:
+        reader = tool_scope.stored_scope(db, third)
+        assert file_store.read_file(db, reader, fid, 1).text == "based on A"
+        with pytest.raises(Failure, match="scope_changed"):
+            tool_scope.check_origin(db, reader, "next", (), None)
         put(db, tmp_path, lid, "A.txt", b"new A")
         with pytest.raises(Failure, match="scope_changed"):
             tool_scope.check_origin(db, owner, "next", origins, None)
+        with pytest.raises(FileNotFoundError):
+            file_store.read_file(db, reader, fid, 1)
 
 
 def test_cross_turn_replay_requires_authority_on_the_destination(tmp_path):
@@ -524,3 +538,49 @@ def test_cross_turn_replay_requires_authority_on_the_destination(tmp_path):
         tool_scope.remember_inputs(
             db, "no-authority", "merge", (), parents=(task_inputs.key(tid, "A"),)
         )
+
+
+@pytest.mark.parametrize("change", ["replace", "lost", "lost_both"])
+def test_history_only_reply_loses_reuse_display_and_file_access(tmp_path, change):
+    from study_route.runtime import store
+
+    service, lid, docs, first, _ = admitted(tmp_path)
+    bind_public_reader(service)
+    pid = tool_pid(service, first)
+    second = submit(service, pid, "summarize again")
+    pair = {"prompt": "request", "reply": "A private summary"}
+    with service._write() as db:
+        tool_scope.remember_inputs(db, first, "summary", ("material:" + docs["A"].material_id,))
+        db.execute(
+            """UPDATE runtime_chat_context SET context=json_set(context,
+         '$.history_ids',json_array(?),'$.history',json_array(json(?))) WHERE turn_id=?""",
+            (first, json.dumps(pair), second),
+        )
+        for step, history in (("prompt", [{"prompt": "request"}]), ("reply", [pair])):
+            refs = tool_scope.packet_refs(db, second, {"passages": [], "history": history})
+            assert "private summary" not in str(refs)
+            tool_scope.remember_inputs(db, second, step, refs)
+        task_id = db.execute(
+            "SELECT task_id FROM agent_task_turns WHERE turn_id=?", (second,)
+        ).fetchone()[0]
+        db.execute("UPDATE runtime_turns SET result='derived summary' WHERE id=?", (second,))
+        row = store.load(db, pid, second)
+        assert service.public_snapshot(db, row).text == "derived summary"
+        assert not task_inputs.recover(db, task_id).redo
+    fid = seed(tmp_path, pid, text="derived text", origins=(second,))
+    third = submit(service, pid, "read", "another")
+    with closing(connect(tmp_path)) as db, db:
+        reader = tool_scope.stored_scope(db, third)
+        assert file_store.read_file(db, reader, fid, 1).text == "derived text"
+        if change == "replace":
+            put(db, tmp_path, lid, "A.txt", b"new A")
+        else:
+            db.execute("DELETE FROM agent_task_inputs WHERE turn_id=?", (first,))
+            if change == "lost_both":
+                db.execute("DELETE FROM chat_model_inputs WHERE turn_id=?", (first,))
+        result = task_inputs.recover(db, task_id)
+        assert result.redo == {task_inputs.key(second, "reply")}
+        assert result.reused == {task_inputs.key(second, "prompt")}
+        assert service.public_snapshot(db, row).text is None
+        with pytest.raises(FileNotFoundError):
+            file_store.read_file(db, reader, fid, 1)
