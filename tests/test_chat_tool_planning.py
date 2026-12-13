@@ -154,6 +154,16 @@ def answer_plan(packet: dict, _script) -> dict:
     return {"action": "answer", "source_required": bool(packet["searches"])}
 
 
+def scripted_model(script) -> ChatModelGateway:
+    """Use the same loopback model identity for activity and native wire tests."""
+    return ChatModelGateway(
+        enabled=True,
+        base_url=OFFLINE,
+        model="fixed-chat",
+        transport=httpx.MockTransport(script),
+    )
+
+
 def counting_gateway(pid, mids, script, counts) -> ChatGateway:
     class Counting(ChatGateway):
         def search(self, db, project_id, editions, prompt):
@@ -161,12 +171,7 @@ def counting_gateway(pid, mids, script, counts) -> ChatGateway:
             return super().search(db, project_id, editions, prompt)
 
     return Counting(
-        model=ChatModelGateway(
-            enabled=True,
-            base_url=OFFLINE,
-            model="fixed-chat",
-            transport=httpx.MockTransport(script),
-        ),
+        model=scripted_model(script),
         allowed_projects=frozenset({pid}),
         model_materials={pid: frozenset(mids)},
     )

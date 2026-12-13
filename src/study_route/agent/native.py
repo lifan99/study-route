@@ -96,3 +96,85 @@ def decode(
     if not isinstance(arguments, dict):
         raise ModelFailure(invalid)
     return NativeCall(call_id, name, arguments)
+
+
+def tool_options(visible: tuple[ToolSpec, ...], *, disable_parallel: bool) -> dict:
+    """Publish only the authorized provider-facing fields for this step."""
+    if not visible:
+        return {}
+    options = {
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": spec.parameters,
+                },
+            }
+            for spec in visible
+        ],
+        "tool_choice": "auto",
+    }
+    if disable_parallel:
+        options["parallel_tool_calls"] = False
+    return options
+
+
+def messages(history: list[dict], pairs: list[tuple[NativeCall, dict]]) -> list[dict]:
+    """Build complete pairs from host-authorized projections, never from prose."""
+    result = list(history)
+    for call, data in pairs:
+        function = {
+            "name": call.name,
+            "arguments": json.dumps(call.arguments, ensure_ascii=False, allow_nan=False),
+        }
+        result.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": call.call_id, "type": "function", "function": function}],
+            }
+        )
+        result.append(
+            {
+                "role": "tool",
+                "tool_call_id": call.call_id,
+                "content": json.dumps(data, ensure_ascii=False, allow_nan=False),
+            }
+        )
+    return result
+
+
+class NativeExchange:
+    """Ephemeral, one task only. Never place this object in a checkpoint or a trace.
+
+    Take the previous exchange before each request. Only a successful new
+    single proposal may install a continuation, so a cancelled or malformed
+    send cannot leave half a pair to be replayed on the next attempt.
+    """
+
+    def __init__(self) -> None:
+        self._pending: tuple[tuple, list[dict], NativeCall, str | None] | None = None
+
+    def take(self, scope: tuple | None, pair: tuple[NativeCall, dict] | None) -> list[dict]:
+        pending, self._pending = self._pending, None
+        if not pending or not scope or not isinstance(pair, tuple) or len(pair) != 2:
+            return []
+        previous, history, call, thought = pending
+        if previous != scope or call != pair[0] or not isinstance(pair[1], dict):
+            return []
+        # Python equality conflates booleans and numbers. Pair only the same JSON values.
+        if json.dumps(call.arguments, sort_keys=True) != json.dumps(
+            pair[0].arguments, sort_keys=True
+        ):
+            return []
+        result = messages(history, [(call, pair[1])])
+        if thought is not None:
+            result[-2]["reasoning_content"] = thought
+        return result
+
+    def remember(
+        self, scope: tuple, history: list[dict], call: NativeCall, thought: str | None
+    ) -> None:
+        self._pending = scope, history, call, thought

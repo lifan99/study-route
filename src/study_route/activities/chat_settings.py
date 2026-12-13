@@ -48,3 +48,22 @@ def web_grant(db: sqlite3.Connection, *, route: str | None = None, fetch: bool =
 def consent(db: sqlite3.Connection) -> tuple[bool, int]:
     grant = web_grant(db)
     return grant.mode != "off", grant.revision
+
+
+# Exact ModelGateway.route_id pins (protocol, scheme, host, port, path, model).
+# Only configurations exercised by tests/test_native_gateway.py are registered.
+# Synthetic wire compatibility is not a live availability or access grant.
+NATIVE_COMPATIBILITY = {
+    # http://127.0.0.1/v1
+    (
+        "b2f450a76c4fb933303fe8d162b01a44ee0bd546a639b3518d45ed714790cfa8",
+        "fixed-chat",
+        "native-v1",
+    ): frozenset({"parallel_tool_calls"}),
+    # https://api.deepseek.com/v1
+    (
+        "445ddac5a6e99747e6b8e858f943d275c2821f3a6d6211b06f943686667d909c",
+        "deepseek-flash",
+        "native-v1",
+    ): frozenset({"reasoning_content"}),
+}

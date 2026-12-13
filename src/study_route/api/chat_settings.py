@@ -124,20 +124,20 @@ class RecipientStatus(RecipientChoice):
 
 def recipient_routes(open_db, gateway):
     from study_route.activities import tool_scope
-    from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL
+    from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL
 
     router = APIRouter(prefix="/api/projects/{project_id}/chat-recipient")
 
     @router.get("", response_model=RecipientStatus)
     def get_recipient(project_id: str):
-        if gateway.tool_protocol_version != GENERAL_TOOL_PROTOCOL:
+        if gateway.tool_protocol_version not in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL):
             raise Denied("当前协议未开放接收方设置")
         with closing(open_db()) as db:
             return tool_scope.status(db, project_id, gateway)
 
     @router.put("", response_model=RecipientStatus, responses={409: {"model": ApiError}})
     def set_recipient(project_id: str, body: RecipientChoice):
-        if gateway.tool_protocol_version != GENERAL_TOOL_PROTOCOL:
+        if gateway.tool_protocol_version not in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL):
             raise Denied("当前协议未开放接收方设置")
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")

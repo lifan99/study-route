@@ -185,18 +185,53 @@ def complete(
     reasoning_effort: ReasoningEffort | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Send once. A schema keeps the legacy wire format; JSON-object mode validates locally."""
-    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-    payload = {
-        "model": model,
-        "messages": messages,
-        "temperature": 0,
-        "max_tokens": max_tokens,
-        "response_format": {"type": "json_object"}
+    response_format = (
+        {"type": "json_object"}
         if schema is None
         else {
             "type": "json_schema",
             "json_schema": {"name": name, "schema": schema, "strict": True},
-        },
+        }
+    )
+    return send_once(
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        messages=messages,
+        options={"response_format": response_format},
+        max_tokens=max_tokens,
+        deadline=deadline,
+        transport=transport,
+        trust_env=trust_env,
+        reasoning_effort=reasoning_effort,
+        read_reply=lambda status, raw: _decode_reply(
+            status, raw, strict=require_final_200 or schema is None
+        ),
+    )
+
+
+def send_once[T](
+    *,
+    base_url: str,
+    model: str,
+    api_key: str,
+    messages: list[dict],
+    options: dict,
+    max_tokens: int,
+    deadline: float,
+    transport: httpx.BaseTransport | None,
+    trust_env: bool | None,
+    reasoning_effort: ReasoningEffort | None,
+    read_reply: Callable[[int, bytearray | None], tuple[T, dict[str, int]]],
+) -> tuple[T, dict[str, int]]:
+    """One fenced send for either a structured response or a native choice."""
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    payload = {
+        **options,
+        "model": model,
+        "messages": messages,
+        "temperature": 0,
+        "max_tokens": max_tokens,
         "stream": False,
     }
     if reasoning_effort in provider_reasoning_efforts(base_url, model):
@@ -237,7 +272,7 @@ def complete(
         attempted(request.content)
         try:
             status, raw = _read_once(client, request, deadline)
-            result = _decode_reply(status, raw, strict=require_final_200 or schema is None)
+            result = read_reply(status, raw)
         except ModelUnavailable as exc:
             state = {
                 "model_result_unknown": "unknown",
@@ -248,7 +283,7 @@ def complete(
         except Exception:
             received("unknown", {})
             raise
-        received("response", result[1], result[0])
+        received("response", result[1], result[0] if isinstance(result[0], str) else None)
         return result
 
 
@@ -301,10 +336,16 @@ def _decode_native_reply(
     raw: bytearray | None,
     visible: tuple[ToolSpec, ...],
     seen: frozenset[str],
+    on_reasoning: Callable[[str], None] | None = None,
 ) -> tuple[NativeCall | NativeText, dict[str, int]]:
     choice, counts = _read_choice(status, raw, strict=True)
     try:
-        return decode(choice, visible, seen), counts
+        reply = decode(choice, visible, seen)
+        if isinstance(reply, NativeCall) and on_reasoning is not None:
+            thought = choice["message"].get("reasoning_content")
+            if isinstance(thought, str):
+                on_reasoning(thought)
+        return reply, counts
     except ModelFailure as exc:
         raise ModelUnavailable(
             "模型未返回完整的判读，请重试。", reason=exc.reason, usage=counts
