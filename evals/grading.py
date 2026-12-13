@@ -36,24 +36,44 @@ class _Reply(_Strict):
     scores: dict[str, _Score | None]
 
 
+class _InvalidGrade(ValueError):
+    """Only a fixed error code may leave the validator."""
+
+
 def evaluate(
     scores: Obj, dimensions: dict[str, bool], references: Obj, *, critical=2, optional=1
 ) -> str:
     """Validate all six entries again when reusing a prior observation."""
     if scores.keys() != set(DIMENSIONS) or not dimensions or not dimensions.keys() <= scores.keys():
-        raise ValueError("invalid dimensions")
+        raise _InvalidGrade("dimension_keys")
     passed = True
     for name, value in scores.items():
         if name not in dimensions:
             if value is not None:
-                raise ValueError("inapplicable score")
+                raise _InvalidGrade("applicability")
             continue
+        if value is None:
+            raise _InvalidGrade("applicability")
         entry = _Score.model_validate(value)
         refs = set(entry.evidence_ids)
         if len(refs) != len(entry.evidence_ids) or not refs <= references.keys():
-            raise ValueError("invalid citation")
+            raise _InvalidGrade("evidence_ids")
         passed &= entry.score >= (critical if dimensions[name] else optional)
     return "pass" if passed else "fail"
+
+
+def _checked_reply(reply, dimensions, references):
+    """Separate invalid structure from a disagreement with the deterministic total."""
+    try:
+        response = _Reply.model_validate(reply)
+        outcome = evaluate(response.model_dump()["scores"], dimensions, references)
+    except _InvalidGrade as exc:
+        return None, str(exc)
+    except ValueError:
+        return None, "response_schema"
+    if outcome != response.independent:
+        return None, "inconsistent_total"
+    return response, None
 
 
 def _identities(snapshot):
@@ -248,6 +268,27 @@ def _packet(case, facts, names, dimensions, hints=0):
         "各维度按顺序为需求理解、规划调整、工具选择、连续执行、异常应对、最终内容。"
         "不适用维度为 null。适用项包含整数 score (0缺失或错误，1部分，2满足)、简短理由 reason、"
         "非空 evidence_ids 数组，仅引用提供的 E 编号。关键项须为2，其他适用项须至少1，全部达标才通过。",
+        format_rules="请只填写 response_shape 模板。scores 的六个英文键都要保留。"
+        "适用维度恰好是 critical 中列出的键，true 表示关键，false 表示普通。"
+        "没有列出的维度即使可推测也必须原样保留 null。"
+        "不要输出模板说明、其他键、代码围栏或思考过程。"
+        "evidence_ids 只用 evidence 对象原有的键，各项内不得重复。"
+        "先逐项打分，再由上述阈值确定 independent。",
+        response_shape=dict(
+            independent="pass 或 fail",
+            scores={
+                name: (
+                    dict(
+                        score="整数 0、1 或 2",
+                        reason="不超过 100 字的简短依据",
+                        evidence_ids=["实际证据编号"],
+                    )
+                    if name in dimensions
+                    else None
+                )
+                for name in DIMENSIONS
+            },
+        ),
         dimensions=DIMENSIONS,
         critical=dimensions,
         criteria=list(map(blind, case.rubric.criteria)),
@@ -451,10 +492,10 @@ class Judge:
             return dict(status="judge_unresolved")
         if identity_conflict(j.snapshot()):
             return dict(status="judge_conflict")
-        response = _Reply.model_validate(reply)
+        response, code = _checked_reply(reply, dimensions, references)
+        if response is None:
+            return dict(status="judge_invalid", validation=code)
         scores = response.model_dump()["scores"]
-        if evaluate(scores, dimensions, references) != response.independent:
-            raise ValueError("inconsistent scores")
         return dict(
             status="graded",
             facts_digest=_digest([f.model_dump(mode="json") for f in facts]),
