@@ -4,21 +4,23 @@ import hashlib
 import re
 import time
 from collections.abc import Callable
+from dataclasses import asdict
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from study_route.activities import chat_web
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.runtime.contracts import ToolResponse, WaitCard, WaitQuestion
 
 from .cases import Assertion, Case, Digest, Key, Obj, Text, _dump
 from .chat import Chat
-from .evidence import Facts, collect, inventory
+from .evidence import Facts, collect, inventory, verified_observation
 from .observations import check_auxiliary, restricted
 from .policy import grant_for, project
 from .profile import _digest
 from .routing import next_node, steps
-from .sandbox import _references
+from .sandbox import _events, _references
 
 
 def expected_node(journal, key, case, events, session):
@@ -295,6 +297,14 @@ _PERMISSION = re.compile(
 )
 
 
+def _declared_keyword(prompt):
+    """Use only a single verbatim subject, validated without any extra public sources."""
+    match = re.search(r"(?:公开搜索|联网查找|上网查找)(\w+)", prompt)
+    if not match or re.search(r"或|和|与|并|分别|另查|再查|再搜|以及", match[1]):
+        return None
+    return chat_web.public_query(match[1], prompt, ())
+
+
 class _Stop(Exception):
     pass
 
@@ -349,14 +359,60 @@ class _Dialogue:
         if time.monotonic() >= self.deadline:
             raise _Stop("timeout")
 
-    def clarify(self, node, q: WaitQuestion, staged):
+    def _public_terms(self, run, node, card):
+        """Echo an already public topic only for the adapter's first search fallback."""
+        if (
+            self.case.revision != "v2"
+            or self.case.scene.entry != "chat"
+            or not self.case.scene.web_enabled
+            or not self.case.scene.pages
+            or self.case.user.facts
+            or node != self.case.user.nodes[0]
+            or self.waits != 1
+            or card.kind != "answer"
+            or [q.model_dump() for q in card.questions] != [chat_web.public_question()]
+        ):
+            return None
+        # A model can also propose ask_user with an identical question. Bind the
+        # wait to the only planner receipt from this exact turn, before normalization.
+        journal, key = self.chat.journal, self.chat.key
+        request = _digest([self.app.session_id, node.node_id])
+        cid = _digest([run, "plan.0"])
+        events = _events(journal, key)
+        sent = [
+            name
+            for name, row in events.items()
+            if name.startswith("observation:")
+            and name.endswith(":dispatch")
+            and row.get("request_id") == request
+        ]
+        call = journal.snapshot()["calls"].get(cid)
+        if (
+            sent != [f"observation:{cid}:dispatch"]
+            or not call
+            or call["key"] != asdict(key)
+            or call["state"] != "complete"
+            or call["conflicts"]
+            or not (obs := verified_observation(journal, cid, call, events))
+            or obs.role != key.role
+            or obs.status != "ok"
+            or obs.stage != "plan"
+            or obs.step_id != "plan.0"
+            or obs.action != "use_tool"
+            or obs.tool != "search_web_summaries"
+            or obs.tool not in obs.tools
+        ):
+            return None
+        return _declared_keyword(node.prompt)
+
+    def clarify(self, node, q: WaitQuestion, staged, *, public_terms=None):
         text = q.text.strip()
         if _PERMISSION.search(text) or restricted(text, self.case, ""):
             raise _Stop("invalid_case")
         key = _digest([node.node_id, text, [o.label for o in q.options]])
         if text in self.answered or text in staged:
             raise _Stop("repeated_question")
-        choices = []
+        choices = [(True, public_terms)] if public_terms else []
         for fact in self.case.user.facts:
             question, sep, answer = fact.partition("=")
             if sep and question.strip() == text:
@@ -446,7 +502,8 @@ class _Dialogue:
                 raise _Stop("invalid_case")
             q = WaitQuestion(question_id="ordinary", text=output["text"])
             return dict(after=page["last_seq"], answer=self.clarify(node, q, staged)["text"])
-        answers = [self.clarify(node, q, staged) for q in card.questions]
+        topic = self._public_terms(run, node, card)
+        answers = [self.clarify(node, q, staged, public_terms=topic) for q in card.questions]
         return ToolResponse(
             kind="answer",
             answers=answers,
