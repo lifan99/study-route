@@ -18,6 +18,7 @@ from .preflight import inspect
 from .profile import freeze, load_profile
 from .report import render
 from .review import record, save_reassessment
+from .revisions import revised
 from .runner import execute, smoke
 from .suites import is_partial, schedule
 
@@ -115,7 +116,7 @@ def _selection(args):
         if args.case or args.tag:
             raise ValueError("the connection check has no filters")
         return (smoke(),), (Key("SMOKE", "v1", "primary", 1),), None
-    bank = load_bank(Path(__file__).with_name("bank"))
+    bank = revised(load_bank(Path(__file__).with_name("bank")))
     if {c.case_id for c in bank} != CASE_IDS:
         raise ValueError("incomplete published bank")
     keys = schedule(

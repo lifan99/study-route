@@ -8,8 +8,8 @@ from functools import cache
 
 from study_route.agent.turn_gateway import ModelFailure
 
-from .cases import Case, Key, _dump
-from .checks import Verdict, _score
+from .cases import Case, Key, Obj, _dump
+from .checks import TEXT_RULES, Verdict, _score
 from .evidence import Facts, verified_observation
 from .grading import Judge, identity_conflict, pending, restrictions, review_scope, scored
 from .journal import Journal, _private
@@ -91,9 +91,86 @@ def _stages(j, key, events):
         yield prefix, slot, f
 
 
+def _matches_stage(frozen: Facts, raw: Obj) -> bool:
+    """Only branch metadata may be added after the stage has been sealed."""
+    expected = frozen.model_dump(mode="json")
+    for name in ("branch", "before_hint", "delivered"):
+        if expected[name] is None:
+            expected[name] = raw.get(name)
+    for name in ("node_result", "branch_changed"):
+        if name in raw["product"]:
+            expected["product"].setdefault(name, raw["product"][name])
+    # Ordinary Python dict equality treats true and 1 as identical.
+    return _dump(expected) == _dump(raw)
+
+
 def saved_stage(journal: Journal, key: Key, node: str, hints: int) -> Facts | None:
     records = {slot: f for _, slot, f in _stages(journal, key, _events(journal, key))}
     return records.get((node, hints))
+
+
+def stage_rows(events: dict, *, conflict: bool = False) -> tuple[dict, ...]:
+    """Project one decision per sealed node, in execution order. Never mutate history."""
+    rows = []
+    for name, data in events.items():
+        if not (name.startswith("stage:") and name.endswith(":facts")):
+            continue
+        prefix = name.removesuffix(":facts")
+        (fact,) = data["facts"]
+        attempt = next(
+            (
+                n.removesuffix(":request")
+                for n in reversed(events)
+                if n.startswith(prefix + ":retry:") and n.endswith(":request")
+            ),
+            prefix,
+        )
+        if attempt + ":decision" not in events:
+            continue
+        objective = events[prefix + ":objective"]
+        decision = events[attempt + ":decision"]
+        detail = events[attempt + ":detail"]
+        if conflict and detail["status"] == "graded":
+            decision = pending(
+                Verdict.model_validate_json(_dump(objective)), "judge_conflict"
+            ).model_dump(mode="json")
+        rows.append(
+            dict(
+                node=data["node"],
+                hints=data["hints"],
+                help_kind=fact["help_kind"],
+                run_id=fact["run_id"],
+                decision=decision,
+                objective=objective,
+                detail=detail,
+            )
+        )
+    if rows and "dialogue:stop" in events:
+        rows[-1]["stop"] = events["dialogue:stop"]["reason"]
+    return tuple(rows)
+
+
+def measure(judge: Judge, case: Case, step, produce):
+    """The only point where a new product turn can be requested on a revised card."""
+    j, key = judge.journal, judge.key
+    f = saved_stage(j, key, step.stage, step.hints)
+    if f is None:
+        f = produce()
+        if f.node_id != step.node.node_id:
+            raise ValueError("unexpected request node")
+        f = f.model_copy(update=dict(node_id=step.stage, help_kind=step.node.help_kind))
+    if case.scene.entry == "chat" and f.request_id != _digest([f.session_id, step.node.node_id]):
+        raise ValueError("changed stage request")
+    verdict = seal_stage(j, key, case, (f,), step.hints, judge)
+    snap = j.snapshot()
+    if (
+        snap["paused"]
+        or snap["pending"]
+        or not any(r["run_id"] == f.run_id for r in stage_rows(_events(j, key)))
+    ):
+        # A hold without a final receipt must be reconciled before projecting anything.
+        return None
+    return f, verdict
 
 
 def _objective(case, f, hints):
@@ -102,7 +179,7 @@ def _objective(case, f, hints):
         raise ValueError("unavailable grading stage")
     local = _score(case, stage, f)
     referral = stage.review_required and (
-        local.outcome == "pass" or local.reason == "semantic_review"
+        local.outcome == "pass" or local.reason == "semantic_review" or local.reason in TEXT_RULES
     )
     return Verdict(
         independent="pending" if referral else local.outcome,
@@ -112,6 +189,8 @@ def _objective(case, f, hints):
         reason="judge" if referral else local.reason,
         evidence_ids=(f.run_id,),
         needs_judge=referral,
+        semantic_ids=(f.run_id,) if local.reason in TEXT_RULES else (),
+        autonomy_penalty=local.reason in {"unnecessary_ask", "repeated_question"},
         pending_review=("delivered",) if referral else (),
     )
 

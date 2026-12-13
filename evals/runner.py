@@ -13,10 +13,10 @@ from uuid import uuid4
 from . import dialogue, recovery, workflow
 from .cases import Case, Key, Obj, _dump
 from .chat import Chat
-from .checks import assess
+from .checks import assess, fold_stages
 from .diagnosis import explain, select
 from .evidence import Facts
-from .grading import Judge, grade
+from .grading import Judge, grade, identity_conflict
 from .journal import Journal, _private, _root
 from .metrics import summarize
 from .observations import CallContext
@@ -25,7 +25,9 @@ from .preflight import _price, inspect, issues
 from .probes import ProbeSender, search_pair, supplement
 from .profile import Profile, _digest, freeze
 from .review import sample, verdicts
+from .routing import pass_edge, steps
 from .sandbox import Instance, _events, _references, cleanup, instance, receipts_complete
+from .stages import measure, stage_rows
 from .suites import is_partial, schedule
 from .transport import ask, direct, guarded, offline_guarded
 
@@ -262,7 +264,15 @@ class _Batch:
             if not continuing and (
                 any(
                     k.startswith(
-                        ("attempt:", "sandbox:", "chat:", "workflow:", "facts:", "observation:")
+                        (
+                            "attempt:",
+                            "sandbox:",
+                            "chat:",
+                            "workflow:",
+                            "facts:",
+                            "stage:",
+                            "observation:",
+                        )
                     )
                     for k in rows
                 )
@@ -278,26 +288,42 @@ class _Batch:
                 instance(j, key, item, self.profile, fixed_endpoint=endpoint, reopen=reopen) as app,
             ):
                 self.apps[key] = app
-                if item.scene.entry == "chat" and reopen:
-                    chat = Chat(app, j, key)
-                    state = dialogue._Dialogue(chat, item, lambda payload: _simulate(app, payload))
-                    turns = state.run(self.seal, _facts(rows))
-                elif item.scene.entry == "chat":
-                    turns = dialogue.play(
-                        Chat(app, j, key),
-                        item,
-                        lambda payload: _simulate(app, payload),
-                        on_turn=self.seal,
+                judge = None
+                if item.revision == "v2":
+                    errors = issues(item, self.profile, "judge", fixed=self.fixed is not None)
+                    judge = Judge(
+                        j, key, endpoint=endpoint, disabled=bool(set(errors) - {"authorization"})
                     )
+                if item.scene.entry == "chat":
+                    state = dialogue._Dialogue(
+                        Chat(app, j, key), item, lambda payload: _simulate(app, payload)
+                    )
+                    turns = state.run(self.seal, _facts(rows), judge=judge)
+                elif judge:
+                    step = steps(item)[item.user.nodes[0].node_id]
+                    result = measure(judge, item, step, lambda: workflow.play(app, item, j, key)[0])
+                    if result is None:
+                        return
+                    fact, verdict = result
+                    turns = (
+                        fact.model_copy(
+                            update=dict(
+                                delivered=verdict.delivered,
+                                product=fact.product | {"node_result": verdict.independent},
+                            )
+                        ),
+                    )
+                    self.seal(turns[0])
                 else:
                     turns = workflow.play(app, item, j, key)
                     for f in turns:
                         self.seal(f)
-                j.put(
-                    key,
-                    "attempt:complete",
-                    dict(digest=_digest([f.model_dump(mode="json") for f in turns])),
-                )
+                if turns is None:
+                    return
+                completion = dict(digest=_digest([f.model_dump(mode="json") for f in turns]))
+                if judge:
+                    recovery._sealed(j, key, _events(j, key) | {"attempt:complete": completion})
+                j.put(key, "attempt:complete", completion)
         if self.suite == "smoke":
             ok = bool(
                 turns
@@ -306,6 +332,23 @@ class _Batch:
                 and turns[0].delivery.get("answer")
             )
             j.put(key, "smoke:result", dict(ok=ok))
+        elif item.revision == "v2":
+            # Completion and the final grade are local projections. Never issue a
+            # second, whole-attempt grade, including after a driver restart.
+            rows = _events(j, key)
+            recovery._sealed(j, key, rows)
+            stages = stage_rows(rows, conflict=identity_conflict(j.snapshot()))
+            objective = fold_stages(tuple(row | {"decision": row["objective"]} for row in stages))
+            final = fold_stages(stages)
+            if turns and item.scene.entry == "chat":
+                actual = rows["chat:submit:" + turns[-1].request_id]["node_id"]
+                # A stopped conversation cannot receive manual credit for unobserved work.
+                if missing := pass_edge(steps(item), actual):
+                    objective = objective.model_copy(update=dict(remaining_nodes=(missing,)))
+                    final = final.model_copy(update=dict(remaining_nodes=(missing,)))
+            j.put(key, "grading:seal", dict(facts_digest=rows["attempt:complete"]["digest"]))
+            j.put(key, "verdict:objective", objective.model_dump(mode="json"))
+            j.put(key, "verdict:original", final.model_dump(mode="json"))
         elif not _paused(j.snapshot()) or j.registered(
             Judge(j, key).call_id, key, "judge", "grade"
         ):
@@ -538,6 +581,8 @@ def _execute(
     if suite == "smoke":
         if bank != (smoke(),) or keys != (Key("SMOKE", "v1", "primary", 1),):
             raise ValueError("invalid smoke check")
+    elif live and any(c.revision != "v2" for c in bank):
+        raise ValueError("superseded live batches are read-only")
     elif any(c.case_id == "SMOKE" for c in bank) or any(k.role != "primary" for k in keys):
         raise ValueError("invalid primary schedule")
     else:

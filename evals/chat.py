@@ -13,6 +13,7 @@ from .evidence import inventory
 from .journal import Journal
 from .observations import restricted
 from .profile import _digest
+from .routing import steps
 from .sandbox import Instance, chat_submission
 
 
@@ -65,7 +66,7 @@ class Chat:
             raise ValueError("invalid chat submission")
         nodes = [
             n
-            for n in app.case.user.nodes
+            for n in (step.node for step in steps(app.case).values())
             if (n.node_id == node_id if node_id is not None else n.prompt.strip() == prompt)
         ]
         if node_id is not None and not nodes:

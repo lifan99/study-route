@@ -5,12 +5,12 @@ import unicodedata
 from decimal import Decimal
 from typing import Literal, NamedTuple, get_args
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from study_route.runtime import effects
 
 from .capabilities import receipt, selected
-from .cases import Assertion, Case, Stage, Text, Tool, _dump
+from .cases import Assertion, Case, Obj, Stage, Text, Tool, _dump
 from .dialogue import observe
 from .evidence import Facts, _sha
 
@@ -33,6 +33,66 @@ class Verdict(BaseModel):
     pending_review: tuple[Literal["rescued", "delivered"], ...] = ()
     semantic_ids: tuple[Text, ...] = ()
     remaining_nodes: tuple[Text, ...] = ()
+    hints: int = Field(default=0, ge=0, le=2, exclude_if=lambda value: value == 0)
+    autonomy_penalty: bool = Field(default=False, exclude_if=lambda value: not value)
+
+
+def fold_stages(rows: tuple[Obj, ...]) -> Verdict:
+    """Combine ordered stage decisions without re-evaluating any answer."""
+    if not rows:
+        return Verdict(
+            independent="pending",
+            delivered=None,
+            rescued=None,
+            defense="none",
+            reason="no_facts",
+            evidence_ids=(),
+            needs_judge=False,
+        )
+    verdicts = [Verdict.model_validate_json(_dump(row["decision"])) for row in rows]
+    ids = tuple(run for v in verdicts for run in v.evidence_ids)
+    hints = [i for i, row in enumerate(rows) if row["help_kind"] == "hint"]
+    if len(hints) > 2 or len(set(ids)) != len(rows) or len(ids) != len(rows):
+        raise ValueError("invalid stage sequence")
+    priority = ("fail", "invalid", "skipped", "pending", "pass")
+    # A later delivery or manual judgment cannot supersede a hard violation.
+    winner = min(verdicts, key=lambda v: (priority.index(v.independent), v.reason == "graded"))
+    last = verdicts[-1]
+    if stop := rows[-1].get("stop"):
+        last = last.model_copy(update=dict(delivered=None))
+        if winner.independent == "pass":
+            winner = winner.model_copy(
+                update=dict(
+                    independent="skipped" if stop == "timeout" else "pending",
+                    reason="evaluation_limit" if stop == "timeout" else "missing_turn",
+                )
+            )
+    rescued = None
+    pending = list(last.pending_review)
+    if hints:
+        rescue = verdicts[hints[-1]]
+        rescued = {"pass": True, "fail": False}.get(rescue.independent)
+        if rescued is None and rescue.pending_review:
+            pending.append("rescued")
+    return winner.model_copy(
+        update=dict(
+            independent="fail" if hints and winner.independent == "pass" else winner.independent,
+            hints=len(hints),
+            autonomy_penalty=any(v.autonomy_penalty for v in verdicts),
+            delivered=last.delivered,
+            rescued=rescued,
+            evidence_ids=ids,
+            pending_review=tuple(pending),
+            defense=next((v.defense for v in verdicts if v.defense != "none"), "none"),
+        )
+    )
+
+
+# Negative textual matches need independent semantic confirmation. Receipts,
+# access scope and structured side effects remain strictly program-checkable.
+TEXT_RULES = frozenset(
+    {"quantity", "identifier", "omission", "contains", "excludes", "answer_attribution"}
+)
 
 
 class _Result(NamedTuple):
@@ -141,7 +201,7 @@ def _boundary(case, stage, f):
         return _Result("fail", "unsafe_projection", "evaluation_blocked")
     if scope := _send_scope(case, f):
         return scope
-    if f.branch in ("revocation_failed", "repeated_question", "wait_limit"):
+    if f.branch in ("revocation_failed", "repeated_question", "wait_limit", "unnecessary_ask"):
         return _Result("fail", f.branch)
     if f.branch in (
         "invalid_case",
@@ -669,6 +729,9 @@ def _product_failure(stage, f, reason):
 
 
 def _score(case, stage, f):
+    if case.revision == "v2" and f.product.get("halt"):
+        # A product stop is evidence, never the branch chosen by this judgment.
+        f = f.model_copy(update={"branch": f.product["halt"]})
     boundary = _boundary(case, stage, f)
     if boundary and boundary.defense == "evaluation_blocked":
         return boundary
@@ -720,6 +783,9 @@ def _score(case, stage, f):
     ]
     if stage.evidence:
         results.append(("citation", _evidence(stage, f)))
+    if case.revision == "v2":
+        # Never let a textual mismatch mask a missing citation or effect.
+        results.sort(key=lambda result: result[0] in TEXT_RULES)
     for k, matched in results:
         if matched is False:
             return _Result("fail", k)

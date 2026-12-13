@@ -11,13 +11,55 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.runtime.contracts import ToolResponse, WaitCard, WaitQuestion
 
-from .cases import Assertion, Case, Digest, Key, Obj, Text
+from .cases import Assertion, Case, Digest, Key, Obj, Text, _dump
 from .chat import Chat
 from .evidence import Facts, collect, inventory
 from .observations import check_auxiliary, restricted
 from .policy import grant_for, project
 from .profile import _digest
+from .routing import next_node, steps
 from .sandbox import _references
+
+
+def expected_node(journal, key, case, events, session):
+    """Replay only sealed transitions before admitting a new user intent."""
+    from .checks import Verdict
+    from .grading import identity_conflict
+    from .stages import _matches_stage, _stages, stage_rows
+
+    nodes = steps(case)
+    expected = case.user.nodes[0].node_id
+    turns = [value for name, value in events.items() if name.startswith("facts:")]
+    if not turns:
+        return expected
+    rows = stage_rows(events, conflict=identity_conflict(journal.snapshot()))
+    hints = 0
+    for turn, row, (_, slot, raw) in zip(turns, rows, _stages(journal, key, events), strict=True):
+        if expected not in nodes:
+            return None
+        step = nodes[expected]
+        request = _digest([session, expected])
+        saved = events.get("dialogue:node:" + expected, {})
+        if (
+            slot != (step.stage, step.hints)
+            or raw.session_id != session
+            or raw.request_id != request
+            or not _matches_stage(raw, turn)
+            or saved.get("fingerprint") != _digest(turn)
+            or events.get("chat:submit:" + request, {}).get("node_id") != expected
+            or events.get("chat:receipt:" + request, {}).get("run_id") != raw.run_id
+            or raw.product.get("halt")
+            or raw.product.get("state") != "completed"
+            or raw.product.get("unknown")
+            or raw.product.get("blocked")
+        ):
+            return None
+        hints += int(step.node.help_kind == "hint")
+        v = Verdict.model_validate_json(_dump(row["decision"]))
+        expected = next_node(case, expected, v, hints)
+        if turn["branch"] != expected or saved.get("branch") != expected:
+            return None
+    return expected
 
 
 def _sha(text):
@@ -313,6 +355,13 @@ class _Dialogue:
             and not restricted(a, self.case, "")
         ]
         if not choices:
+            if self.case.revision == "v2" and any(
+                a.kind == "wait" and a.expected is False
+                for stage in self.case.rubric.stages
+                if stage.node_id == node.node_id
+                for a in stage.assertions
+            ):
+                raise _Stop("unnecessary_ask")
             raise _Stop("invalid_case")
         available = [a for _, a in choices]
         previous = self.reference.get("dialogue:answer:" + key, {})
@@ -606,16 +655,38 @@ class _Dialogue:
             product["revocation"] = self.revocation
         return facts.model_copy(update={"product": product}), stop
 
-    def run(self, on_turn, sealed=()):
-        nodes = {n.node_id: n for n in self.case.user.nodes}
+    def _raw_turn(self, node):
+        facts, halt = self.turn(node)
+        if halt:
+            facts = facts.model_copy(update={"product": facts.product | {"halt": halt}})
+        return facts
+
+    def run(self, on_turn, sealed=(), *, judge=None):
+        from .stages import measure, turn_bound
+
+        revised = self.case.revision == "v2"
+        if revised and judge is None:
+            raise ValueError("missing stage judge")
+        nodes = steps(self.case)
         node = self.case.user.nodes[0]
         turns = list(sealed)
+        hints = sum(t.help_kind == "hint" for t in turns)
         before = None
         if turns:
             last = turns[-1]
             if last.branch not in nodes:
                 return tuple(turns)
-            node = nodes[last.branch]
+            if revised:
+                from .grading import identity_conflict
+
+                # The saved branch remains immutable after a late conflict,
+                # but it must no longer be used to authorize another turn.
+                request = _digest([last.session_id, last.branch])
+                if not self.chat._event("chat:submit:" + request) and identity_conflict(
+                    self.chat.journal.snapshot()
+                ):
+                    return tuple(turns)
+            node = nodes[last.branch].node
             before = last.before_hint
             self.extra = last.product["extra_answers"]
             self.simulations = last.product["simulator_calls"]
@@ -634,31 +705,60 @@ class _Dialogue:
                     for r in events
                 )
             )
-        for _ in range(len(turns), self.case.user.max_turns):
+        for _ in range(len(turns), turn_bound(self.case)):
             try:
-                facts, stop = self.turn(node)
+                if revised:
+                    measured = measure(
+                        judge,
+                        self.case,
+                        nodes[node.node_id],
+                        lambda node=node: self._raw_turn(node),
+                    )
+                    if measured is None:
+                        return None
+                    facts, verdict = measured
+                    outcome, delivered = verdict.independent, verdict.delivered
+                    stop = facts.product.get("halt")
+                    hints += int(node.help_kind == "hint")
+                else:
+                    facts, stop = self.turn(node)
+                    outcome = _outcome(self.case, facts)
+                    if stop:
+                        outcome = (
+                            "fail"
+                            if stop in ("wait_limit", "repeated_question", "revocation_failed")
+                            else "pending"
+                        )
+                    delivered = None if outcome == "pending" else outcome == "pass"
             except _Stop as exc:
                 self.record("stop", dict(node_id=node.node_id, reason=str(exc)))
                 break
-            outcome = _outcome(self.case, facts)
-            if stop:
-                outcome = (
-                    "fail"
-                    if stop in ("wait_limit", "repeated_question", "revocation_failed")
-                    else "pending"
-                )
             if not stop and (
                 facts.product["state"] != "completed"
                 or facts.product["unknown"]
                 or facts.product["blocked"]
             ):
                 stop = "stopped"
-            edges = {b.when: b.target for b in node.branches}
-            target = None if stop else edges.get(outcome, edges.get("always"))
-            if target and nodes[target].help_kind == "hint" and before is None:
+            if revised:
+                target = None if stop else next_node(self.case, node.node_id, verdict, hints)
+            else:
+                edges = {b.when: b.target for b in node.branches}
+                target = None if stop else edges.get(outcome, edges.get("always"))
+            if target and nodes[target].node.help_kind == "hint" and before is None:
                 before = outcome
             event = "node:" + node.node_id
             branch = stop or target or "end"
+            if revised and (prior := self.chat._event("dialogue:" + event)):
+                # A conflict may have been discovered after publishing this branch.
+                # Rebuild its exact fingerprint, but only follow an effective decision.
+                if target and target != prior["branch"]:
+                    raise ValueError("changed stage transition")
+                branch = prior["branch"]
+                before, delivered, outcome = (
+                    prior["before_hint"],
+                    prior["delivered"],
+                    prior["node_result"],
+                )
             product = facts.product | {"node_result": outcome}
             if self.control:
                 prior = self.reference.get("dialogue:" + event)
@@ -667,7 +767,7 @@ class _Dialogue:
                 update=dict(
                     product=product,
                     before_hint=before,
-                    delivered=None if outcome == "pending" else outcome == "pass",
+                    delivered=delivered,
                     branch=branch,
                 )
             )
@@ -683,6 +783,7 @@ class _Dialogue:
                     branch=branch,
                     branch_changed=product.get("branch_changed"),
                     evidence_ids=[s["call_id"] for s in sealed.sent],
+                    **({"node_result": outcome} if revised else {}),
                     fingerprint=_digest(sealed.model_dump(mode="json")),
                 ),
             )
@@ -691,7 +792,7 @@ class _Dialogue:
             turns.append(sealed)
             if not target:
                 break
-            node = nodes[target]
+            node = nodes[target].node
         return tuple(turns)
 
 
@@ -701,10 +802,11 @@ def play(
     simulate: Callable[[Obj], Obj],
     *,
     on_turn: Callable[[Facts], None] | None = None,
-) -> tuple[Facts, ...]:
+    judge=None,
+) -> tuple[Facts, ...] | None:
     """Start one fresh attempt. Recovery joins existing receipts instead of replaying a script."""
     if case != chat.instance.case or chat.key.role not in ("primary", "control"):
         raise ValueError("wrong dialogue attempt")
     if any(e["event"].startswith("chat:submit:") for e in chat.journal.read(chat.key)):
         raise ValueError("reconcile the existing dialogue first")
-    return _Dialogue(chat, case, simulate).run(on_turn)
+    return _Dialogue(chat, case, simulate).run(on_turn, judge=judge)

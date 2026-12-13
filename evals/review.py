@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .cases import Id, Key, Obj, Text, _dump
-from .checks import Verdict
+from .checks import Verdict, fold_stages
 from .grading import SCORED_REASONS, identity_conflict, pending, scored
 from .journal import Journal
 from .profile import _digest
@@ -72,8 +72,8 @@ def _manual(original: Verdict, v: Verdict, d: _Decision) -> Verdict:
         semantic or (original.needs_judge and original.reason == "judge")
     ):
         raise ValueError("unfinished measurement")
-    if semantic and original.remaining_nodes and d.independent == "pass":
-        raise ValueError("unmeasured follow-ups")
+    if d.independent == "pass" and (original.remaining_nodes or original.hints):
+        raise ValueError("unmeasured follow-ups or assisted delivery")
     if original.independent in ("invalid", "skipped") or (
         original.independent == "fail" and original.reason != "graded" and d.independent != "fail"
     ):
@@ -112,7 +112,11 @@ def verdicts(snapshot: Obj, *, basis: str = "original") -> dict[Key, Verdict]:
         if "verdict:original" not in events:
             continue
         v = Verdict.model_validate_json(_dump(events["verdict:original"]))
-        if conflict and v.reason in SCORED_REASONS:
+        if conflict and key.revision == "v2":
+            from .stages import stage_rows
+
+            v = fold_stages(stage_rows(events, conflict=True))
+        elif conflict and v.reason in SCORED_REASONS:
             v = pending(_objective(events, v), "judge_conflict")
         if basis == "reviewed":
             original = _objective(events, v)

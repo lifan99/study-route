@@ -16,8 +16,9 @@ from .preflight import _price, inspect, issues
 from .probes import observed
 from .profile import Manifest, Profile, _digest, freeze
 from .revisions import resolve_cards
+from .routing import steps
 from .sandbox import _database, _events, _settled, stopped
-from .stages import _stages, adoptable, stage_requests
+from .stages import _matches_stage, _stages, adoptable, stage_requests
 from .transport import _charge
 
 
@@ -126,12 +127,13 @@ def _finish_saved(app, events):
     if not turns:
         return
     if app.case.scene.entry == "chat":
-        if turns[-1]["branch"] in {n.node_id for n in app.case.user.nodes}:
+        if turns[-1]["branch"] in steps(app.case):
             return
         if len(turns) != sum(name.startswith("chat:submit:") for name in events):
             return
         for turn in turns:
-            node = events.get("dialogue:node:" + turn["node_id"], {})
+            actual = events["chat:submit:" + turn["request_id"]]["node_id"]
+            node = events.get("dialogue:node:" + actual, {})
             if node.get("fingerprint") != _digest(turn):
                 raise ValueError("unmatched saved node")
     elif len(turns) != 1 or turns[0]["run_id"] != events["workflow:receipt"]["run_id"]:
@@ -253,19 +255,6 @@ def _probe(j, key, events, calls):
     obs = verified_observation(j, cid, call, events)
     if obs and obs.status == "ok" and obs.stage == plan["stage"]:
         j.put(key, "diagnosis:result", observed(plan, obs.model_dump()))
-
-
-def _matches_stage(frozen: Facts, raw: Obj) -> bool:
-    """Only branch metadata may be added after the stage has been sealed."""
-    expected = frozen.model_dump(mode="json")
-    for name in ("branch", "before_hint", "delivered"):
-        if expected[name] is None:
-            expected[name] = raw.get(name)
-    for name in ("node_result", "branch_changed"):
-        if name in raw["product"]:
-            expected["product"].setdefault(name, raw["product"][name])
-    # Ordinary Python dict equality treats true and 1 as identical.
-    return _dump(expected) == _dump(raw)
 
 
 def _sealed(j, key, events):

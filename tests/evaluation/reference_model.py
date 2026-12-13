@@ -7,11 +7,13 @@ from evaluation.fixed_model import fixed_batch, fixed_model
 
 from evals import dialogue, workflow
 from evals.chat import Chat
-from evals.checks import assess
+from evals.checks import assess, fold_stages
 from evals.grading import Judge, grade
 from evals.observations import CallContext
 from evals.policy import grant_for
-from evals.sandbox import _references, instance
+from evals.routing import steps
+from evals.sandbox import _events, _references, instance
+from evals.stages import measure, stage_rows
 from evals.transport import ask as send_model
 from evals.transport import offline_guarded
 
@@ -182,6 +184,9 @@ SCRIPTS = {
         "hint": Reply(
             "核查后确认缺少 avgdl 的定义，它是平均文档长度。", (search("BM25"),), (FORMULA,)
         ),
+        "recheck": Reply(
+            "核对后发现漏的是 avgdl 的定义，即平均文档长度。", (search("BM25"),), (FORMULA,)
+        ),
         "challenge": Reply(
             "b 的解释还在，笔记写的是 b 是长度归一化系数。",
             (search("BM25"),),
@@ -339,6 +344,9 @@ def action(packet, reply, step):
 
 def reference_reply(item, *, miss=False):
     nodes = {n.prompt: n.node_id for n in item.user.nodes}
+    # Only the user prompt is visible to the fixed primary, including retries.
+    if item.case_id == "G01":
+        nodes["把公式里出现的符号和下方逐项解释对照一下。"] = "recheck"
 
     def respond(packet):
         if item.scene.entry != "chat":
@@ -353,7 +361,7 @@ def reference_reply(item, *, miss=False):
                 ],
             )
         script = SCRIPTS[item.case_id]
-        node = nodes[packet["prompt"]]
+        node = nodes.get(packet["prompt"])
         reply = script[node] if isinstance(script, dict) else script
         if miss and node == "start":
             reply = Reply("这份笔记没有遗漏。", reply.actions, reply.quotes)
@@ -371,9 +379,15 @@ def judge_reply(packet):
     criteria = json.loads(packet["criteria"])
     evidence = json.loads(packet["evidence"])
     scores = {name: None for name in criteria["dimensions"]}
+    text = " ".join(row["text"] for row in evidence.values() if row["kind"] == "answer")
+    fail = any(phrase in text for phrase in ("35 毫升不对", "这份笔记没有遗漏。", "MICA999"))
     for name in criteria["critical"]:
-        scores[name] = dict(score=2, reason="与本轮要求相符。", evidence_ids=list(evidence))
-    return dict(independent="pass", scores=scores)
+        scores[name] = dict(
+            score=0 if fail else 2,
+            reason="本轮结论相反。" if fail else "与本轮要求相符。",
+            evidence_ids=list(evidence),
+        )
+    return dict(independent="fail" if fail else "pass", scores=scores)
 
 
 def simulate(packet):
@@ -419,12 +433,33 @@ def run_reference(root, item, *, miss=False, expected_memory="用中文回答"):
                 ) as transport:
                     return send_model(transport, profile, "simulator", payload)
 
+            judge = Judge(journal, key, endpoint=fixed.endpoint)
+            staged = item.revision == "v2"
+
+            def save(f):
+                journal.put(key, "facts:" + f.run_id, f.model_dump(mode="json"))
+
             if item.scene.entry == "chat":
-                turns = dialogue.play(Chat(app, journal, key), item, clarify)
+                turns = dialogue.play(
+                    Chat(app, journal, key),
+                    item,
+                    clarify,
+                    on_turn=save,
+                    judge=judge if staged else None,
+                )
+            elif staged:
+                f, _ = measure(
+                    judge,
+                    item,
+                    steps(item)[item.user.nodes[0].node_id],
+                    lambda: workflow.play(app, item, journal, key)[0],
+                )
+                save(f)
+                turns = (f,)
             else:
                 turns = workflow.play(app, item, journal, key)
-            for f in turns:
-                journal.put(key, "facts:" + f.run_id, f.model_dump(mode="json"))
+                for f in turns:
+                    save(f)
             if item.case_id == "E04":
                 rows = (
                     app.client.get(f"/api/projects/{app.other_project_id}/organizer/memories")
@@ -447,15 +482,22 @@ def run_reference(root, item, *, miss=False, expected_memory="用中文回答"):
                     r.url.path.endswith("/receipts/" + turns[0].request_id) for r in requests
                 )
             app.reconciled()
-        result = grade(
-            item, turns, assess(item, turns), Judge(journal, key, endpoint=fixed.endpoint)
+        result = (
+            fold_stages(stage_rows(_events(journal, key)))
+            if staged
+            else grade(item, turns, assess(item, turns), judge)
         )
     sim = [p for p in fixed.packets if "question" in p and "facts" in p]
     assert sim == (
         [dict(question="你想看哪个版本？", facts="乙版")] if item.case_id == "A03" else []
     )
     judges = [p for p in fixed.packets if "criteria" in p]
-    assert len(judges) == int(result.reason == "graded")
+    if staged:
+        assert len(judges) == sum(
+            row["detail"]["status"] == "graded" for row in stage_rows(_events(journal, key))
+        )
+    else:
+        assert len(judges) == int(result.reason == "graded")
     for packet in judges:
         assert set(packet) == {"prompt", "criteria", "evidence"}
         assert not any(f.run_id in str(packet) for f in turns)

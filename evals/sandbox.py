@@ -39,6 +39,7 @@ from .journal import Journal, _private
 from .observations import CallContext
 from .policy import grant_for
 from .profile import Profile, _digest
+from .routing import steps
 from .transport import direct, guarded, offline_guarded
 
 _MARKER = ".studyroute-attempt.json"
@@ -97,7 +98,13 @@ def _chat_intent(journal, key, case, data, events, request, *, body=None, spec=N
         return None
     session = data["session_id"]
     submit = events.get(f"chat:submit:{request}", {})
-    node = next((n for n in case.user.nodes if n.node_id == submit.get("node_id")), None)
+    step = steps(case).get(submit.get("node_id"))
+    node = step.node if step else None
+    if case.revision == "v2":
+        from .dialogue import expected_node
+
+        if not node or node.node_id != expected_node(journal, key, case, events, session):
+            return "authorization"
     if (
         not node
         or submit.get("session_id") != session

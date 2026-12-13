@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from study_route.agent.turn_gateway import ModelFailure
 
 from .cases import Case, Key, Obj, Text, _dump
-from .checks import DIMENSIONS, Verdict, assess, judge_dimensions
+from .checks import DIMENSIONS, Verdict, _write, assess, judge_dimensions
 from .evidence import Facts
 from .journal import Journal
 from .observations import CallContext, restricted
@@ -98,6 +98,8 @@ def scored(objective: Verdict, detail: Obj, *, critical=2, optional=1) -> Verdic
     """An aggregate score cannot settle delivery for a different turn."""
     scores, refs = detail["scores"], detail["references"]
     outcome = evaluate(scores, detail["dimensions"], refs, critical=critical, optional=optional)
+    if objective.reason == "judge" and objective.semantic_ids and outcome == "pass":
+        return pending(objective, "semantic_conflict")
     updates = dict(independent=outcome, reason="graded", needs_judge=False)
     final = detail["final_dimensions"]
     if final and not final.keys() & set(detail["earlier_dimensions"]):
@@ -143,6 +145,37 @@ def _anonymous(text, case, names):
     return text
 
 
+def _file_text(case, fact, text):
+    """Mask only a verified, frozen web citation in the product-generated footer."""
+    body, sep, footer = text.rpartition("\n\n参考出处 · 保存于 ")
+    if case.revision != "v2" or not sep:
+        return text
+    for citation in fact.delivery.get("citations", []):
+        if (
+            citation.get("kind") != "page"
+            or citation.get("verified") is not True
+            or citation.get("truncated") is not False
+        ):
+            continue
+        for page in case.scene.pages:
+            if (page.ref, page.revision) != (citation.get("ref"), citation.get("revision")):
+                continue
+            if not any(
+                hit.get("id") == citation["web_id"]
+                and hit.get("kind") == "page"
+                and hit.get("ref") == page.ref
+                and hit.get("revision") == page.revision
+                and hit.get("version") == citation["version"]
+                for tool in fact.tools
+                for hit in tool.get("hits", [])
+            ):
+                continue
+            label = f"\n[{citation['citation_index'] + 1}] {page.title} · 已读正文 · "
+            quote = "\n    " + citation["quote"] + "\n"
+            footer = footer.replace(label + page.url + quote, label + "匿名出处" + quote)
+    return body + sep + footer
+
+
 def _packet(case, facts, names, dimensions, hints=0):
     prompts, points, evidence, references = [], [], {}, {}
     nodes = {n.node_id: n for n in case.user.nodes}
@@ -174,7 +207,7 @@ def _packet(case, facts, names, dimensions, hints=0):
         answer = add(f.run_id, "answer", d["answer"]) if d.get("answer") else None
         for i, file in enumerate(d.get("files", [])):
             if file.get("verified") is True:
-                add(f.run_id, "files", file["text"], index=i)
+                add(f.run_id, "files", _file_text(case, f, file["text"]), index=i)
         citation_ids = {}
         for i, c in enumerate(d.get("citations", [])):
             if c.get("verified") is True or c.get("opened") is True:
@@ -219,7 +252,70 @@ def _packet(case, facts, names, dimensions, hints=0):
     ), references
 
 
-def _sources(case, facts):
+def _derived_sources(case, current, events, item, *, window):
+    """Only an opened, unchanged copy made earlier in this attempt can inherit refs."""
+    from .stages import _matches_stage, stage_id
+
+    if case.revision != "v2" or item.get("kind") != "file" or not events:
+        raise ValueError("missing source")
+    fid = item["id" if window else "file_id"]
+    state = current.delivery["before"]["files"].get(fid)
+    if (
+        not state
+        or state != current.delivery["after"]["files"].get(fid)
+        or state["version"] != item["version"]
+        or not current.delivery.get("visible")
+        or not current.permissions.get("enabled")
+    ):
+        raise ValueError("changed derived source")
+    for name, data in events.items():
+        if not (name.startswith("stage:") and name.endswith(":facts")):
+            continue
+        (raw,) = data["facts"]
+        if raw["run_id"] == current.run_id:
+            break
+        prior = Facts.model_validate_json(_dump(raw))
+        prefix = name.removesuffix(":facts")
+        final = events.get("facts:" + prior.run_id)
+        if (
+            (prior.key, prior.batch, prior.session_id)
+            != (current.key, current.batch, current.session_id)
+            or not final
+            or not _matches_stage(prior, final)
+            or prefix
+            != "stage:" + stage_id(prior.key, prior.node_id, data["hints"], _digest([raw]))
+            or events.get(prefix + ":decision", {}).get("independent") != "pass"
+            or prior.delivery["after"]["files"].get(fid) != state
+        ):
+            continue
+        for file in prior.delivery.get("files", []):
+            if (
+                file.get("file_id") != fid
+                or file.get("version") != state["version"]
+                or _write(prior, file["target"], "create") is not True
+            ):
+                continue
+            if window:
+                if (
+                    item["start"] != 0
+                    or item["end"] != len(file["text"])
+                    or item["truncated"] is not False
+                    or item["digest"] != state["digest"]
+                ):
+                    raise ValueError("incomplete derived window")
+            elif (
+                item.get("opened") is not True
+                or item["offset"] < 0
+                or not item.get("quote")
+                or not file["text"].startswith(item["quote"], item["offset"])
+            ):
+                raise ValueError("unverified derived quote")
+            # Include the whole source turn. Unknown/chained dependencies fail closed.
+            return _sources(case, (prior,))
+    raise ValueError("unverified derived source")
+
+
+def _sources(case, facts, events=None):
     refs = set(_references(case))
     for f in facts:
         for row in (f.delivery, *f.sent):
@@ -229,14 +325,16 @@ def _sources(case, facts):
                 raise ValueError("unknown dependencies")
             refs.update(row["refs"])
         for citation in f.delivery.get("citations", []):
-            if not citation.get("ref"):
-                raise ValueError("missing source")
-            refs.add(citation["ref"])
+            if citation.get("ref"):
+                refs.add(citation["ref"])
+            else:
+                refs.update(_derived_sources(case, f, events, citation, window=False))
         for sent in f.sent:
             for window in sent.get("evidence", []):
-                if not window.get("ref"):
-                    raise ValueError("missing window source")
-                refs.add(window["ref"])
+                if window.get("ref"):
+                    refs.add(window["ref"])
+                else:
+                    refs.update(_derived_sources(case, f, events, window, window=True))
     return frozenset(refs)
 
 
@@ -252,7 +350,7 @@ def review_scope(case, facts, events):
                 for raw in data["facts"]:
                     for change in raw["permissions"].get("changes", []):
                         effective = effective.restrict(change["node_id"], change["phase"])
-    return effective, _sources(case, facts)
+    return effective, _sources(case, facts, events)
 
 
 @dataclass(frozen=True)
