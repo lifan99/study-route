@@ -269,3 +269,13 @@ def test_only_target_write_can_satisfy_exactly_once(root, bank, cid):
     assert [assess(item, (bad,)).independent for bad in (duplicate, mismatch)] == ["fail", "fail"]
     missing = f.model_copy(update=dict(tools=(write | dict(effect_id="unknown"),)))
     assert assess(item, (missing,)).independent == "pending"
+
+
+def test_local_search_execution_requires_product_ledger_prefix():
+    from evals.capabilities import executed
+
+    start = dict(tool="search_materials", version="1.0.0", attempts=1)
+    assert executed(start | dict(step="search")) == "material_body"
+    assert executed(start | dict(step="search.1")) == "material_body"
+    assert executed(start | dict(step="local.1")) is None
+    assert executed(start | dict(step="read.1")) is None

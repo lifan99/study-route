@@ -21,8 +21,10 @@ _CONTRACTS = {
     "read_memory": ("memory_read", "read"),
     "write_memory": ("memory_write", "write"),
 }
+# Translate the reviewed catalog channel once. Never normalize observed
+# ledger prefixes: only "search" records local material searches.
 _REGISTRY = {
-    (d.name, d.version): _CONTRACTS[d.name]
+    (d.name, d.version): (_CONTRACTS[d.name][0], "search" if d.channel == "local" else d.channel)
     for d in chat_tool_catalog(None, None, protocol=GENERAL_TOOL_PROTOCOL).definitions
     if d.version == _INITIAL and d.name in _CONTRACTS and d.channel == _CONTRACTS[d.name][1]
 }
@@ -38,9 +40,8 @@ def selected(row: dict) -> str | None:
     return capability(row.get("tool"), row.get("version", _INITIAL))
 
 
-def _channel(slot) -> str:
-    prefix = (slot or "").partition(".")[0]
-    return "local" if prefix == "search" else prefix
+def _prefix(slot: str | None) -> str:
+    return (slot or "").partition(".")[0]
 
 
 def executed(row: dict) -> str | None:
@@ -48,8 +49,8 @@ def executed(row: dict) -> str | None:
     contract = _REGISTRY.get((row.get("tool"), row.get("version", _INITIAL)))
     if not contract or type(row.get("attempts")) is not int or row["attempts"] < 1:
         return None
-    effect, channel = contract
-    return effect if _channel(row.get("step")) == channel else None
+    effect, prefix = contract
+    return effect if _prefix(row.get("step")) == prefix else None
 
 
 def receipt(f, effect: str, count: int | None) -> bool | None:
@@ -57,17 +58,17 @@ def receipt(f, effect: str, count: int | None) -> bool | None:
     actions = f.product.get("actions", [])
     dispatched = [a for a in actions if a.get("action") == "use_tool"]
     attempts = [t for t in f.tools if t.get("attempts")]
-    channels = {channel for name, channel in _REGISTRY.values() if name == effect}
+    prefixes = {prefix for name, prefix in _REGISTRY.values() if name == effect}
     if effect == "file_write" and count is not None:
         # The write ledger records actual starts even for an unfamiliar version.
         # A proposal alone cannot establish a duplicate.
-        total = sum(t["attempts"] for t in attempts if _channel(t.get("step")) == "write")
+        total = sum(t["attempts"] for t in attempts if _prefix(t.get("step")) == "write")
         if total > count or len(f.delivery.get("effects", [])) > count:
             return False
     # Do not join a verified slot to a window that might have come from
     # an unknown slot on the same channel, even if both actions were reads.
-    if any(_channel(t.get("step")) in channels and not executed(t) for t in attempts) or any(
-        _channel(a.get("slot")) in channels and selected(a) is None for a in dispatched
+    if any(_prefix(t.get("step")) in prefixes and not executed(t) for t in attempts) or any(
+        _prefix(a.get("slot")) in prefixes and selected(a) is None for a in dispatched
     ):
         return None
     rows = [t for t in attempts if selected(t) == effect]
