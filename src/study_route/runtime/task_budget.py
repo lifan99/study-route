@@ -268,15 +268,18 @@ def settle(db, tid: str, step: str, attempt: int, usage: dict | None) -> None:
     if usage.get("sent") is False and len(usage) == 1:
         # Only a trusted transport/reconciler may assert this. Preserve the physical
         # attempt sequence, but release the call slot for the next owner.
-        call = ledger.call(db, tid, step)
-        if call:
-            if call["attempts"] != attempt or call["state"] != "sent" or call["usage"] != "{}":
-                return
-            db.execute(
+        # Reaping a stopped worker changes sent to unknown. Only clear this
+        # attempt's debit, leaving the turn and its ownership fence untouched.
+        if (
+            ledger.call(db, tid, step)
+            and not db.execute(
                 """UPDATE runtime_calls SET state='prepared',max_tokens=0
-                    WHERE turn_id=? AND step=? AND attempts=?""",
+               WHERE turn_id=? AND step=? AND attempts=?
+                 AND state IN ('sent','unknown') AND usage='{}'""",
                 key,
-            )
+            ).rowcount
+        ):
+            return
         state = "unsent"
         cost = None
     elif not ledger.is_action(step):

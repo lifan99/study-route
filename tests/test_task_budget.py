@@ -433,3 +433,60 @@ def test_external_flat_rate_and_definite_non_dispatch(tmp_path):
     with service._write() as db:
         assert b.billing(db, task_id) == (13, 0, False)
         assert b.remaining(db, task_id).max_external == 3
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_definite_unsent_after_shutdown_requires_fresh_owner(tmp_path, partial):
+    from test_task_commands import issue
+
+    from study_route.runtime import ledger, store
+    from study_route.runtime import task_budget as b
+    from study_route.runtime.contracts import Conflict
+
+    service, task_id, stale = configured(tmp_path, quote=b.Quote(100, 2, 3), money=100000)
+    tid, step = stale.tid, "decide.1"
+    receipts = []
+
+    def timeout(_, before_send, on_usage, **kwargs):
+        before_send()
+        receipts.append(on_usage)
+        if partial:
+            on_usage({"total_tokens": 5})
+        raise TimeoutError
+
+    with pytest.raises(TimeoutError):
+        stale.model(step, timeout, max_tokens=100)
+    service.stop_instance()  # Calls ledger.abandon before a reconciler can respond.
+    with service._write() as db:
+        row = store.load(db, stale.pid, tid)
+        assert row["phase"] == "reconciliation_required"
+        assert ledger.call(db, tid, step)["state"] == "unknown"
+        b.settle(db, tid, step, 2, {"sent": False})
+        assert b.billing(db, task_id) == (0, 500, True)
+        b.settle(db, tid, step, 1, {"sent": False})
+        if partial:
+            assert ledger.call(db, tid, step)["state"] == "unknown"
+            assert b.billing(db, task_id) == (0, 500, True)
+            return
+        assert b.billing(db, task_id) == (0, 0, False)
+        assert ledger.call(db, tid, step)["state"] == "prepared"
+        b.settle(db, tid, step, 1, {"sent": False})
+        assert b.remaining(db, task_id).max_model_calls == 8
+        assert store.load(db, stale.pid, tid)["phase"] == "reconciliation_required"
+        # The trusted reconciler owns the existing phase transition. A cost
+        # notification alone must never revive an executor or remove a pause.
+        store.transition(db, service, row, "interrupted", reason="worker_lost")
+    receipts[0]({"prompt_tokens": 3, "completion_tokens": 2})
+    assert service.calls(stale.pid, tid).calls[0].usage == {}
+    with pytest.raises(Conflict):
+        stale.model(step, success)
+    assert service.claim() is None
+    issue(service, stale.pid, tid, "resume")
+    resumed = service.claim()
+    assert resumed.generation > stale.generation
+    service._gateway(resumed).model(step, success)
+    with service._write() as db:
+        b.settle(db, tid, step, 1, {"sent": False})
+        assert ledger.call(db, tid, step)["attempts"] == 2
+        assert b.billing(db, task_id) == (12, 0, False)
+        assert b.remaining(db, task_id).max_model_calls == 7
