@@ -198,10 +198,13 @@ def _instruction(prompt: str, change: Change) -> tuple[int, int] | None:
 
 
 def _rejected(db, tid, change):
+    # Plain clarifications share runtime_answers. CASE guards JSON parsing regardless of join order.
     return db.execute(
         """SELECT 1 FROM runtime_effects e JOIN runtime_waits w USING(turn_id,step)
            JOIN runtime_answers a USING(turn_id,wait_id)
-           WHERE e.turn_id=:tid AND json_extract(a.answer,'$.choice')='reject'
+           WHERE e.turn_id=:tid
+           AND CASE WHEN json_valid(a.answer) AND json_extract(w.card,'$.kind')='decision'
+                    THEN json_extract(a.answer,'$.choice') END='reject'
            AND json_extract(e.draft,'$.area')=:area
            AND (((json_extract(e.draft,'$.target')=:target
                   OR json_extract(e.draft,'$.target_hash')=:target_hash)
