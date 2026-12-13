@@ -146,7 +146,8 @@ def _effects_confirmed(goal, facts):
 def _file_complete(item, facts):
     """A terminal slice proves only its own end, not a whole file."""
     path = item["check"]
-    if path not in item["quote"]:
+    # File obligations quote exactly one relative path, including its directories.
+    if path != item["quote"]:
         return False
     cursor = 0
     identity = None

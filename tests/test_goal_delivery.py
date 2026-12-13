@@ -393,32 +393,32 @@ def test_amended_task_rechecks_preserved_work_without_repeating(tmp_path, amendm
     assert assess(goal, (replace(fact, refs=("effect:other",)),), review).state == "partial"
 
 
+def file_fact(name, char, offset=0, next_offset=None, version=1):
+    catalog = chat_tool_catalog(None, None, protocol=4)
+    context = BindContext(TurnView(may_use_files=True), "")
+    args = {"file_id": char * 32, "version": version, "offset": offset}
+    bound = catalog.bind(catalog.get("read_file"), args, context)
+    info = args | dict(kind="file", path=name, text="正文", next_offset=next_offset)
+    return catalog.fact(bound, ToolResult("read", information=info))
+
+
 def test_file_check_requires_every_named_version_from_start_to_finish():
     from study_route.agent.completion import assess
 
-    catalog = chat_tool_catalog(None, None, protocol=4)
-    context = BindContext(TurnView(may_use_files=True), "读完甲.md、乙.md")
-
-    def read(name, char, offset=0, next_offset=None, version=1):
-        args = {"file_id": char * 32, "version": version, "offset": offset}
-        bound = catalog.bind(catalog.get("read_file"), args, context)
-        info = args | dict(kind="file", path=name, text="正文", next_offset=next_offset)
-        return catalog.fact(bound, ToolResult("read", information=info))
-
     names = ["甲.md", "乙.md"]
     items = [{"quote": n, "kind": "file_slice", "check": n} for n in names]
-    goal = {"original": context.prompt, "items": items, "answer": "甲乙已读"}
+    goal = {"original": "读完甲.md、乙.md", "items": items, "answer": "甲乙已读"}
     review = done(*names)
-    first = read("甲.md", "a", next_offset=2)
-    last = read("甲.md", "a", offset=2)
-    other = read("乙.md", "b")
+    first = file_fact("甲.md", "a", next_offset=2)
+    last = file_fact("甲.md", "a", offset=2)
+    other = file_fact("乙.md", "b")
     for facts in (
         (first,),
         (first, last),
         (last, other),
         (first, other),
-        (first, read("甲.md", "a", offset=2, version=2), other),
-        (first, read("甲.md", "c", offset=2), other),
+        (first, file_fact("甲.md", "a", offset=2, version=2), other),
+        (first, file_fact("甲.md", "c", offset=2), other),
         (first, replace(last, refs=other.refs), other),
     ):
         assert assess(goal, facts, review).state != "complete"
@@ -443,3 +443,17 @@ def test_passage_requires_exact_checked_reference():
     found = replace(fact, refs=("passage:b",))
     assert assess(goal, (replace(found, complete=False),), done(prompt)).state != "complete"
     assert assess(goal, (found,), done(prompt)).state == "complete"
+
+
+def test_nested_filename_cannot_reuse_root_file_coverage():
+    from study_route.agent.completion import assess
+
+    names = ("甲.md", "备份/甲.md")
+    root, backup = file_fact(names[0], "a"), file_fact(names[1], "b")
+    items = [{"quote": n, "kind": "file_slice", "check": n} for n in names]
+    goal = {"original": "读完甲.md和备份/甲.md", "items": items, "answer": "两份已读"}
+    wrong = goal | {"items": [items[0], items[1] | {"check": names[0]}]}
+    assert assess(wrong, (root,), done(*names)).state == "partial"
+    assert assess(wrong, (root, backup), done(*names)).state == "partial"
+    assert assess(goal, (root,), done(*names)).state == "partial"
+    assert assess(goal, (root, backup), done(*names)).state == "complete"

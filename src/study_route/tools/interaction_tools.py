@@ -132,7 +132,7 @@ def definitions(*, native=False):
                 ToolDefinition(
                     name="declare_goal",
                     version="1.0.0",
-                    description="仅复合任务登记必要成果。quote 逐字取自当前目标，kind 为 answer、effect、directory 或所需事实类型。check 填验收要求，effect 填实际操作 create、append、overwrite 或 delete，directory 填完整筛选词或 * 表示无筛选。读完整文件用 file_slice，check 填 quote 中的完整相对路径。其他来源填精确引用标识，段落用 passage: 加段落编号。不得移除已有项，不能据此批准操作。",
+                    description="仅复合任务登记必要成果。quote 逐字取自当前目标，kind 为 answer、effect、directory 或所需事实类型。check 填验收要求，effect 填实际操作 create、append、overwrite 或 delete，directory 填完整筛选词或 * 表示无筛选。读完整文件用 file_slice，每份文件单列一项，quote 和 check 都只填同一个完整相对路径。其他来源填精确引用标识，段落用 passage: 加段落编号。不得移除已有项，不能据此批准操作。",
                     parameters=Declaration,
                     channel="interaction",
                     visible=lambda view: view.compound,
