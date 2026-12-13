@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from study_route.tracing.calls import TraceSink
 
-from . import gateway, interactions, ledger, store
+from . import gateway, interactions, ledger, store, tasks
 from .contracts import (
     ActivitySubmission,
     Answer,
@@ -38,6 +38,7 @@ from .native import (
     Ownership,
     Publication,
 )
+from .tool_budget import NATIVE_TOOL_PROTOCOL
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,33 @@ class TurnService:
         self.accepting = accepting
         self.chat_accepting = accepting
         self.lease_seconds = lease_seconds
+        chat = self.capabilities.get("chat")
+        self._task_chat = isinstance(chat, gateway.GatewayCapability) and (
+            getattr(chat.ports, "tool_protocol_version", None) == NATIVE_TOOL_PROTOCOL
+        )
+        self._instance = uuid4().hex
+        self._renew_at = 0.0
+
+    def _renew(self, db, *, stopping=False):
+        for row in tasks.renew(db, self._instance, stopping=stopping):
+            if ledger.abandon(db, row["id"]):
+                store.transition(
+                    db, self, row, "reconciliation_required", reason="external_result_unknown"
+                )
+            elif row["phase"] == "running":
+                store.transition(db, self, row, "interrupted", reason="worker_lost")
+
+    def start_instance(self) -> None:
+        if self._task_chat:
+            with self._write() as db:
+                self._renew(db)
+            self._renew_at = time.monotonic() + tasks.INSTANCE_LEASE / 3
+
+    def stop_instance(self) -> None:
+        if self._task_chat:
+            with self._write() as db:
+                self._renew(db, stopping=True)
+            self._renew_at = 0.0
 
     @contextmanager
     def _write(self, *, check_stop: str | None = None) -> Iterator[sqlite3.Connection]:
@@ -185,7 +213,6 @@ class TurnService:
             VALUES(?,?,?,?,?,?,'queued') RETURNING *""",
             (tid, project_id, req.capability, cap.version, cap.replay_safe, req.prompt),
         ).fetchone()
-        self.projection.reserve(db, project_id, tid, req, editions)
         if isinstance(cap, gateway.GatewayCapability):
             ledger.pin(
                 db,
@@ -196,6 +223,9 @@ class TurnService:
                 cap.ports.route_id,
                 cap.ports.dispatch_blocker(project_id, editions),
             )
+        if self._task_chat and req.capability == "chat":
+            tasks.admit(db, project_id, req.session_id, req.submission_id, tid, req.model_dump())
+        self.projection.reserve(db, project_id, tid, req, editions)
         return store.snapshot(store.transition(db, self, row, "queued"))
 
     def _admit_activity(self, db, project_id, req, cap):
@@ -505,6 +535,8 @@ class TurnService:
         A safe interrupted step waits for its pinned implementation. A potentially
         dispatched external operation remains visible for reconciliation.
         """
+        if self._renew_at and time.monotonic() >= self._renew_at:
+            self.start_instance()
         query = "SELECT id FROM runtime_turns WHERE phase='running' AND lease_until<=? LIMIT 1"
         with closing(self.open_db()) as reader:
             if reader.execute(query, (time.time(),)).fetchone() is None:
@@ -546,24 +578,36 @@ class TurnService:
             route = cap.ports.route_id if isinstance(cap, gateway.GatewayCapability) else None
             return route == row["route_id"]
 
-        with closing(self.open_db()) as reader:
-            candidates = reader.execute("""SELECT t.id,t.project_id,t.capability,t.capability_version,t.native_route,s.route_id
+        def select(db):
+            candidates = db.execute("""SELECT t.id,t.project_id,t.capability,t.capability_version,t.native_route,s.route_id
                 FROM runtime_turns t LEFT JOIN runtime_gateway_scopes s ON s.turn_id=t.id
                 WHERE t.phase IN ('queued','interrupted') ORDER BY t.rowid""")
-            selected = next(
-                (r for r in candidates if r["id"] not in local_running and matches(r)),
-                None,
-            )
-        if selected is None:
+            for candidate in candidates:
+                tid = candidate["id"]
+                if tid in local_running or not matches(candidate):
+                    continue
+                if (
+                    self._task_chat
+                    and candidate["capability"] == "chat"
+                    and not tasks.claimable(db, tid)
+                ):
+                    continue
+                return candidate
             return None
-        cap = self.capabilities[selected["capability"]]
+
+        with closing(self.open_db()) as reader:
+            if select(reader) is None:
+                return None
         with self._write() as db:
+            # A peer may have taken the hinted job or its session. Re-run the full
+            # selection while holding the write lock, including pinned route checks.
+            if self._renew_at and not tasks.instance_valid(db, self._instance):
+                self._renew(db)
+            selected = select(db)
+            if selected is None:
+                return None
+            cap = self.capabilities[selected["capability"]]
             row = store.load(db, selected["project_id"], selected["id"])
-            if row["phase"] not in {"queued", "interrupted"}:
-                return None
-            pinned = ledger.scope(db, row["id"])
-            if (pinned["route_id"] if pinned else None) != selected["route_id"]:
-                return None
             if cap.replay_safe != bool(row["replay_safe"]):
                 store.transition(
                     db, self, row, "reconciliation_required", reason="capability_changed"

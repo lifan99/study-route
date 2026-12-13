@@ -4,7 +4,7 @@ import json
 import sqlite3
 import time
 
-from study_route.runtime import interactions
+from study_route.runtime import interactions, tasks
 from study_route.runtime.contracts import ActivitySubmission, Denied, Submission
 
 from . import chat_context, learning_handoff
@@ -152,6 +152,7 @@ class ActivityProjection:
                 editions,
                 web_route=self.web_route,
                 gateway=self.chat_gateway,
+                defer_history=tasks.is_task_turn(db, turn_id),
             )
 
     def record_operation(self, db, row):
@@ -189,6 +190,13 @@ class ActivityProjection:
         if row["artifact"] is not None:
             return publish_artifact(db, row)
         phase, reason = row["phase"], row["reason"]
+        if (
+            row["capability"] == "chat"
+            and phase == "running"
+            and row["generation"] == 1
+            and tasks.is_task_turn(db, row["id"])
+        ):
+            chat_context.bind_history(db, row["project_id"], row["id"], self.chat_gateway)
         text, question = row["result"], row["question"]
         state = {"waiting_input": "awaiting_answer", "reconciliation_required": "interrupted"}.get(
             phase, phase

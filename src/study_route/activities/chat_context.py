@@ -6,6 +6,7 @@ from dataclasses import asdict
 
 from study_route.materials import library, turn_evidence
 from study_route.materials.quotes import original_quote
+from study_route.runtime import ledger
 from study_route.runtime.contracts import Conflict, Submission
 from study_route.runtime.gateway import Failure
 from study_route.source_library import scope, selection
@@ -146,51 +147,24 @@ def _private_binding(row: sqlite3.Row | None) -> bool:
     )
 
 
-def freeze(
-    db: sqlite3.Connection,
-    pid: str,
-    tid: str,
-    req: Submission,
-    spec: jobs.Request,
-    editions: dict[str, str],
-    *,
-    web_route: str | None = None,
-    gateway=None,
-) -> None:
-    from .chat_turn import CHAT_STAGE_OUTPUT_TOKENS
-
-    authority = (
-        tool_scope.freeze(db, pid, tid, gateway, memories=req.memory and not spec.source)
-        if gateway
-        else None
-    )
-    private = not authority or authority["private"]
-    selection.touch_session(db, pid, spec.session_id)
-    grant = getattr(editions, "pin", None)
-    if grant:
-        db.execute("INSERT OR REPLACE INTO library_model_routes VALUES(?,?)", (pid, grant.route))
-    parent = _parent(db, pid, spec, editions) if private else None
-    # A recent attachment/import is private even if its reply is ineligible for V2
-    # history. A goal or ordinary memories alone do not make a query a private binding.
-    recent = parent or (
-        _previous_chat(db, pid, spec.session_id) if web_route and spec.session_id else None
-    )
-    private_history = _private_binding(recent)
-    epoch = organizer.memory_epoch(db, pid)
+def _history(
+    db, pid, spec, editions, parent, epoch, gateway, ctx, seed, private_history, *, route=None
+):
+    """Bind completed pairs within the frozen authority. Never mint new grants here."""
     history_ids = []
     history = []
     previous_quotes = []
-    seed = {}
-    required = req.source_required or spec.source is not None
-    if spec.source:
-        if editions != {spec.source.material_id: spec.source.version}:
-            raise Conflict("选段只能绑定到本轮唯一的资料版本")
-        for passage in jobs._selected_passage(db, pid, spec.source):
-            seed[passage["id"]] = turn_evidence.reference(passage)
+    authority = ctx.get("tool_scope")
+    grant = getattr(editions, "pin", None)
+    required = ctx["source_required"]
     first = parent["id"] if parent else None
     budget = 6000
     while parent and len(history) < 4:
         private_history = private_history or _private_binding(parent)
+        if route is not None:
+            previous = ledger.scope(db, parent["id"])
+            if not previous or previous["route_id"] != route:
+                break
         if authority:
             try:
                 prior = tool_scope.pin(db, pid, parent["id"], gateway.model.route_id)
@@ -212,9 +186,9 @@ def freeze(
             "SELECT parent,memory FROM runtime_chat_context WHERE turn_id=?", (parent["id"],)
         ).fetchone()
         reply = json.loads(parent["output"])
-        if req.parent_run_id and parent["id"] == first:
+        if spec.parent_run_id and parent["id"] == first:
             required = required or requires_source(db, first, reply)
-        if not req.memory or (old and not old["memory"]) or (stamp[0] if stamp else 0) != epoch:
+        if not spec.memory or (old and not old["memory"]) or (stamp[0] if stamp else 0) != epoch:
             break
         pair = {"prompt": saved.prompt}
         clarifications = jobs._clarifications(db, parent["id"])
@@ -266,6 +240,104 @@ def freeze(
             parent = _previous_chat(db, pid, saved.session_id, before=parent["id"])
         else:
             break
+    ctx.update(
+        history=list(reversed(history)), previous_quotes=previous_quotes, source_required=required
+    )
+    if authority:
+        ctx["history_ids"] = list(reversed(history_ids))
+    return first, private_history
+
+
+def bind_history(db, pid, tid, gateway):
+    """Only the first successful claim can fill the deferred history and seed."""
+    run = jobs.load(db, pid, tid)
+    spec = jobs.Request.model_validate_json(run["spec"])
+    if not spec.session_id and not spec.parent_run_id:
+        return
+    try:
+        ctx, verified = checked_context(db, pid, tid)
+        authority = ctx.get("tool_scope")
+        if authority and (not authority["private"] or not gateway):
+            return
+        editions = verified if verified is not None else ctx["editions"]
+        parent = _parent(db, pid, spec, editions)
+        if not parent:
+            return
+        seed = {ref["passage_id"]: ref for ref in ledger.evidence(db, tid)}
+        epoch = db.execute(
+            "SELECT epoch FROM runtime_chat_context WHERE turn_id=?", (tid,)
+        ).fetchone()[0]
+        first, private = _history(
+            db,
+            pid,
+            spec,
+            editions,
+            parent,
+            epoch,
+            gateway,
+            ctx,
+            seed,
+            False,
+            route=ledger.scope(db, tid)["route_id"],
+        )
+    except (Failure, Conflict, KeyError):
+        # Revoked or stale history cannot extend the original scope. Dispatch
+        # still checks the turn's own frozen sources and recipient independently.
+        return
+    if (private or ctx["source_required"]) and ctx.get("web", {}).get("mode") != "public":
+        ctx.pop("web", None)
+    db.execute(
+        "UPDATE runtime_chat_context SET parent=?,context=? WHERE turn_id=?",
+        (first, json.dumps(ctx, ensure_ascii=False), tid),
+    )
+    if seed:
+        db.execute(
+            """INSERT INTO runtime_calls(turn_id,step,state,generation,checkpoint)
+                     VALUES(?,'search.seed','completed',0,?)
+                     ON CONFLICT(turn_id,step) DO UPDATE SET checkpoint=excluded.checkpoint""",
+            (tid, json.dumps(list(seed.values()), ensure_ascii=False)),
+        )
+
+
+def freeze(
+    db: sqlite3.Connection,
+    pid: str,
+    tid: str,
+    req: Submission,
+    spec: jobs.Request,
+    editions: dict[str, str],
+    *,
+    web_route: str | None = None,
+    gateway=None,
+    defer_history=False,
+) -> None:
+    from .chat_turn import CHAT_STAGE_OUTPUT_TOKENS
+
+    authority = (
+        tool_scope.freeze(db, pid, tid, gateway, memories=req.memory and not spec.source)
+        if gateway
+        else None
+    )
+    private = not authority or authority["private"]
+    selection.touch_session(db, pid, spec.session_id)
+    grant = getattr(editions, "pin", None)
+    if grant:
+        db.execute("INSERT OR REPLACE INTO library_model_routes VALUES(?,?)", (pid, grant.route))
+    parent = _parent(db, pid, spec, editions) if private else None
+    # A recent attachment/import is private even if its reply is ineligible for V2
+    # history. A goal or ordinary memories alone do not make a query a private binding.
+    recent = parent or (
+        _previous_chat(db, pid, spec.session_id) if web_route and spec.session_id else None
+    )
+    private_history = _private_binding(recent)
+    epoch = organizer.memory_epoch(db, pid)
+    seed = {}
+    required = req.source_required or spec.source is not None
+    if spec.source:
+        if editions != {spec.source.material_id: spec.source.version}:
+            raise Conflict("选段只能绑定到本轮唯一的资料版本")
+        for passage in jobs._selected_passage(db, pid, spec.source):
+            seed[passage["id"]] = turn_evidence.reference(passage)
     prefs = (
         organizer.context(db, pid)
         if not authority and private and req.memory and not editions
@@ -282,8 +354,6 @@ def freeze(
         stage_output_cap=CHAT_STAGE_OUTPUT_TOKENS,
         answer_policy="review",
         reasoning_effort=req.reasoning_effort,
-        history=list(reversed(history)),
-        previous_quotes=previous_quotes,
         source_required=required,
         editions=editions,
         session_id=req.session_id,
@@ -301,10 +371,21 @@ def freeze(
     if authority:
         ctx.update(
             tool_scope=authority,
-            history_ids=list(reversed(history_ids)),
             attachment_ids=spec.attachment_ids,
             import_id=spec.import_id,
         )
+    first, private_history = _history(
+        db,
+        pid,
+        spec,
+        editions,
+        None if defer_history else parent,
+        epoch,
+        gateway,
+        ctx,
+        seed,
+        private_history,
+    )
     if spec.attachment_ids:
         ctx["attachments"] = jobs.attachment_text(db, pid, spec)
     if spec.import_id and not editions:
@@ -320,7 +401,7 @@ def freeze(
             or spec.question_id
             or spec.import_id
             or spec.attachment_ids
-            or required
+            or ctx["source_required"]
             or private_history
         )
         if web.available and (not mixed or (gateway and web.mode == "public")):

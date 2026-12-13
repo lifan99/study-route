@@ -83,9 +83,11 @@ def running(service: TurnService) -> Iterator[None]:
     """Reap even when admission is closed. Two slots isolate one blocked local step."""
     stop = Event()
     worker = Thread(target=_drive, args=(service, stop), name="zhibu-turn-worker", daemon=True)
+    service.start_instance()
     worker.start()
     try:
         yield
     finally:
         stop.set()
         worker.join(timeout=1)
+        service.stop_instance()

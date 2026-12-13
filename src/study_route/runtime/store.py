@@ -4,7 +4,7 @@ import json
 import sqlite3
 import time
 
-from . import interactions, ledger
+from . import interactions, ledger, tasks
 from .contracts import Action, Conflict, EventPage, EventRecord, Phase, Publisher, Snapshot
 
 MAX_CLAIMS = 64
@@ -55,6 +55,7 @@ def migrate(db: sqlite3.Connection) -> None:
     ledger.migrate(db)
     interactions.migrate(db)
     effects.migrate(db)
+    tasks.migrate(db)
 
 
 def load(db: sqlite3.Connection, project_id: str, turn_id: str) -> sqlite3.Row:
@@ -162,6 +163,8 @@ def transition(
         from . import effects
 
         effects.discard(db, row["id"])
+    if row["capability"] == "chat":
+        tasks.transition(db, updated)
     legacy = projection.publish(db, updated)
     db.execute(
         """INSERT INTO runtime_events(turn_id,seq,phase,revision,legacy_seq,wait_id,artifact_revision)
