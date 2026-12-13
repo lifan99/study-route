@@ -219,6 +219,7 @@ class WriteTool:
     apply: Callable
     stage: Callable | None = None
     after_commit: Callable | None = None
+    matches_receipt: Callable[[dict, dict, dict], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -250,7 +251,7 @@ class ToolDefinition:
                 raise ToolConfigurationError("写入服务只能绑定到写入工具")
             writer = self.execute
             callbacks = (writer.scope, writer.draft, writer.version, writer.apply)
-            for optional in (writer.stage, writer.after_commit):
+            for optional in (writer.stage, writer.after_commit, writer.matches_receipt):
                 if optional is not None:
                     callbacks += (optional,)
         for callback in (self.visible, self.normalize, self.restore, *callbacks):
@@ -414,6 +415,28 @@ class ToolCatalog:
         ):
             return definition.execute
         return None
+
+    def already_applied(
+        self, bound: BoundTool, prior: tuple[BoundTool, ...], results: list[dict]
+    ) -> bool:
+        """Match only actual, same-turn writes. Tools define their own duplicate semantics."""
+        if bound.channel != "write":
+            return False
+        writer = self.writer(bound.tool, bound.version)
+        if not writer or not writer.matches_receipt:
+            return False
+        receipts = {
+            r["slot"]: r["data"]
+            for r in results
+            if r["tool"] == bound.tool and r["status"] == "applied"
+        }
+        return any(
+            (old.tool, old.version) == (bound.tool, bound.version)
+            and not old.receipt_only
+            and old.slot in receipts
+            and writer.matches_receipt(bound.plan_arguments, old.plan_arguments, receipts[old.slot])
+            for old in prior
+        )
 
     def execute(self, bound: BoundTool, execution: ToolExecution) -> ToolResult:
         definition = self.get(bound.tool)

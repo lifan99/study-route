@@ -51,35 +51,19 @@ class Write(_Params):
         return self
 
 
-def repeated_save_as(plan, prior, observations):
-    """Only an applied create with a different target proves a save-as decision."""
-    if plan.get("tool") != "write_file":
-        return False
-    proposed = plan["arguments"]
-    if proposed["operation"] not in {"create", "overwrite"}:
-        return False
-    applied = {
-        item["slot"]: item["data"]
-        for item in observations
-        if item["tool"] == "write_file" and item["status"] == "applied"
-    }
-    for bound in prior:
-        receipt = applied.get(bound.slot)
-        if not receipt or (bound.tool, bound.version) != (plan["tool"], plan["tool_version"]):
-            continue
-        target = receipt.get("target")
-        original = bound.plan_arguments["path"]
-        if (
-            receipt.get("area") == "file"
-            and receipt.get("operation") == "create"
-            and receipt.get("version") == 1
-            and target
-            and target != original
-            and proposed["path"] in {original, target}
-            and proposed == (bound.plan_arguments | {"path": proposed["path"]})
-        ):
-            return True
-    return False
+def _repeated_save_as(proposed: dict, original: dict, receipt: dict) -> bool:
+    """After save-as, the same proposal may refer to the original or the actual copy."""
+    target = receipt.get("target")
+    return (
+        receipt.get("area") == "file"
+        and receipt.get("operation") == "create"
+        and receipt.get("version") == 1
+        and isinstance(target, str)
+        and target != original["path"]
+        and proposed["operation"] in {"create", "overwrite"}
+        and proposed["path"] in {original["path"], target}
+        and proposed == original | {"path": proposed["path"]}
+    )
 
 
 def _execute(gateway, operation, bound, execution):
@@ -136,6 +120,7 @@ def definitions(gateway):
                 writes.version,
                 writes.apply,
                 stage=writes.prepare,
+                matches_receipt=_repeated_save_as,
                 after_commit=lambda open_db, _ports, _pid, receipt: writes.after_commit(
                     open_db, receipt["effect_id"]
                 ),

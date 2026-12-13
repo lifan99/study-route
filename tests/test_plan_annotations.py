@@ -189,3 +189,32 @@ def test_planner_examples_match_the_tools_on_the_wire(tmp_path):
     )
     assert checked["tool"] == "search_materials" and checked["arguments"]["query"]
     assert all(word in system for word in ("文件名", "读取教材页", "查询目录", "reason"))
+
+
+def test_reusing_an_applied_receipt_requires_the_registered_writer_and_matching_slot():
+    from dataclasses import replace
+
+    from study_route.tools import BoundTool, ToolCatalog, file_tools
+
+    # Matching belongs to the registered tool, never to the spelling of its name.
+    original = next(d for d in file_tools.definitions(None) if d.name == "write_file")
+    writer = replace(original, name="save_note")
+    catalog = ToolCatalog((writer,))
+    args = {"operation": "create", "path": "note.md", "content": "hello", "citations": []}
+    prior = BoundTool(writer.name, writer.version, "write", "write.1", args, args)
+    proposal = replace(prior, slot="write.2")
+    receipt = {
+        "slot": prior.slot,
+        "tool": writer.name,
+        "status": "applied",
+        "data": {"operation": "create", "target": "note-2.md", "area": "file", "version": 1},
+    }
+    assert catalog.already_applied(proposal, (prior,), [receipt])
+    for change in [{"status": "rejected"}, {"slot": "write.3"}, {"tool": "another"}, {"data": {}}]:
+        assert not catalog.already_applied(proposal, (prior,), [receipt | change])
+    assert not catalog.already_applied(
+        proposal, (replace(prior, plan_arguments={"$discarded": "digest"}),), [receipt]
+    )
+    assert not catalog.already_applied(proposal, (replace(prior, version="90.2.1"),), [receipt])
+    without = replace(writer, execute=replace(writer.execute, matches_receipt=None))
+    assert not ToolCatalog((without,)).already_applied(proposal, (prior,), [receipt])

@@ -33,7 +33,6 @@ from study_route.tools import (
     ToolInputInvalid,
     ToolRejected,
     TurnView,
-    file_tools,
 )
 from study_route.tools.interaction_tools import PlanUpdate
 from study_route.tracing.calls import omit_plan_update
@@ -642,6 +641,7 @@ class _ToolHost:
     prompt: str
     required: bool
     prior: tuple[BoundTool, ...]
+    results: list[dict]
     max_local_starts: int
     web_authorized: bool
     protocol: int
@@ -803,7 +803,7 @@ def _normalize_tool_plan(raw: dict, host: _ToolHost) -> dict:
             **bound.plan_fields(),
         }
         if host.protocol == GENERAL_TOOL_PROTOCOL:
-            if bound in host.prior:
+            if bound in host.prior or host.catalog.already_applied(bound, host.prior, host.results):
                 return _NormalizedToolPlan(
                     action="answer", source_required=final_required, tool_protocol=host.protocol
                 ).model_dump(exclude_none=True)
@@ -926,10 +926,6 @@ def _tool_plan_stage(
     def validator(inner_stage: str, raw: dict, packet: dict) -> dict:
         parsed = _validated(inner_stage, raw, packet)
         plan = _normalize_tool_plan(parsed, host)
-        if host.protocol == GENERAL_TOOL_PROTOCOL and file_tools.repeated_save_as(
-            plan, host.prior, context["tool_results"]
-        ):
-            plan = _normalize_tool_plan(parsed | {"action": "answer"}, host)
         if parsed["update_plan"] is not None:
             if plan.get("tool") == "update_plan":
                 raise Failure("model_output_invalid")
@@ -1299,6 +1295,7 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
             prompt=request.prompt,
             required=required,
             prior=tuple(prior),
+            results=observations,
             max_local_starts=local_slots + state.remaining_searches,
             max_actions=len(prior) + state.remaining_actions,
             max_external=state.limits.max_external
