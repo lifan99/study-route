@@ -79,6 +79,19 @@ def _ask(bound, execution):
     )
 
 
+def plan_content(arguments):
+    """Step meaning survives new call IDs, local labels and changes of explanation."""
+    steps = arguments["steps"]
+    details = arguments.get("details") or []
+    if not details:
+        return tuple((step, None, step) for step in steps)
+    index = {d["id"]: i for i, d in enumerate(details)}
+    return tuple(
+        (step, index.get(d.get("parent")), d["expected"])
+        for step, d in zip(steps, details, strict=True)
+    )
+
+
 def _plan(bound, execution):
     receipt = execution.interaction(bound.slot, plan=bound.plan_arguments)
     return ToolResult("interaction", information=receipt)

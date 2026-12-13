@@ -1,6 +1,5 @@
 """Run bounded tool and model stages under one lease without holding SQLite over IO."""
 
-import hashlib
 import json
 import sqlite3
 from collections.abc import Callable
@@ -451,8 +450,7 @@ class Execution:
             raise Failure("model_output_invalid")
         binding = None
         if self._task and (declaration is not None or plan is not None):
-            raw = json.dumps([plan, declaration], sort_keys=True, allow_nan=False)
-            binding = hashlib.sha256(raw.encode()).hexdigest()
+            binding = interactions.binding(plan, declaration)
         with self.write() as db:
             self._owned(db)
             _, limits, _ = self._scope(db, action="resume")

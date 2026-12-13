@@ -104,6 +104,7 @@ def chat_tool_catalog(
             restore=restore_web,
             execute=execute_web,
             project=web_tools.summary_fact,
+            produces_evidence=True,
         ),
         *(
             interaction_tools.definitions(native=protocol == NATIVE_TOOL_PROTOCOL)

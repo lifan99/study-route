@@ -274,6 +274,8 @@ class ToolDefinition:
     restore: Callable[[dict[str, Any], BindContext], dict[str, Any]]
     execute: Callable[[BoundTool, ToolExecution], ToolResult] | WriteTool
     project: Callable[[BoundTool, ToolResult], ToolFact] | None = None
+    # Host scheduling only. This never enters ToolSpec or provider parameters.
+    produces_evidence: bool = False
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not _NAME.fullmatch(self.name):
@@ -286,6 +288,8 @@ class ToolDefinition:
             raise ToolConfigurationError("工具参数必须是严格的模型")
         if self.channel not in _CHANNELS:
             raise ToolConfigurationError("工具通道无效")
+        if type(self.produces_evidence) is not bool:
+            raise ToolConfigurationError("工具证据标识无效")
         callbacks = (self.execute,)
         if isinstance(self.execute, WriteTool):
             if self.channel != "write":

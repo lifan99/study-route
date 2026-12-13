@@ -8,7 +8,7 @@ from study_route.activities import chat_turn, task_inputs, tool_steps
 from study_route.runtime.contracts import StepInput
 from study_route.runtime.gateway import Execution, Failure, Outcome
 from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL, stage_cap
-from study_route.tools import BoundTool, ToolInputInvalid, ToolRejected
+from study_route.tools import BoundTool, ToolInputInvalid, ToolRejected, interaction_tools
 from study_route.tools.catalog import ToolFact
 
 from . import completion
@@ -61,13 +61,18 @@ class _Run:
         self.problem = None
         self.corrections = set()
         self.disabled = set()
+        self.plans = {}
+        self.paused_plans = set()
+        self.confirmed = set()
         self.seen = set()
         self.exchange = NativeExchange()
         self.pair = None
         self.number = 0
 
     def _progress(self, reason, missing=()):
-        key = self.revision, tuple(missing or self.missing), reason
+        # Preserve presentation order in the request. Reordering omissions alone
+        # cannot renew a correction, including after a wait or a new segment.
+        key = self.revision, frozenset(missing or self.missing), reason
         if key in self.corrections:
             return False
         self.corrections.add(key)
@@ -95,6 +100,15 @@ class _Run:
                 return True
         return False
 
+    @staticmethod
+    def _assess(window, draft):
+        goal = window.snapshot | dict(
+            answer=draft.get("text", ""),
+            partial=draft.get("partial", False),
+            insufficient=draft.get("kind") == "insufficient",
+        )
+        return completion.assess(goal, window.facts, draft.get("review"))
+
     def _normalize(self, proposal, window):
         plan = dict(
             tool_protocol=NATIVE_TOOL_PROTOCOL,
@@ -102,7 +116,16 @@ class _Run:
             source_required=self.required,
         )
         if "text" in proposal:
-            return plan | {"draft": _draft(proposal["text"])}
+            draft = _draft(proposal["text"])
+            decision = self._assess(window, draft)
+            if decision.state in {"continue", "wait"}:
+                # Persist the host verdict in the same checkpoint as its validated
+                # draft. The provider's review.missing is not the set of omissions.
+                plan["correction"] = dict(
+                    reason="needs_input" if decision.state == "wait" else "incomplete",
+                    missing=list(decision.missing or self.missing),
+                )
+            return plan | {"draft": draft}
         call = NativeCall(**proposal["call"])
         self.last_call = call
         plan["native_id"] = call.call_id
@@ -115,6 +138,11 @@ class _Run:
             return plan | {"blocked": "invalid_arguments"}
         except ToolRejected as exc:
             return plan | {"blocked": exc.reason}
+        if (
+            bound.tool in self.plans
+            and interaction_tools.plan_content(bound.arguments) in self.plans[bound.tool]
+        ):
+            return plan | {"blocked": "duplicate_plan", "tool": bound.tool}
         if bound in self.prior:
             return plan | {"blocked": "duplicate_read"}
         if self._applied(bound):
@@ -145,23 +173,22 @@ class _Run:
             self.seen.add(cid)
         if "draft" in plan:
             draft = plan["draft"]
-            goal = window.snapshot | dict(
-                answer=draft.get("text", ""),
-                partial=draft.get("partial", False),
-                insufficient=draft.get("kind") == "insufficient",
-            )
-            decision = completion.assess(goal, window.facts, draft.get("review"))
+            decision = self._assess(window, draft)
             if decision.state == "continue" and self._progress("incomplete", decision.missing):
-                self.missing = decision.missing
+                self.missing = decision.missing or self.missing
                 return None
             if decision.state == "wait":
                 # Waits require a validated interaction, never permission inferred
                 # from a textual review or a free-form follow-up.
                 return None if self._progress("needs_input") else _limited()
             if decision.state != "complete" and not (draft.get("partial") and draft["citations"]):
-                return chat_turn._gap() if goal["insufficient"] else _limited()
+                return chat_turn._gap() if draft.get("kind") == "insufficient" else _limited()
             return self.host.finish(window, draft, step)
         if blocked := plan.get("blocked"):
+            if blocked == "duplicate_plan":
+                self.paused_plans.add(plan["tool"])
+                self.problem = blocked
+                return None
             if blocked == "duplicate_read" and self.problem and not self.compound:
                 return chat_turn._gap() if self.required else _limited()
             if blocked in {
@@ -199,6 +226,16 @@ class _Run:
                 self.last_call = None
         entry = Observation(bound, fact, node, revision or self.revision)
         self.results.append(entry)
+        if fact.kind == "plan" and fact.complete:
+            self.plans.setdefault(bound.tool, set()).add(
+                interaction_tools.plan_content(bound.arguments)
+            )
+        elif fact.status in {"found", "ok", "applied", "text"} and (
+            set(fact.refs) - self.confirmed or (fact.kind == "question" and fact.complete)
+        ):
+            self.confirmed.update(fact.refs)
+            self.plans.clear()
+            self.paused_plans.clear()
         if fact.kind == "goal":
             self.compound = fact.data.get("count", 0) > 1
         if fact.status in {"revoked", "denied", "invalid"}:
@@ -240,14 +277,18 @@ class _Run:
             node = task_inputs.key(tid, step)
             live = node in recovery.reused and plan["goal_revision"] == self.revision
             if "slot" not in plan:
-                if here and live and "draft" in plan:
-                    if i == len(history) - 1:
+                if live and "draft" in plan:
+                    if here and i == len(history) - 1:
                         return self._accept(plan, step, self._window(self.ex.plan_state()))
-                    review = plan["draft"].get("review") or {}
-                    self.missing = tuple(review.get("missing", ()))
-                    self._progress("incomplete")
+                    if correction := plan.get("correction"):
+                        self.missing = tuple(correction["missing"])
+                        self._progress(correction["reason"], self.missing)
                 elif live and plan.get("blocked"):
-                    self._progress(plan["blocked"])
+                    if plan["blocked"] == "duplicate_plan":
+                        self.paused_plans.add(plan["tool"])
+                        self.problem = plan["blocked"]
+                    else:
+                        self._progress(plan["blocked"])
                 continue
             if not cid:
                 raise Failure("model_output_invalid")
@@ -312,13 +353,19 @@ class _Run:
                 tuple(
                     t
                     for t in self.catalog.describe(window.host.view)
-                    if t.name not in self.disabled
+                    if t.name not in self.disabled and t.name not in self.paused_plans
                 )
                 if supported and state.remaining_actions
                 else ()
             )
-            verify = window.verify or bool(state.editions and not window.host.view.has_library)
             limits = (state.limits, state.model_calls, state.reserved_tokens)
+            # A successful read can make a separate evidence review mandatory.
+            # When it cannot fit, keep affordable independent work available.
+            evidence = {t.name for t in tools if self.catalog.get(t.name).produces_evidence}
+            if evidence and not stage_cap(*limits, "decide", verify=True):
+                tools = tuple(t for t in tools if t.name not in evidence)
+                evidence.clear()
+            verify = window.verify or bool(evidence)
             cap = stage_cap(*limits, "decide", verify=verify) if tools else 0
             if tools and not cap and not any(r.bound.channel == "external" for r in self.results):
                 receipts = [

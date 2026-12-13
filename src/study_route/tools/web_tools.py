@@ -235,5 +235,6 @@ def definitions(
             restore=_restore,
             execute=execute,
             project=_page_fact,
+            produces_evidence=True,
         ),
     )

@@ -70,7 +70,7 @@ def _available(goal):
     return bool(goal.get("original_allowed", True) and goal.get("original"))
 
 
-def review_input(goal: dict, facts: tuple[ToolFact, ...]) -> dict | None:
+def review_input(goal: dict, facts: tuple[ToolFact, ...], *, declarations=()) -> dict | None:
     """Only authorized facts from the final window. Reuse tool_results for source text."""
     if not _available(goal):
         return None
@@ -78,7 +78,13 @@ def review_input(goal: dict, facts: tuple[ToolFact, ...]) -> dict | None:
         "original": goal["original"],
         "current": goal.get("current", goal["original"]),
         "revision": goal.get("revision", 1),
-        "items": goal.get("items", []),
+        # Quotes have an independent source in the user goal. A model's kind and
+        # check can contain arbitrary private text from a now-retired input node.
+        "items": [
+            item if item in declarations else {"quote": item["quote"]}
+            for item in goal.get("items", ())
+            if item["quote"] in goal.get("current", goal["original"])
+        ],
         "review_required": _requires_review(goal, facts),
         "verified": [
             dict(

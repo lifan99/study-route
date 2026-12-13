@@ -237,6 +237,7 @@ def definitions(gateway, *, native=False):
             restore=restore_materials,
             execute=execute_materials,
             project=search_fact,
+            produces_evidence=True,
         ),
         ToolDefinition(
             name=PAGE_TOOL,
@@ -251,6 +252,7 @@ def definitions(gateway, *, native=False):
             restore=lambda args, ctx: args,
             execute=partial(read_page, native=native),
             project=page_fact,
+            produces_evidence=True,
         ),
         ToolDefinition(
             name=DIRECTORY_TOOL,

@@ -170,6 +170,7 @@ def definitions(gateway, *, native=False):
             restore=lambda args, ctx: args,
             execute=partial(_execute, gateway, operation),
             project=_file_fact if operation is store.read_file else _list_fact,
+            produces_evidence=operation is store.read_file,
         )
 
     return (

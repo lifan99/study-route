@@ -1,9 +1,15 @@
 """Turn-local progress and typed waits. Mutations share the caller's transaction."""
 
+import hashlib
 import json
 
 from . import ledger
 from .contracts import Conflict, PlanProgress, Snapshot, ToolResponse, WaitCard
+
+
+def binding(plan, declaration):
+    raw = json.dumps([plan, declaration], sort_keys=True, allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 def migrate(db):

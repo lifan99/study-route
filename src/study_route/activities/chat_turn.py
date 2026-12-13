@@ -1014,6 +1014,12 @@ def _stage(
             packet["previous_quotes"] = previous
         if context.get("tool_protocol") in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL):
             packet = tool_steps.fit_packet(packet, stage)
+            if (
+                goal is not None
+                and stage == "verify"
+                and not chat_evidence.in_window(packet, packet["citations"])
+            ):
+                raise Failure("uncited_answer")
 
             def record(db):
                 tool_steps.record_inputs(db, execution.tid, step, packet, parents=parents)
@@ -1187,6 +1193,8 @@ def _finish(
                 )
                 checked = chat_evidence.verify_refs(db, pinned, draft["citations"], action="send")
             if material_required and not checked.sources:
+                return _gap(_UNSUPPORTED)
+            if goal is not None and not chat_evidence.in_window(packet, checked.citations):
                 return _gap(_UNSUPPORTED)
         elif web_hits:
             text = draft["text"]
@@ -1684,7 +1692,19 @@ class NativeHost:
         )
         if problem:
             packet["blocked"] = problem
-        original = review_input(snapshot, tuple(r.fact for r in results))
+
+        def review(facts):
+            # Only validated declarations from live parent nodes can supply
+            # model-generated fields. The private snapshot remains authoritative.
+            declarations = [
+                item
+                for entry, fact in zip(results, facts, strict=True)
+                if fact.kind == "goal" and fact.complete and entry.revision == snapshot["revision"]
+                for item in entry.bound.arguments["items"]
+            ]
+            return review_input(snapshot, facts, declarations=declarations)
+
+        original = review(tuple(r.fact for r in results))
         if original is None:
             raise Failure("egress_denied")
         packet.update(original)
@@ -1706,7 +1726,7 @@ class NativeHost:
                 q for q in quotes if q["quote"] in texts.get(q["passage_id"], "")
             ]
         fitted, facts = tool_steps.fit_facts(packet, results)
-        fitted.update(review_input(snapshot, facts))
+        fitted.update(review(facts))
         if len(encode_context(fitted)) > MAX_CONTEXT_CHARS:
             raise Failure("model_input_budget_exhausted")
         parents = tuple(r.node for r in results if r.node in recovery.reused)
@@ -1768,16 +1788,21 @@ class NativeHost:
         return result
 
     def finish(self, window, draft, step):
-        return _finish(
-            self.execution,
-            window.packet,
-            output_cap=self.frozen["stage_output_cap"],
-            reasoning_effort=self.frozen.get("reasoning_effort"),
-            answer_policy=self.frozen["answer_policy"],
-            draft=draft,
-            parent=step,
-            goal=window.snapshot,
-        )
+        try:
+            return _finish(
+                self.execution,
+                window.packet,
+                output_cap=self.frozen["stage_output_cap"],
+                reasoning_effort=self.frozen.get("reasoning_effort"),
+                answer_policy=self.frozen["answer_policy"],
+                draft=draft,
+                parent=step,
+                goal=window.snapshot,
+            )
+        except Failure as exc:
+            if exc.reason == "uncited_answer":
+                return _gap(_UNSUPPORTED)
+            raise
 
     def retire(self, results, receipt):
         self.frozen = self.frozen | {"history": [], "previous_quotes": []}
@@ -1819,6 +1844,19 @@ class NativeHost:
                     "write", status=raw["status"], receipt=receipt, effect_id=row["effect_id"]
                 )
             if bound.channel == "interaction":
+                if raw.get("binding"):
+                    args = bound.plan_arguments
+                    binding = interactions.binding(
+                        args if "steps" in raw else None,
+                        args if "count" in raw else None,
+                    )
+                    if (
+                        binding != raw["binding"]
+                        or raw.get("goal_revision")
+                        != json.loads(row["checkpoint"])["goal_revision"]
+                    ):
+                        raise Failure("model_output_invalid")
+                    return ToolResult("interaction", information=raw)
                 response = interactions.responses(db, tid).get(bound.slot)
                 if response and response.get("kind") == "answer":
                     return ToolResult(

@@ -895,3 +895,340 @@ def test_web_receipt_stays_in_its_turn_and_only_partial_is_published(tmp_path):
     with closing(connect(tmp_path)) as db:
         assert db.execute("SELECT count(*) FROM agent_task_segments").fetchone()[0] == 0
         assert task_budget.remaining(db, task_id).max_model_calls == 3
+
+
+def test_retired_declaration_keeps_only_the_independent_user_quote(tmp_path):
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    marker = "SYNTHETICCHECK991"
+    fid = seed(tmp_path, pid, "笔记.md", marker)
+    script = NativeScript(
+        [
+            call("read", "read_file", file_id=fid, version=1),
+            call(
+                "declare",
+                "declare_goal",
+                items=[
+                    dict(quote="请追加", kind="answer", check=marker),
+                    dict(quote="笔记.md", kind=marker, check="附件"),
+                ],
+            ),
+            append("append"),
+            review("请追加", "笔记.md", "请追加到笔记.md"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("declared", "请追加到笔记.md"))
+        observed(client, run, "completed")
+    assert marker in str(script.requests[2])
+    assert len(script.requests) == 4
+    assert marker not in str(script.requests[3:])
+    assert facts(script.requests[3])["items"] == [dict(quote="请追加"), dict(quote="笔记.md")]
+
+
+def test_historical_union_cannot_authorize_a_retired_paragraph(tmp_path):
+    from test_chat_tool_planning import upload
+    from test_workspace_files import seed
+
+    marker = "海港孤立证据隐藏。"
+    pid, doc, _ = setup(tmp_path, "月标永远可见。")
+    with chat_client(tmp_path, base(pid), start_worker=False) as client:
+        other = upload(client, pid, marker, "乙资料.txt")
+    with closing(connect(tmp_path)) as db:
+        bid = db.execute(
+            "select id from material_passages where material_id=?", (other["id"],)
+        ).fetchone()[0]
+    fid = seed(tmp_path, pid, "笔记.md", "海港")
+    prompt = "请追加到笔记.md"
+    script = NativeScript(
+        [
+            call("independent", "search_materials", query="月标"),
+            call("read", "read_file", file_id=fid, version=1),
+            call("dependent", "search_materials", query="海港"),
+            append("append"),
+            answer(
+                dict(
+                    text="兹予说明。",
+                    citations=[dict(passage_id=bid, quote=marker)],
+                    review=dict(items=[dict(quote=prompt, status="done")], missing=[]),
+                )
+            ),
+            answer(
+                dict(
+                    answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0])]
+                )
+            ),
+        ]
+    )
+    docs = {d["id"]: d["version"] for d in (doc, other)}
+    with chat_client(tmp_path, base(pid), list(docs), script=script) as client:
+        run = submit(
+            client,
+            base(pid),
+            search(doc) | dict(prompt=prompt, material_ids=list(docs), editions=docs),
+        )
+        page = observed(client, run, "completed")
+        assert marker in str(script.requests[3]) and "月标永远可见" in str(script.requests[4])
+        assert marker not in str(script.requests[4:]) and bid not in str(script.requests[4:])
+        assert len(script.requests) == 5 and page["reason"] == "unverified_evidence"
+        assert not output(client, run).get("sources")
+
+
+def test_verification_fit_rechecks_the_file_slice_after_trimming(tmp_path, monkeypatch):
+    from test_workspace_files import seed
+
+    from study_route.activities import tool_steps
+
+    pid, _, _ = setup(tmp_path, None)
+    marker = "文件限定摘录。"
+    fid = seed(tmp_path, pid, "笔记.md", marker)
+
+    class SmallerWindow(NativeScript):
+        def __call__(self, request):
+            response = super().__call__(request)
+            if len(self.requests) == 2:
+                # Adding claims and citations must make the production fitter
+                # drop the slice under this synthetic verification budget.
+                size = len(tool_steps.encode_context(facts(self.requests[-1])))
+                monkeypatch.setattr(tool_steps, "MAX_CONTEXT_CHARS", size)
+            return response
+
+    script = SmallerWindow(
+        [
+            call("read", "read_file", file_id=fid, version=1),
+            answer(
+                dict(text=marker, citations=[dict(file_id=fid, version=1, offset=0, quote=marker)])
+            ),
+            answer(
+                dict(
+                    answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0])]
+                )
+            ),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("trimmed", "读取笔记.md"))
+        page = observed(client, run, "completed")
+        assert len(script.requests) == 2 and page["reason"] == "unverified_evidence"
+        assert not output(client, run).get("file_sources")
+
+
+def test_two_call_budget_preserves_independent_work_without_collecting_evidence(tmp_path):
+    from test_chat_tool_planning import set_web
+    from test_chat_web_sources import PROMPT, ROW
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid)
+    requests = []
+    script = NativeScript([call("list", "list_files"), answer("一份文件。")])
+    with chat_client(
+        tmp_path,
+        base(pid),
+        script=script,
+        gateway_options={"max_model_calls": 2},
+        web=lambda q: requests.append(q) or [ROW],
+    ) as client:
+        set_web(client, True)
+        run = submit(client, base(pid), spec("web-budget", PROMPT, tools=["web"]))
+        observed(client, run, "completed")
+        assert output(client, run)["text"] == "一份文件。"
+    tools = {entry["function"]["name"] for entry in script.requests[0]["tools"]}
+    assert "list_files" in tools and not tools.intersection(
+        {"read_file", "search_web_summaries", "web_fetch"}
+    )
+    assert len(script.requests) == 2 and requests == []
+
+
+def _correction_after_wait(tmp_path, reason):
+    from test_tool_waits import ask, reply
+
+    pid, _, _ = setup(tmp_path, None)
+    items = [dict(quote="整理计划", status="done")]
+    if reason != "omitted":
+        items.append(dict(quote="教材", status=reason))
+    draft = answer(dict(text="计划。", citations=[], review=dict(items=items, missing=[])))
+    script = NativeScript(
+        [
+            call(
+                "goals",
+                "declare_goal",
+                items=[dict(quote=q, kind="answer", check="解释") for q in ("整理计划", "教材")],
+            ),
+            draft,
+            call("ask", "ask_user", **ask()["arguments"]),
+            draft,
+            review("整理计划", "教材"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("correction", "帮我整理计划和选择教材"))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        resume(tmp_path, pid)
+        client.post(run + "/tool-response", json=reply(card)).raise_for_status()
+        page = observed(client, run, "completed")
+    assert facts(script.requests[3])["missing"] == ([] if reason == "wait" else ["教材"])
+    assert len(script.requests) == 4 and page["reason"] == "partial"
+
+
+def test_omitted_item_correction_survives_wait(tmp_path):
+    _correction_after_wait(tmp_path, "omitted")
+
+
+def test_status_missing_correction_survives_wait(tmp_path):
+    _correction_after_wait(tmp_path, "missing")
+
+
+def test_needs_input_correction_survives_wait(tmp_path):
+    _correction_after_wait(tmp_path, "wait")
+
+
+def test_repeat_plan_with_a_new_id_cannot_spend_the_remaining_actions(tmp_path):
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid)
+    script = NativeScript(
+        [
+            call("first", "update_plan", steps=["列出文件", "回答"]),
+            call("second", "update_plan", steps=["列出文件", "回答"]),
+            call("list", "list_files"),
+            answer("一份文件。"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("plan-duplicate", "列出文件"))
+        observed(client, run, "completed")
+        assert output(client, run)["text"] == "一份文件。"
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("select count(*) from runtime_plans").fetchone()[0] == 1
+    tools = {t["function"]["name"] for t in script.requests[2]["tools"]}
+    assert "update_plan" not in tools and "list_files" in tools
+    assert facts(script.requests[2])["blocked"] == "duplicate_plan"
+
+
+def test_same_plan_after_progress_is_allowed(tmp_path):
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid)
+    script = NativeScript(
+        [
+            call("first", "update_plan", steps=["列出文件", "回答"]),
+            call("list", "list_files"),
+            call("second", "update_plan", steps=["列出文件", "回答"]),
+            answer("一份文件。"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("plan-progress", "列出文件"))
+        observed(client, run, "completed")
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("select count(*) from runtime_plans").fetchone()[0] == 2
+
+
+def test_missing_correction_survives_a_new_segment(tmp_path):
+    from dataclasses import replace
+
+    from test_workspace_files import seed
+
+    from study_route.runtime import task_budget
+    from study_route.runtime.tool_budget import CHAT_LIMITS
+
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid)
+    script = NativeScript(
+        [
+            call("list", "list_files"),
+            call(
+                "declare",
+                "declare_goal",
+                items=[
+                    dict(quote=q, kind="answer", check="说明") for q in ("列出文件", "整理计划")
+                ],
+            ),
+            review("列出文件"),
+            review("列出文件"),
+            review("列出文件", "整理计划"),
+        ]
+    )
+    config = dict(script=script, gateway_options=dict(max_model_calls=4))
+    with chat_client(tmp_path, base(pid), start_worker=False, **config) as client:
+        run = submit(client, base(pid), spec("segment-correction", "列出文件，再整理计划"))
+    tid = run.rsplit("/", 1)[1]
+    with closing(connect(tmp_path)) as db, db:
+        task_id = db.execute(
+            "select id from agent_tasks where current_turn_id=?", (tid,)
+        ).fetchone()[0]
+        task_budget.configure(db, task_id, replace(CHAT_LIMITS, max_model_calls=8))
+    with chat_client(tmp_path, base(pid), **config) as client:
+        resume(tmp_path, pid)
+        assert observed(client, run, "completed")["reason"] == "continued"
+        with closing(connect(tmp_path)) as db:
+            latest = db.execute(
+                "select current_turn_id from agent_tasks where id=?", (task_id,)
+            ).fetchone()[0]
+        page = observed(client, run.replace(tid, latest), "completed")
+    assert facts(script.requests[3])["missing"] == ["整理计划"]
+    assert facts(script.requests[3])["items"] == facts(script.requests[2])["items"]
+    assert len(script.requests) == 4 and page["reason"] == "partial"
+
+
+def test_verification_fit_rechecks_web_excerpt_after_trimming(tmp_path, monkeypatch):
+    from test_chat_tool_planning import set_web
+    from test_chat_web_sources import PROMPT, QUOTE, ROW
+
+    from study_route.activities import tool_steps
+
+    pid, _, _ = setup(tmp_path, None)
+    fit = tool_steps.fit_packet
+
+    def smaller(packet, stage):
+        result = fit(packet, stage)
+        if stage == "verify":
+            hit = result["tool_results"][0]["data"]["hits"][0]
+            hit["text"] = hit["text"][:5]
+        return result
+
+    monkeypatch.setattr(tool_steps, "fit_packet", smaller)
+    script = NativeScript(
+        [
+            call("web", "search_web_summaries", query="North Quay"),
+            answer(dict(text=QUOTE, citations=[dict(web_id="web-1", quote=QUOTE)])),
+            answer(
+                dict(
+                    answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0])]
+                )
+            ),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script, web=lambda q: [ROW]) as client:
+        set_web(client, True)
+        run = submit(client, base(pid), spec("trim-web", PROMPT, tools=["web"]))
+        page = observed(client, run, "completed")
+        assert len(script.requests) == 2 and page["reason"] == "unverified_evidence"
+        assert not output(client, run).get("external_sources")
+
+
+def test_many_missing_items_reordered_after_wait_are_still_one_problem(tmp_path):
+    from test_tool_waits import ask, reply
+
+    pid, _, _ = setup(tmp_path, None)
+    first, second = "整理计划", "选择教材"
+    script = NativeScript(
+        [
+            review("开始", missing=[first, second]),
+            call("ask", "ask_user", **ask()["arguments"]),
+            review("开始", missing=[second, first]),
+            review("开始", first, second),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("same-missing", "开始整理计划，再选择教材"))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        client.post(run + "/tool-response", json=reply(card)).raise_for_status()
+        page = observed(client, run, "completed")
+    assert facts(script.requests[2])["missing"] == [first, second]
+    assert len(script.requests) == 3 and page["reason"] == "partial"

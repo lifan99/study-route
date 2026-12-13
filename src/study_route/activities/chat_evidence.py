@@ -70,6 +70,34 @@ def _material(db, scope, ctx, editions, saved, citation):
     }
 
 
+def in_window(packet: dict, citations: list[dict]) -> bool:
+    """Check canonical quotations against one fitted request, never the turn's union."""
+    passages = {p["id"]: p["text"] for p in packet.get("passages", ())}
+    web = {hit["id"]: hit["text"] for hit in chat_web.observations(packet)}
+    slices = [
+        o["data"]
+        for o in packet.get("tool_results", ())
+        if o["data"].get("kind") == "file" and o["data"].get("text")
+    ]
+    for citation in citations:
+        quote = citation["quote"]
+        if "passage_id" in citation:
+            if quote not in passages.get(citation["passage_id"], ""):
+                return False
+        elif "web_id" in citation:
+            if quote not in web.get(citation["web_id"], ""):
+                return False
+        elif not any(
+            data["file_id"] == citation["file_id"]
+            and data["version"] == citation["version"]
+            and (offset := citation["offset"] - data["offset"]) >= 0
+            and data["text"].startswith(quote, offset)
+            for data in slices
+        ):
+            return False
+    return True
+
+
 def verify_refs(
     db, scope: ToolScope, citations: list[dict], *, action="commit", indices=None
 ) -> CheckedRefs:
