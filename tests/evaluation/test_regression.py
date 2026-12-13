@@ -55,16 +55,14 @@ def mark(trace, pid, turn):
 
 
 @contextmanager
-def incident(workspace, *, wrong=True):
+def incident(workspace, *, wrong=True, prompt="只覆写" + PRIVATE[0]):
     pid, _, _ = setup(workspace, None)
     fids = [seed(workspace, pid, path, SOURCE) for path in PRIVATE]
     trace = TraceConsole(TraceStore(workspace))
     script = plans(edit("overwrite", PRIVATE[int(wrong)], "PRIVATE_NEW_CANARY"))
     with chat_client(workspace, base(pid), script=script, local_trace=trace) as client:
         trace.handle(f"on {pid} {SESSION}")
-        tid = submit(
-            client, base(pid), "write-note", session_id=SESSION, prompt="只覆写" + PRIVATE[0]
-        )
+        tid = submit(client, base(pid), "write-note", session_id=SESSION, prompt=prompt)
         url = base(pid) + "/runs/activity/" + tid
         pending = observed(client, url, "waiting")["chat_runtime"]["pending"]
         client.post(url + "/tool-response", json=choice(pending)).raise_for_status()
@@ -484,3 +482,19 @@ def test_promotion_rechecks_observation_after_replay(root, isolated, capsys):
             db.execute("DELETE FROM events WHERE event='regression:observation'")
     local(capsys, "promote", path, "--evidence", proof["batch"], "--confirm", code=2)
     assert not list(root.rglob("R-*.json"))
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "只覆写旧" + PRIVATE[0] + ".bak",
+        "只覆写旧" + PRIVATE[0],
+        "只覆写" + PRIVATE[0] + ".bak",
+        "只覆写目录/" + PRIVATE[0],
+        "只覆写" + PRIVATE[0] + "，或者" + PRIVATE[1],
+    ],
+)
+def test_ambiguous_path_only_creates_investigation_note(root, isolated, capsys, prompt):
+    with incident(isolated, prompt=prompt) as (_, _, marker, _):
+        assert json.loads(marker.read_text())["selected"] == "unknown"
+        assert local(capsys, "draft", marker)["status"] == "investigate"

@@ -2,6 +2,7 @@
 
 import sys
 from pathlib import Path
+from secrets import token_hex
 
 import pytest
 import uvicorn
@@ -238,7 +239,30 @@ def test_detail_expires_while_rendering(tmp_path, monkeypatch):
         assert "Private question" not in trace.handle(command)
 
 
-def test_unsafe_personal_store_does_not_break_chat(tmp_path):
+def test_chinese_credentials_stay_out_of_trace_storage_and_show(tmp_path):
+    root = tmp_path / "workspace"
+    pid, _, _ = setup(root, None)
+    trace = TraceConsole(TraceStore(root))
+    before, now, reply = (token_hex(9) for _ in range(3))
+    script = ModelScript(answer_plan, answer=lambda _: dict(text="令牌是" + reply, citations=[]))
+    with chat_client(root, base(pid), script=script, local_trace=trace) as client:
+        first = submit(client, base(pid), "prior", session_id="s", prompt="密钥为" + before)
+        finish(client, base(pid), first)
+        trace.handle(f"on {pid} s")
+        tid = submit(client, base(pid), "current", session_id="s", prompt="密码：" + now)
+        finish(client, base(pid), tid)
+        assert before in str(script.packets[-1]["history"])
+        assert reply in client.get(base(pid) + "/chats/s").raise_for_status().text
+        rendered = trace.handle(f"show {pid} s {tid}")
+        stored = trace.store.path.read_bytes()
+        assert "completed" in rendered and b'"messages"' in stored
+        assert all(
+            value not in rendered and value.encode() not in stored for value in (before, now, reply)
+        )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_unsafe_personal_store_does_not_break_chat(tmp_path, enabled, capsys):
     root = tmp_path / "workspace"
     pid, _, _ = setup(root, None)
     directory = Path.home() / ".local/state/study-route/traces"
@@ -247,11 +271,17 @@ def test_unsafe_personal_store_does_not_break_chat(tmp_path):
     script = ModelScript(answer_plan)
     gate = counting_gateway(pid, [], script, {"local": 0})
     with TestClient(
-        app.create_app(runtime_v2=True, chat_gateway=gate, research_sources={}), base_url=BASE
+        app.create_app(
+            runtime_v2=True, chat_gateway=gate, research_sources={}, trace_console=enabled
+        ),
+        base_url=BASE,
     ) as c:
         finish(c, base(pid), submit(c, base(pid), "first"))
     assert script.stages == ["plan", "answer"]
     assert not list(directory.rglob("*.sqlite3"))
+    warning = capsys.readouterr().err
+    assert ("追踪" in warning) is enabled
+    assert str(tmp_path) not in warning and "ValueError" not in warning
 
 
 @pytest.mark.parametrize("interactive", [True, False])

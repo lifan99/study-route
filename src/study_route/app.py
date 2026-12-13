@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import time
 from contextlib import asynccontextmanager, closing, nullcontext, suppress
 from dataclasses import replace
@@ -325,8 +326,12 @@ def create_app(
         # workspaces (including evaluations) must inject their own isolated store.
         trace = local_trace
         if trace is None and data_dir is None:
-            with suppress(Exception):
+            try:
                 trace = TraceConsole(TraceStore(root))
+            except Exception:
+                if trace_console:
+                    with suppress(OSError, ValueError):
+                        print("本机追踪初始化失败，聊天仍可使用。", file=sys.stderr)
         tracing = trace.running(runtime, trace_console) if trace else nullcontext()
         with tracing, worker.running(runtime):
             yield

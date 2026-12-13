@@ -26,6 +26,17 @@ from study_route.workspace_files import store as files
 from .store import TraceStore, _digest, _encode, _private
 
 
+def _requested_path(prompt, paths):
+    """Require one complete path. A second possible mention makes intent ambiguous."""
+    candidates = [path for path in paths if path in prompt]
+    if len(candidates) != 1:
+        return None
+    (path,) = candidates
+    left = r"""(?:^|[\s"'“‘《（(【「：:，,])(?:请?只?(?:覆写|覆盖|修改|更新))?"""
+    right = r"""(?=$|[\s"'”’》）)】」。，,！？!?；;])"""
+    return path if re.search(left + re.escape(path) + right, prompt) else None
+
+
 def _selection(db, project, turn, model):
     """Compare only an unambiguous requested path with an actual overwrite of one of two peers."""
     receipts = effects.receipts(db, turn) or []
@@ -58,10 +69,10 @@ def _selection(db, project, turn, model):
         return "unknown", ()
     peer = peers[0]
     prompt = db.execute("SELECT prompt FROM runtime_turns WHERE id=?", (turn,)).fetchone()[0]
-    requested = [p for p in (row[0], peer.path) if p in prompt]
-    if len(requested) != 1:
+    requested = _requested_path(prompt, (row[0], peer.path))
+    if requested is None:
         return "unknown", ()
-    return ("target" if requested[0] == row[0] else "other"), (peer.file_id, peer.version, changed)
+    return ("target" if requested == row[0] else "other"), (peer.file_id, peer.version, changed)
 
 
 def _project(runtime, store, project, session, turn):

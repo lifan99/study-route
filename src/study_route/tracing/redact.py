@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import re
+import unicodedata
 
 _LABEL = re.compile(r"[\w.:-]{1,256}", re.ASCII)
 # Compare structured field names independently of their values. Unify camel
@@ -15,7 +16,7 @@ _PRIVATE = re.compile(
 )
 _SENSITIVE = re.compile(
     r"(?i)(?:\b(?:basic|bearer)\s+\S+|(?:api[_ -]?key|access[_ -]?key|token|secret|password|"
-    r"passwd|authorization|cookie|credential|signature|密钥|密码|令牌)[\s'\"\\:=_-]+\S+|"
+    r"passwd|authorization|cookie|credential|signature|密钥|密码|令牌)[是为\s'\"\\:=_-]+\S+|"
     r"\b(?:sk-|gh[pousr]_|github_pat_|AKIA|xox[baprs]-)\S+|-----BEGIN .*PRIVATE KEY|"
     r"://[^/\s]+:[^/\s]+@|eyJ[\w-]+\.[\w-]+\.[\w-]+|<think\b|data:[^,]*;base64,)"
 )
@@ -72,8 +73,18 @@ def _only(data, names):
     return {name: data[name] for name in names if name in data}
 
 
+def sensitive(value: str) -> bool:
+    """Match on a normalized copy and leave ordinary display text untouched."""
+    return bool(_SENSITIVE.search(unicodedata.normalize("NFKC", value)))
+
+
+def _private_field(key: str) -> bool:
+    name = unicodedata.normalize("NFKC", key).casefold()
+    return bool(_PRIVATE.search(re.sub(r"[\W_]", "", name))) or sensitive(key)
+
+
 def _label(value):
-    if not isinstance(value, str) or not _LABEL.fullmatch(value) or _SENSITIVE.search(value):
+    if not isinstance(value, str) or not _LABEL.fullmatch(value) or sensitive(value):
         raise ValueError("invalid trace label")
     return value
 
@@ -117,11 +128,7 @@ def _binary(raw, mime):
 
 def _clean(value):
     if isinstance(value, dict):
-        return {
-            k: _clean(v)
-            for k, v in value.items()
-            if not _PRIVATE.search(re.sub(r"[\W_]", "", k.casefold())) and not _SENSITIVE.search(k)
-        }
+        return {k: _clean(v) for k, v in value.items() if not _private_field(k)}
     if isinstance(value, list):
         return [_clean(v) for v in value]
     if isinstance(value, bytes):
@@ -132,7 +139,7 @@ def _clean(value):
             if sep and re.fullmatch(r"data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64", header):
                 return _binary(base64.b64decode(body, validate=True), header[5:-7])
             return "[redacted]"
-        if _SENSITIVE.search(value):
+        if sensitive(value):
             return "[redacted]"
     return value
 

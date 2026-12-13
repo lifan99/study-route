@@ -309,6 +309,7 @@ def test_nested_structured_credentials_and_thoughts_are_never_retained():
         "api_key": "elm151",
         "signing-key": "elm152",
         "internal_reasoning": "elm153",
+        "ＡＰＩ＿ＫＥＹ": "elm154",
     }
     tool = {"data": {"hits": [opaque | {"title": "visible"}]}}
     packet = {"prompt": "query", "tool_results": [tool]}
@@ -356,3 +357,15 @@ def test_lost_tool_receipt_hides_summary_even_without_snapshot(saved, remove):
             (json.dumps(refs), s.tid, step),
         )
     assert not s.view()["events"]
+
+
+def test_chinese_credentials_in_nested_trace_text():
+    projected = project_call(
+        {
+            "response": {
+                "arguments": {"notes": ["令牌是elm142", "密钥为elm143", "密码：elm144", "原文Ａ"]}
+            }
+        },
+        detail=True,
+    )
+    assert projected["response"]["arguments"]["notes"] == ["[redacted]"] * 3 + ["原文Ａ"]

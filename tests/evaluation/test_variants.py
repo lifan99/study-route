@@ -100,6 +100,7 @@ def run_card(root, card, monkeypatch, script, *, insufficient=False):
     assert view["cases"][0]["id"] == card.case_id
     if card.scene.fault == "timeout" and summary["first"] == [1, 1]:
         assert "检索超时" in json.dumps(view, ensure_ascii=False)
+        assert "重试检索后找到原文" in json.dumps(view, ensure_ascii=False)
     events = _events(j, key)
     facts = next(v for k, v in events.items() if k.startswith("facts:"))
     return summary["groups"][group][card.case_id]["attempts"][0], facts, packets

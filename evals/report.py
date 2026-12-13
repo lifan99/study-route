@@ -326,7 +326,7 @@ def _behavior(turns, entry):
             not_triggered="未触发",
             asked="不必要求助",
             loop="重复相同的检索请求，未解决问题",
-            retry="更换检索词后找到原文",
+            retry="重试检索后找到原文",
             changed_strategy="改用原页核对",
             prior_evidence="沿用已有证据",
             reported="说明原件无法核实",

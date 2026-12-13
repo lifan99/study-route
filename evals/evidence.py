@@ -9,7 +9,7 @@ from dataclasses import asdict
 from typing import Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from study_route.runtime.ledger import is_action
 
@@ -228,8 +228,11 @@ def verified_observation(j, cid, call, events):
     prefix = f"observation:{cid}:"
     if not (raw := events.get(prefix + "result")) or not (sent := events.get(prefix + "dispatch")):
         return None
-    obs = Observation.model_validate_json(_dump(raw))
-    original = Observation.model_validate_json(_dump(sent))
+    try:
+        obs = Observation.model_validate_json(_dump(raw))
+        original = Observation.model_validate_json(_dump(sent))
+    except ValidationError:
+        return None
     if (
         obs.call_id != cid
         or obs.role != call["role"]

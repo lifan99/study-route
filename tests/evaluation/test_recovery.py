@@ -431,7 +431,7 @@ def test_real_charge_receipt_must_match_original_request(root, monkeypatch):
     monkeypatch.setenv("ONLY_FOR_TEST", "unused")
     j = live_batch(root)
     key = j.manifest.keys[0]
-    for call in ("verified", "mismatch", "missing"):
+    for call in ("verified", "mismatch", "missing", "malformed"):
         dispatch = Observation(
             call_id=call,
             role="primary",
@@ -456,14 +456,17 @@ def test_real_charge_receipt_must_match_original_request(root, monkeypatch):
             )
         )
         assert j.reserve(call, 28_000, key=key, role="primary", phase="chat")
-        j.put(key, f"observation:{call}:dispatch", dispatch.model_dump(mode="json"))
+        data = dispatch.model_dump(mode="json")
+        if call == "malformed":
+            del data["request_id"]
+        j.put(key, f"observation:{call}:dispatch", data)
         assert j.mark_sent(call)
         j.put(key, f"observation:{call}:result", receipt.model_dump(mode="json"))
     for _ in range(2):
         assert reconcile(j, j.manifest)["blocked"]
         s = j.snapshot()
-        assert s["spent"] == 12 and s["held"] == 56_000
-        assert s["pending"] == ["mismatch", "missing"]
+        assert s["spent"] == 12 and s["held"] == 84_000
+        assert sorted(s["pending"]) == ["malformed", "mismatch", "missing"]
 
 
 def test_orphan_charge_must_not_start_a_new_activity(root, cards, monkeypatch):

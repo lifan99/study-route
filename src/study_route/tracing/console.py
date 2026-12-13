@@ -12,7 +12,7 @@ from study_route.activities.trace_view import prune_invalid, read_turn, sink_for
 from study_route.runtime import effects, ledger
 
 from .calls import CallKey, TraceSink
-from .redact import _SENSITIVE
+from .redact import sensitive
 from .store import TraceStore
 
 _HELP = "on PROJECT SESSION | off | show PROJECT SESSION TURN | mark PROJECT SESSION TURN | clear PROJECT SESSION"
@@ -25,7 +25,7 @@ def _safe(value):
     if isinstance(value, list):
         return [_safe(v) for v in value]
     if isinstance(value, str):
-        if _SENSITIVE.search(value) or _PATH.search(value):
+        if sensitive(value) or _PATH.search(value):
             return "[已隐藏]"
         return "".join(c if c.isprintable() else " " for c in value)
     return value
