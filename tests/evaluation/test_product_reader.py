@@ -12,6 +12,7 @@ from evaluation.test_journal import root as root
 from evaluation.test_metrics import seal
 from evaluation.test_policy import case as case
 from evaluation.test_sandbox import card
+from test_chat_read_tools import request_tool
 from test_workspace_writes import write
 
 from evals import evidence
@@ -32,6 +33,37 @@ def test_missing_is_not_empty():
     assert decode_read({"refs": [], "information": {"status": "unavailable"}}) == {
         "state": "unavailable"
     }
+
+
+def test_page_status_must_agree_with_count_and_locators():
+    from evals.product_reader import decode_read
+
+    page = dict(material_id="m", version="v", page=2, view="text")
+    hit = dict(material_id="m", version="v", page=2, passage_id="p")
+    text = dict(status="text", passage_count=1, page_ref=page)
+    assert decode_read(dict(refs=[hit], information=text)) == dict(state="found", hits=[hit])
+    assert decode_read(
+        dict(refs=[], information=dict(text, status="no_text", passage_count=0))
+    ) == dict(state="empty", hits=[])
+    assert decode_read(
+        dict(refs=[hit], information=dict(text, status="vision_unavailable"))
+    ) == dict(state="found", hits=[hit])
+    for refs, info in (
+        ([], {"status": "new_status"}),
+        ([], {"status": None}),
+        ([], {"status": "text", "passage_count": 1}),
+        ([], {"status": "text", "passage_count": 0}),
+        ([hit], {"status": "text"}),
+        ([hit], dict(text, passage_count=True)),
+        ([hit], dict(text, passage_count=2)),
+        ([hit], dict(text, status="no_text")),
+        ([hit], dict(text, status="unavailable")),
+        ([hit], dict(text, page_ref=dict(page, version="other"))),
+        ([hit], dict(text, page_ref=dict(page, page=1))),
+        ([hit], dict(text, page_ref=dict(page, material_id="other"))),
+        ([], {"passage_count": 1}),
+    ):
+        assert decode_read(dict(refs=refs, information=info)) == dict(state="unsupported"), info
 
 
 def test_only_completed_visible_receipts_can_prove_a_hit_or_miss():
@@ -124,14 +156,40 @@ def test_actual_search_and_answer_are_separate(root, case, reply, layer):
             assert all("hits" not in t for t in hidden.tools)
 
 
-def test_unsupported_receipt_preserves_failure_without_blame_or_probe(root, case, monkeypatch):
+def _read_page(packet):
+    if packet["stage"] == "plan":
+        results = packet["tool_results"]
+        if not results:
+            return request_tool("kb_files")
+        if len(results) == 1:
+            return request_tool(
+                "read_material_page", material_id=results[0]["data"]["files"][0]["id"], page=2
+            )
+    return search_first(packet) if packet["stage"] == "answer" else simple(packet)
+
+
+@pytest.mark.parametrize(
+    "reply, receipt",
+    [
+        (miss, {"sources": []}),
+        (_read_page, {"refs": [], "information": {"status": "text", "passage_count": 1}}),
+        (_read_page, {"refs": [], "information": {"status": "new_status"}}),
+    ],
+)
+def test_unsupported_receipt_preserves_failure_without_blame_or_probe(
+    root, case, monkeypatch, reply, receipt
+):
     item = book(case)
     j, (key,), profile = fixed_batch(root, item)
     with (
-        fixed_model(miss) as model,
+        fixed_model(reply) as model,
         instance(j, key, item, profile, fixed_endpoint=model.endpoint) as app,
     ):
         original = run_chat(app)
+        step = original.tools[-1]["step"]
+        if reply is _read_page:
+            assert original.tools[-1]["tool"] == "read_material_page"
+            assert original.tools[-1]["hits"][0]["page"] == 2
         # Simulate an upgraded receipt schema on the read-only adapter boundary.
         with evidence._database(app.root) as db, closing(sqlite3.connect(":memory:")) as changed:
             changed.execute("CREATE TABLE runtime_calls(turn_id,step,state,checkpoint)")
@@ -143,15 +201,15 @@ def test_unsupported_receipt_preserves_failure_without_blame_or_probe(root, case
                 ),
             )
             changed.execute(
-                """UPDATE runtime_calls SET checkpoint='{"sources":[]}' WHERE step GLOB 'search.*'"""
+                "UPDATE runtime_calls SET checkpoint=? WHERE step=?", (json.dumps(receipt), step)
             )
             monkeypatch.setattr(evidence, "_database", lambda _: changed)
             f = collect(app, original.run_id, j.read(key))
         verdict = assess(item, (f,))
         assert verdict.independent == "fail"
-        assert "hits" not in f.tools[0] and f.tools[0]["status"] == "unsupported"
         diagnosis = explain(item, (f,), verdict, {})
         assert diagnosis["first_layer"] == "unknown" and not diagnosis["eligible"]
+        assert "hits" not in f.tools[-1] and f.tools[-1]["status"] == "unsupported"
     assert search_pair(app, item, f)["status"] == "skipped"
 
 

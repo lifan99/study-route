@@ -22,11 +22,35 @@ def decode_read(value: Obj) -> Obj:
     info = value.get("information", {})
     if not isinstance(info, dict):
         return {"state": "unsupported"}
+    refs = value.get("refs")
+    # Legacy receipts have only refs. A page status, when present, is part
+    # of the contract and must agree with the count and every locator.
+    if "status" in info and "status" in value and info["status"] != value["status"]:
+        return {"state": "unsupported"}
     status = info.get("status", value.get("status"))
     if status in ("denied", "unavailable", "version_changed", "unrecorded"):
-        return {"state": status}
-    refs = value.get("refs")
+        return {"state": status} if value.get("refs", []) == [] else {"state": "unsupported"}
     if not isinstance(refs, list):
+        return {"state": "unsupported"}
+    if "status" in info or "status" in value:
+        count = info.get("passage_count", value.get("passage_count"))
+        if (
+            status not in ("text", "no_text", "vision_unavailable")
+            or type(count) is not int
+            or count != len(refs)
+            or (status == "text" and not refs)
+            or (status == "no_text" and refs)
+        ):
+            return {"state": "unsupported"}
+    elif "passage_count" in info or "passage_count" in value:
+        return {"state": "unsupported"}
+    page = info.get("page_ref")
+    if "page_ref" in info and (
+        not _strings(page, "material_id", "version")
+        or type(page.get("page")) is not int
+        or page["page"] < 1
+        or (page.get("view") == "image" and refs)
+    ):
         return {"state": "unsupported"}
     hits = []
     for ref in refs:
@@ -34,6 +58,7 @@ def decode_read(value: Obj) -> Obj:
             not _strings(ref, "material_id", "version", "passage_id")
             or type(ref.get("page")) is not int
             or ref["page"] < 1
+            or (page and any(page[k] != ref[k] for k in ("material_id", "version", "page")))
         ):
             return {"state": "unsupported"}
         hits.append({k: ref[k] for k in ("passage_id", "material_id", "version", "page")})
