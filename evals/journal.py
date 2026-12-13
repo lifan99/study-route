@@ -97,7 +97,7 @@ def _balance(db: sqlite3.Connection) -> tuple[int, int, bool]:
 
 
 @contextmanager
-def _connect(directory: Path, *, write: bool = False):
+def _connect(directory: Path, *, write: bool = False, deadline: float | None = None):
     _root(directory.parent)
     _private(directory, directory=True)
     path = directory / "journal.sqlite3"
@@ -105,7 +105,13 @@ def _connect(directory: Path, *, write: bool = False):
     for suffix in ("-journal", "-wal", "-shm"):
         with suppress(FileNotFoundError):
             _private(path.with_name(path.name + suffix))
-    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=10)) as db, db:
+    # Optional monotonic deadline for a read-only replay. No detached reader survives a timeout.
+    timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
+    if timeout <= 0:
+        raise TimeoutError
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=timeout)) as db, db:
+        if deadline is not None:
+            db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
         db.row_factory = sqlite3.Row
         db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         yield db
@@ -165,8 +171,8 @@ class Journal:
             return cls(directory, Manifest.model_validate_json(row["manifest"]), row["cap"])
 
     @contextmanager
-    def _transaction(self, *, write: bool = False):
-        with _connect(self.directory, write=write) as db:
+    def _transaction(self, *, write: bool = False, deadline: float | None = None):
+        with _connect(self.directory, write=write, deadline=deadline) as db:
             match = db.execute(
                 "SELECT 1 FROM batch WHERE id=? AND cap=? AND json_extract(manifest,'$.fingerprint')=?",
                 (self.batch, self.cap, self.manifest.fingerprint),
@@ -308,8 +314,8 @@ class Journal:
         # Raise after commit so other connections see the pause and both receipts.
         raise ValueError("conflicting receipt")
 
-    def snapshot(self) -> Obj:
-        with self._transaction() as db:
+    def snapshot(self, *, deadline: float | None = None) -> Obj:
+        with self._transaction(deadline=deadline) as db:
             spent, held, paused = _balance(db)
             attempts = {self._attempt(key): [] for key in self.manifest.keys}
             for attempt, event, value in db.execute(

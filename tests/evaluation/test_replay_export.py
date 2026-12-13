@@ -1,9 +1,13 @@
 """Exercise sealed B01 batches, the explicit CLI and its raw loopback boundary."""
 
 import json
+import sqlite3
+import subprocess
 import sys
-from contextlib import contextmanager
+import time
+from contextlib import closing, contextmanager
 from pathlib import Path
+from threading import Timer
 
 import pytest
 from evaluation.fixed_model import fixed_batch, fixed_model
@@ -157,7 +161,7 @@ def test_reject_before_lite(batches, kind, monkeypatch, tmp_path, capsys):
         case "unsealed_output":
             result["answer"] = "折返测验的签到码是 MICA999。"
     manifest["fingerprint"] = _digest({k: v for k, v in manifest.items() if k != "fingerprint"})
-    monkeypatch.setattr(type(j), "snapshot", lambda self: snap)
+    monkeypatch.setattr(type(j), "snapshot", lambda self, **kwargs: snap)
     monkeypatch.setattr(replay.subprocess, "Popen", lambda *a, **kw: pytest.fail("started Lite"))
     with pytest.raises(ValueError):
         replay.as_otlp(snap, j.manifest.keys[0])
@@ -212,9 +216,8 @@ def test_disposable_process_and_raw_request(batches, tmp_path, monkeypatch, caps
     for phase in ("dispatch", "result"):
         _answer(events, phase)["evidence"][0]["excerpt"] = marker
     events["attempt:intent"]["token"] = marker
-    import time
 
-    def current(self):
+    def current(self, **kwargs):
         if kind == "late_change" and (tmp_path / "started").exists():
             return snap | {"paused": True}
         return snap
@@ -267,8 +270,6 @@ def test_no_overwrite_or_external_destination(batches, tmp_path):
 
 
 def test_refuse_second_otlp_writer(tmp_path):
-    import sqlite3
-    from contextlib import closing
 
     from evals import replay
 
@@ -284,8 +285,6 @@ def test_refuse_second_otlp_writer(tmp_path):
 
 def test_another_listener_cannot_receive_data(tmp_path):
     import socket
-    import subprocess
-    import time
 
     from evals import replay
 
@@ -297,7 +296,7 @@ def test_another_listener_cannot_receive_data(tmp_path):
             [sys.executable, "-c", "import time; time.sleep(.3)"], cwd=tmp_path
         ) as child:
             with pytest.raises((ValueError, TimeoutError)):
-                replay._post(child, b"SECRET_CANARY", time.monotonic() + 2, lambda: None)
+                replay._post(child, b"SECRET_CANARY", time.monotonic() + 2, lambda limit: None)
         with pytest.raises(TimeoutError):
             unrelated.accept()
 
@@ -318,3 +317,87 @@ def test_unknown_answer_is_not_forwarded_even_if_sealed(batches):
     raw = as_otlp(snap, j.manifest.keys[0])
     assert b"SECRET_CANARY" not in raw
     assert "未展示" == _fields(_spans(raw)[4])["langfuse.observation.output"]
+
+
+@pytest.mark.parametrize("cid", ["W01", "W02"])
+def test_exclude_specialized_workflows_before_projection(tmp_path, monkeypatch, cid):
+    from evals import replay
+
+    card = next(c for c in load_bank(Path("evals/bank")) if c.case_id == cid)
+    root = tmp_path / "batches"
+    monkeypatch.setenv("STUDYROUTE_EVAL_HOME", str(root))
+    j, (key,), profile = fixed_batch(root, card)
+
+    @contextmanager
+    def fixed(item, slot):
+        with fixed_model(offline_reply(item)) as model:
+            yield model.endpoint
+
+    assert execute(j, profile, (card,), suite="workflow", fixed=fixed)["complete"]
+    monkeypatch.setattr(
+        replay, "project_attempt", lambda *a, **kw: pytest.fail("projected workflow")
+    )
+    with pytest.raises(ValueError):
+        replay.as_otlp(j.snapshot(), key)
+
+
+@pytest.mark.parametrize("stage", ["connected", "publish"])
+def test_locked_journal_near_deadline(batches, tmp_path, monkeypatch, stage):
+    from evals import replay
+
+    j = batches[0]
+    binary = tmp_path / "langfuse-lite"
+    binary.write_text("#!" + sys.executable + "\n" + _FAKE)
+    binary.chmod(0o700)
+    (tmp_path / "mode").write_text("locked")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("STUDYROUTE_DISABLE_REPLAY", "0")
+    monkeypatch.setattr(replay, "_TOTAL_SECONDS", 1.5)
+    original = replay._export
+
+    with closing(sqlite3.connect(j.directory / "journal.sqlite3", check_same_thread=False)) as db:
+        # Hold an actual SQLite exclusive lock beyond the remaining budget.
+        release = Timer(3.5, db.rollback)
+
+        def blocked(*args):
+            db.execute("BEGIN EXCLUSIVE")
+            release.start()
+            return original(*args) if stage == "connected" else "<html></html>"
+
+        monkeypatch.setattr(replay, "_export", blocked)
+        start = time.monotonic()
+        try:
+            assert main(["replay", j.batch, "--case", "B01"]) == 2
+            assert time.monotonic() - start < 2.8
+            assert not (tmp_path / "paths").exists() and not list(j.directory.glob("replay-*.html"))
+            if stage == "connected":
+                _, _, pid = json.loads((tmp_path / "started").read_text())
+                assert not Path(f"/proc/{pid}").exists()
+        finally:
+            release.cancel()
+            if release.ident:
+                release.join()
+
+
+def test_watchdog_runs_while_accounting_is_slow(tmp_path):
+    from evals import replay
+
+    (tmp_path / "mode").write_text("slow")
+    server = tmp_path / "langfuse-lite"
+    server.write_text("#!" + sys.executable + "\n" + _FAKE)
+    server.chmod(0o700)
+    with subprocess.Popen(
+        [server, "serve", "--host", "127.0.0.1", "--port", "0"], cwd=tmp_path
+    ) as proc:
+        try:
+            deadline = time.monotonic() + 1.2
+
+            def slow(*args):
+                time.sleep(1.7)
+                assert proc.poll() is not None
+
+            with pytest.raises(TimeoutError):
+                replay._post(proc, b"never send", deadline, slow)
+            assert not (tmp_path / "paths").exists()
+        finally:
+            proc.kill()

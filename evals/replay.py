@@ -26,6 +26,7 @@ from .review import _attempts, _sealed_facts, verdicts
 from .runner import unresolved
 
 _HOST = "127.0.0.1"
+_TOTAL_SECONDS = 30
 _STAGES = {"plan": "规划", "answer": "回答", "verify": "核验"}
 _ACTIONS = {"use_tool": "调用工具", "answer": "回答", "ask_user": "追问", "update_plan": "更新计划"}
 # Exact reviewed fixture replies only. Never forward a model's free text.
@@ -128,6 +129,8 @@ def _approved(snapshot, key):
         raise ValueError("not a completed synthetic batch")
     cards = matching_cards(snapshot)
     card = cards[key.case_id]
+    if card.scene.entry != "chat":
+        raise ValueError("only standard chat attempts are eligible")
     if len(cards) != len(manifest.cards) or card.revision != key.revision:
         raise ValueError("unknown revision")
     events = attempts[key]
@@ -219,11 +222,11 @@ def _post(process, body, deadline, check_current):
         conn.connect()
         if _owned_port(process, limit, conn.sock.getsockname()[1]) != port:
             raise ValueError("unverified peer")
-        check_current()
-        # A socket timeout alone resets after each byte of a trickling response.
+        # Bound the connected service even during authorization checks or trickling replies.
         watchdog = Timer(_remaining(limit), process.kill)
         watchdog.start()
         try:
+            check_current(limit)
             conn.sock.settimeout(_remaining(limit))
             conn.request(
                 "POST", "/api/public/otel/v1/traces", body, {"Content-Type": "application/json"}
@@ -239,7 +242,7 @@ def _post(process, body, deadline, check_current):
 
 def _check_receipt(path, body):
     # Lite has no authentication. Stop serving before checking for other local writers.
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
         receipts = db.execute("SELECT body,pushed_at FROM otlp_requests LIMIT 2").fetchall()
         if receipts != [(body, None)]:
             raise ValueError("unexpected Lite data")
@@ -290,7 +293,7 @@ def _export(body, work, binary, deadline, check_current):
             if process.poll() is None:
                 process.terminate()
                 try:
-                    process.wait(timeout=1)
+                    process.wait(timeout=max(0, min(1, deadline - time.monotonic())))
                 except subprocess.TimeoutExpired:
                     process.kill()
     _check_receipt(work / "lite.db", body)
@@ -307,7 +310,7 @@ def _export(body, work, binary, deadline, check_current):
 
 def replay(batch: str, key: Key, out: Path) -> Path:
     """Publish one new local artifact, only after the receiver and its database are gone."""
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + _TOTAL_SECONDS
     journal = Journal.open(Path(os.environ["STUDYROUTE_EVAL_HOME"]), batch)
     if (
         out.parent != journal.directory
@@ -317,18 +320,18 @@ def replay(batch: str, key: Key, out: Path) -> Path:
         or os.getenv("STUDYROUTE_DISABLE_REPLAY") == "1"
     ):
         raise ValueError("invalid replay destination or disabled")
-    snap = journal.snapshot()
+    snap = journal.snapshot(deadline=deadline)
     body = as_otlp(snap, key)
     binary = shutil.which("langfuse-lite")
     if not binary or not Path(binary).is_absolute():
         raise ValueError("missing Lite")
 
-    def check_current():
-        if journal.snapshot() != snap:
+    def check_current(limit):
+        if journal.snapshot(deadline=limit) != snap:
             raise ValueError("authorization changed")
 
     with tempfile.TemporaryDirectory(prefix="sr-replay-") as directory:
         html = _export(body, Path(directory), binary, deadline, check_current)
-    check_current()
+    check_current(deadline)
     _remaining(deadline)
     return write_private(out, html)
