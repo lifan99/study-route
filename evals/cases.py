@@ -6,7 +6,7 @@ from graphlib import TopologicalSorter
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 from pydantic.dataclasses import dataclass
 
 from study_route.runtime.tool_budget import CHAT_LIMITS
@@ -205,6 +205,17 @@ class Stage(_Frozen):
     evidence: tuple[Evidence, ...]
     assertions: tuple[Assertion, ...] = Field(min_length=1)
     paths: tuple[ReferencePath, ...] = Field(min_length=1)
+    review_required: bool = False
+    hints: tuple[Text, ...] = Field(default=(), max_length=2)
+
+    @model_serializer(mode="wrap")
+    def _published(self, handler):
+        data = handler(self)
+        if self.model_fields_set.isdisjoint({"review_required", "hints"}):
+            # Preserve the exact v1 card, rubric, and manifest signatures.
+            data.pop("review_required", None)
+            data.pop("hints", None)
+        return data
 
 
 class Rubric(Pin):

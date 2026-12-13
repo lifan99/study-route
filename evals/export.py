@@ -4,17 +4,19 @@ import os
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import NamedTuple, get_args
+from typing import NamedTuple
 
-from .cases import Key, Obj, Tool, _dump, load_bank
+from .capabilities import TOOLS as TOOLS
+from .capabilities import selected
+from .cases import Key, Obj, _dump
 from .evidence import Facts
 from .grading import _sources
 from .policy import Grant, grant_for
 from .profile import Manifest, Profile, _digest
 from .review import _attempts, _safe_import, verdicts
+from .revisions import matching
 from .sandbox import _effective
 
-TOOLS = frozenset(get_args(Tool))
 OUTCOME = {
     "pass": "通过",
     "fail": "失败",
@@ -92,12 +94,10 @@ def checked(text: str, events: Obj, item=None) -> str:
 
 def matching_cards(snapshot: Obj) -> Obj:
     # Never substitute a newly-revised question, criterion or source for a historical one.
-    pins = {c["case_id"]: c for c in snapshot["manifest"]["cards"]}
-    return {
-        c.case_id: c
-        for c in load_bank(Path(__file__).with_name("bank"))
-        if c.case_id in pins and pins[c.case_id]["card"] == _digest(c.model_dump(mode="json"))
-    }
+    try:
+        return matching(Manifest.model_validate_json(_dump(snapshot["manifest"])))
+    except ValueError:
+        return {}
 
 
 def _short(value, length=360):
@@ -235,7 +235,7 @@ def _receipts(turns, reason):
         lines = []
         for row in turn.tools:
             tool = row.get("tool")
-            if tool in TOOLS:
+            if selected(row):
                 state = _ACTIONS.get(row.get("state"), "状态未知")
                 lines.append(f"工具回执　{tool} · {state}")
         for cmd in turn.product.get("commands", []):

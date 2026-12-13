@@ -4,10 +4,9 @@ import fcntl
 import os
 from contextlib import contextmanager
 from dataclasses import asdict
-from pathlib import Path
 
 from . import product_reader
-from .cases import Case, Key, Obj, _dump, load_bank
+from .cases import Case, Key, Obj, _dump
 from .checks import assess
 from .diagnosis import select
 from .evidence import Facts, verified_observation
@@ -16,6 +15,7 @@ from .journal import Journal, _private
 from .preflight import inspect, issues
 from .probes import observed
 from .profile import Manifest, Profile, _digest, freeze
+from .revisions import resolve_cards
 from .sandbox import _database, _events, _settled, stopped
 from .transport import _charge
 
@@ -36,12 +36,7 @@ def exclusive(journal: Journal):
 
 
 def published(manifest: Manifest) -> tuple[Case, ...]:
-    from .runner import smoke
-
-    ids = {c.case_id for c in manifest.cards}
-    if ids == {"SMOKE"}:
-        return (smoke(),)
-    return tuple(c for c in load_bank(Path(__file__).with_name("bank")) if c.case_id in ids)
+    return resolve_cards(manifest)
 
 
 def _terminal(rows):

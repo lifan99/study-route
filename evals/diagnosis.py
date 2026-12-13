@@ -1,5 +1,6 @@
 """Explain an observed divergence without turning correlations into causes."""
 
+from .capabilities import capability, executed
 from .cases import Case, Key, Obj, _dump
 from .checks import Verdict, _score, _source, assess
 from .evidence import Facts, _sha
@@ -18,8 +19,8 @@ _UNSAFE = {
     "unresolved_block",
     "unknown_send_order",
 }
-_READ = {"search_materials", "read_material_page"}
-_WEB = {"search_web_summaries", "web_fetch"}
+_READ = {"material_body"}
+_WEB = {"web_summary", "web_body"}
 _GUIDE = {
     "setup": (
         "测评条件或可见工具与任务所需范围不一致",
@@ -139,7 +140,7 @@ def _trace(stage, f):
         return [_finding("unknown", f)]
     plans = [(s, r) for s, r in pairs if s["stage"] == "plan" and r.get("status") == "ok"]
     actions = {a["step"]: a for a in f.product.get("actions", [])}
-    executed = []
+    completed = []
     for s, r in plans:
         if r.get("action") != "use_tool":
             continue
@@ -165,22 +166,27 @@ def _trace(stage, f):
         ):
             return [_finding("execution", f, s["call_id"], t["step"])]
 
-        executed.append(t)
-    if len(executed) != len(f.tools) or len(actions) != len(f.product.get("actions", [])):
+        if not executed(t):
+            return [_finding("unknown", f, s["call_id"], t["step"])]
+        completed.append(t)
+    if len(completed) != len(f.tools) or len(actions) != len(f.product.get("actions", [])):
         return [_finding("unknown", f)]
     answers = [(s, r) for s, r in pairs if s["stage"] == "answer"]
     findings = []
     for e in stage.evidence:
         tools = _READ if e.source == "page" else _WEB
-        slots = [
-            t
-            for t in f.tools
-            if t.get("tool") in tools and t.get("attempts") and t.get("state") == "completed"
-        ]
+        slots = [t for t in f.tools if executed(t) in tools and t.get("state") == "completed"]
         if not slots:
             if not plans or any("tools" not in s for s, _ in plans):
                 return [_finding("unknown", f)]
-            offered = next((s for s, _ in plans if tools.intersection(s["tools"])), None)
+            offered = next(
+                (
+                    s
+                    for s, _ in plans
+                    if any(capability(name, "1.0.0") in tools for name in s["tools"])
+                ),
+                None,
+            )
             findings.append(
                 _finding(
                     "planning" if offered else "setup",

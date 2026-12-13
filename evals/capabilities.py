@@ -1,0 +1,101 @@
+"""Known product contracts. Neither a proposal nor an unknown name grants a capability."""
+
+from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL
+from study_route.tools.searches import chat_tool_catalog
+
+# Only reviewed versions and channels qualify. Older Facts omit the tool version
+# (protocol 3 shipped just 1.0.0), so never default to a future catalog version.
+_INITIAL = "1.0.0"
+_CONTRACTS = {
+    "ask_user": ("clarification", "interaction"),
+    "update_plan": ("planning", "interaction"),
+    "search_materials": ("material_body", "local"),
+    "read_material_page": ("material_body", "read"),
+    "kb_files": ("material_directory", "read"),
+    "search_web_summaries": ("web_summary", "external"),
+    "web_fetch": ("web_body", "external"),
+    "list_files": ("file_directory", "read"),
+    "search_files": ("file_search", "read"),
+    "read_file": ("file_body", "read"),
+    "write_file": ("file_write", "write"),
+    "read_memory": ("memory_read", "read"),
+    "write_memory": ("memory_write", "write"),
+}
+_REGISTRY = {
+    (d.name, d.version): _CONTRACTS[d.name]
+    for d in chat_tool_catalog(None, None, protocol=GENERAL_TOOL_PROTOCOL).definitions
+    if d.version == _INITIAL and d.name in _CONTRACTS and d.channel == _CONTRACTS[d.name][1]
+}
+TOOLS = frozenset(name for name, _ in _REGISTRY)
+
+
+def capability(name: str, version: str) -> str | None:
+    contract = _REGISTRY.get((name, version))
+    return contract[0] if contract else None
+
+
+def selected(row: dict) -> str | None:
+    return capability(row.get("tool"), row.get("version", _INITIAL))
+
+
+def executed(row: dict) -> str | None:
+    """An actual tool start needs a matching ledger channel, even on failure."""
+    contract = _REGISTRY.get((row.get("tool"), row.get("version", _INITIAL)))
+    if not contract or type(row.get("attempts")) is not int or row["attempts"] < 1:
+        return None
+    effect, channel = contract
+    prefix = "search" if channel == "local" else channel
+    return effect if (row.get("step") or "").partition(".")[0] == prefix else None
+
+
+def receipt(f, effect: str, count: int | None) -> bool | None:
+    """Verify a completed, uniquely bound slot. Body/bytes are checked separately."""
+    rows = [t for t in f.tools if selected(t) == effect and t.get("attempts")]
+    if count is not None and sum(t["attempts"] for t in rows) > count:
+        return False
+    actions = f.product.get("actions", [])
+    starts = [a for a in actions if a.get("action") == "use_tool" and selected(a) == effect]
+    if not rows and not starts:
+        return None if any(selected(t) is None for t in f.tools) else False
+    # Count every claimed slot, so an unrelated completed read cannot cover
+    # the loss of the target read's receipt, even when the window survived.
+    if (
+        f.product.get("receipt_state") != "recorded"
+        or len(starts) != len(rows)
+        or len({t.get("step") for t in rows}) != len(rows)
+    ):
+        return None
+    for t in rows:
+        slot, plan = t.get("step"), t.get("plan_step")
+        bound = [a for a in actions if a.get("slot") == slot or a.get("step") == plan]
+        if (
+            executed(t) != effect
+            or t.get("state") != "completed"
+            or not plan
+            or len(bound) != 1
+            or bound[0].get("step") != plan
+            or bound[0].get("slot") != slot
+            or bound[0].get("action") != "use_tool"
+            or bound[0].get("tool") != t["tool"]
+            or selected(bound[0]) != effect
+        ):
+            return None
+        if effect == "file_write":
+            if (
+                t.get("status") != "applied"
+                or not t.get("effect_id")
+                or not any(
+                    e.get("effect_id") == t["effect_id"] for e in f.delivery.get("effects", [])
+                )
+            ):
+                return None
+        elif effect == "web_summary":
+            if t.get("status") not in ("found", "empty") or not isinstance(t.get("hits"), list):
+                return None
+        elif effect == "web_body":
+            if t.get("status") != "unavailable":
+                return None
+        elif t.get("status") != "empty" or t.get("hits") != []:
+            # File and directory reads return an explicit empty passage list.
+            return None
+    return count is None or sum(t["attempts"] for t in rows) == count
