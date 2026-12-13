@@ -44,6 +44,8 @@ def migrate(db: sqlite3.Connection) -> None:
         ("preempted_by", "TEXT REFERENCES agent_tasks(id)"),
         ("authority", "TEXT"),
         ("pending", "TEXT"),
+        ("budget", "TEXT"),
+        ("max_microunits", "INTEGER"),
     ):
         if name not in columns:
             db.execute(f"ALTER TABLE agent_tasks ADD COLUMN {name} {declaration}")
@@ -55,6 +57,10 @@ def migrate(db: sqlite3.Connection) -> None:
         turn_id TEXT PRIMARY KEY REFERENCES runtime_turns(id),
         task_id TEXT NOT NULL REFERENCES agent_tasks(id))""")
     db.execute("CREATE INDEX IF NOT EXISTS agent_turns_by_task ON agent_task_turns(task_id)")
+    db.execute("""CREATE TABLE IF NOT EXISTS agent_task_segments(
+        turn_id TEXT PRIMARY KEY REFERENCES agent_task_turns(turn_id),
+        task_id TEXT NOT NULL REFERENCES agent_tasks(id), progress TEXT NOT NULL,
+        receipt TEXT NOT NULL, UNIQUE(task_id, receipt))""")
     db.execute("""CREATE TABLE IF NOT EXISTS agent_instances(
         id TEXT PRIMARY KEY, lease_until REAL NOT NULL, pid INTEGER NOT NULL, process TEXT NOT NULL)""")
 

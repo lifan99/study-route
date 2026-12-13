@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from study_route.tracing.calls import TraceSink
 
-from . import gateway, interactions, ledger, store, task_commands, tasks
+from . import gateway, interactions, ledger, store, task_budget, task_commands, tasks
 from .contracts import (
     ActivitySubmission,
     Answer,
@@ -228,7 +228,10 @@ class TurnService:
                 cap.ports.dispatch_blocker(project_id, editions),
             )
         if self._task_chat and req.capability == "chat":
-            tasks.admit(db, project_id, req.session_id, req.submission_id, tid, req.model_dump())
+            task_id = tasks.admit(
+                db, project_id, req.session_id, req.submission_id, tid, req.model_dump()
+            )
+            task_budget.configure(db, task_id, cap.ports.limits)
         self.projection.reserve(db, project_id, tid, req, editions)
         if self._task_chat and req.capability == "chat":
             task_commands.pin(db, tid)

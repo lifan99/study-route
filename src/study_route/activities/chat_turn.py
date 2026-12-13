@@ -22,7 +22,12 @@ from study_route.runtime.contracts import (
     Submission,
 )
 from study_route.runtime.gateway import STAGE_SCOPE_CHANGED, Execution, Failure, Outcome
-from study_route.runtime.tool_budget import CHAT_LIMITS, GENERAL_TOOL_PROTOCOL, stage_cap
+from study_route.runtime.tool_budget import (
+    CHAT_LIMITS,
+    GENERAL_TOOL_PROTOCOL,
+    NATIVE_TOOL_PROTOCOL,
+    stage_cap,
+)
 from study_route.source_library import scope
 from study_route.tools import (
     BindContext,
@@ -349,7 +354,7 @@ class ChatGateway(TurnGateway):
     def __post_init__(self):
         super().__post_init__()
         ceiling = CHAT_LIMITS
-        if self.tool_protocol_version not in (None, GENERAL_TOOL_PROTOCOL):
+        if self.tool_protocol_version not in (None, GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL):
             ceiling = replace(ceiling, max_external=1)
         object.__setattr__(self, "limits", self.limits.restricted_by(ceiling))
         if (self.tool_protocol_version is None) != (self.tool_catalog is None):

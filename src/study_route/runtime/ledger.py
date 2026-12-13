@@ -52,6 +52,12 @@ def migrate(db: sqlite3.Connection) -> None:
         max_tokens INTEGER NOT NULL DEFAULT 0, usage TEXT NOT NULL DEFAULT '{}',
         checkpoint TEXT, PRIMARY KEY(turn_id,step))""")
 
+    db.execute("""CREATE TABLE IF NOT EXISTS runtime_call_attempts(
+        turn_id TEXT NOT NULL REFERENCES runtime_turns(id), step TEXT NOT NULL,
+        attempt INTEGER NOT NULL, state TEXT NOT NULL, max_tokens INTEGER NOT NULL,
+        quote TEXT, reserved INTEGER, charged INTEGER, usage TEXT,
+        PRIMARY KEY(turn_id,step,attempt))""")
+
 
 def selection(req: Submission) -> str:
     # An omitted edition map asks the server to pin versions. Its receipt must stay
@@ -159,25 +165,47 @@ def action_slots(db: sqlite3.Connection, tid: str) -> list[dict]:
     return [dict(row) for row in rows if row["step"] != "search.seed" and is_action(row["step"])]
 
 
+def totals(db, tid=None, *, task_id=None, excluding=None):
+    """Count all slots in one scan. Attempt detail replaces, never adds to, its slot summary."""
+    turns = (
+        "SELECT :tid"
+        if task_id is None
+        else """SELECT turn_id FROM agent_task_turns
+        WHERE task_id=:task AND turn_id IS NOT :excluded"""
+    )
+    rows = db.execute(
+        f"""WITH turns(turn_id) AS ({turns})
+            SELECT step,attempts,max_tokens FROM runtime_calls c JOIN turns USING(turn_id)
+               WHERE attempts>0 AND NOT EXISTS (SELECT 1 FROM runtime_call_attempts a
+                     WHERE a.turn_id=c.turn_id AND a.step=c.step)
+            UNION ALL
+            SELECT step,count(*),sum(max_tokens) FROM runtime_call_attempts JOIN turns USING(turn_id)
+               WHERE state<>'unsent' GROUP BY turn_id,step""",
+        {"tid": tid, "task": task_id, "excluded": excluding},
+    )
+    searches = models = tokens = external = actions = 0
+    for step, attempts, reserved in rows:
+        if is_action(step):
+            actions += 1
+            channel = step.partition(".")[0]
+            if channel == "search":
+                searches += attempts
+            elif channel == "external":
+                external += attempts
+        else:
+            models += attempts
+            tokens += reserved
+    return searches, models, tokens, external, actions
+
+
 def action_counts(db: sqlite3.Connection, tid: str) -> tuple[int, int]:
     """External starts and distinct tool actions. A seed has no start, retries reuse a slot."""
-    rows = db.execute("SELECT step FROM runtime_calls WHERE turn_id=? AND attempts>0", (tid,))
-    steps = [step for (step,) in rows if is_action(step)]
-    return sum(step.startswith("external.") for step in steps), len(steps)
+    return totals(db, tid)[3:]
 
 
 def spent(db: sqlite3.Connection, tid: str) -> tuple[int, int, int]:
     """Physical searches, model sends and reserved output, including pre-crash debits."""
-    searches = models = reserved = 0
-    for step, attempts, tokens in db.execute(
-        "SELECT step,attempts,max_tokens FROM runtime_calls WHERE turn_id=?", (tid,)
-    ):
-        if step == "search" or step.startswith("search."):
-            searches += attempts
-        elif not is_action(step):
-            models += attempts
-            reserved += tokens
-    return searches, models, reserved
+    return totals(db, tid)[:3]
 
 
 def sent(db: sqlite3.Connection, tid: str) -> bool:

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from study_route.tracing.calls import CallKey, TraceSink, bind_call, confirm_attempt
 
-from . import effects, interactions, ledger, store, task_commands
+from . import effects, interactions, ledger, store, task_budget, task_commands
 from .contracts import Conflict, Publication, Publisher, StepInput, Submission, WaitCard
 from .ledger import Limits
 from .tool_budget import GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL, stage_cap
@@ -114,10 +114,15 @@ class GatewayCapability:
         Callable[[sqlite3.Connection, str, str, dict, list[dict]], Publication] | None
     ) = None
     external_steps: frozenset[str] | None = None
+    quote: task_budget.Quote | None = None
+    external_microunits: int | None = None
 
     def __post_init__(self):
         if self.external_steps is None:
-            general = getattr(self.ports, "tool_protocol_version", None) == GENERAL_TOOL_PROTOCOL
+            general = getattr(self.ports, "tool_protocol_version", None) in (
+                GENERAL_TOOL_PROTOCOL,
+                NATIVE_TOOL_PROTOCOL,
+            )
             count = self.ports.limits.max_external if general else 1
             object.__setattr__(
                 self, "external_steps", frozenset(f"external.{i + 1}" for i in range(count))
@@ -137,12 +142,15 @@ class Execution:
         trace_sink: TraceSink | None = None,
     ):
         self.trace_sink = trace_sink
+        self._task = (
+            getattr(capability.ports, "tool_protocol_version", None) == NATIVE_TOOL_PROTOCOL
+        )
         self.open_db, self.write = open_db, write
         self.capability, self.ports = capability, capability.ports
         self.pid, self.tid, self.generation = pid, tid, generation
 
     def _owned(self, db: sqlite3.Connection) -> None:
-        if getattr(self.ports, "tool_protocol_version", None) == NATIVE_TOOL_PROTOCOL:
+        if self._task:
             task_commands.boundary(db, self.tid, self.generation)
         elif not store.owns(store.load(db, self.pid, self.tid), self.generation):
             raise Conflict("回合执行权已失效")
@@ -185,9 +193,10 @@ class Execution:
             db.execute("BEGIN")
             self._owned(db)
             editions, limits, _ = self._scope(db)
-            starts, calls, reserved = ledger.spent(db, self.tid)
+            if self._task:
+                limits = task_budget.effective(db, self.tid, limits)
+            starts, calls, reserved, external, actions = ledger.totals(db, self.tid)
             evidence = ledger.evidence(db, self.tid)
-            external, actions = ledger.action_counts(db, self.tid)
             return PlanState(
                 editions=dict(editions),
                 remaining_searches=max(0, limits.max_searches - starts),
@@ -240,6 +249,17 @@ class Execution:
 
     def check_action_budget(self, db: sqlite3.Connection, limits: Limits, step: str) -> None:
         """Check new tool starts inside the same transaction that records the debit."""
+        if self._task:
+            saved = ledger.call(db, self.tid, step)
+            previous = saved["attempts"] if saved else 0
+            units = {
+                "limits": limits,
+                "quote": self.capability.quote,
+                "external_microunits": self.capability.external_microunits,
+            }
+            if not task_budget.reserve(db, self.tid, step, previous + 1, units):
+                raise Failure("budget_exhausted")
+            return
         # Other activities (e.g. research retries) own their own authorized slots.
         if getattr(self.ports, "tool_protocol_version", None) != GENERAL_TOOL_PROTOCOL:
             return
@@ -275,7 +295,7 @@ class Execution:
             if saved and saved["state"] in {"sent", "unknown"}:
                 raise Failure("external_result_unknown")
             starts, _, _ = ledger.spent(db, self.tid)
-            if not saved or not saved["attempts"]:
+            if self._task or not saved or not saved["attempts"]:
                 self.check_action_budget(db, limits, step)
             if starts >= limits.max_searches:
                 raise Failure("budget_exhausted")
@@ -429,21 +449,23 @@ class Execution:
                 return False
 
     @contextmanager
-    def _returned(self, step):
+    def _returned(self, step, attempt=1):
         """Only the exact dispatched generation may settle a returned but fenced call."""
         with self.write() as db:
+            if self._task and step.startswith("external."):
+                task_budget.settle(db, self.tid, step, attempt, {})
             try:
                 self._owned(db)
             except Conflict:
-                if getattr(self.ports, "tool_protocol_version", None) != NATIVE_TOOL_PROTOCOL:
+                if not self._task:
                     raise
                 # No response body, no replay permission. Missing model usage
                 # remains unresolved, as does any call that never returned.
                 db.execute(
                     """UPDATE runtime_calls SET state='completed',checkpoint=NULL
                        WHERE turn_id=? AND step=? AND generation=? AND state='sent'
-                         AND attempts=1 AND (step GLOB 'external.*' OR usage<>'{}')""",
-                    (self.tid, step, self.generation),
+                         AND attempts=? AND (step GLOB 'external.*' OR usage<>'{}')""",
+                    (self.tid, step, self.generation, attempt),
                 )
             else:
                 yield db
@@ -470,18 +492,21 @@ class Execution:
                 if saved["checkpoint"] is None:
                     raise Failure(STAGE_SCOPE_CHANGED)
                 return json.loads(saved["checkpoint"]) if authorized(db) else revoked
-            if saved or ledger.sent(db, self.tid):
+            if saved and (not self._task or saved["state"] != "prepared"):
+                raise Failure("external_result_unknown")
+            if ledger.sent(db, self.tid):
                 raise Failure("external_result_unknown")
             if not authorized(db):
                 return revoked
             self.check_action_budget(db, limits, step)
-            db.execute(
+            attempt = db.execute(
                 """INSERT INTO runtime_calls(turn_id,step,state,generation,attempts)
-                VALUES(?,?,'sent',?,1)""",
+                VALUES(?,?,'sent',?,1) ON CONFLICT(turn_id,step) DO UPDATE SET
+                state='sent',generation=excluded.generation,attempts=attempts+1 RETURNING attempts""",
                 (self.tid, step, self.generation),
-            )
+            ).fetchone()[0]
         receipt = invoke()
-        with self._returned(step) as db:
+        with self._returned(step, attempt) as db:
             # A worker that sees a response knows the send occurred. If revoked, keep
             # only that terminal status, not the contents, and never send a second time.
             try:
@@ -494,18 +519,23 @@ class Execution:
             self._owned(db)
             saved = db.execute(
                 """UPDATE runtime_calls SET state='completed',checkpoint=?
-                   WHERE turn_id=? AND step=? AND generation=? AND state='sent'""",
-                (json.dumps(receipt, ensure_ascii=False), self.tid, step, self.generation),
+                   WHERE turn_id=? AND step=? AND generation=? AND attempts=? AND state='sent'""",
+                (json.dumps(receipt, ensure_ascii=False), self.tid, step, self.generation, attempt),
             )
             if saved.rowcount != 1:
                 raise Failure("external_result_unknown")
         return receipt
 
-    def _cap(self, db: sqlite3.Connection, step: str, stage_limit: int | None) -> int:
+    def _cap(
+        self, db: sqlite3.Connection, step: str, stage_limit: int | None, *, verify=True
+    ) -> int:
         _, limits, _ = self._scope(db)
         _, starts, reserved = ledger.spent(db, self.tid)
         cap = min(limits.stage_output_tokens, limits.turn_output_tokens - reserved)
-        if getattr(self.ports, "tool_protocol_version", None) == GENERAL_TOOL_PROTOCOL:
+        if self._task:
+            limits = task_budget.effective(db, self.tid, limits)
+            cap = stage_cap(limits, starts, reserved, task_budget.stage(step), verify=verify)
+        elif getattr(self.ports, "tool_protocol_version", None) == GENERAL_TOOL_PROTOCOL:
             # The planner may reserve an additional verification stage. Even a direct
             # dispatch must leave room for the answer and respect the decision cap.
             stage = step.partition(".")[0]
@@ -518,7 +548,14 @@ class Execution:
         return cap
 
     def _send(
-        self, step: str, cap: int, authorized: StageAuthorization | None, *, record=None
+        self,
+        step: str,
+        cap: int,
+        authorized: StageAuthorization | None,
+        *,
+        record=None,
+        verify=True,
+        attempt=1,
     ) -> None:
         with self.write() as db:
             self._owned(db)
@@ -527,21 +564,34 @@ class Execution:
             self._passages(db, for_model=True, checked_scope=self._scope(db, action="send"))
             if record:
                 record(db)
-            if self._cap(db, step, cap) != cap:
+            if self._cap(db, step, cap, verify=verify) != cap:
                 raise Failure("budget_exhausted")
             self._owned(db)
+            if self._task and not task_budget.reserve(
+                db,
+                self.tid,
+                step,
+                attempt,
+                {
+                    "max_tokens": cap,
+                    "verify": verify,
+                    "quote": self.capability.quote,
+                    "limits": self.ports.limits,
+                },
+            ):
+                raise Failure("budget_exhausted")
             claimed = db.execute(
-                """UPDATE runtime_calls SET state='sent',attempts=1,max_tokens=?,generation=?
-                   WHERE turn_id=? AND step=? AND state='prepared' AND attempts=0
+                """UPDATE runtime_calls SET state='sent',attempts=attempts+1,max_tokens=?,generation=?
+                   WHERE turn_id=? AND step=? AND state='prepared' AND attempts=?
                    RETURNING attempts""",
-                (cap, self.generation, self.tid, step),
+                (cap, self.generation, self.tid, step, attempt - 1 if self._task else 0),
             ).fetchone()
             if claimed is None:
                 raise Failure("external_result_unknown")
         if self.trace_sink is not None:
             confirm_attempt(CallKey(self.tid, step, self.generation, claimed["attempts"]))
 
-    def _usage(self, step: str, counts: dict[str, int]) -> None:
+    def _usage(self, step: str, counts: dict[str, int], *, attempt=1) -> None:
         # A late receipt can report its original dispatch's cost, never grant publication rights.
         counts = {
             k: v
@@ -552,11 +602,37 @@ class Execution:
         }
         if counts:
             with self.write() as db:
+                prior = ledger.call(db, self.tid, step)
+                if (
+                    not prior
+                    or prior["generation"] != self.generation
+                    or prior["attempts"] != attempt
+                ):
+                    return
+                if (
+                    self._task
+                    and not db.execute(
+                        """SELECT 1 FROM runtime_call_attempts
+                    WHERE turn_id=? AND step=? AND attempt=? AND state='held'""",
+                        (self.tid, step, attempt),
+                    ).fetchone()
+                ):
+                    return
+                if prior["usage"] != "{}":
+                    # A second notification may complete a partial bill, but never
+                    # replace an accepted usage receipt or change an existing count.
+                    if not self._task:
+                        return
+                    partial = json.loads(prior["usage"])
+                    if any(counts.get(k, v) != v for k, v in partial.items()):
+                        return
+                    counts = partial | counts
                 db.execute(
-                    """UPDATE runtime_calls SET usage=? WHERE turn_id=? AND step=?
-                    AND generation=? AND attempts=1 AND usage='{}'""",
-                    (json.dumps(counts), self.tid, step, self.generation),
+                    """UPDATE runtime_calls SET usage=? WHERE turn_id=? AND step=?""",
+                    (json.dumps(counts), self.tid, step),
                 )
+                if self._task:
+                    task_budget.settle(db, self.tid, step, attempt, counts)
 
     def model(
         self,
@@ -565,9 +641,12 @@ class Execution:
         *,
         max_tokens: int | None = None,
         authorized: StageAuthorization | None = None,
+        verify: bool = True,
     ) -> dict:
         """Checkpoint a parsed stage response. Reopening it never sends or reserves twice."""
-        return self._model(step, invoke, max_tokens, checkpoint=True, authorized=authorized)
+        return self._model(
+            step, invoke, max_tokens, checkpoint=True, authorized=authorized, verify=verify
+        )
 
     def _model(
         self,
@@ -577,6 +656,7 @@ class Execution:
         *,
         checkpoint: bool,
         authorized: StageAuthorization | None = None,
+        verify: bool = True,
     ) -> dict:
         if ledger.is_action(step):
             raise ValueError("invalid model step")
@@ -592,7 +672,9 @@ class Execution:
                 return json.loads(saved["checkpoint"])
             if ledger.sent(db, self.tid):
                 raise Failure("external_result_unknown")
-            cap = self._cap(db, step, max_tokens)
+            if self._task and saved and saved["state"] != "prepared":
+                raise Failure("model_dispatch_unverified")
+            cap = self._cap(db, step, max_tokens, verify=verify)
             db.execute(
                 """INSERT INTO runtime_calls(turn_id,step,state,generation)
                 VALUES(?,?,'prepared',?) ON CONFLICT(turn_id,step) DO NOTHING""",
@@ -601,26 +683,51 @@ class Execution:
         # An untraced nested execution must also mask an outer call's receiver.
         key = CallKey(self.tid, step, self.generation, (saved["attempts"] if saved else 0) + 1)
         with bind_call(key, self.trace_sink):
-            reply = invoke(
-                passages,
-                max_tokens=cap,
-                before_send=lambda *, record=None: self._send(step, cap, authorized, record=record),
-                on_usage=lambda counts: self._usage(step, counts),
-            )
+            try:
+                reply = invoke(
+                    passages,
+                    max_tokens=cap,
+                    before_send=lambda *, record=None: self._send(
+                        step, cap, authorized, record=record, verify=verify, attempt=key.attempt
+                    ),
+                    on_usage=lambda counts: self._usage(step, counts, attempt=key.attempt),
+                )
+            except Exception as exc:
+                if self._task and getattr(exc, "reason", None) in {
+                    "model_output_invalid",
+                    "model_output_truncated",
+                    "model_refused",
+                }:
+                    with self.write() as db:
+                        db.execute(
+                            """UPDATE runtime_calls SET state='failed'
+                            WHERE turn_id=? AND step=? AND generation=? AND attempts=? AND state='sent' AND usage<>'{}'""",
+                            (self.tid, step, self.generation, key.attempt),
+                        )
+                raise
+            if self._task and not checkpoint:
+                # A lost owner may settle usage but never return a publishable payload.
+                with self._returned(step, key.attempt) as db:
+                    db.execute(
+                        """UPDATE runtime_calls SET state='completed' WHERE
+                         turn_id=? AND step=? AND generation=? AND attempts=? AND state='sent' AND usage<>'{}'""",
+                        (self.tid, step, self.generation, key.attempt),
+                    )
             if checkpoint:
-                with self._returned(step) as db:
+                with self._returned(step, key.attempt) as db:
                     revoked = bool(authorized and not authorized(db))
                     if not revoked:
                         self._passages(db, for_model=True)
                     self._owned(db)
                     saved = db.execute(
                         """UPDATE runtime_calls SET state='completed',checkpoint=? WHERE
-                           turn_id=? AND step=? AND generation=? AND state='sent'""",
+                           turn_id=? AND step=? AND generation=? AND attempts=? AND state='sent'""",
                         (
                             None if revoked else json.dumps(reply, ensure_ascii=False),
                             self.tid,
                             step,
                             self.generation,
+                            key.attempt,
                         ),
                     )
                     if saved.rowcount != 1:
@@ -670,7 +777,12 @@ class Execution:
                 )
                 if self.capability.workflow is None:
                     sent = ledger.call(db, self.tid, "answer")
-                    if not sent or sent["state"] != "sent" or sent["generation"] != self.generation:
+                    allowed = {"sent", "completed"} if self._task else {"sent"}
+                    if (
+                        not sent
+                        or sent["state"] not in allowed
+                        or sent["generation"] != self.generation
+                    ):
                         raise Failure("model_dispatch_unverified")
                 if result.wait is not None:
                     if self.generation >= store.MAX_CLAIMS:

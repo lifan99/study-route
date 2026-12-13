@@ -4,7 +4,7 @@ import json
 import sqlite3
 from hashlib import sha256
 
-from . import effects, ledger, store, tasks
+from . import effects, ledger, store, task_budget, tasks
 from .contracts import Conflict, TaskCommand
 
 TERMINAL = {"completed", "canceled", "failed"}
@@ -55,8 +55,17 @@ def differences(db, task, ports=None):
         if ports.dispatch_blocker(task["project_id"], {}) or scope["dispatch_blocker"]:
             changes.append("egress")
         limits = limits.restricted_by(ports.limits)
-    _, calls, tokens = ledger.spent(db, task["current_turn_id"])
-    if calls >= limits.max_model_calls or tokens >= limits.turn_output_tokens:
+    tid = task["current_turn_id"]
+    limits = task_budget.effective(
+        db, tid, limits.restricted_by(ledger.pinned_limits(ledger.scope(db, tid)))
+    )
+    _, calls, tokens = ledger.spent(db, tid)
+    if (
+        calls >= limits.max_model_calls
+        or tokens >= limits.turn_output_tokens
+        or not limits.stage_output_tokens
+        or (task["state"] != "running" and task_budget.billing(db, task["id"])[2])
+    ):
         changes.append("budget")
     digest = sha256(
         json.dumps([task["revision"], now, changes], sort_keys=True).encode()
