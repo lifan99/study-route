@@ -441,3 +441,95 @@ def test_old_live_batches_can_no_longer_resume(root):
     with pytest.raises(ValueError, match="read-only"):
         resume(j, profile, (card,), live=True)
     assert not j.snapshot()["calls"]
+
+
+@pytest.mark.parametrize("simulated", [False, True])
+def test_g05_saved_stage_restores_accepted_questions_and_wait_counts(
+    root, cards, monkeypatch, simulated
+):
+    from evals.cases import Case, _dump
+
+    card = cards["G05"]
+    if simulated:
+        data = card.model_dump(mode="json")
+        data["user"]["facts"][0] = "你指的是哪一场？=下午场"
+        data["scene"]["grants"].append(dict(role="simulator", purpose="simulate", refs=["meeting"]))
+        card = Case.model_validate_json(_dump(data))
+    script = SCRIPTS["G05"]
+    verify = script["verify"]
+    again = ask("你指的是哪一场？", "上午场", "下午场")
+    monkeypatch.setitem(script, "verify", replace(verify, actions=(again, *verify.actions)))
+
+    def exercise(restart):
+        with batch(root, card) as (j, key, run, model):
+            if restart:
+                with interrupted(monkeypatch, "dialogue:node:start", before=True):
+                    run()
+                assert not facts(j, key)
+                assert any(
+                    n.startswith("stage:") and n.endswith(":decision") for n in _events(j, key)
+                )
+                repeated(j, run, model)
+            else:
+                run()
+            first, second = facts(j, key)
+            assert len(first["product"]["clarifications"]) == 1
+            assert len(first["product"]["decisions"]) == 1
+            assert not second["product"]["clarifications"]
+            events = _events(j, key)
+            assert sum(n.startswith("dialogue:answer:") for n in events) == 1
+            assert sum(n.startswith("dialogue:wait:") for n in events) == 3
+            score = verdicts(j.snapshot())[key]
+            return (
+                score.independent,
+                score.reason,
+                second["product"]["extra_answers"],
+                second["product"]["simulator_calls"],
+                sum(set(packet) == {"question", "facts"} for packet in model.packets),
+            )
+
+    ordinary = exercise(False)
+    assert ordinary == ("fail", "repeated_question", int(simulated), int(simulated), int(simulated))
+    assert exercise(True) == ordinary
+
+
+def test_g01_rescue_review_requires_last_hint_on_write_and_replay(root, cards, monkeypatch):
+    _miss_twice(monkeypatch)
+    with batch(root, cards["G01"]) as (j, key, run, model):
+        run()
+        original = verdicts(j.snapshot())[key]
+        assert original.rescued and original.hints == 2
+        turns = facts(j, key)
+        assert [t["help_kind"] for t in turns] == ["none", "hint", "hint", "challenge", "delivery"]
+
+        def judgment(index):
+            return dict(
+                revision="fix",
+                independent="fail",
+                rescued=False,
+                reason="复核纠错",
+                evidence_ids=[turns[index]["run_id"]],
+            )
+
+        for index in (0, 1, 4):
+            for result in (False, True):
+                with pytest.raises(ValueError):
+                    record(j, key, judgment(index) | dict(rescued=result))
+        assert "review:fix" not in _events(j, key)
+        record(j, key, judgment(2))
+        assert verdicts(j.snapshot())[key] == original
+        assert verdicts(j.snapshot(), basis="reviewed")[key].rescued is False
+        snapshot = j.snapshot()
+        review = next(e for e in snapshot["attempts"][0]["events"] if e["event"] == "review:fix")
+        review["value"] = judgment(0)
+        with pytest.raises(ValueError):
+            verdicts(snapshot, basis="reviewed")
+        review["value"] = judgment(2)
+        hint = next(
+            e
+            for e in snapshot["attempts"][0]["events"]
+            if e["event"] == "facts:" + turns[2]["run_id"]
+        )
+        hint["value"]["help_kind"] = "challenge"
+        with pytest.raises(ValueError):
+            verdicts(snapshot, basis="reviewed")

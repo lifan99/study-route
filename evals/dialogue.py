@@ -312,10 +312,27 @@ class _Dialogue:
             end = time.time() + case.user.timeout_s
             self.record("clock", dict(end=end))
         self.deadline = time.monotonic() + min(case.user.timeout_s, end - time.time())
-        self.waits = 0
+        # Accepted commands can precede both the branch and the final facts
+        # projection. Rebuild this state even if no turn has been published yet.
+        from .checks import _accepted
+
+        accepted = [
+            cmd["command_id"]
+            for name, cmd in events.items()
+            if name.startswith("chat:command:")
+            and cmd["action"] != "cancel"
+            and _accepted(events.get("chat:result:" + name, {}))
+        ]
+        answered = {
+            answer["text_digest"]
+            for name, answer in events.items()
+            if name.startswith("dialogue:answer:") and answer["command_id"] in accepted
+        }
+        self.waits = len(accepted)
+        questions = (fact.partition("=")[0].strip() for fact in self.case.user.facts)
+        self.answered = {q for q in questions if _sha(q) in answered}
         self.extra = 0
         self.simulations = 0
-        self.answered = set()
         self.control = chat.key.role == "control"
         self.reference = {}
         if self.control:
@@ -690,21 +707,6 @@ class _Dialogue:
             before = last.before_hint
             self.extra = last.product["extra_answers"]
             self.simulations = last.product["simulator_calls"]
-            events = self.chat.journal.read(self.chat.key)
-            self.waits = sum(
-                r["event"].startswith("chat:command:") and r["value"]["action"] != "cancel"
-                for r in events
-            )
-            self.answered.update(
-                q.strip()
-                for fact in self.case.user.facts
-                for q, _, a in (fact.partition("="),)
-                if any(
-                    r["event"].startswith("dialogue:answer:")
-                    and r["value"]["text_digest"] == _sha(q.strip())
-                    for r in events
-                )
-            )
         for _ in range(len(turns), turn_bound(self.case)):
             try:
                 if revised:
@@ -717,6 +719,9 @@ class _Dialogue:
                     if measured is None:
                         return None
                     facts, verdict = measured
+                    # Reused stages skip turn(), including its simulator accounting.
+                    self.extra = facts.product["extra_answers"]
+                    self.simulations = facts.product["simulator_calls"]
                     outcome, delivered = verdict.independent, verdict.delivered
                     stop = facts.product.get("halt")
                     hints += int(node.help_kind == "hint")

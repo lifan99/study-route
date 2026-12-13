@@ -49,11 +49,22 @@ def _objective(events: Obj, original: Verdict) -> Verdict:
     return original
 
 
-def _manual(original: Verdict, v: Verdict, d: _Decision) -> Verdict:
+def _sealed_facts(events: Obj, original: Verdict) -> list[Obj]:
+    raw = [events.get("facts:" + rid) for rid in original.evidence_ids]
+    if not all(raw) or events.get("grading:seal", {}).get("facts_digest") != _digest(raw):
+        raise ValueError("missing or changed evidence")
+    return raw
+
+
+def _manual(original: Verdict, v: Verdict, d: _Decision, events: Obj) -> Verdict:
     if not set(d.evidence_ids) <= set(v.evidence_ids) or len(set(d.evidence_ids)) != len(
         d.evidence_ids
     ):
         raise ValueError("invalid manual evidence")
+    if original.hints and d.rescued is not None:
+        hints = [f["run_id"] for f in _sealed_facts(events, original) if f["help_kind"] == "hint"]
+        if len(hints) != original.hints or hints[-1] not in d.evidence_ids:
+            raise ValueError("rescue requires last-hint evidence")
     semantic = original.reason == "semantic_review" and bool(original.semantic_ids)
     if semantic and not set(original.semantic_ids) <= set(d.evidence_ids):
         raise ValueError("semantic evidence required")
@@ -122,7 +133,7 @@ def verdicts(snapshot: Obj, *, basis: str = "original") -> dict[Key, Verdict]:
             original = _objective(events, v)
             for name, value in events.items():
                 if name.startswith("review:"):
-                    v = _manual(original, v, _Decision.model_validate(value))
+                    v = _manual(original, v, _Decision.model_validate(value), events)
         results[key] = v
     return results
 
@@ -202,19 +213,17 @@ def record(journal: Journal, key: Key, decision: Obj) -> None:
     value = decision.model_dump(mode="json", exclude_none=True)
     snapshot = journal.snapshot()
     events = dict(_attempts(snapshot)).get(key, {})
+    v = verdicts(snapshot, basis="reviewed").get(key)
     if events.get(event) == value:
         return
     _safe_import(events, decision.revision, decision.reason)
-    v = verdicts(snapshot, basis="reviewed").get(key)
     if not v:
         raise ValueError("missing original verdict")
     original = Verdict.model_validate_json(_dump(events["verdict:original"]))
     objective = _objective(events, original)
     if objective.reason == "semantic_review":
-        raw = [events.get("facts:" + rid) for rid in objective.evidence_ids]
-        if not all(raw) or events.get("grading:seal", {}).get("facts_digest") != _digest(raw):
-            raise ValueError("missing or changed semantic evidence")
-    _manual(objective, v, decision)
+        _sealed_facts(events, objective)
+    _manual(objective, v, decision, events)
     journal.put(key, event, value)
 
 
@@ -289,7 +298,7 @@ def record_stage(journal: Journal, key: Key, node: str, hints: int, decision: Ob
         verdict = Verdict.model_validate_json(_dump(events[prefix + ":decision"]))
         if not original.needs_judge:
             raise ValueError("no subjective stage")
-        finding = _manual(original, verdict, d)
+        finding = _manual(original, verdict, d, events)
         journal.put(
             key, prefix + ":review:" + d.revision, d.model_dump(mode="json", exclude_none=True)
         )
