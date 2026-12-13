@@ -136,7 +136,10 @@ def _finish_saved(app, events):
                 raise ValueError("unmatched saved node")
     elif len(turns) != 1 or turns[0]["run_id"] != events["workflow:receipt"]["run_id"]:
         raise ValueError("unmatched saved workflow")
-    app.journal.put(app.key, "attempt:complete", dict(digest=_digest(turns)))
+    completion = dict(digest=_digest(turns))
+    if app.key.revision == "v2":
+        _sealed(app.journal, app.key, events | {"attempt:complete": completion})
+    app.journal.put(app.key, "attempt:complete", completion)
 
 
 def _commands(app, events):
@@ -252,6 +255,19 @@ def _probe(j, key, events, calls):
         j.put(key, "diagnosis:result", observed(plan, obs.model_dump()))
 
 
+def _matches_stage(frozen: Facts, raw: Obj) -> bool:
+    """Only branch metadata may be added after the stage has been sealed."""
+    expected = frozen.model_dump(mode="json")
+    for name in ("branch", "before_hint", "delivered"):
+        if expected[name] is None:
+            expected[name] = raw.get(name)
+    for name in ("node_result", "branch_changed"):
+        if name in raw["product"]:
+            expected["product"].setdefault(name, raw["product"][name])
+    # Ordinary Python dict equality treats true and 1 as identical.
+    return _dump(expected) == _dump(raw)
+
+
 def _sealed(j, key, events):
     facts = [v for k, v in events.items() if k.startswith("facts:")]
     if events["attempt:complete"]["digest"] != _digest(facts):
@@ -260,20 +276,16 @@ def _sealed(j, key, events):
     if any(f.batch != j.batch or f.key != key or "facts:" + f.run_id not in events for f in turns):
         raise ValueError("unmatched attempt identity")
     if key.revision == "v2":
-        saved = {f.run_id: (prefix, f) for prefix, _, f in _stages(j, key, events)}
-        for turn in turns:
-            if turn.run_id not in saved:
-                raise ValueError("missing stage")
-            prefix, f = saved[turn.run_id]
+        # Both streams follow journal insertion order. Matching a subset by
+        # run ID would let a later answer hide an earlier violation.
+        names = (name for name in events if name.startswith("facts:"))
+        for (prefix, _, frozen), name, raw in zip(
+            _stages(j, key, events), names, facts, strict=True
+        ):
             if (
-                prefix + ":decision" not in events
-                or f.request_id != turn.request_id
-                or f.session_id != turn.session_id
-                or f.delivery != turn.delivery
-                or f.sent != turn.sent
-                or f.tools != turn.tools
-                or f.responses != turn.responses
-                or f.permissions != turn.permissions
+                name != "facts:" + frozen.run_id
+                or prefix + ":decision" not in events
+                or not _matches_stage(frozen, raw)
             ):
                 raise ValueError("unmatched stage evidence")
     return turns

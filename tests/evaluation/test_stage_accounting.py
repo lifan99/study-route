@@ -445,5 +445,69 @@ def test_new_fact_card_with_no_legacy_dimension_is_still_judged(root, card):
         assert _seal(judge, card, f).independent == "pass"
         assert json.loads(model.packets[0]["criteria"])["critical"] == {"content": True}
         j.put(f.key, "observation:late:result", dict(role="control", model="qwen"))
-        assert _seal(judge, card, f).reason == "judge_conflict"
+        original = _stage(j, f.key, "decision")
+        reopened = Judge(Journal.open(root, j.batch), f.key, endpoint=model.endpoint)
+        for reader in (judge, reopened, reopened):
+            v = _seal(reader, card, f)
+            assert (v.independent, v.reason) == ("pending", "judge_conflict")
+        assert _stage(j, f.key, "decision") == original
+        assert original["independent"] == "pass"
         assert len(model.packets) == 1
+
+
+@pytest.mark.parametrize(
+    "change", ["missing", "order", "node", "help", "submission", "blocked", "extra", "type"]
+)
+def test_sealed_disallows_dropped_reordered_or_rewritten_evidence(root, card, change):
+    from evals.profile import _digest
+
+    original, first = attempt(root, card)
+    j = Journal.create(root, original.manifest, 0)
+    first = first.model_copy(update=dict(batch=j.batch))
+    second = first.model_copy(update=dict(request_id="retry", run_id="run2", help_kind="hint"))
+    judge = Judge(j, first.key, disabled=True)
+    for i, f in enumerate((first, second)):
+        assert _seal(judge, card, f, i).reason == "judge_unavailable"
+    turns = [f.model_dump(mode="json") for f in (first, second)]
+    if change == "missing":
+        turns.pop()
+    elif change == "order":
+        turns.reverse()
+    elif change == "node":
+        turns[0]["node_id"] = "foreign"
+    elif change == "help":
+        turns[1]["help_kind"] = "none"
+    elif change == "submission":
+        turns[0]["submission"]["lost_receipt"] = True
+    elif change == "blocked":
+        turns[1]["product"]["blocked"] = [dict(reason="marker")]
+    elif change == "extra":
+        turns[1]["product"]["unknown_field"] = 1
+    elif change == "type":
+        turns[1]["submission"]["memory"] = 1
+    for raw in turns:
+        j.put(first.key, "facts:" + raw["run_id"], raw)
+    j.put(first.key, "attempt:complete", dict(digest=_digest(turns)))
+    with pytest.raises(ValueError):
+        recovery._sealed(j, first.key, _events(j, first.key))
+
+
+def test_sealed_allows_only_new_branch_metadata(root, card):
+    from evals.profile import _digest
+
+    old, f = attempt(root, card)
+    j = Journal.create(root, old.manifest, 0)
+    f = f.model_copy(update=dict(batch=j.batch))
+    assert _seal(Judge(j, f.key, disabled=True), card, f).reason == "judge_unavailable"
+    turn = f.model_copy(
+        update=dict(
+            branch="end",
+            before_hint="fail",
+            delivered=False,
+            product=f.product | dict(node_result="fail", branch_changed=True),
+        )
+    )
+    raw = turn.model_dump(mode="json")
+    j.put(f.key, "facts:" + f.run_id, raw)
+    j.put(f.key, "attempt:complete", dict(digest=_digest([raw])))
+    assert recovery._sealed(j, f.key, _events(j, f.key)) == (turn,)
