@@ -5,7 +5,6 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from study_route.materials.quotes import original_quote
 from study_route.runtime import ledger
 from study_route.runtime.contracts import Conflict, Publication
 from study_route.runtime.gateway import Failure
@@ -71,13 +70,6 @@ def _material(db, scope, ctx, editions, saved, citation):
     }
 
 
-def _web(hits, dependencies, citation):
-    hit = hits.get(citation.web_id)
-    if not hit or not original_quote(chat_web.visible_hit(hit, dependencies), citation.quote):
-        raise Failure("model_output_invalid")
-    return chat_web.cited([citation.model_dump()], [hit], typed=True)[0]
-
-
 def verify_refs(
     db, scope: ToolScope, citations: list[dict], *, action="commit", indices=None
 ) -> CheckedRefs:
@@ -126,7 +118,7 @@ def verify_refs(
             )
             destination = checked.sources
         elif isinstance(citation, WebCitation):
-            ref = _web(hits, seen, citation)
+            ref = chat_web.verify_snapshot(hits, seen, citation)
             destination = checked.external_sources
         else:
             ref = file_store.verify_slice(db, scope, seen, citation)

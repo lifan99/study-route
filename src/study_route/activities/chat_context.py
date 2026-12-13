@@ -495,6 +495,8 @@ def checked_library_scope(db, pid, tid, purpose, policy=None, ctx=None):
 
 def task_editions(db, ctx, packet, refs):
     """Bind only material identities present in the final packet, not every frozen edition."""
+    from study_route.tools import library_tools
+
     mids = {ref.removeprefix("material:") for ref in refs if ref.startswith("material:")}
     passages = {p["id"] for p in packet.get("passages", ())}
     for item in packet.get("tool_results", ()):
@@ -503,7 +505,7 @@ def task_editions(db, ctx, packet, refs):
             if page.get("version") != ctx["editions"].get(page["material_id"]):
                 raise Failure("scope_changed")
             mids.add(page["material_id"])
-        if item["tool"] == "kb_files":
+        if library_tools.is_directory(item):
             view = item["data"]
             if any(
                 entry.get("version") != ctx["editions"].get(entry["id"]) for entry in view["files"]

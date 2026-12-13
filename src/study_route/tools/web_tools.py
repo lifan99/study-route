@@ -8,8 +8,10 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from study_route.activities import web_fetch
+from study_route.activities import chat_web, web_fetch
+from study_route.agent.runtime import encode_context
 from study_route.tools import ToolDefinition, ToolRejected, ToolResult
+from study_route.tools.catalog import ToolFact, fields
 
 
 class PageRequest(BaseModel):
@@ -148,6 +150,51 @@ def _observation(receipt):
     )
 
 
+def summary_fact(bound, result):
+    receipt = result.receipt or {}
+    if receipt.get("status") != "found":
+        return ToolFact("web_summary", receipt.get("status", "unavailable"), (), {}, False)
+    hits = chat_web.checked_hits(receipt, bound.slot, "summary")
+    if not hits:
+        return ToolFact("web_summary", "invalid", (), {}, False)
+    shown = []
+    for hit in hits:
+        item = chat_web.model_hit(hit)
+        if len(encode_context([*shown, item])) > 3800:
+            break
+        shown.append(item)
+    return ToolFact(
+        "web_summary",
+        "found",
+        tuple(h["id"] for h in shown),
+        {"hits": shown},
+        len(shown) == len(hits),
+    )
+
+
+def _page_fact(bound, result):
+    receipt = result.receipt or {}
+    if receipt.get("status") != "found":
+        return ToolFact(
+            "web_page",
+            receipt.get("status", "unavailable"),
+            (),
+            fields(result.information or {}, "reason"),
+            False,
+        )
+    if len(chat_web.checked_hits(receipt, bound.slot, "page")) != 1:
+        return ToolFact("web_page", "invalid", (), {}, False)
+    shown = _observation(receipt)
+    data = shown.information
+    if len(encode_context(data)) > 8700:
+        data["truncated"] = True
+        while data["links"] and len(encode_context(data)) > 8700:
+            data["links"].pop()
+        while data["text"] and len(encode_context(data)) > 8700:
+            data["text"] = data["text"][: len(data["text"]) // 2]
+    return ToolFact("web_page", "found", shown.refs, data, not data["truncated"])
+
+
 def definitions(
     reader: Callable[[str], web_fetch.Page] | None = None,
     *,
@@ -187,5 +234,6 @@ def definitions(
             normalize=_normalize,
             restore=_restore,
             execute=execute,
+            project=_page_fact,
         ),
     )

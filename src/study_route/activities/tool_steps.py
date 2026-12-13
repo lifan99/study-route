@@ -1,9 +1,31 @@
-"""Protocol 3 model projections. Only tool-provided information is public data."""
+"""Project registered facts and bound model windows. Keep protocol 3 intact until cutover."""
 
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.tools import BoundTool, ToolResult, library_tools
+from study_route.tools.catalog import ToolFact
 
 _OBSERVATION_LIMIT = 4096
+
+
+def fact_observation(bound: BoundTool, fact: ToolFact) -> dict:
+    """Only domain data goes on the wire. Dependency IDs may include private receipts."""
+    return dict(
+        tool=bound.tool,
+        slot=bound.slot,
+        kind=fact.kind,
+        status=fact.status,
+        complete=fact.complete,
+        refs=[],
+        data=fact.data,
+    )
+
+
+def record_inputs(db, tid, step, packet, *, parents):
+    """Use inside before_send's write transaction, only after the final fit."""
+    from . import tool_scope
+
+    refs = tool_scope.packet_refs(db, tid, packet)
+    tool_scope.remember_inputs(db, tid, step, refs, parents=parents)
 
 
 def observe(bound: BoundTool, result: ToolResult) -> dict:
@@ -79,6 +101,10 @@ def fit_packet(packet: dict, stage: str) -> dict:
             excess = len(encode_context(packet)) - MAX_CONTEXT_CHARS
             if directory := library_tools.fit_directory(item, len(encode_context(item)) - excess):
                 results[i] = directory
+                continue
+            if "complete" in item:
+                # No names, IDs, snippets or paths from an omitted result survive.
+                results[i] = item | {"data": {}, "refs": [], "complete": False, "truncated": True}
                 continue
             locators = {
                 key: value

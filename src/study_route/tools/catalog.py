@@ -178,6 +178,44 @@ class ToolResult:
     wait: dict | None = None
 
 
+@dataclass(frozen=True)
+class ToolFact:
+    """Host-verified observation. Refs are dependencies, never grants or citations.
+
+    Complete describes the end of this window, not coverage of earlier windows.
+    """
+
+    kind: str
+    status: str
+    refs: tuple[str, ...]
+    data: dict
+    complete: bool
+
+
+def fields(data: dict, *names: str) -> dict:
+    return {key: data[key] for key in names if key in data}
+
+
+def effect_fact(result: ToolResult, *, matches: bool) -> ToolFact:
+    """The committed target may differ from the proposal after save-as."""
+    receipt = result.receipt or {}
+    if result.status in {"rejected", "denied"}:
+        return ToolFact("effect", result.status, (), {}, False)
+    if (
+        result.status != "applied"
+        or not result.effect_id
+        or result.effect_id != receipt.get("effect_id")
+        or not matches
+        or not receipt.get("target")
+        or not receipt.get("operation")
+        or type(receipt.get("version")) is not int
+        or receipt["version"] < 1
+    ):
+        return ToolFact("effect", "invalid", (), {}, False)
+    data = fields(receipt, "target", "version", "area", "operation", "duplicate")
+    return ToolFact("effect", "applied", ("effect:" + result.effect_id,), data, True)
+
+
 class ToolExecution(Protocol):
     """The narrow runtime methods a tool may consume; no project or slot can be supplied."""
 
@@ -233,6 +271,7 @@ class ToolDefinition:
     normalize: Callable[[BaseModel, BindContext], dict[str, Any]]
     restore: Callable[[dict[str, Any], BindContext], dict[str, Any]]
     execute: Callable[[BoundTool, ToolExecution], ToolResult] | WriteTool
+    project: Callable[[BoundTool, ToolResult], ToolFact] | None = None
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not _NAME.fullmatch(self.name):
@@ -254,6 +293,8 @@ class ToolDefinition:
             for optional in (writer.stage, writer.after_commit, writer.matches_receipt):
                 if optional is not None:
                     callbacks += (optional,)
+        if self.project is not None:
+            callbacks += (self.project,)
         for callback in (self.visible, self.normalize, self.restore, *callbacks):
             if not callable(callback):
                 raise ToolConfigurationError("工具定义缺少受信回调")
@@ -438,12 +479,30 @@ class ToolCatalog:
             for old in prior
         )
 
-    def execute(self, bound: BoundTool, execution: ToolExecution) -> ToolResult:
+    def _definition(self, bound: BoundTool) -> ToolDefinition:
         definition = self.get(bound.tool)
         if definition is None or definition.version != bound.version:
             raise ToolConfigurationError("工具定义在执行时已改变")
         if definition.channel != bound.channel:
             raise ToolConfigurationError("工具通道已改变")
+        return definition
+
+    def fact(self, bound: BoundTool, result: ToolResult) -> ToolFact:
+        """Apply a registered, pure projection. Never inspect model-supplied kind tags."""
+        definition = self._definition(bound)
+        if not isinstance(result, ToolResult) or result.channel != bound.channel:
+            raise ToolConfigurationError("工具执行结果与通道不符")
+        if result.wait is not None:
+            return ToolFact("wait", "waiting", (), {}, False)
+        if result.status in {"unavailable", "revoked", "invalid"}:
+            return ToolFact("information", result.status, (), {}, False)
+        if definition.project is None:
+            # An extension must opt in to exposing any domain fields.
+            return ToolFact("information", result.status, (), {}, False)
+        return definition.project(bound, result)
+
+    def execute(self, bound: BoundTool, execution: ToolExecution) -> ToolResult:
+        definition = self._definition(bound)
         if bound.channel == "write":
             if not self.writer(bound.tool, bound.version):
                 raise ToolConfigurationError("写入工具缺少受控写入服务")

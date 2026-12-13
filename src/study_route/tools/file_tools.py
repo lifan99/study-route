@@ -10,7 +10,7 @@ from study_route.activities import chat_evidence, tool_scope
 from study_route.agent.runtime import encode_context
 from study_route.runtime.gateway import Failure
 from study_route.tools import ToolDefinition, ToolResult
-from study_route.tools.catalog import WriteTool
+from study_route.tools.catalog import ToolFact, WriteTool, effect_fact, fields
 from study_route.workspace_files import paths, store, writes
 
 
@@ -90,6 +90,57 @@ def _execute(gateway, operation, bound, execution):
     return ToolResult("read", information=data, status=data.get("status", "ok"))
 
 
+def _write_fact(bound, result):
+    receipt = result.receipt or {}
+    args = bound.arguments
+    matches = (
+        receipt.get("area") == "file"
+        and bool(receipt.get("file_id"))
+        and not bound.receipt_only
+        and (
+            (
+                receipt.get("operation") == args["operation"]
+                and receipt.get("target") == args["path"]
+            )
+            or _repeated_save_as(args, args, receipt)
+        )
+    )
+    return effect_fact(result, matches=matches)
+
+
+def _file_fact(bound, result):
+    info = result.information or {}
+    if result.status != "ok":
+        return ToolFact("file_slice", result.status, (), {}, False)
+    text = info.get("text")
+    end = info.get("next_offset")
+    args = bound.arguments
+    if (
+        info.get("kind") != "file"
+        or any(info.get(k) != args[k] for k in ("file_id", "version", "offset"))
+        or not isinstance(text, str)
+        or len(text) > args["limit"]
+        or (end is not None and end != args["offset"] + len(text))
+    ):
+        return ToolFact("file_slice", "invalid", (), {}, False)
+    data = fields(info, "file_id", "version", "offset", "path", "text", "next_offset", "kind")
+    key = f"{args['file_id']}:{args['version']}"
+    refs = ("file:" + key,)
+    if text:
+        refs += (f"slice:{key}:{args['offset']}:{len(text)}",)
+    return ToolFact("file_slice", "ok" if text else "empty", refs, data, end is None)
+
+
+def _list_fact(bound, result):
+    info = result.information or {}
+    if result.status != "ok" or info.get("kind") != "file_list":
+        return ToolFact("file_list", result.status, (), {}, False)
+    files = [fields(f, "file_id", "version", "path", "offset") for f in info["files"]]
+    refs = tuple(f"file:{f['file_id']}:{f['version']}" for f in files)
+    data = dict(kind="file_list", files=files, next_cursor=info["next_cursor"])
+    return ToolFact("file_list", "ok" if files else "empty", refs, data, not data["next_cursor"])
+
+
 def definitions(gateway):
     def tool(name, description, params, operation):
         return ToolDefinition(
@@ -102,6 +153,7 @@ def definitions(gateway):
             normalize=lambda args, ctx: args.model_dump(exclude_none=True),
             restore=lambda args, ctx: args,
             execute=partial(_execute, gateway, operation),
+            project=_file_fact if operation is store.read_file else _list_fact,
         )
 
     return (
@@ -114,6 +166,7 @@ def definitions(gateway):
             visible=lambda view: view.may_use_files,
             normalize=lambda args, ctx: args.model_dump(),
             restore=lambda args, ctx: args,
+            project=_write_fact,
             execute=WriteTool(
                 tool_scope.for_write,
                 writes.draft,

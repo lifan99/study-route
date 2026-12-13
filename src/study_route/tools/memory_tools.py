@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from study_route.activities import memory, tool_scope
 from study_route.runtime import effects, store
 from study_route.tools import ToolDefinition, ToolInputInvalid, ToolRejected, ToolResult
-from study_route.tools.catalog import WriteTool
+from study_route.tools.catalog import ToolFact, WriteTool, effect_fact, fields
 
 
 class Query(BaseModel):
@@ -79,6 +79,27 @@ def _after_commit(open_db, gateway, pid, receipt):
         pass
 
 
+def _write_fact(bound, result):
+    receipt = result.receipt or {}
+    args = bound.arguments
+    matches = (
+        not bound.receipt_only
+        and receipt.get("area") == args["scope"] + "_memory"
+        and receipt.get("operation") == args["operation"]
+        and bool(receipt.get("memory_id"))
+        and (not args["memory_id"] or args["memory_id"] == receipt["memory_id"])
+    )
+    return effect_fact(result, matches=matches)
+
+
+def _preferences(bound, result):
+    info = result.information or {}
+    memories = [fields(m, "memory_id", "version", "scope", "text") for m in info["memories"]]
+    refs = tuple(f"memory:{m['memory_id']}:{m['version']}" for m in memories)
+    data = dict(kind="preferences", memories=memories)
+    return ToolFact("preferences", "ok" if memories else "empty", refs, data, True)
+
+
 def definitions(gateway):
     def execute(bound, execution):
         def read(db, pid, editions, passage):
@@ -104,6 +125,7 @@ def definitions(gateway):
             lambda args, ctx: args.model_dump(),
             lambda args, ctx: args,
             execute,
+            project=_preferences,
         ),
         ToolDefinition(
             "write_memory",
@@ -121,5 +143,6 @@ def definitions(gateway):
                 memory.save,
                 after_commit=_after_commit,
             ),
+            project=_write_fact,
         ),
     )

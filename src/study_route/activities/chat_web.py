@@ -368,6 +368,38 @@ def contains_model_link(text: str) -> bool:
     return bool(_MODEL_LINK.search(text))
 
 
+def _valid_snapshot(hit):
+    return (
+        isinstance(hit, dict)
+        and hit.get("type") == "web"
+        and isinstance(hit.get("text"), str)
+        and bool(hit["text"])
+        and isinstance(hit.get("url"), str)
+        and safe_url(hit["url"]) == hit["url"]
+        and hashlib.sha256(hit["text"].encode()).hexdigest() == hit.get("version")
+    )
+
+
+def _hit_id(step, index, kind):
+    number = step.split(".")[1]
+    if kind == "page":
+        return f"page-{number}"
+    return f"web-{index}" if step == STEP else f"web-{number}-{index}"
+
+
+def checked_hits(receipt, step, kind):
+    """Project only receipts belonging to this slot and evidence level."""
+    hits = receipt.get("hits", [])
+    if not isinstance(hits, list) or any(
+        not _valid_snapshot(hit)
+        or hit.get("kind", "summary") != kind
+        or hit.get("id") != _hit_id(step, index, kind)
+        for index, hit in enumerate(hits, 1)
+    ):
+        return []
+    return hits
+
+
 def cited(citations: list[dict], hits: list[dict], *, typed=False) -> list[dict]:
     """Resolve quotes only against successful provider or page receipts."""
     if not citations:
@@ -376,12 +408,7 @@ def cited(citations: list[dict], hits: list[dict], *, typed=False) -> list[dict]
     by_id = {hit["id"]: hit for hit in hits}
     for citation in citations:
         hit = by_id.get(citation["web_id"])
-        if (
-            hit is None
-            or hit["type"] != "web"
-            or safe_url(hit["url"]) != hit["url"]
-            or hashlib.sha256(hit["text"].encode()).hexdigest() != hit["version"]
-        ):
+        if not _valid_snapshot(hit):
             raise Failure("model_output_invalid")
         quote = original_quote(hit["text"], citation["quote"])
         if not quote:
@@ -415,10 +442,8 @@ def completed_hits(db: sqlite3.Connection, tid: str) -> list[dict]:
         receipt = json.loads(raw)
         if receipt.get("status") != "found":
             continue
-        n = step.split(".")[1]
-        summary = "web-" if step == STEP else f"web-{n}-"
         for i, hit in enumerate(receipt.get("hits", ()), 1):
-            expected = f"page-{n}" if hit.get("kind") == "page" else f"{summary}{i}"
+            expected = _hit_id(step, i, hit.get("kind", "summary"))
             if hit.get("type") == "web" and hit.get("id") == expected:
                 hits.append(hit)
     return hits
@@ -454,7 +479,20 @@ def input_refs(db, tid, packet, *, strict=False):
     for item in shown:
         hit = by_id.get(item.get("id"))
         text = item.get("text")
-        if hit and text and hit["text"].startswith(text):
+        if (
+            hit
+            and isinstance(text, str)
+            and text
+            and hit["text"].startswith(text)
+            and (
+                not strict
+                or (
+                    item.get("title") == hit["title"]
+                    and item.get("host") == urlsplit(hit["url"]).hostname
+                    and item.get("kind", "summary") == hit.get("kind", "summary")
+                )
+            )
+        ):
             yield _binding(hit) + str(len(text))
         elif strict:
             raise Failure("scope_changed")
@@ -467,6 +505,13 @@ def visible_hit(hit, refs):
     if not size:
         raise Failure("model_output_invalid")
     return hit["text"][:size]
+
+
+def verify_snapshot(hits, dependencies, citation):
+    hit = hits.get(citation.web_id)
+    if not hit or not original_quote(visible_hit(hit, dependencies), citation.quote):
+        raise Failure("model_output_invalid")
+    return cited([citation.model_dump()], [hit], typed=True)[0]
 
 
 def matches_public(refs: list[dict], hits: list[dict]) -> bool:

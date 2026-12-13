@@ -5,7 +5,7 @@ from functools import partial
 from pydantic import BaseModel, ConfigDict, Field
 
 from study_route.activities import chat_web
-from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL
+from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL
 from study_route.tools import (
     ToolCatalog,
     ToolDefinition,
@@ -90,8 +90,9 @@ def chat_tool_catalog(
             information={"hits": [chat_web.model_hit(hit) for hit in hits]},
         )
 
+    general = protocol in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL)
     definitions = (
-        *library_tools.definitions(gateway),
+        *library_tools.definitions(gateway, native=protocol == NATIVE_TOOL_PROTOCOL),
         ToolDefinition(
             name=SEARCH_WEB_SUMMARIES[0],
             version=SEARCH_WEB_SUMMARIES[1],
@@ -102,15 +103,12 @@ def chat_tool_catalog(
             normalize=normalize_web,
             restore=restore_web,
             execute=execute_web,
+            project=web_tools.summary_fact,
         ),
-        *(interaction_tools.definitions() if protocol == GENERAL_TOOL_PROTOCOL else ()),
-        *(file_tools.definitions(gateway) if protocol == GENERAL_TOOL_PROTOCOL else ()),
-        *(memory_tools.definitions(gateway) if protocol == GENERAL_TOOL_PROTOCOL else ()),
-        *(
-            web_tools.definitions(transport=web_transport)
-            if protocol == GENERAL_TOOL_PROTOCOL
-            else ()
-        ),
+        *(interaction_tools.definitions() if general else ()),
+        *(file_tools.definitions(gateway) if general else ()),
+        *(memory_tools.definitions(gateway) if general else ()),
+        *(web_tools.definitions(transport=web_transport) if general else ()),
         *extra,
     )
     return ToolCatalog(definitions)
