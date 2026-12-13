@@ -3,7 +3,7 @@
 import json
 import sqlite3
 from collections.abc import Callable
-from contextlib import AbstractContextManager, closing
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
 from typing import Protocol
 from uuid import uuid4
@@ -428,6 +428,29 @@ class Execution:
             except (Failure, Conflict):
                 return False
 
+    @contextmanager
+    def _returned(self, step):
+        """Only the exact dispatched generation may settle a returned but fenced call."""
+        with self.write() as db:
+            try:
+                self._owned(db)
+            except Conflict:
+                if getattr(self.ports, "tool_protocol_version", None) != NATIVE_TOOL_PROTOCOL:
+                    raise
+                # No response body, no replay permission. Missing model usage
+                # remains unresolved, as does any call that never returned.
+                db.execute(
+                    """UPDATE runtime_calls SET state='completed',checkpoint=NULL
+                       WHERE turn_id=? AND step=? AND generation=? AND state='sent'
+                         AND attempts=1 AND (step GLOB 'external.*' OR usage<>'{}')""",
+                    (self.tid, step, self.generation),
+                )
+            else:
+                yield db
+                return
+        # Raise only after committing the settlement. The old worker must stop.
+        raise Conflict("任务已中断，不能继续使用本次响应")
+
     def external(
         self,
         step: str,
@@ -444,6 +467,8 @@ class Execution:
             _, limits, _ = self._scope(db)
             saved = ledger.call(db, self.tid, step)
             if saved and saved["state"] == "completed":
+                if saved["checkpoint"] is None:
+                    raise Failure(STAGE_SCOPE_CHANGED)
                 return json.loads(saved["checkpoint"]) if authorized(db) else revoked
             if saved or ledger.sent(db, self.tid):
                 raise Failure("external_result_unknown")
@@ -456,8 +481,7 @@ class Execution:
                 (self.tid, step, self.generation),
             )
         receipt = invoke()
-        with self.write() as db:
-            self._owned(db)
+        with self._returned(step) as db:
             # A worker that sees a response knows the send occurred. If revoked, keep
             # only that terminal status, not the contents, and never send a second time.
             try:
@@ -562,7 +586,9 @@ class Execution:
                 raise Failure(STAGE_SCOPE_CHANGED)
             passages = self._passages(db, for_model=True)
             saved = ledger.call(db, self.tid, step)
-            if saved and saved["state"] == "completed" and saved["checkpoint"] is not None:
+            if saved and saved["state"] == "completed":
+                if saved["checkpoint"] is None:
+                    raise Failure(STAGE_SCOPE_CHANGED)
                 return json.loads(saved["checkpoint"])
             if ledger.sent(db, self.tid):
                 raise Failure("external_result_unknown")
@@ -582,8 +608,7 @@ class Execution:
                 on_usage=lambda counts: self._usage(step, counts),
             )
             if checkpoint:
-                with self.write() as db:
-                    self._owned(db)
+                with self._returned(step) as db:
                     revoked = bool(authorized and not authorized(db))
                     if not revoked:
                         self._passages(db, for_model=True)

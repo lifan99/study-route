@@ -482,3 +482,114 @@ def test_sessionless_pause_releases_execution(tmp_path):
     assert not service.finish(owner, None)
     assert not task(service, a)["active"]
     assert service.claim() is None
+
+
+@pytest.mark.parametrize("kind", ["prioritize", "pause", "amend"])
+@pytest.mark.parametrize("external", [False, True])
+def test_completed_dispatch_after_intervention(tmp_path, kind, external):
+    from study_route.runtime import ledger
+    from study_route.runtime.contracts import Conflict
+
+    pid, _, _ = setup(tmp_path, None)
+    service = worker(tmp_path, pid)
+    a = submit(service, pid, "A")
+    owner = service.claim()
+    calls = []
+    if kind == "prioritize":
+        b = submit(service, pid, "B")
+        extra = {"other_task_id": task(service, b)["id"]}
+    else:
+        extra = {"text": "new goal"} if kind == "amend" else {}
+
+    def remote(*args, **kwargs):
+        if not external:
+            kwargs["before_send"]()
+        calls.append("sent")
+        issue(service, pid, a, kind, **extra)
+        assert service.claim() is None
+        if not external:
+            kwargs["on_usage"]({"total_tokens": 23})
+        return {"text": "obsolete"}
+
+    step = "external.1" if external else "plan.1"
+
+    def dispatch(claim):
+        execution = service._gateway(claim)
+        if external:
+            return execution.external(step, authorized=lambda _: True, invoke=remote)
+        return execution.model(step, remote)
+
+    with pytest.raises(Conflict):
+        dispatch(owner)
+    assert not service.finish(owner, None)
+    assert task(service, a)["state"] == "interrupted"
+    with closing(service.open_db()) as db:
+        row = ledger.call(db, a, step)
+        assert row["state"] == "completed" and row["checkpoint"] is None
+        assert store.load(db, pid, a)["result"] is None
+    if not external:
+        assert service.calls(pid, a).calls[0].usage == {"total_tokens": 23}
+    if kind == "prioritize":
+        other = service.claim()
+        assert other.turn_id == b
+        assert service.finish(other, gateway.Outcome(reply={"text": "ok", "citations": []}))
+    elif kind == "pause":
+        issue(service, pid, a, "resume")
+    resumed = service.claim()
+    assert resumed.turn_id == a
+    with pytest.raises(gateway.Failure, match=gateway.STAGE_SCOPE_CHANGED):
+        dispatch(resumed)
+    assert calls == ["sent"]
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_unconfirmed_dispatch_still_requires_reconciliation(tmp_path, timeout):
+    pid, _, _ = setup(tmp_path, None)
+    service = worker(tmp_path, pid)
+    a = submit(service, pid, "A")
+    owner = service.claim()
+
+    def interrupted(_, before_send, **kwargs):
+        before_send()
+        issue(service, pid, a, "pause")
+        if timeout:
+            raise TimeoutError()
+        return {"text": "late without usage"}
+
+    from study_route.runtime.contracts import Conflict
+
+    with pytest.raises(TimeoutError if timeout else Conflict):
+        service._gateway(owner).model("plan.1", interrupted)
+    assert not service.finish(owner, None)
+    assert task(service, a)["state"] == "reconciliation_required"
+    assert service.calls(pid, a).calls[0].state == "unknown"
+
+
+@pytest.mark.parametrize("policy_changed", [True, False])
+def test_incompatible_queue_head_is_skipped_only_after_revocation(tmp_path, policy_changed):
+    pid, _, _ = setup(tmp_path, None)
+    old = worker(tmp_path, pid)
+    ports = old.capabilities["chat"].ports
+    with old._write() as db:
+        tool_scope.observe(db, ports)
+        tool_scope.confirm(db, pid, ports, True, tool_scope.status(db, pid, ports)["revision"])
+    a = submit(old, pid, "A")
+    new = worker(tmp_path, pid)
+    changed = replace(ports, model=replace(ports.model, base_url="http://127.0.0.1:8055/v1"))
+    new.capabilities["chat"] = replace(new.capabilities["chat"], ports=changed)
+    if policy_changed:
+        with new._write() as db:
+            tool_scope.observe(db, changed)
+            tool_scope.confirm(
+                db, pid, changed, True, tool_scope.status(db, pid, changed)["revision"]
+            )
+    b = submit(new, pid, "B")
+    owner = new.claim()
+    if policy_changed:
+        assert owner and owner.turn_id == b
+        assert task(old, a)["pause_reason"] == "authorization"
+        assert old.claim() is None
+    else:
+        assert owner is None
+        assert task(old, a)["pause_reason"] is None
+        assert old.claim().turn_id == a

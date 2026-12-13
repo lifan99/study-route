@@ -25,6 +25,15 @@ def _authority(db, task):
     return policy
 
 
+def authority_changed(db, task):
+    """Persistent policy changes only. Worker-local capabilities are irrelevant."""
+    return _authority(db, task) != json.loads(task["authority"] or "{}")
+
+
+def pause_revoked(db, task):
+    _hold(db, task, "authorization")
+
+
 def pin(db, tid):
     task = current(db, tid)
     db.execute(
@@ -81,7 +90,7 @@ def boundary(db: sqlite3.Connection, tid: str, generation: int) -> dict:
         raise Conflict("任务已暂停或目标已修订")
     # The last permitted call may still checkpoint and publish. Budget is
     # rechecked at handoff and again by the gateway before each new dispatch.
-    if _authority(db, task) != json.loads(task["authority"] or "{}"):
+    if authority_changed(db, task):
         raise Conflict("任务授权已改变")
     return task
 
@@ -99,7 +108,7 @@ def activate(db, task, ports=None):
     if task["pause_reason"] or task["pending"]:
         return False
     if differences(db, task, ports)["changes"]:
-        _hold(db, task, "authorization")
+        pause_revoked(db, task)
         return False
     db.execute(
         "UPDATE agent_tasks SET active=1,revision=revision+1 WHERE id=? AND active=0", (task["id"],)
@@ -195,8 +204,8 @@ def interrupt(db, publisher, row):
     if task["pending"] == "cancel":
         synchronize(db, publisher, task)
         return True
-    if not task["pause_reason"] and _authority(db, task) != json.loads(task["authority"] or "{}"):
-        _hold(db, task, "authorization")
+    if not task["pause_reason"] and authority_changed(db, task):
+        pause_revoked(db, task)
     elif not task["pause_reason"] and not task["pending"]:
         return False
     if ledger.abandon(db, row["id"]):

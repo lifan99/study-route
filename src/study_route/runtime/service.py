@@ -598,19 +598,26 @@ class TurnService:
             route = cap.ports.route_id if isinstance(cap, gateway.GatewayCapability) else None
             return route == row["route_id"]
 
-        def select(db):
+        def select(db, *, locked=False):
             candidates = db.execute("""SELECT t.id,t.project_id,t.capability,t.capability_version,t.native_route,s.route_id
                 FROM runtime_turns t LEFT JOIN runtime_gateway_scopes s ON s.turn_id=t.id
                 WHERE t.phase IN ('queued','interrupted') ORDER BY t.rowid""")
             for candidate in candidates:
                 tid = candidate["id"]
-                if tid in local_running or not matches(candidate):
+                if tid in local_running:
                     continue
-                if (
-                    self._task_chat
-                    and candidate["capability"] == "chat"
-                    and not tasks.claimable(db, tid)
-                ):
+                if self._task_chat and candidate["capability"] == "chat":
+                    if not tasks.claimable(db, tid):
+                        continue
+                    task = task_commands.current(db, tid)
+                    if task_commands.authority_changed(db, task):
+                        # Wake the writer even if this worker cannot run the old
+                        # route. A different local route alone never revokes it.
+                        if not locked:
+                            return candidate
+                        task_commands.pause_revoked(db, task)
+                        continue
+                if not matches(candidate):
                     continue
                 return candidate
             return None
@@ -623,7 +630,7 @@ class TurnService:
             # selection while holding the write lock, including pinned route checks.
             if self._renew_at and not tasks.instance_valid(db, self._instance):
                 self._renew(db)
-            selected = select(db)
+            selected = select(db, locked=True)
             if selected is None:
                 return None
             cap = self.capabilities[selected["capability"]]
