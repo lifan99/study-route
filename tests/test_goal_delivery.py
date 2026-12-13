@@ -45,7 +45,9 @@ def admitted(root, prompt=ORIGINAL):
 
 def call(execution, name, **arguments):
     catalog = execution.ports.tool_catalog
-    context = BindContext(TurnView(compound=True, may_use_files=True), ORIGINAL)
+    with closing(execution.open_db()) as db:
+        prompt = tasks.goal(db, execution.tid)["current"]
+    context = BindContext(TurnView(compound=True, may_use_files=True), prompt)
     bound = catalog.bind(catalog.get(name), arguments, context)
     return catalog.fact(bound, catalog.execute(bound, execution))
 
@@ -324,3 +326,120 @@ def test_an_unregistered_compound_answer_cannot_certify_itself():
     missing = DONE | {"missing": ["整理计划"]}
     assert assess(goal, (), missing).state == "continue"
     assert assess(goal | {"corrected": True}, (), missing).state == "partial"
+
+
+def done(*quotes, revision=1):
+    return {
+        "revision": revision,
+        "items": [{"quote": q, "status": "done"} for q in quotes],
+        "missing": [],
+    }
+
+
+def test_wrong_kind_cannot_hide_named_effect_or_authorize_it(tmp_path):
+    from study_route.agent.completion import assess
+
+    target = "删除笔记.md"
+    service, _, host = admitted(tmp_path, target + "，再整理计划")
+    call(host, "declare_goal", items=[{"quote": target, "kind": "answer", "check": "答复"}, PLAN])
+    with closing(service.open_db()) as db:
+        goal = host.review_goal(db) | {"answer": "已完成"}
+    assert assess(goal, (), done(target, PLAN["quote"])).state == "partial"
+    # A recognized delivery obligation is not permission to delete.
+    rejected = call(host, "write_file", operation="delete", path="笔记.md")
+    assert rejected.status == "denied"
+
+
+def test_same_operation_on_other_target_does_not_count(tmp_path):
+    from study_route.agent.completion import assess
+
+    target = "追加到甲.md"
+    service, owner, host = admitted(tmp_path, target + "，再整理计划")
+    call(host, "declare_goal", items=[APPEND | {"quote": target}, PLAN])
+    _, host, fact = append(service, owner, host)
+    with closing(service.open_db()) as db:
+        goal = host.review_goal(db) | {"answer": "已追加并整理"}
+    assert fact.data["target"] == "笔记.md"
+    assert assess(goal, (fact,), done(target, PLAN["quote"])).state == "partial"
+
+
+@pytest.mark.parametrize(
+    "amendment,expected",
+    [
+        ("保留追加到笔记.md，取消整理计划", "complete"),
+        ("保留追加一行，取消整理计划", "complete"),
+        ("保留追加，取消整理", "complete"),
+        ("保留追加、取消整理", "complete"),
+        ("保留追加到其他.md，取消整理计划", "partial"),
+        ("再追加到笔记.md，取消整理计划", "partial"),
+        ("追加到笔记.md", "partial"),
+    ],
+)
+def test_amended_task_rechecks_preserved_work_without_repeating(tmp_path, amendment, expected):
+    from study_route.agent.completion import assess
+
+    service, owner, host = admitted(tmp_path)
+    call(host, "declare_goal", items=[APPEND, PLAN])
+    owner, host, fact = append(service, owner, host)
+    issue(service, host.pid, host.tid, "amend", text=amendment)
+    assert not service.finish(owner, None)
+    host = service._gateway(service.claim())
+    with closing(service.open_db()) as db:
+        goal = host.review_goal(db) | {"answer": "追加记录可核对"}
+        assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == 1
+    review = done(amendment, revision=2)
+    assert assess(goal, (fact,), review).state == expected
+    assert assess(goal, (), review).state == "partial"
+    assert assess(goal, (replace(fact, refs=("effect:other",)),), review).state == "partial"
+
+
+def test_file_check_requires_every_named_version_from_start_to_finish():
+    from study_route.agent.completion import assess
+
+    catalog = chat_tool_catalog(None, None, protocol=4)
+    context = BindContext(TurnView(may_use_files=True), "读完甲.md、乙.md")
+
+    def read(name, char, offset=0, next_offset=None, version=1):
+        args = {"file_id": char * 32, "version": version, "offset": offset}
+        bound = catalog.bind(catalog.get("read_file"), args, context)
+        info = args | dict(kind="file", path=name, text="正文", next_offset=next_offset)
+        return catalog.fact(bound, ToolResult("read", information=info))
+
+    names = ["甲.md", "乙.md"]
+    items = [{"quote": n, "kind": "file_slice", "check": n} for n in names]
+    goal = {"original": context.prompt, "items": items, "answer": "甲乙已读"}
+    review = done(*names)
+    first = read("甲.md", "a", next_offset=2)
+    last = read("甲.md", "a", offset=2)
+    other = read("乙.md", "b")
+    for facts in (
+        (first,),
+        (first, last),
+        (last, other),
+        (first, other),
+        (first, read("甲.md", "a", offset=2, version=2), other),
+        (first, read("甲.md", "c", offset=2), other),
+        (first, replace(last, refs=other.refs), other),
+    ):
+        assert assess(goal, facts, review).state != "complete"
+    assert assess(goal, (first, other, last), review).state == "complete"
+    for check in ("甲.md", "无法验证的条件"):
+        altered = goal | {"items": [items[0], items[1] | {"check": check}]}
+        assert assess(altered, (first, other, last), review).state == "partial"
+
+
+def test_passage_requires_exact_checked_reference():
+    from study_route.agent.completion import assess
+    from study_route.tools.catalog import ToolFact
+
+    prompt = "取两段的依据"
+    goal = {
+        "original": prompt,
+        "items": [{"quote": prompt, "kind": "passages", "check": "passage:b"}],
+        "answer": "依据",
+    }
+    fact = ToolFact("passages", "found", ("passage:a",), {"passage_count": 1}, True)
+    assert assess(goal, (fact,), done(prompt)).state == "partial"
+    found = replace(fact, refs=("passage:b",))
+    assert assess(goal, (replace(found, complete=False),), done(prompt)).state != "complete"
+    assert assess(goal, (found,), done(prompt)).state == "complete"

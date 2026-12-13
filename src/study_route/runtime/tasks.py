@@ -161,6 +161,7 @@ def goal(db: sqlite3.Connection, tid: str) -> dict:
     ).fetchone()
     if not row:
         raise Conflict("任务已改变")
+    required, results = effects.obligations(db, row["id"], row["goal_revision"], row["goal"])
     return dict(
         task_id=row["id"],
         original=row["prompt"],
@@ -169,8 +170,8 @@ def goal(db: sqlite3.Connection, tid: str) -> dict:
         revision=row["goal_revision"],
         items=json.loads(row["items"] or "[]"),
         needs_input=bool(effects.task_effects(db, row["id"])[1]),
-        required_effect=effects.required(row["goal"]),
-        effects=effects.obligations(db, row["id"], row["goal_revision"]),
+        required_effects=required,
+        effects=results,
     )
 
 

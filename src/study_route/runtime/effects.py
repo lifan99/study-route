@@ -173,18 +173,55 @@ def _file_request(text):
     return _FILE.fullmatch(text, comparison.end() if comparison else 0)
 
 
-def required(prompt: str) -> bool:
-    """Use the same unambiguous instruction grammar even if no action was proposed."""
-    if _INDIRECT.search(prompt):
-        return False
-    text = prompt.rstrip("。！! ")
-    if _DELETE.fullmatch(text) or _file_request(text):
-        return True
+def _delete_area(deletion):
+    return {
+        "记忆": "workspace_memory",
+        "工作区记忆": "workspace_memory",
+        "个人记忆": "personal_memory",
+    }.get(deletion["kind"], "file")
+
+
+def _operation(request):
+    return "append" if request["verb"] in {"追加到", "追加至"} else "create"
+
+
+def _requirement(text):
+    if _INDIRECT.search(text):
+        return None
+    if deletion := _DELETE.fullmatch(text):
+        return _delete_area(deletion), "delete", _name(deletion["name"])
+    if request := _file_request(text):
+        target = None if request["generic"] else _name(request["name"])
+        return "file", _operation(request), target
+    if re.fullmatch(rf"追加(?:{_COUNT}[行条段])?", text):
+        return "file", "append", None
     preference = _PREFERENCE.fullmatch(text)
-    if not preference or _TEMPORARY.search(prompt):
-        return False
-    area = "personal_memory" if preference["personal"] else "workspace_memory"
-    return _preference(text, area, preference["body"])
+    if preference and not _TEMPORARY.search(text):
+        area = "personal_memory" if preference["personal"] else "workspace_memory"
+        if _preference(text, area, preference["body"]):
+            return area, "preference", preference["body"]
+    return None
+
+
+def _requirements(prompt: str) -> list[dict]:
+    """Delivery only. Never pass a clause, or its inferred target, to propose()."""
+    text = prompt.rstrip("。！! ")
+    clauses = [text] if _requirement(text) else re.split(r"[，。；、,;\n]", text)
+    result = []
+    for clause in clauses:
+        quote = clause.strip()
+        command = re.sub(r"^(?:请)?(?:先|然后|再|只需)?", "", quote)
+        keep = re.match(r"^(?:只)?保留", command)
+        if keep:
+            command = command[keep.end() :]
+        if requirement := _requirement(command):
+            area, operation, target = requirement
+            result.append(
+                dict(
+                    quote=quote, area=area, operation=operation, target=target, retained=bool(keep)
+                )
+            )
+    return result
 
 
 def _instruction(prompt: str, change: Change) -> tuple[int, int] | None:
@@ -195,11 +232,7 @@ def _instruction(prompt: str, change: Change) -> tuple[int, int] | None:
         deletion = _DELETE.fullmatch(text)
         if not deletion:
             return None
-        area = {
-            "记忆": "workspace_memory",
-            "工作区记忆": "workspace_memory",
-            "个人记忆": "personal_memory",
-        }.get(deletion["kind"], "file")
+        area = _delete_area(deletion)
         if area == change.area and _name(deletion["name"]) == change.target:
             return deletion.span()
         return None
@@ -208,7 +241,7 @@ def _instruction(prompt: str, change: Change) -> tuple[int, int] | None:
     request = _file_request(text)
     if not request:
         return None
-    operation = "append" if request["verb"] in {"追加到", "追加至"} else "create"
+    operation = _operation(request)
     if operation != change.operation:
         return None
     if request["generic"] or _name(request["name"]) == change.target:
@@ -459,10 +492,14 @@ def decide(db, tid: str, wait_id: str, command: ToolResponse, *, ports=None) -> 
 def _chosen(db, row):
     change = _draft(row)
     answer = interactions.responses(db, row["turn_id"]).get(row["step"])
+    return _approval(row["kind"], change, answer)
+
+
+def _approval(kind, change, answer):
     if answer is None:
-        return Decision(row["kind"], change)
+        return Decision(kind, change)
     if (
-        row["kind"] not in {"preview", "confirm"}
+        kind not in {"preview", "confirm"}
         or answer["kind"] != "decision"
         or answer["choice"] not in {"approve", "reject", "save_as"}
     ):
@@ -709,30 +746,62 @@ def applied(db, tid: str, *, tool: str):
             yield owner, receipt
 
 
-def obligations(db, task_id, revision):
-    """Match by the approved target, not the proposed one (including save-as)."""
+def _satisfies(request, proposed, change, revision):
+    """Match an actual decision, including an explicitly approved collision or copy."""
+    if not change.goal_revision or change.goal_revision > revision:
+        return False
+    if request["retained"] != (change.goal_revision < revision):
+        return False
+    if request["area"] != change.area:
+        return False
+    operation = request["operation"]
+    if operation == "preference":
+        return change.operation != "delete" and change.content in (
+            request["target"],
+            request["quote"],
+        )
+    if operation != change.operation and not (
+        operation == "create" and change.operation == "overwrite" and change.instruction_span
+    ):
+        return False
+    return request["target"] in (None, proposed.target, change.target)
+
+
+def obligations(db, task_id, revision, prompt):
+    """Return private receipt links. Only live ToolFacts can redeem these links."""
+    requests = _requirements(prompt)
+    required = [dict(quote=r["quote"], operation=r["operation"], candidates=[]) for r in requests]
     rows = db.execute(
-        """SELECT e.*,c.checkpoint FROM agent_task_turns a JOIN runtime_effects e USING(turn_id)
+        """SELECT e.*,c.checkpoint,u.answer FROM agent_task_turns a JOIN runtime_effects e USING(turn_id)
            JOIN runtime_calls c USING(turn_id,step)
-           WHERE a.task_id=? AND json_extract(e.draft,'$.goal_revision')=? AND c.state='completed'
-             AND json_extract(c.checkpoint,'$.status')='applied'""",
-        (task_id, revision),
+           LEFT JOIN runtime_waits w USING(turn_id,step)
+           LEFT JOIN runtime_answers u USING(turn_id,wait_id)
+           WHERE a.task_id=? AND c.state='completed'
+             AND json_extract(c.checkpoint,'$.status')='applied' ORDER BY c.rowid""",
+        (task_id,),
     )
-    required = []
+    results = []
     for row in rows:
-        change = _chosen(db, row).change
+        proposed = _draft(row)
+        decision = _approval(row["kind"], proposed, json.loads(row["answer"] or "null"))
+        if decision.kind != "apply":
+            raise Conflict("成果没有对应的操作决定")
+        change = decision.change
         receipt = json.loads(row["checkpoint"])["receipt"]
-        required.append(
+        for request, item in zip(requests, required, strict=True):
+            if _satisfies(request, proposed, change, revision):
+                item["candidates"].append(row["effect_id"])
+        results.append(
             dict(
                 effect_id=row["effect_id"],
-                requested=change.instruction_span is not None,
+                revision=change.goal_revision,
                 area=change.area,
                 operation=change.operation,
                 target=change.target if change.area == "file" else receipt["target"],
                 version=receipt["version"],
             )
         )
-    return required
+    return required, results
 
 
 def receipts(db, tid, *, local_only=False):

@@ -60,8 +60,8 @@ def _requires_review(goal, facts):
     return bool(
         goal.get("compound")
         or goal.get("items")
-        or goal.get("required_effect")
-        or goal.get("effects")
+        or goal.get("required_effects")
+        or any(e["revision"] == goal["revision"] for e in goal.get("effects", ()))
         or any(f.kind == "effect" for f in facts)
     )
 
@@ -105,6 +105,86 @@ def _matches(required, fact):
     )
 
 
+def _effects_confirmed(goal, facts):
+    """Revalidate old results separately. Only an explicit retention can use an old write."""
+    revision = goal.get("revision", 1)
+    receipts = goal.get("effects", ())
+    writes = [f for f in facts if f.kind == "effect"]
+    if any(not any(_matches(e, f) for e in receipts) for f in writes):
+        return False
+    verified = [e for e in receipts if any(_matches(e, f) for f in writes)]
+    if any(e["revision"] == revision and e not in verified for e in receipts):
+        return False
+    # A receipt can satisfy a host constraint and its corresponding declaration,
+    # never two independent constraints or two independent declarations.
+    matched = []
+    for request in goal.get("required_effects", ()):
+        candidates = [e for e in verified if e["effect_id"] in request["candidates"]]
+        if len(candidates) != 1:
+            return False
+        receipt = candidates[0]
+        verified.remove(receipt)
+        matched.append((request, receipt))
+    for item in goal.get("items", ()):
+        if item["kind"] != "effect":
+            continue
+        pair = next(
+            (
+                (r, e)
+                for r, e in matched
+                if item["check"] in (r["operation"], e["operation"])
+                and (r["quote"] in item["quote"] or item["quote"] in r["quote"])
+            ),
+            None,
+        )
+        if pair is None:
+            return False
+        matched.remove(pair)
+    return True
+
+
+def _file_complete(item, facts):
+    """A terminal slice proves only its own end, not a whole file."""
+    path = item["check"]
+    if path not in item["quote"]:
+        return False
+    cursor = 0
+    identity = None
+    for fact in facts:
+        data = fact.data
+        if fact.kind != "file_slice" or data.get("path") != path:
+            continue
+        key = f"{data['file_id']}:{data['version']}"
+        size = len(data["text"])
+        if (
+            fact.status not in ("ok", "empty")
+            or identity not in (None, key)
+            or data["offset"] != cursor
+            or f"file:{key}" not in fact.refs
+            or (size and f"slice:{key}:{cursor}:{size}" not in fact.refs)
+        ):
+            return False
+        identity = key
+        cursor += size
+        if fact.complete:
+            return data["next_offset"] is None
+        if not size or data["next_offset"] != cursor:
+            return False
+    return False
+
+
+def _observed(item, facts):
+    kind, check = item["kind"], item["check"]
+    if kind == "directory":
+        return directory_complete(facts, "" if check == "*" else check)
+    if kind == "file_slice":
+        return _file_complete(item, facts)
+    return any(
+        f.kind == kind and f.status in ("found", "ok", "text") and f.complete and check in f.refs
+        for f in facts
+    )
+
+
 def assess(goal: dict, facts: tuple[ToolFact, ...], review: dict | None) -> Decision:
     """The host supplies the validated answer and live facts, never a plan's checkmarks."""
     partial = Decision("partial")
@@ -142,28 +222,15 @@ def assess(goal: dict, facts: tuple[ToolFact, ...], review: dict | None) -> Deci
         missing.extend(item["quote"] for item in items if item["quote"] not in conclusions)
 
     # A lost or changed effect needs reconciliation, never another write proposal.
-    effects = list(goal.get("effects", ()))
-    if any(not any(_matches(required, f) for f in facts) for required in effects):
-        return partial
-    if any(f.kind == "effect" and not any(_matches(e, f) for e in effects) for f in facts):
-        return partial
-    if goal.get("required_effect") and not any(e.get("requested") for e in effects):
+    if not _effects_confirmed(goal, facts):
         return partial
     if "directory" in goal and not directory_complete(facts, goal["directory"]):
         missing.append(current)
     for item in items:
-        kind, check = item["kind"], item["check"]
-        if kind == "effect":
-            receipt = next((e for e in effects if e["operation"] == check), None)
-            if not receipt:
+        if item["kind"] not in ("answer", "effect") and not _observed(item, facts):
+            if item["quote"] not in missing and item["kind"] != "directory":
+                # A claim of a completed read without matching coverage is unverifiable.
                 return partial
-            effects.remove(receipt)
-        elif kind == "directory":
-            if not directory_complete(facts, "" if check == "*" else check):
-                missing.append(item["quote"])
-        elif kind != "answer" and not any(
-            f.kind == kind and f.status in ("found", "ok", "text") and f.refs for f in facts
-        ):
             missing.append(item["quote"])
     if missing:
         return Decision(
