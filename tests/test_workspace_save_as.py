@@ -1,0 +1,140 @@
+"""Save-as is a completed user decision, not permission to read the new file."""
+
+from contextlib import closing
+
+import pytest
+from test_activity_runs import observed, submit
+from test_chat_read_tools import request_tool
+from test_chat_tool_planning import ModelScript, setup
+from test_chat_web_sources import spec
+from test_mixed_evidence import history
+from test_runtime_kernel import observed as runtime_observed
+from test_tool_effects import choice
+from test_workspace_files import base, endpoint, item, seed, set_access
+from test_workspace_writes import NAME, interrupt, plans, routine, write
+
+from study_route.db import connect
+
+ORIGINAL = "晨读.md"
+COPY = "晨读-2.md"
+BODY = "背诵第二段"
+
+
+def start(c, pid, decision="save_as"):
+    run = submit(c, base(pid), spec("duplicate", "新建《晨读.md》，内容就写“背诵第二段”。"))
+    card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+    assert card["preview"]["save_as"] == COPY
+    c.post(run + "/tool-response", json=choice(card, decision)).raise_for_status()
+    return run
+
+
+def report(packet):
+    (receipt,) = packet["tool_results"]
+    assert receipt["status"] == "applied"
+    return {"text": f"已另存为{receipt['data']['target']}。", "citations": []}
+
+
+@pytest.mark.parametrize("target", [ORIGINAL, COPY])
+def test_repeated_save_after_save_as_answers_from_the_only_receipt(tmp_path, target):
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, ORIGINAL, "原文")
+    script = plans(
+        write(path=ORIGINAL, content=BODY), write(path=target, content=BODY), answer=report
+    )
+    with routine(tmp_path, pid, script) as c:
+        run = start(c, pid)
+        (result,) = observed(c, run, "completed")["chat_runtime"]["effects"]
+        assert script.stages == ["plan", "plan", "answer"]
+        assert history(c, base(pid))["text"] == "已另存为晨读-2.md。"
+        assert (result["target"], result["version"], result["operation"]) == (COPY, 1, "create")
+        assert c.get(item(pid, fid)).text == "原文"
+        assert c.get(item(pid, result["file_id"])).text == BODY
+        assert len(c.get(endpoint(pid)).json()["files"]) == 2
+        with closing(connect(tmp_path)) as db:
+            assert db.execute("SELECT count(*) FROM runtime_effects").fetchone()[0] == 1
+
+
+def test_restart_after_save_as_reuses_the_committed_receipt_before_answering(tmp_path, monkeypatch):
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid, NAME, "原文")
+    script = plans(write(), write(), answer=report)
+    run = interrupt(tmp_path, pid, script, "receipt", monkeypatch, approval="save_as")
+    with routine(tmp_path, pid, script) as c:
+        turn = run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/")
+        runtime_observed(c, turn, "completed")
+        (effect,) = observed(c, run, "completed")["chat_runtime"]["effects"]
+        assert effect["target"] == "笔记/结果-2.md"
+        assert history(c, base(pid))["text"] == "已另存为笔记/结果-2.md。"
+        assert script.stages == ["plan", "plan", "answer"]
+        assert len(c.get(endpoint(pid)).json()["files"]) == 2
+
+
+def test_new_request_after_save_as_keeps_frozen_listing_and_requires_approval(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid, ORIGINAL, "原文")
+    script = plans(
+        write(path=ORIGINAL, content=BODY),
+        request_tool("list_files"),
+        write(path="其他.md", content=BODY),
+    )
+    with routine(tmp_path, pid, script) as c:
+        run = start(c, pid)
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["target"] == "其他.md"
+        assert [f["path"] for f in script.packets[-1]["tool_results"][-1]["data"]["files"]] == [
+            ORIGINAL
+        ]
+        c.post(
+            run + "/tool-response", json=choice(card) | {"command_id": "other"}
+        ).raise_for_status()
+        effects = observed(c, run, "completed")["chat_runtime"]["effects"]
+        assert [effect["target"] for effect in effects] == [COPY, "其他.md"]
+
+
+@pytest.mark.parametrize(
+    "different",
+    [
+        write(path=COPY, content="不同的新请求"),
+        write("append", path=COPY, content=BODY),
+        write(path=COPY, content=BODY, citations=[{"web_id": "web-1", "quote": "新增引用"}]),
+    ],
+    ids=["content", "operation", "citation"],
+)
+def test_save_as_does_not_acknowledge_a_different_request(tmp_path, different):
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid, ORIGINAL, "原文")
+    script = plans(write(path=ORIGINAL, content=BODY), different)
+    with routine(tmp_path, pid, script) as c:
+        status = observed(c, start(c, pid), "failed")
+        assert status["reason"] == "scope_changed"
+        (effect,) = status["chat_runtime"]["effects"]
+        assert c.get(item(pid, effect["file_id"])).text == BODY
+        assert "answer" not in script.stages
+
+
+def test_rejected_save_has_no_success_to_reuse(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid, ORIGINAL, "原文")
+    script = plans(write(path=ORIGINAL, content=BODY), write(path=ORIGINAL, content=BODY))
+    with routine(tmp_path, pid, script) as c:
+        status = observed(c, start(c, pid, "reject"), "completed")
+        assert not status["chat_runtime"].get("effects")
+        assert [r["status"] for r in script.packets[-1]["tool_results"]] == ["rejected", "denied"]
+
+
+def test_repeated_save_cannot_send_a_receipt_after_file_access_was_revoked(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid, ORIGINAL, "原文")
+
+    def plan(packet, _):
+        if packet["tool_results"]:
+            set_access(c, pid, False)
+            set_access(c, pid, True)
+        return write(path=ORIGINAL, content=BODY)
+
+    script = ModelScript(plan)
+    with routine(tmp_path, pid, script) as c:
+        status = observed(c, start(c, pid), "failed")
+        assert status["reason"] == "scope_changed"
+        assert script.stages == ["plan", "plan"]
+        assert len(c.get(endpoint(pid)).json()["files"]) == 2

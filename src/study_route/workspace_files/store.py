@@ -281,7 +281,10 @@ def input_refs(db, scope, packet, trail):
     refs = set()
     for item in packet.get("tool_results", ()):
         data = item["data"]
-        if data.get("kind") == "file_list":
+        if item.get("tool") == "write_file" and item.get("status") == "applied":
+            # A receipt shares its target name. It never grants a read of the new version.
+            refs.add("file_access")
+        elif data.get("kind") == "file_list":
             for hit in data.get("files", ()):
                 refs.add(f"file:{hit['file_id']}:{hit['version']}")
         elif data.get("kind") == "file":
@@ -298,13 +301,10 @@ def check_refs(db, scope, refs, trail=None):
     validation = trail or Validation(scope)
     if validation.viewer is not scope:
         raise Failure("scope_changed")
-    checked_access = False
-    for ref in refs:
-        if not ref.startswith("file:"):
-            continue
-        if not checked_access:
-            require_access(db, scope)
-            checked_access = True
+    files = [ref for ref in refs if ref.startswith("file:")]
+    if files or "file_access" in refs:
+        require_access(db, scope)
+    for ref in files:
         try:
             _, fid, version = ref.split(":")
             validation.verify(db, fid, int(version))

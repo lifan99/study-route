@@ -51,6 +51,37 @@ class Write(_Params):
         return self
 
 
+def repeated_save_as(plan, prior, observations):
+    """Only an applied create with a different target proves a save-as decision."""
+    if plan.get("tool") != "write_file":
+        return False
+    proposed = plan["arguments"]
+    if proposed["operation"] not in {"create", "overwrite"}:
+        return False
+    applied = {
+        item["slot"]: item["data"]
+        for item in observations
+        if item["tool"] == "write_file" and item["status"] == "applied"
+    }
+    for bound in prior:
+        receipt = applied.get(bound.slot)
+        if not receipt or (bound.tool, bound.version) != (plan["tool"], plan["tool_version"]):
+            continue
+        target = receipt.get("target")
+        original = bound.plan_arguments["path"]
+        if (
+            receipt.get("area") == "file"
+            and receipt.get("operation") == "create"
+            and receipt.get("version") == 1
+            and target
+            and target != original
+            and proposed["path"] in {original, target}
+            and proposed == (bound.plan_arguments | {"path": proposed["path"]})
+        ):
+            return True
+    return False
+
+
 def _execute(gateway, operation, bound, execution):
     def read(db, pid, editions, passage):
         scope = tool_scope.pin(db, pid, execution.tid, gateway.model.route_id)
@@ -112,13 +143,13 @@ def definitions(gateway):
         ),
         tool(
             "list_files",
-            "列出工作区文本文件。folder 可填相对子目录，翻页传 next_cursor。目录与名称仅供查找。",
+            "列出工作区文本文件。folder 可填相对子目录，翻页将上次返回的 next_cursor 传给 cursor。目录与名称仅供查找。",
             Directory,
             store.list_files,
         ),
         tool(
             "search_files",
-            "在工作区文本文件中按原文查找，返回每份命中的首个字符位置。翻页传 next_cursor。需要正文时再读取。",
+            "在工作区文本文件中按原文查找，返回每份命中的首个字符位置。翻页将上次返回的 next_cursor 传给 cursor。需要正文时再读取。",
             Search,
             store.search_files,
         ),
