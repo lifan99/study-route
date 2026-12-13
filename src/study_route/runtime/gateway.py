@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import Protocol
 from uuid import uuid4
 
+from study_route.tracing.calls import CallKey, TraceSink, bind_call, confirm_attempt
+
 from . import effects, interactions, ledger, store
 from .contracts import Conflict, Publication, Publisher, StepInput, Submission, WaitCard
 from .ledger import Limits
@@ -131,7 +133,10 @@ class Execution:
         pid: str,
         tid: str,
         generation: int,
+        *,
+        trace_sink: TraceSink | None = None,
     ):
+        self.trace_sink = trace_sink
         self.open_db, self.write = open_db, write
         self.capability, self.ports = capability, capability.ports
         self.pid, self.tid, self.generation = pid, tid, generation
@@ -501,11 +506,14 @@ class Execution:
             self._owned(db)
             claimed = db.execute(
                 """UPDATE runtime_calls SET state='sent',attempts=1,max_tokens=?,generation=?
-                   WHERE turn_id=? AND step=? AND state='prepared' AND attempts=0""",
+                   WHERE turn_id=? AND step=? AND state='prepared' AND attempts=0
+                   RETURNING attempts""",
                 (cap, self.generation, self.tid, step),
-            )
-            if claimed.rowcount != 1:
+            ).fetchone()
+            if claimed is None:
                 raise Failure("external_result_unknown")
+        if self.trace_sink is not None:
+            confirm_attempt(CallKey(self.tid, step, self.generation, claimed["attempts"]))
 
     def _usage(self, step: str, counts: dict[str, int]) -> None:
         # A late receipt can report its original dispatch's cost, never grant publication rights.
@@ -562,35 +570,38 @@ class Execution:
                 VALUES(?,?,'prepared',?) ON CONFLICT(turn_id,step) DO NOTHING""",
                 (self.tid, step, self.generation),
             )
-        reply = invoke(
-            passages,
-            max_tokens=cap,
-            before_send=lambda *, record=None: self._send(step, cap, authorized, record=record),
-            on_usage=lambda counts: self._usage(step, counts),
-        )
-        if checkpoint:
-            with self.write() as db:
-                self._owned(db)
-                revoked = bool(authorized and not authorized(db))
-                if not revoked:
-                    self._passages(db, for_model=True)
-                self._owned(db)
-                saved = db.execute(
-                    """UPDATE runtime_calls SET state='completed',checkpoint=? WHERE
-                       turn_id=? AND step=? AND generation=? AND state='sent'""",
-                    (
-                        None if revoked else json.dumps(reply, ensure_ascii=False),
-                        self.tid,
-                        step,
-                        self.generation,
-                    ),
-                )
-                if saved.rowcount != 1:
-                    raise Failure("model_dispatch_unverified")
-            if revoked:
-                # Retain the accepted dispatch/usage but never its now-revoked payload.
-                raise Failure(STAGE_SCOPE_CHANGED)
-        return reply
+        # An untraced nested execution must also mask an outer call's receiver.
+        key = CallKey(self.tid, step, self.generation, (saved["attempts"] if saved else 0) + 1)
+        with bind_call(key, self.trace_sink):
+            reply = invoke(
+                passages,
+                max_tokens=cap,
+                before_send=lambda *, record=None: self._send(step, cap, authorized, record=record),
+                on_usage=lambda counts: self._usage(step, counts),
+            )
+            if checkpoint:
+                with self.write() as db:
+                    self._owned(db)
+                    revoked = bool(authorized and not authorized(db))
+                    if not revoked:
+                        self._passages(db, for_model=True)
+                    self._owned(db)
+                    saved = db.execute(
+                        """UPDATE runtime_calls SET state='completed',checkpoint=? WHERE
+                           turn_id=? AND step=? AND generation=? AND state='sent'""",
+                        (
+                            None if revoked else json.dumps(reply, ensure_ascii=False),
+                            self.tid,
+                            step,
+                            self.generation,
+                        ),
+                    )
+                    if saved.rowcount != 1:
+                        raise Failure("model_dispatch_unverified")
+                if revoked:
+                    # Retain the accepted dispatch/usage but never its now-revoked payload.
+                    raise Failure(STAGE_SCOPE_CHANGED)
+            return reply
 
     def run(self, context: StepInput) -> Outcome:
         try:

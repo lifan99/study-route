@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from study_route.runtime.contracts import ReasoningEffort
+from study_route.tracing.calls import attempted, observe, received
 
 # A synchronous model request can report tokens before validation or a competing cancellation.
 model_usage: ContextVar[Callable[[dict[str, int]], None] | None] = ContextVar(
@@ -224,13 +225,36 @@ def complete(
             ) from None
         # A rejecting fence belongs to its transaction owner. Keep it outside
         # the network-error handler, immediately before the only send.
-        check_call_allowed()
-        status, raw = _read_once(client, request, deadline)
+        observe("prepared")
+        try:
+            check_call_allowed()
+        except Exception:
+            observe("blocked")
+            raise
+        attempted(request.content)
+        try:
+            status, raw = _read_once(client, request, deadline)
+            result = _decode_reply(status, raw, strict=require_final_200 or schema is None)
+        except ModelUnavailable as exc:
+            state = {
+                "model_result_unknown": "unknown",
+                "model_request_rejected": "rejected",
+            }.get(exc.reason, "invalid")
+            received(state, exc.usage)
+            raise
+        except Exception:
+            received("unknown", {})
+            raise
+        received("response", result[1], result[0])
+        return result
 
+
+def _decode_reply(
+    status: int, raw: bytearray | None, *, strict: bool
+) -> tuple[str, dict[str, int]]:
     # The synchronous JSON-object API specifies HTTP 200 for a completed response.
     # A 202 receipt can report cost before the result exists; only reconciliation
     # can resolve that dispatch. Legacy schema clients retain their 2xx handling.
-    strict = require_final_200 or schema is None
     pending = strict and status != 200
     invalid_reason = "model_result_unknown" if pending else "model_output_invalid"
     if raw is None:
