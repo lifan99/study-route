@@ -11,6 +11,8 @@ def migrate(db):
       turn_id TEXT NOT NULL REFERENCES runtime_turns(id), revision INTEGER NOT NULL,
       step TEXT NOT NULL, steps TEXT NOT NULL, reason TEXT,
       PRIMARY KEY(turn_id,revision), UNIQUE(turn_id,step))""")
+    if "details" not in {row[1] for row in db.execute("PRAGMA table_info(runtime_plans)")}:
+        db.execute("ALTER TABLE runtime_plans ADD COLUMN details TEXT")
     db.execute("""CREATE TABLE IF NOT EXISTS runtime_waits(
       turn_id TEXT NOT NULL REFERENCES runtime_turns(id), step TEXT NOT NULL,
       wait_id TEXT NOT NULL UNIQUE, card TEXT NOT NULL, plan_revision INTEGER,
@@ -34,20 +36,42 @@ def _revision(db, tid):
     ]
 
 
-def set_plan(db, tid: str, steps: list[str], revision: int, *, reason=None) -> int:
+def plan_details(db, tid, revision):
+    row = db.execute(
+        "SELECT details FROM runtime_plans WHERE turn_id=? AND revision=?", (tid, revision)
+    ).fetchone()
+    return json.loads(row[0]) if row and row[0] else []
+
+
+def set_plan(db, tid: str, steps: list[str], revision: int, *, reason=None, details=None) -> int:
     """A decision may be replayed many times but can publish at most one plan."""
     step = f"plan.{revision - 1}"
+    if details is None:
+        details = [{"id": f"{revision}-{i}", "expected": text} for i, text in enumerate(steps)]
     saved = db.execute(
-        "SELECT revision,steps,reason FROM runtime_plans WHERE turn_id=? AND step=?", (tid, step)
+        "SELECT revision,steps,reason,details FROM runtime_plans WHERE turn_id=? AND step=?",
+        (tid, step),
     ).fetchone()
     if saved:
-        if json.loads(saved["steps"]) != steps or saved["reason"] != reason:
+        if (
+            json.loads(saved["steps"]) != steps
+            or saved["reason"] != reason
+            or saved["details"]
+            and json.loads(saved["details"]) != details
+        ):
             raise Conflict("原计划已改变")
         return saved["revision"]
     version = (_revision(db, tid) or 0) + 1
     db.execute(
-        "INSERT INTO runtime_plans VALUES(?,?,?,?,?)",
-        (tid, version, step, json.dumps(steps, ensure_ascii=False), reason),
+        "INSERT INTO runtime_plans(turn_id,revision,step,steps,reason,details) VALUES(?,?,?,?,?,?)",
+        (
+            tid,
+            version,
+            step,
+            json.dumps(steps, ensure_ascii=False),
+            reason,
+            json.dumps(details, ensure_ascii=False),
+        ),
     )
     return version
 

@@ -67,6 +67,7 @@ class TurnView:
     web_authorized: bool = False
     clarification: bool = False
     has_prior_web: bool = False
+    compound: bool = False
 
     def __post_init__(self):
         for value in (
@@ -89,6 +90,7 @@ class TurnView:
             self.web_authorized,
             self.clarification,
             self.has_prior_web,
+            self.compound,
         ):
             if type(value) is not bool:
                 raise ToolConfigurationError("回合视图布尔字段无效")

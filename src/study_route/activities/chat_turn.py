@@ -11,6 +11,7 @@ from typing import Any, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from study_route.agent import vision as page_vision
+from study_route.agent.completion import Review
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.materials import library
@@ -243,6 +244,10 @@ class _MixedDraft(_Draft):
     citations: list[chat_evidence.Citation] = Field(max_length=5)
 
 
+class _NativeDraft(_MixedDraft):
+    review: Review | None = None
+
+
 PlanIssue = Literal[
     "plan_shape",
     "plan_action",
@@ -320,6 +325,8 @@ def _validated(stage: str, raw: dict, packet: dict) -> dict:
     draft_type = _WebDraft if packet.get("web_evidence") else _Draft
     if packet.get("tool_protocol") == GENERAL_TOOL_PROTOCOL:
         draft_type = _MixedDraft
+    elif packet.get("tool_protocol") == NATIVE_TOOL_PROTOCOL:
+        draft_type = _NativeDraft
     schema = {
         "answer": draft_type,
         "verify": SupportReview,
@@ -400,7 +407,10 @@ class ChatGateway(TurnGateway):
                 (tid,),
             ).fetchone()
         )
-        if self.tool_protocol_version == GENERAL_TOOL_PROTOCOL and not legacy_view:
+        if (
+            self.tool_protocol_version in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL)
+            and not legacy_view
+        ):
             pinned = tool_scope.pin(db, pid, tid, self.model.route_id)
             if pinned.demo != self.shared_demo or pinned.route != self.route_id:
                 raise Failure("scope_changed")
@@ -447,7 +457,7 @@ class ChatGateway(TurnGateway):
         return scope.Policy(
             (
                 tool_scope.status(db, pid, self)["enabled"]
-                if self.tool_protocol_version == GENERAL_TOOL_PROTOCOL
+                if self.tool_protocol_version in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL)
                 else bool(self.model_project(pid) and self.model and self.model.enabled)
             ),
             self.route_id,
@@ -468,7 +478,7 @@ class ChatGateway(TurnGateway):
         if req.source and (req.attachment_ids or req.import_id):
             raise Denied("阅读器选段只允许原版原段")
         if (
-            self.tool_protocol_version == GENERAL_TOOL_PROTOCOL
+            self.tool_protocol_version in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL)
             and not tool_scope.status(db, pid, self)["enabled"]
             and (
                 req.source

@@ -37,10 +37,11 @@ class Change(BaseModel):
     instruction_span: tuple[int, int] | None = None
     refs: tuple[str, ...] = ()
     evidence: str | None = None
+    goal_revision: int | None = None
 
     def approval_digest(self) -> str:
         """Bind the user's decision to the full effective draft, including save-as and refs."""
-        excluded = {"evidence"} if self.evidence is None else set()
+        excluded = {k for k in ("evidence", "goal_revision") if getattr(self, k) is None}
         return hashlib.sha256(self.model_dump_json(exclude=excluded).encode()).hexdigest()
 
 
@@ -128,12 +129,12 @@ def preference_scope(prompt: str) -> Literal["personal", "workspace"]:
     return "workspace"
 
 
-def _preference(text: str, change: Change) -> bool:
+def _preference(text: str, area: str, content: str) -> bool:
     match = _PREFERENCE.fullmatch(text)
-    if not match or change.content not in {text, match["body"]}:
+    if not match or content not in {text, match["body"]}:
         return False
     # General timing alone cannot grant cross-workspace access.
-    if (change.area == "personal_memory") != bool(match["personal"]):
+    if (area == "personal_memory") != bool(match["personal"]):
         return False
     if match["personal"]:
         # A fact about all projects is not an instruction to use it in every project.
@@ -163,6 +164,29 @@ def _name(raw: str) -> str:
     return wrapped[1] if wrapped else raw
 
 
+def _file_request(text):
+    comparison = _COMPARISON.match(text)
+    if comparison and re.search(
+        r"保存|创建|新建|写入|追加|\.(?:md|txt|csv|json)\b", comparison[0], re.I
+    ):
+        return None
+    return _FILE.fullmatch(text, comparison.end() if comparison else 0)
+
+
+def required(prompt: str) -> bool:
+    """Use the same unambiguous instruction grammar even if no action was proposed."""
+    if _INDIRECT.search(prompt):
+        return False
+    text = prompt.rstrip("。！! ")
+    if _DELETE.fullmatch(text) or _file_request(text):
+        return True
+    preference = _PREFERENCE.fullmatch(text)
+    if not preference or _TEMPORARY.search(prompt):
+        return False
+    area = "personal_memory" if preference["personal"] else "workspace_memory"
+    return _preference(text, area, preference["body"])
+
+
 def _instruction(prompt: str, change: Change) -> tuple[int, int] | None:
     if _INDIRECT.search(prompt):
         return None
@@ -180,13 +204,8 @@ def _instruction(prompt: str, change: Change) -> tuple[int, int] | None:
             return deletion.span()
         return None
     if change.area != "file":
-        return (0, len(text)) if _preference(text, change) else None
-    comparison = _COMPARISON.match(text)
-    if comparison and re.search(
-        r"保存|创建|新建|写入|追加|\.(?:md|txt|csv|json)\b", comparison[0], re.I
-    ):
-        return None
-    request = _FILE.fullmatch(text, comparison.end() if comparison else 0)
+        return (0, len(text)) if _preference(text, change.area, change.content) else None
+    request = _file_request(text)
     if not request:
         return None
     operation = "append" if request["verb"] in {"追加到", "追加至"} else "create"
@@ -244,6 +263,7 @@ def propose(db, scope: ToolScope, change: Change) -> Decision:
         update={
             "effect_id": uuid4().hex,
             "instruction_span": span,
+            "goal_revision": task["goal_revision"] if task else None,
             "digest": hashlib.sha256(change.content.encode()).hexdigest(),
             "save_as": change.save_as
             if change.area == "file" and change.operation == "overwrite"
@@ -353,7 +373,8 @@ def preview(db, tid, step):
 def preview_change(change: Change, kind="confirm") -> EffectPreview:
     """Share the exact public preview shape with direct management actions."""
     return EffectPreview(
-        kind=kind, **change.model_dump(exclude={"instruction_span", "refs", "evidence"})
+        kind=kind,
+        **change.model_dump(exclude={"instruction_span", "refs", "evidence", "goal_revision"}),
     )
 
 
@@ -493,7 +514,9 @@ def commit_once(
         from . import task_commands, tasks
 
         if tasks.is_task_turn(db, tid):
-            task_commands.boundary(db, tid, row["generation"])
+            task = task_commands.boundary(db, tid, row["generation"])
+            if task["goal_revision"] != change.goal_revision:
+                raise Conflict("操作对应的目标已改变")
         elif not store.owns(store.load(db, row["project_id"], tid), row["generation"]):
             raise Conflict("回合执行权已失效")
 
@@ -684,6 +707,32 @@ def applied(db, tid: str, *, tool: str):
         receipt = call.get("receipt", {})
         if call.get("status") == "applied" and receipt.get("effect_id") == eid:
             yield owner, receipt
+
+
+def obligations(db, task_id, revision):
+    """Match by the approved target, not the proposed one (including save-as)."""
+    rows = db.execute(
+        """SELECT e.*,c.checkpoint FROM agent_task_turns a JOIN runtime_effects e USING(turn_id)
+           JOIN runtime_calls c USING(turn_id,step)
+           WHERE a.task_id=? AND json_extract(e.draft,'$.goal_revision')=? AND c.state='completed'
+             AND json_extract(c.checkpoint,'$.status')='applied'""",
+        (task_id, revision),
+    )
+    required = []
+    for row in rows:
+        change = _chosen(db, row).change
+        receipt = json.loads(row["checkpoint"])["receipt"]
+        required.append(
+            dict(
+                effect_id=row["effect_id"],
+                requested=change.instruction_span is not None,
+                area=change.area,
+                operation=change.operation,
+                target=change.target if change.area == "file" else receipt["target"],
+                version=receipt["version"],
+            )
+        )
+    return required
 
 
 def receipts(db, tid, *, local_only=False):

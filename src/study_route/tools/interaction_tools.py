@@ -1,12 +1,12 @@
-"""Strict protocol 3 tools for temporary steps and ordinary questions."""
+"""Temporary steps, ordinary questions and native declarations without write authority."""
 
 from typing import Annotated
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from study_route.runtime.contracts import Questions, WireModel
 
-from .catalog import ToolDefinition, ToolFact, ToolResult, fields
+from .catalog import ToolDefinition, ToolFact, ToolInputInvalid, ToolResult, fields
 
 Label = Annotated[
     str, Field(min_length=1, max_length=80, pattern=r"^[\p{L}\p{N} ，、。？！：）（【】《》()·-]+$")
@@ -16,6 +16,57 @@ Label = Annotated[
 class PlanUpdate(WireModel):
     steps: list[Label] = Field(min_length=1, max_length=12)
     reason: Label | None = None
+
+
+class StepDetail(WireModel):
+    id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    parent: str | None = None
+    expected: str = Field(min_length=1, max_length=200)
+
+
+class NativePlan(PlanUpdate):
+    details: list[StepDetail] | None = Field(None, min_length=1, max_length=12)
+
+    @model_validator(mode="after")
+    def valid_details(self):
+        if self.details is not None:
+            if len(self.details) != len(self.steps):
+                raise ValueError("步骤说明数量不符")
+            seen = set()
+            for item in self.details:
+                if item.id in seen or (item.parent is not None and item.parent not in seen):
+                    raise ValueError("步骤依赖无效")
+                seen.add(item.id)
+        return self
+
+
+class Obligation(WireModel):
+    quote: str = Field(min_length=1, max_length=2000)
+    kind: str = Field(min_length=1, max_length=64)
+    check: str = Field(min_length=1, max_length=200)
+
+
+class Declaration(WireModel):
+    items: list[Obligation] = Field(min_length=1, max_length=24)
+
+
+def _normalize_goal(args, context):
+    quotes = {item.quote for item in args.items}
+    if len(quotes) != len(args.items) or any(q not in context.prompt for q in quotes):
+        raise ToolInputInvalid("请核对目标原话")
+    return args.model_dump()
+
+
+def _declare(bound, execution):
+    receipt = execution.interaction(bound.slot, declaration=bound.arguments)
+    return ToolResult("interaction", information=receipt)
+
+
+def _goal_fact(bound, result):
+    data = fields(result.information or {}, "revision", "count")
+    return ToolFact(
+        "goal", result.status, (), data, data.get("count") == len(bound.arguments["items"])
+    )
 
 
 def _ask(bound, execution):
@@ -29,7 +80,7 @@ def _ask(bound, execution):
 
 
 def _plan(bound, execution):
-    receipt = execution.interaction(bound.slot, plan=bound.arguments)
+    receipt = execution.interaction(bound.slot, plan=bound.plan_arguments)
     return ToolResult("interaction", information=receipt)
 
 
@@ -44,7 +95,7 @@ def _plan_fact(bound, result):
     return ToolFact("plan", result.status, (), data, data.get("steps") == bound.arguments["steps"])
 
 
-def definitions():
+def definitions(*, native=False):
     def tool(name, description, schema, execute, project):
         return ToolDefinition(
             name=name,
@@ -69,9 +120,29 @@ def definitions():
         ),
         tool(
             "update_plan",
-            "调整本轮临时步骤。优先在已有动作上附加同结构的 update_plan，不为报告进度单独调用。",
-            PlanUpdate,
+            "仅调整显示步骤，不改变必要成果或授权。details 可指定每步 id、前置 parent 和预期成果 expected。"
+            if native
+            else "调整本轮临时步骤。优先在已有动作上附加同结构的 update_plan，不为报告进度单独调用。",
+            NativePlan if native else PlanUpdate,
             _plan,
             _plan_fact,
+        ),
+        *(
+            (
+                ToolDefinition(
+                    name="declare_goal",
+                    version="1.0.0",
+                    description="仅复合任务登记必要成果。quote 逐字取自当前目标，kind 为 answer、effect、directory 或所需事实类型。check 填验收要求，effect 填实际操作 create、append、overwrite 或 delete，directory 填完整筛选词或 * 表示无筛选。不得移除已有项，不能据此批准操作。",
+                    parameters=Declaration,
+                    channel="interaction",
+                    visible=lambda view: view.compound,
+                    normalize=_normalize_goal,
+                    restore=lambda args, _: args,
+                    execute=_declare,
+                    project=_goal_fact,
+                ),
+            )
+            if native
+            else ()
         ),
     )

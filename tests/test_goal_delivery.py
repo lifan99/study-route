@@ -1,0 +1,326 @@
+"""Compare actual obligations and delivery, independently of presentation steps."""
+
+import json
+from contextlib import closing
+from dataclasses import replace
+
+import pytest
+from native_chat import NativeScript
+from test_chat_tool_planning import setup
+from test_native_gateway import ask, route
+from test_native_protocol import choice
+from test_task_commands import issue
+from test_task_queue import submit, worker
+from test_tool_effects import choice as approve
+from test_workspace_files import seed
+
+from study_route.activities import chat_turn, progress, tool_scope
+from study_route.runtime import gateway, interactions, store, tasks
+from study_route.runtime.contracts import Conflict, ToolResponse
+from study_route.tools import BindContext, ToolInputInvalid, ToolResult, TurnView
+from study_route.tools.searches import chat_tool_catalog
+
+ORIGINAL = "追加一行，再整理计划"
+APPEND = {"quote": "追加一行", "kind": "effect", "check": "append"}
+PLAN = {"quote": "整理计划", "kind": "answer", "check": "按天安排"}
+DONE = {"items": [{"quote": "追加一行", "status": "done"}], "missing": []}
+
+
+def admitted(root, prompt=ORIGINAL):
+    pid, _, _ = setup(root, None)
+    seed(root, pid, "笔记.md", "开始")
+    service = worker(root, pid)
+    cap = service.capabilities["chat"]
+    catalog = chat_tool_catalog(cap.ports, None, protocol=4)
+    ports = replace(cap.ports, tool_catalog=catalog)
+    service.capabilities["chat"] = replace(cap, ports=ports, guard=ports.guard)
+    service.projection.chat_gateway = ports
+    with service._write() as db:
+        tool_scope.observe(db, ports)
+        tool_scope.confirm(db, pid, ports, True, tool_scope.status(db, pid, ports)["revision"])
+    submit(service, pid, prompt)
+    owner = service.claim()
+    return service, owner, service._gateway(owner)
+
+
+def call(execution, name, **arguments):
+    catalog = execution.ports.tool_catalog
+    context = BindContext(TurnView(compound=True, may_use_files=True), ORIGINAL)
+    bound = catalog.bind(catalog.get(name), arguments, context)
+    return catalog.fact(bound, catalog.execute(bound, execution))
+
+
+def append(service, owner, execution):
+    def propose(host):
+        return call(host, "write_file", operation="append", path="笔记.md", content="增加")
+
+    assert propose(execution).kind == "wait"
+    assert service.finish(owner, gateway.Outcome(wait={"kind": "decision"}, wait_step="write.1"))
+    pid, tid = execution.pid, execution.tid
+    with closing(service.open_db()) as db:
+        card = interactions.pending(db, store.snapshot(store.load(db, pid, tid)))
+    service.tool_response(pid, tid, ToolResponse(**approve(card.model_dump())))
+    owner = service.claim()
+    host = service._gateway(owner)
+    result = propose(host)
+    assert result.status == "applied" and propose(host) == result
+    return owner, host, result
+
+
+def test_omitted_second_goal(tmp_path):
+    from study_route.agent import completion
+
+    service, owner, host = admitted(tmp_path)
+    assert call(host, "declare_goal", items=[APPEND]).complete
+    owner, host, fact = append(service, owner, host)
+    with closing(service.open_db()) as db:
+        goal = host.review_goal(db)
+        assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == 1
+    raw = {"text": "已追加", "citations": [], "review": DONE | {"missing": ["整理计划"]}}
+    script = NativeScript([choice(content=json.dumps(raw), finish="stop")])
+    packet = completion.review_input(goal, (fact,))
+    text = ask(route(script), {"facts": packet})["text"]
+    final_input = script.requests[0]["messages"][1]["content"]
+    assert ORIGINAL in final_input and "笔记.md" in final_input
+    assert fact.refs[0] not in final_input
+    draft = chat_turn._validated("answer", json.loads(text), {"tool_protocol": 4})
+    decision = completion.assess(goal, (fact,), draft["review"])
+    assert decision.state == "continue" and decision.missing == ("整理计划",)
+
+
+def test_no_review_or_fake_success(tmp_path):
+    from study_route.agent.completion import assess, review_input
+
+    service, owner, host = admitted(tmp_path)
+    call(host, "declare_goal", items=[APPEND])
+    owner, host, fact = append(service, owner, host)
+    with closing(service.open_db()) as db:
+        goal = host.review_goal(db) | {"answer": "已追加"}
+    assert assess(goal, (fact,), None).state == "partial"
+    assert assess(goal, (), DONE).state != "complete"
+    assert assess(goal, (fact,), DONE).state == "complete"
+    for change in ({"target": "别的.md"}, {"operation": "delete"}, {"version": 9}):
+        assert assess(goal, (replace(fact, data=fact.data | change),), DONE).state != "complete"
+    assert assess(goal, (replace(fact, refs=("effect:other",)),), DONE).state != "complete"
+    assert (
+        assess(goal | {"exhausted": True}, (fact,), DONE | {"missing": ["整理计划"]}).state
+        == "partial"
+    )
+    restricted = goal | {"original_allowed": False}
+    assert review_input(restricted, (fact,)) is None
+    assert assess(restricted, (fact,), DONE).state == "partial"
+    assert service.finish(owner, gateway.Outcome(reason="model_output_invalid"))
+    with closing(service.open_db()) as db:
+        turn = store.load(db, host.pid, host.tid)
+        assert turn["phase"] == "failed"
+        status = progress.chat_status(db, turn, visible=True)
+        assert status.effects[0]["version"] == 2 and status.effects[0]["can_open"]
+        assert "笔记.md" in status.effects[0]["summary"]
+        private = progress.chat_status(db, turn, visible=False)
+        assert "笔记.md" not in str(private.effects) and not private.effects[0]["can_open"]
+
+
+def test_simple_answer_and_exhausted_correction():
+    from study_route.agent.completion import assess
+
+    goal = {"original": "你好", "answer": "你好，有什么想问的吗？"}
+    assert assess(goal, (), None).state == "complete"
+    insufficient = {"original": "你好", "insufficient": True}
+    assert assess(insufficient, (), None).state == "continue"
+    assert assess(insufficient | {"corrected": True}, (), None).state == "partial"
+    assert assess(goal | {"needs_input": True}, (), None).state == "wait"
+    assert assess(goal | {"compound": True}, (), None).state == "partial"
+
+
+def test_directory_needs_a_whole_consistent_window():
+    from study_route.agent.completion import assess
+
+    catalog = chat_tool_catalog(None, None, protocol=4)
+    context = BindContext(TurnView(has_library=True), "哪些缺讲")
+
+    def page(offset, number, name="精讲", total=2, next_offset=None):
+        bound = catalog.bind(catalog.get("kb_files"), dict(offset=offset, name=name), context)
+        file = {"id": number, "name": f"精讲{number}讲", "version": "1"}
+        info = dict(files=[file], total=total, next_offset=next_offset)
+        return catalog.fact(bound, ToolResult("read", information=info))
+
+    first, last = page(0, "01", next_offset=1), page(1, "03")
+    goal = {"original": "精讲缺哪讲", "directory": "精讲", "answer": "02"}
+    assert assess(goal, (first, last), None).state == "complete"
+    assert {f"{n:02}" for n in range(1, 4)} - {
+        page.data["files"][0]["name"][2:4] for page in (first, last)
+    } == {"02"}
+    for pages in (
+        (last,),
+        (first,),
+        (first, page(1, "03", name="别的")),
+        (page(0, "01", total=3, next_offset=1), last),
+        (page(0, "01", next_offset=2), last),
+        (first, page(1, "01")),
+    ):
+        assert assess(goal, pages, None).state != "complete"
+
+
+def test_user_amendment_supersedes_items_but_keeps_original(tmp_path):
+    from study_route.agent.completion import review_input
+
+    service, owner, host = admitted(tmp_path)
+    call(host, "declare_goal", items=[APPEND, PLAN])
+    with service._write() as db:
+        before = tasks.goal(db, host.tid)
+        with pytest.raises(Conflict):
+            tasks.revise(db, before["task_id"], 1, {"items": [APPEND]})
+    issue(service, host.pid, host.tid, "amend", text="只需追加一行，取消其余工作")
+    assert not service.finish(owner, None)
+    host = service._gateway(service.claim())
+    with service._write() as db:
+        after = host.review_goal(db)
+        assert after["revision"] == 2 and after["items"] == []
+        with pytest.raises(Conflict):
+            tasks.revise(db, before["task_id"], 1, {"items": [APPEND]})
+        packet = review_input(after, ())
+        assert packet["original"] == ORIGINAL and packet["current"] == "只需追加一行，取消其余工作"
+
+
+def test_plan_revision_and_native_declaration_are_distinct(tmp_path):
+    service, _, host = admitted(tmp_path)
+    catalog = host.ports.tool_catalog
+    assert chat_tool_catalog(None, None, protocol=3).get("declare_goal") is None
+    assert "declare_goal" not in {d.name for d in catalog.describe(TurnView())}
+    with pytest.raises(ToolInputInvalid):
+        call(host, "declare_goal", items=[APPEND | {"quote": "删除全部"}])
+    with pytest.raises(ToolInputInvalid):
+        call(host, "update_plan", steps=["保存 private.md"])
+    call(host, "declare_goal", items=[APPEND, PLAN])
+    details = [
+        {"id": "a", "expected": "追加一行"},
+        {"id": "b", "parent": "a", "expected": "整理计划"},
+    ]
+    update = dict(steps=["保存文件", "回答"], details=details)
+    assert host.update_plan(1, update) == host.update_plan(1, update) == 1
+    assert host.update_plan(2, dict(steps=["回答"], reason="缩短步骤")) == 2
+    with closing(service.open_db()) as db:
+        assert interactions.plan_details(db, host.tid, 1) == details
+        assert tasks.goal(db, host.tid)["items"] == [APPEND, PLAN]
+        assert db.execute("SELECT count(*) FROM runtime_effects").fetchone()[0] == 0
+
+
+def test_review_cannot_forge_a_result_or_omit_a_known_item():
+    from study_route.agent.completion import assess
+
+    goal = {"original": ORIGINAL, "answer": "已做完", "items": [APPEND, PLAN]}
+    assert assess(goal, (), DONE).state != "complete"
+    review = DONE | {"items": [*DONE["items"], {"quote": "整理计划", "status": "wait"}]}
+    assert assess(goal, (), review).state == "wait"
+    raw = {"text": "已完成", "citations": [], "review": DONE}
+    with pytest.raises(gateway.Failure):
+        chat_turn._validated("answer", raw, {"tool_protocol": 3})
+    with pytest.raises(gateway.Failure):
+        chat_turn._validated("answer", raw | {"review": {"action": "save"}}, {"tool_protocol": 4})
+
+
+def test_review_must_belong_to_latest_revision_even_when_quote_survives(tmp_path):
+    from study_route.agent.completion import assess
+
+    service, owner, host = admitted(tmp_path)
+    issue(service, host.pid, host.tid, "amend", text="只需追加一行，取消其余工作")
+    assert not service.finish(owner, None)
+    with closing(service.open_db()) as db:
+        goal = tasks.goal(db, host.tid) | {"original_allowed": True, "answer": "答复"}
+    assert assess(goal, (), DONE).state == "partial"
+    assert assess(goal, (), DONE | {"revision": 1}).state == "partial"
+    assert assess(goal, (), DONE | {"revision": 2, "missing": ["没有要求的操作"]}).state == "wait"
+
+
+def test_changed_declaration_cannot_reuse_interaction_receipt(tmp_path):
+    service, _, host = admitted(tmp_path)
+    assert call(host, "declare_goal", items=[APPEND]).complete
+    assert call(host, "declare_goal", items=[APPEND]).complete
+    with pytest.raises(gateway.Failure):
+        call(host, "declare_goal", items=[PLAN])
+    with closing(service.open_db()) as db:
+        assert tasks.goal(db, host.tid)["items"] == [APPEND]
+
+
+def test_original_requires_live_recipient_and_write_guard(tmp_path):
+    from study_route.agent.completion import review_input
+
+    service, _, host = admitted(tmp_path)
+    with closing(service.open_db()) as db:
+        assert review_input(tasks.goal(db, host.tid), ()) is None
+        assert review_input(host.review_goal(db), ())["original"] == ORIGINAL
+    host.capability = replace(host.capability, guard=None)
+    with pytest.raises(gateway.Failure):
+        call(host, "write_file", operation="append", path="笔记.md", content="不应写")
+    with closing(service.open_db()) as db:
+        assert review_input(host.review_goal(db), ()) is None
+        assert db.execute("SELECT count(*) FROM runtime_effects").fetchone()[0] == 0
+    host.capability = service.capabilities["chat"]
+    with service._write() as db:
+        tool_scope.confirm(
+            db, host.pid, host.ports, False, tool_scope.status(db, host.pid, host.ports)["revision"]
+        )
+        with pytest.raises((Conflict, gateway.Failure)):
+            host.review_goal(db)
+
+
+def test_native_plan_replay_cannot_replace_receipt(tmp_path):
+    service, _, host = admitted(tmp_path)
+    plan = {"steps": ["回答"], "details": [{"id": "s", "expected": "整理计划"}]}
+    assert call(host, "update_plan", **plan).complete
+    assert call(host, "update_plan", **plan).complete
+    with pytest.raises(gateway.Failure):
+        call(host, "update_plan", steps=["删除文件"])
+    with closing(service.open_db()) as db:
+        assert interactions.plan_details(db, host.tid, 1) == plan["details"]
+
+
+@pytest.mark.parametrize(
+    "prompt", ["请把结论追加到笔记.md", "删除笔记.md", "保存为报告.md", "记住我偏好分点回答"]
+)
+def test_host_requires_explicit_effect_even_if_model_skips_every_step(tmp_path, prompt):
+    from study_route.agent.completion import assess, review_input
+
+    service, _, host = admitted(tmp_path, prompt)
+    with closing(service.open_db()) as db:
+        goal = host.review_goal(db) | {"answer": "已完成"}
+    assert assess(goal, (), None).state == "partial"
+    assert review_input(goal, ())["review_required"]
+    review = {"items": [{"quote": prompt, "status": "done"}], "missing": []}
+    assert assess(goal, (), review).state != "complete"
+
+
+def test_pending_confirmation_cannot_disappear_with_a_missing_fact(tmp_path):
+    from study_route.agent.completion import assess
+
+    service, _, host = admitted(tmp_path)
+    assert (
+        call(host, "write_file", operation="append", path="笔记.md", content="待定").kind == "wait"
+    )
+    with closing(service.open_db()) as db:
+        pending = host.review_goal(db)
+    assert assess(pending | {"answer": "已完成"}, (), DONE).state == "wait"
+
+
+def test_host_accepts_one_verified_explicit_effect_and_requires_review(tmp_path):
+    from study_route.agent.completion import assess
+
+    prompt = "请把结论追加到笔记.md"
+    service, _, host = admitted(tmp_path, prompt)
+    fact = call(host, "write_file", operation="append", path="笔记.md", content="增加")
+    assert fact.status == "applied"
+    with closing(service.open_db()) as db:
+        goal = host.review_goal(db) | {"answer": "已追加"}
+    review = {"items": [{"quote": prompt, "status": "done"}], "missing": []}
+    assert assess(goal, (fact,), review).state == "complete"
+    assert assess(goal, (fact,), None).state == "partial"
+
+
+def test_an_unregistered_compound_answer_cannot_certify_itself():
+    from study_route.agent.completion import assess
+
+    goal = {"original": ORIGINAL, "compound": True, "answer": "都完成了"}
+    assert assess(goal, (), DONE).state == "partial"
+    missing = DONE | {"missing": ["整理计划"]}
+    assert assess(goal, (), missing).state == "continue"
+    assert assess(goal | {"corrected": True}, (), missing).state == "partial"

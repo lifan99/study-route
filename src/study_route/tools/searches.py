@@ -105,7 +105,11 @@ def chat_tool_catalog(
             execute=execute_web,
             project=web_tools.summary_fact,
         ),
-        *(interaction_tools.definitions() if general else ()),
+        *(
+            interaction_tools.definitions(native=protocol == NATIVE_TOOL_PROTOCOL)
+            if general
+            else ()
+        ),
         *(file_tools.definitions(gateway) if general else ()),
         *(memory_tools.definitions(gateway) if general else ()),
         *(web_tools.definitions(transport=web_transport) if general else ()),

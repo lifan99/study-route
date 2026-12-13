@@ -1,5 +1,6 @@
 """Queue and ownership for native chat. Mutations share the turn writer's transaction."""
 
+import json
 import os
 import sqlite3
 import time
@@ -66,6 +67,9 @@ def migrate(db: sqlite3.Connection) -> None:
         turn_id TEXT PRIMARY KEY REFERENCES agent_task_turns(turn_id),
         task_id TEXT NOT NULL REFERENCES agent_tasks(id), progress TEXT NOT NULL,
         receipt TEXT NOT NULL, UNIQUE(task_id, receipt))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS agent_obligations(
+        task_id TEXT NOT NULL REFERENCES agent_tasks(id), goal_revision INTEGER NOT NULL,
+        items TEXT NOT NULL, PRIMARY KEY(task_id,goal_revision))""")
     db.execute("""CREATE TABLE IF NOT EXISTS agent_instances(
         id TEXT PRIMARY KEY, lease_until REAL NOT NULL, pid INTEGER NOT NULL, process TEXT NOT NULL)""")
 
@@ -108,6 +112,66 @@ def snapshot(db: sqlite3.Connection, pid: str, task_id: str) -> dict:
     if not row:
         raise KeyError("找不到本项目的任务")
     return dict(row)
+
+
+def revise(db: sqlite3.Connection, task_id: str, expected_revision: int, goal: dict) -> int:
+    """Declare against a user revision. Only TaskCommand.amend may replace it."""
+    task = db.execute(
+        """SELECT goal,t.goal_revision,items FROM agent_tasks t
+           LEFT JOIN agent_obligations o ON o.task_id=t.id AND o.goal_revision=t.goal_revision
+           WHERE t.id=? AND t.pending IS NULL AND t.pause_reason IS NULL""",
+        (task_id,),
+    ).fetchone()
+    if not task or task["goal_revision"] != expected_revision:
+        raise Conflict("用户目标已改变")
+    items = goal.get("items")
+    if (
+        goal.keys() != {"items"}
+        or not isinstance(items, list)
+        or not 1 <= len(items) <= 24
+        or any(
+            not isinstance(i, dict)
+            or i.keys() != {"quote", "kind", "check"}
+            or not all(isinstance(v, str) and v.strip() for v in i.values())
+            or i["quote"] not in task["goal"]
+            for i in items
+        )
+        or len({i["quote"] for i in items}) != len(items)
+        or not all(i in items for i in json.loads(task["items"] or "[]"))
+    ):
+        raise Conflict("请核对必要成果与用户原话")
+    db.execute(
+        """INSERT INTO agent_obligations VALUES(?,?,?)
+           ON CONFLICT(task_id,goal_revision) DO UPDATE SET items=excluded.items""",
+        (task_id, expected_revision, json.dumps(items, ensure_ascii=False)),
+    )
+    return expected_revision
+
+
+def goal(db: sqlite3.Connection, tid: str) -> dict:
+    """Private assessment input. The original is immutable, amendments are full replacements."""
+    from . import effects
+
+    row = db.execute(
+        """SELECT a.id,t.prompt,a.goal,a.goal_revision,o.items FROM agent_tasks a
+           JOIN runtime_turns t ON t.id=a.scope_turn_id
+           LEFT JOIN agent_obligations o ON o.task_id=a.id AND o.goal_revision=a.goal_revision
+           WHERE a.current_turn_id=?""",
+        (tid,),
+    ).fetchone()
+    if not row:
+        raise Conflict("任务已改变")
+    return dict(
+        task_id=row["id"],
+        original=row["prompt"],
+        original_allowed=False,
+        current=row["goal"],
+        revision=row["goal_revision"],
+        items=json.loads(row["items"] or "[]"),
+        needs_input=bool(effects.task_effects(db, row["id"])[1]),
+        required_effect=effects.required(row["goal"]),
+        effects=effects.obligations(db, row["id"], row["goal_revision"]),
+    )
 
 
 def claimable(db: sqlite3.Connection, tid: str) -> bool:

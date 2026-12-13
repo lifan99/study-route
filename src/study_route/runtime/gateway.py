@@ -1,5 +1,6 @@
 """Run bounded tool and model stages under one lease without holding SQLite over IO."""
 
+import hashlib
 import json
 import sqlite3
 from collections.abc import Callable
@@ -10,7 +11,7 @@ from uuid import uuid4
 
 from study_route.tracing.calls import CallKey, TraceSink, bind_call, confirm_attempt
 
-from . import effects, interactions, ledger, store, task_budget, task_commands
+from . import effects, interactions, ledger, store, task_budget, task_commands, tasks
 from .contracts import Conflict, Publication, Publisher, StepInput, Submission, WaitCard
 from .ledger import Limits
 from .tool_budget import GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL, stage_cap
@@ -24,6 +25,10 @@ def verified_editions(db, cap, pid, tid, pinned, *, action="read"):
     kwargs = (
         {"action": action}
         if getattr(cap.ports, "tool_protocol_version", None) == GENERAL_TOOL_PROTOCOL
+        or (
+            getattr(cap.ports, "tool_protocol_version", None) == NATIVE_TOOL_PROTOCOL
+            and cap.guard == getattr(cap.ports, "guard", None)
+        )
         else {}
     )
     verified = cap.guard(db, pid, tid, **kwargs) if cap.guard else None
@@ -328,40 +333,93 @@ class Execution:
             self._owned(db)
             return aggregated
 
+    def _native_guard(self):
+        return (
+            self._task
+            and self.capability.guard
+            and self.capability.guard == getattr(self.ports, "guard", None)
+        )
+
+    def review_goal(self, db: sqlite3.Connection) -> dict:
+        """Read under a task fence. Repeat in the send transaction for the final packet."""
+        current = task_commands.boundary(db, self.tid, self.generation)
+        goal = tasks.goal(db, self.tid)
+        if not self._native_guard():
+            return goal
+        for tid in dict.fromkeys((self.tid, current["scope_turn_id"])):
+            pinned = ledger.scope(db, tid)
+            if (
+                not pinned
+                or pinned["dispatch_blocker"]
+                or pinned["route_id"] != self.ports.route_id
+            ):
+                return goal
+            verified_editions(db, self.capability, self.pid, tid, pinned, action="send")
+        return goal | {"original_allowed": True}
+
     def update_plan(self, revision: int, update: dict) -> int:
         with self.write() as db:
             self._owned(db)
             self._scope(db, action="publish")
             return interactions.set_plan(db, self.tid, revision=revision, **update)
 
-    def interaction(self, step: str, *, plan: dict | None = None) -> dict | None:
+    def interaction(
+        self, step: str, *, plan: dict | None = None, declaration: dict | None = None
+    ) -> dict | None:
         """Reserve a question once and resume it only from its own accepted answer."""
+        if declaration is not None and (not self._task or plan is not None):
+            raise Failure("model_output_invalid")
         if not step.startswith("interaction."):
             raise Failure("model_output_invalid")
+        binding = None
+        if self._task and (declaration is not None or plan is not None):
+            raw = json.dumps([plan, declaration], sort_keys=True, allow_nan=False)
+            binding = hashlib.sha256(raw.encode()).hexdigest()
         with self.write() as db:
             self._owned(db)
             _, limits, _ = self._scope(db, action="resume")
             saved = ledger.call(db, self.tid, step)
             if saved:
-                if saved["state"] == "prepared" and plan is None:
+                if saved["state"] == "prepared" and plan is None and declaration is None:
                     return None
                 if saved["state"] != "completed":
                     raise Failure("model_output_invalid")
-                if plan is not None:
-                    return json.loads(saved["checkpoint"])
+                if plan is not None or declaration is not None:
+                    receipt = json.loads(saved["checkpoint"])
+                    if self._task and (
+                        receipt.pop("binding", None) != binding
+                        or receipt.pop("goal_revision", None)
+                        != task_commands.current(db, self.tid)["goal_revision"]
+                    ):
+                        raise Failure("model_output_invalid")
+                    return receipt
                 response = interactions.responses(db, self.tid).get(step)
                 if not response or response["kind"] != "answer":
                     raise Failure("model_output_invalid")
                 return response
             self.check_action_budget(db, limits, step)
             result = None
-            if plan is not None:
-                revision = db.execute(
-                    "SELECT count(*) FROM runtime_calls WHERE turn_id=? AND step GLOB 'plan.*' AND state='completed'",
-                    (self.tid,),
-                ).fetchone()[0]
+            if declaration is not None:
+                current = task_commands.current(db, self.tid)
+                revision = tasks.revise(db, current["id"], current["goal_revision"], declaration)
+                result = {"revision": revision, "count": len(declaration["items"])}
+            elif plan is not None:
+                revision = (
+                    int(step.split(".")[1])
+                    if self._task
+                    else db.execute(
+                        "SELECT count(*) FROM runtime_calls WHERE turn_id=? AND step GLOB 'plan.*' AND state='completed'",
+                        (self.tid,),
+                    ).fetchone()[0]
+                )
                 version = interactions.set_plan(db, self.tid, revision=revision, **plan)
                 result = {"revision": version, "steps": plan["steps"]}
+            checkpoint = result
+            if binding is not None:
+                checkpoint = result | {
+                    "binding": binding,
+                    "goal_revision": task_commands.current(db, self.tid)["goal_revision"],
+                }
             db.execute(
                 """INSERT INTO runtime_calls(turn_id,step,state,generation,attempts,checkpoint)
                 VALUES(?,?,?,?,1,?)""",
@@ -370,13 +428,16 @@ class Execution:
                     step,
                     "completed" if result else "prepared",
                     self.generation,
-                    json.dumps(result) if result else None,
+                    json.dumps(checkpoint) if checkpoint else None,
                 ),
             )
             return result
 
     def mutate(self, bound) -> dict:
-        if getattr(self.ports, "tool_protocol_version", None) != GENERAL_TOOL_PROTOCOL:
+        if self._task:
+            if not self._native_guard():
+                raise Failure("scope_changed")
+        elif getattr(self.ports, "tool_protocol_version", None) != GENERAL_TOOL_PROTOCOL:
             raise Failure("model_output_invalid")
         try:
             return effects.execute(self, bound)
