@@ -8,6 +8,14 @@ from study_route.turns import store
 from .catalog import allowed
 
 
+def _advance(db, pid, sid):
+    db.execute(
+        """INSERT INTO library_choice_revisions VALUES(?,?,1)
+        ON CONFLICT(project_id,session_id) DO UPDATE SET revision=revision+1""",
+        (pid, sid),
+    )
+
+
 def defaults(db, pid):
     return [
         r[0]
@@ -24,6 +32,8 @@ def require_libraries(db, pid, ids):
 
 def set_defaults(db, pid, ids):
     require_libraries(db, pid, ids)
+    if set(ids) != set(defaults(db, pid)):
+        _advance(db, pid, "")
     db.execute("DELETE FROM library_defaults WHERE project_id=?", (pid,))
     db.executemany(
         "INSERT INTO library_defaults VALUES(?,?)", ((pid, lid) for lid in dict.fromkeys(ids))
@@ -51,6 +61,9 @@ def set_selection(db, pid, sid, mode, ids):
     if mode not in ("selected", "none", "inherit") or (mode == "selected") != bool(ids):
         raise ValueError("指定资料库时请选择至少一个库")
     require_libraries(db, pid, ids)
+    before = selection(db, pid, sid)
+    if before["mode"] != mode or set(before["library_ids"]) != set(ids):
+        _advance(db, pid, sid)
     # Removal is durable even when the very same selection is granted again.
     # Explicit choices revoke removed libraries. Editing workspace defaults alone
     # intentionally leaves already running turns pinned to the earlier defaults.
@@ -99,6 +112,8 @@ def withdraw_model_policy(db, pid):
 
 def revoke(db, pid, lid):
     _invalidate(db, pid, "", lid)
+    if lid in defaults(db, pid):
+        _advance(db, pid, "")
     db.execute("DELETE FROM library_defaults WHERE project_id=? AND library_id=?", (pid, lid))
     rows = db.execute(
         "SELECT session_id,library_ids FROM session_libraries WHERE project_id=? AND mode='selected'",

@@ -10,10 +10,10 @@ from uuid import uuid4
 
 from study_route.tracing.calls import CallKey, TraceSink, bind_call, confirm_attempt
 
-from . import effects, interactions, ledger, store
+from . import effects, interactions, ledger, store, task_commands
 from .contracts import Conflict, Publication, Publisher, StepInput, Submission, WaitCard
 from .ledger import Limits
-from .tool_budget import GENERAL_TOOL_PROTOCOL, stage_cap
+from .tool_budget import GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL, stage_cap
 
 StageAuthorization = Callable[[sqlite3.Connection], bool]
 STAGE_SCOPE_CHANGED = "stage_scope_changed"
@@ -142,7 +142,9 @@ class Execution:
         self.pid, self.tid, self.generation = pid, tid, generation
 
     def _owned(self, db: sqlite3.Connection) -> None:
-        if not store.owns(store.load(db, self.pid, self.tid), self.generation):
+        if getattr(self.ports, "tool_protocol_version", None) == NATIVE_TOOL_PROTOCOL:
+            task_commands.boundary(db, self.tid, self.generation)
+        elif not store.owns(store.load(db, self.pid, self.tid), self.generation):
             raise Conflict("回合执行权已失效")
 
     def _scope(self, db: sqlite3.Connection, *, action="read") -> tuple[dict, Limits, str | None]:

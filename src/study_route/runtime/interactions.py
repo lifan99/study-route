@@ -90,6 +90,9 @@ def pending(db, snapshot: Snapshot) -> WaitCard | None:
 
 
 def accept(db, snapshot: Snapshot, cmd: ToolResponse, *, ports=None) -> str:
+    from . import task_commands
+
+    task_commands.require_input(db, snapshot.turn_id)
     card = pending(db, snapshot)
     if not card or (card.wait_id, card.kind, card.expected_revision) != (
         cmd.wait_id,

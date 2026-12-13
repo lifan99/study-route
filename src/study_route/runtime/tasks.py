@@ -38,6 +38,15 @@ def migrate(db: sqlite3.Connection) -> None:
         scope_turn_id TEXT NOT NULL REFERENCES runtime_gateway_scopes(turn_id),
         current_turn_id TEXT NOT NULL UNIQUE REFERENCES runtime_turns(id),
         UNIQUE(project_id,request_id))""")
+    columns = {r[1] for r in db.execute("PRAGMA table_info(agent_tasks)")}
+    for name, declaration in (
+        ("revision", "INTEGER NOT NULL DEFAULT 1"),
+        ("preempted_by", "TEXT REFERENCES agent_tasks(id)"),
+        ("authority", "TEXT"),
+        ("pending", "TEXT"),
+    ):
+        if name not in columns:
+            db.execute(f"ALTER TABLE agent_tasks ADD COLUMN {name} {declaration}")
     db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS agent_session_owner
         ON agent_tasks(project_id,session_id) WHERE active=1 AND session_id IS NOT NULL""")
     db.execute("""CREATE INDEX IF NOT EXISTS agent_queue
@@ -96,7 +105,7 @@ def claimable(db: sqlite3.Connection, tid: str) -> bool:
         db.execute(
             """SELECT 1 FROM agent_tasks a JOIN runtime_turns t ON t.id=a.current_turn_id
            WHERE t.id=? AND t.phase IN ('queued','interrupted')
-             AND a.pause_reason IS NULL AND a.state IN ('queued','interrupted')
+             AND a.pause_reason IS NULL AND a.pending IS NULL AND a.state IN ('queued','interrupted')
              AND (a.active=1 OR a.session_id IS NULL OR NOT EXISTS (
                SELECT 1 FROM agent_tasks b
                WHERE b.project_id=a.project_id AND b.session_id=a.session_id
@@ -111,7 +120,8 @@ def claimable(db: sqlite3.Connection, tid: str) -> bool:
 def transition(db: sqlite3.Connection, row: sqlite3.Row) -> None:
     """A queued answer or a safe worker retry keeps its existing session slot."""
     db.execute(
-        """UPDATE agent_tasks SET state=:phase,
+        """UPDATE agent_tasks SET revision=revision+(state<>:phase), state=:phase,
+              pending=CASE WHEN :phase='running' THEN pending END,
               generation=generation+(:phase='running'),
               active=CASE WHEN :phase IN ('running','waiting_input','reconciliation_required') THEN 1
                         WHEN :phase IN ('queued','interrupted') THEN active ELSE 0 END,
@@ -148,7 +158,8 @@ def renew(db: sqlite3.Connection, instance: str, *, stopping: bool = False) -> l
         )
     if live:
         return []
-    db.execute("""UPDATE agent_tasks SET pause_reason='restart'
-        WHERE pause_reason IS NULL AND state IN ('queued','running','interrupted','waiting_input')""")
+    db.execute("""UPDATE agent_tasks SET pause_reason='restart', active=0,
+        preempted_by=NULL, revision=revision+1
+        WHERE (pause_reason IS NULL OR pause_reason='preempted') AND state IN ('queued','running','interrupted','waiting_input')""")
     return db.execute("""SELECT t.* FROM agent_tasks a JOIN runtime_turns t ON t.id=a.current_turn_id
-        WHERE a.pause_reason='restart' AND t.phase IN ('queued','running','interrupted')""").fetchall()
+        WHERE (a.pause_reason='restart' OR t.phase='running') AND t.phase IN ('queued','running','interrupted')""").fetchall()

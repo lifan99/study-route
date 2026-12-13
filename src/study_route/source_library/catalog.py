@@ -6,6 +6,12 @@ from study_route.turns import store
 
 
 def bootstrap(db):
+    # Session recency is mutable on every message. A separate counter changes
+    # only when the actual selection changes, including change-and-restore.
+    db.execute("""CREATE TABLE IF NOT EXISTS library_choice_revisions(
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL, revision INTEGER NOT NULL,
+        PRIMARY KEY(project_id,session_id))""")
     db.execute("""CREATE TABLE IF NOT EXISTS library_model_routes(
         project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, route TEXT NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS library_folders(

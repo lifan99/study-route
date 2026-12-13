@@ -124,6 +124,27 @@ class Command(WireModel):
     expected_revision: int = Field(ge=1, strict=True)
 
 
+class TaskCommand(Command):
+    task_id: Identifier
+    kind: Literal["explain", "amend", "pause", "resume", "prioritize", "cancel"]
+    text: Text | None = None
+    other_task_id: Identifier | None = None
+    selection: dict | None = None
+    limits: dict | None = None
+
+    @model_validator(mode="after")
+    def payload(self):
+        if (self.kind == "prioritize") != (self.other_task_id is not None):
+            raise ValueError("插队需要指定同会话的另一项任务")
+        if self.kind == "amend" and self.text is None:
+            raise ValueError("请提供修订后的完整目标")
+        if self.kind not in {"amend", "explain"} and self.text is not None:
+            raise ValueError("此命令不接受普通消息")
+        if self.kind != "resume" and (self.selection is not None or self.limits is not None):
+            raise ValueError("只有明确继续时才能核对范围和额度")
+        return self
+
+
 class Answer(Command):
     action: Literal["answer"]
     wait_id: Identifier

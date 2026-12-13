@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from study_route.tracing.calls import TraceSink
 
-from . import gateway, interactions, ledger, store, tasks
+from . import gateway, interactions, ledger, store, task_commands, tasks
 from .contracts import (
     ActivitySubmission,
     Answer,
@@ -26,6 +26,7 @@ from .contracts import (
     StepInput,
     Stop,
     Submission,
+    TaskCommand,
     ToolResponse,
     TurnCommand,
     Wait,
@@ -89,6 +90,7 @@ class TurnService:
         self._renew_at = 0.0
 
     def _renew(self, db, *, stopping=False):
+        task_commands.drain(db, self)
         for row in tasks.renew(db, self._instance, stopping=stopping):
             if ledger.abandon(db, row["id"]):
                 store.transition(
@@ -126,6 +128,8 @@ class TurnService:
             self.after_stop(self.open_db, check_stop)
 
     def publish(self, db, row):
+        if self._task_chat and row["capability"] == "chat":
+            task_commands.after_transition(db, row["id"], self.capabilities["chat"].ports)
         publisher = self.native_publishers.get(row["capability"], self.projection.publish)
         return publisher(db, row)
 
@@ -226,6 +230,8 @@ class TurnService:
         if self._task_chat and req.capability == "chat":
             tasks.admit(db, project_id, req.session_id, req.submission_id, tid, req.model_dump())
         self.projection.reserve(db, project_id, tid, req, editions)
+        if self._task_chat and req.capability == "chat":
+            task_commands.pin(db, tid)
         return store.snapshot(store.transition(db, self, row, "queued"))
 
     def _admit_activity(self, db, project_id, req, cap):
@@ -313,6 +319,14 @@ class TurnService:
             if row["capability"] in self.native_publishers:
                 raise Denied("请使用此能力的专用入口")
             return self.public_snapshot(db, row, self._apply(db, row, cmd, "v2"))
+
+    def task_command(self, project_id: str, cmd: TaskCommand) -> dict:
+        if not self._task_chat:
+            raise Denied("任务命令尚未开放")
+        with self._write() as db:
+            return task_commands.apply(
+                db, project_id, cmd, publisher=self, ports=self.capabilities["chat"].ports
+            )
 
     def tool_response(self, project_id: str, tid: str, cmd: ToolResponse) -> Snapshot:
         with self._write() as db:
@@ -458,6 +472,8 @@ class TurnService:
             raise Conflict("旧聊天不能继续，请新开对话")
         if cmd.expected_revision != row["revision"] or cmd.action not in store.actions(row):
             raise Conflict("回合阶段已改变或不可执行此命令")
+        if self._task_chat and cmd.action == "answer":
+            task_commands.require_input(db, tid)
         if isinstance(cmd, ToolResponse):
             cap = self.capabilities.get("chat")
             if (
@@ -539,9 +555,13 @@ class TurnService:
             self.start_instance()
         query = "SELECT id FROM runtime_turns WHERE phase='running' AND lease_until<=? LIMIT 1"
         with closing(self.open_db()) as reader:
-            if reader.execute(query, (time.time(),)).fetchone() is None:
+            if reader.execute(query, (time.time(),)).fetchone() is None and not (
+                self._task_chat and reader.execute(task_commands.PENDING).fetchone()
+            ):
                 return
         with self._write() as db:
+            if self._task_chat:
+                task_commands.drain(db, self)
             expired = db.execute(
                 """SELECT * FROM runtime_turns WHERE phase='running' AND lease_until<=?
                                ORDER BY lease_until LIMIT 32""",
@@ -608,6 +628,13 @@ class TurnService:
                 return None
             cap = self.capabilities[selected["capability"]]
             row = store.load(db, selected["project_id"], selected["id"])
+            task = (
+                task_commands.current(db, row["id"])
+                if self._task_chat and row["capability"] == "chat"
+                else None
+            )
+            if task and not task_commands.activate(db, task, cap.ports):
+                return None
             if cap.replay_safe != bool(row["replay_safe"]):
                 store.transition(
                     db, self, row, "reconciliation_required", reason="capability_changed"
@@ -628,7 +655,7 @@ class TurnService:
                 owned["id"],
                 owned["generation"],
                 cap,
-                StepInput(owned["prompt"], owned["answer"]),
+                StepInput(task["goal"] if task else owned["prompt"], owned["answer"]),
             )
 
     def _gateway(self, claim: Claim) -> gateway.Execution:
@@ -697,6 +724,12 @@ class TurnService:
         ) as db:
             row = store.load(db, claim.project_id, claim.turn_id)
             if not store.owns(row, claim.generation):
+                return False
+            if (
+                self._task_chat
+                and row["capability"] == "chat"
+                and task_commands.interrupt(db, self, row)
+            ):
                 return False
             if isinstance(claim.capability, NativeCapability):
                 if ledger.abandon(db, row["id"]):

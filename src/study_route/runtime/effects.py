@@ -226,7 +226,10 @@ def propose(db, scope: ToolScope, change: Change) -> Decision:
     same_preference = change.area != "file" and change.target == change.content
     if change.operation == "create" and change.expected_version is not None and not same_preference:
         change = change.model_copy(update={"operation": "overwrite"})
-    prompt = turn["prompt"]
+    from . import task_commands
+
+    task = task_commands.current(db, scope.tid)
+    prompt = task["goal"] if task else turn["prompt"]
     # Use the full user instruction even if the model omits a time limit from the span.
     memory = change.area != "file"
     # In a deletion the text names an existing record, not a new preference.
@@ -479,7 +482,11 @@ def commit_once(
     tid = row["turn_id"]
 
     def owned():
-        if not store.owns(store.load(db, row["project_id"], tid), row["generation"]):
+        from . import task_commands, tasks
+
+        if tasks.is_task_turn(db, tid):
+            task_commands.boundary(db, tid, row["generation"])
+        elif not store.owns(store.load(db, row["project_id"], tid), row["generation"]):
             raise Conflict("回合执行权已失效")
 
     owned()

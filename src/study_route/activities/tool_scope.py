@@ -30,6 +30,25 @@ def migrate(db):
         turn_id TEXT NOT NULL REFERENCES runtime_chat_context(turn_id),
         step TEXT NOT NULL, refs TEXT NOT NULL, PRIMARY KEY(turn_id,step))""")
 
+    # Runtime consumes opaque revisions only. Never include file contents,
+    # material versions, or the mutable session recency in this identity.
+    db.execute("""CREATE VIEW IF NOT EXISTS agent_task_policy AS
+        SELECT a.id AS task_id,
+          json_array(r.recipient,r.enabled,r.revision) AS recipient,
+          json_array(coalesce(s.mode,'inherit'),coalesce(s.library_ids,'[]'),c.revision,
+            CASE WHEN coalesce(s.mode,'inherit')='inherit' THEN d.revision END) AS selection,
+          json_array(f.enabled,f.revision) AS files,
+          w.revision AS web, v.revision AS vision, p.grant_id AS private_inputs
+        FROM agent_tasks a
+        LEFT JOIN chat_recipients r ON r.project_id=a.project_id
+        LEFT JOIN workspace_file_access f ON f.project_id=a.project_id
+        LEFT JOIN chat_private_inputs p ON p.project_id=a.project_id
+        LEFT JOIN session_libraries s ON s.project_id=a.project_id AND s.session_id=a.session_id
+        LEFT JOIN library_choice_revisions c ON c.project_id=a.project_id AND c.session_id=a.session_id
+        LEFT JOIN library_choice_revisions d ON d.project_id=a.project_id AND d.session_id=''
+        LEFT JOIN chat_web_settings w ON w.singleton=1
+        LEFT JOIN chat_vision_settings v ON v.singleton=1""")
+
 
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
