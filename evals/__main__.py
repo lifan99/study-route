@@ -71,12 +71,12 @@ def _parser():
     p.add_argument("batch")
     p.add_argument("--live", action="store_true", required=True)
     p.add_argument("--profile", type=Path)
-    for command in ("report", "export-review", "review"):
+    for command in ("report", "export-review", "review", "replay"):
         p = commands.add_parser(command, allow_abbrev=False)
         p.add_argument("batch")
         if command == "report":
             p.add_argument("--compare")
-        elif command == "export-review":
+        elif command in ("export-review", "replay"):
             p.add_argument("--case", required=True)
             p.add_argument("--ordinal", type=int, choices=range(1, 6), default=1)
         else:
@@ -107,12 +107,20 @@ def _local(args):
         else:
             revision = save_reassessment(j, raw)["rubric"]["revision"]
         return dict(batch=j.batch, revision=revision)
-    snapshot = j.snapshot()
     suffix = uuid4().hex[:12]
     if args.command == "report":
+        snapshot = j.snapshot()
         old = Journal.open(root, args.compare).snapshot() if args.compare else None
         path = render(snapshot, old, j.directory / f"report-{suffix}.html")
+    elif args.command == "replay":
+        from .replay import replay
+
+        (key,) = [
+            k for k in j.manifest.keys if k.case_id == args.case and k.ordinal == args.ordinal
+        ]
+        path = replay(j.batch, key, j.directory / f"replay-{suffix}.html")
     else:
+        snapshot = j.snapshot()
         item = matching_cards(snapshot)[args.case]
         key = Key(item.case_id, item.revision, "primary", args.ordinal)
         grant = grant_for(item, j.manifest.profile, "export", "review")
@@ -162,6 +170,13 @@ def main(argv: list[str]) -> int:
             print(_dump(command(args)))
         except Exception:
             print("请核对本机追踪权限、私有目录、合成草稿和复现批次。", file=sys.stderr)
+            return 2
+        return 0
+    if args.command == "replay":
+        try:
+            print(_dump(_local(args)))
+        except Exception:
+            print("本机回放不可用。请核对演练批次、授权和 Lite 环境。", file=sys.stderr)
             return 2
         return 0
     if args.command in ("report", "export-review", "review"):

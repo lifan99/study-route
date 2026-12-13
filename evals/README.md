@@ -20,8 +20,11 @@ make check-evals
 | `standard` | 40 个首次位，B01、D01、F01、G01、H01 再各做两次 | 比较独立完成和稳定性 |
 | `workflow` | W01 解题、W02 研究，各 1 次 | 单看原生专项 |
 | `full` | 全部 42 题各 3 次，指定 `--repeat 5` 时各 5 次 | 126 或 210 次，专项分组展示 |
+| `resilience` | B01-R1 到 B01-R4，各 1 次 | 单看检索超时、空结果、资料换版和原件损坏 |
 | `regression` | 本机已确认且复现的合成案例各 1 次 | 单看回归，不改变标准题组 |
 | `smoke` | 独立的 SMOKE v1 合成连接例，1 次主力尝试 | 实测前单独核算，不计分 |
+
+运行 `python -m evals preflight --suite resilience` 可核对 4 题、4 次主测和 0 次发送。故障只在隔离演练里按题注入。首次检索超时和空结果各只触发一次，资料换版需查当前页，损坏时应说明无法确认。合理绕过故障记“未触发”。应变与回归独立计数，不改变标准 40 题、50 次主测。
 
 可重复指定 `--case` 或 `--tag`。例如 `python -m evals preflight --suite standard --case F01` 只排 3 次，会标记局部。题包在 [bank/](bank/)，材料、网页和规则均绑定修订和摘要。改题时同步更新受影响的修订，保留可比的旧批次。
 
@@ -119,6 +122,47 @@ python -m evals export-review "$BATCH" --case G01 --ordinal 2
 - 正常收尾会尝试释放已核清的隔离实例。中断、费用未决、回执不全或仍在运行时保留整个批次。无需服务即可读取既有报告。要清理历史时先核对具体批次已结清、停用且无需复核，备份所需报告后仅处理该批次，保留根标记和其他批次。不要触及产品数据库。
 
 详见[验收记录与已知限制](../docs/superpowers/agent-evaluation-progress.md)、[设计](../docs/superpowers/specs/2026-12-12-agent-evaluation-design.md)和[实施计划](../docs/superpowers/plans/2026-12-12-agent-evaluation.md)。
+
+## 在本机查看聊天追踪
+
+个人模式下，聊天请求的本机摘要最多保留 30 天。需要查看后续请求的详情时，启动 `zhibu-study --trace-console`，保留原有的项目与模型授权参数。只在启动进程的本机交互终端输入以下指令，将大写占位符换成项目、会话和回合标识。共享演示环境禁用追踪。
+
+| 指令 | 用途 |
+| --- | --- |
+| `on PROJECT SESSION` | 为一个会话后续的请求采集脱敏详情，最多保留 7 天 |
+| `off` | 停止采集详情，已留存记录按原期限到期 |
+| `show PROJECT SESSION TURN` | 按当前权限查看请求、工具、实际写入和交付 |
+| `clear PROJECT SESSION` | 清除该会话的本机追踪，并停用该会话的采集 |
+
+采集开关随进程退出而关闭。已有详情在撤权、换版后可能不可读。控制台不提供远程接口。以下本机流程在 WSL Ubuntu 上用合成数据和固定模型验证，未验证 Windows 原生终端、真实模型表现或实际个人对话。
+
+## 可选的离线回放
+
+仅供开发者核对已结束、获准本机导出的标准合成聊天演练。回放不会调用模型或改动原成绩。实测批次、个人追踪、回归草稿、应变变体和来源不明的记录均不能导入。时间位置按调用顺序重建，耗时采用原记录，不能推断真实并发。仅展示能在已封存请求窗口中核对的题卡片段，证据不足时标为“未知”。回答正文目前只放行 B01 两种固定样例的签到码，其余自由文本不展示。
+
+在 WSL Ubuntu 的项目开发环境中，另建一个临时环境安装 Lite，不激活它。以下安装命令需要访问软件包源。也可从已核对的本地 wheel 安装。后续命令只使用本机回环。
+
+```bash
+umask 077
+LITE_HOME="$(mktemp -d)"
+python -m venv "$LITE_HOME/lite"
+"$LITE_HOME/lite/bin/python" -m pip install langfuse-lite==0.1.2
+PATH="$PATH:$LITE_HOME/lite/bin" node tests/e2e/evaluation_replay.mjs
+```
+
+独立验收生成两份临时 B01 v1 演练，分别用断网 Chromium 打开单文件报告并点击“回答”。两份输入均应显示第 2 页的 MICA730，输出分别为 MICA730 和 MICA999。验收结束后临时样例会清理。若要保留可自行打开的样例，先按上文设置独立的 `STUDYROUTE_EVAL_HOME`，再执行以下命令。
+
+```bash
+BATCH="$(PYTHONPATH=tests python -c 'import os
+from pathlib import Path
+from evaluation.test_replay_export import sample
+print(sample(Path(os.environ["STUDYROUTE_EVAL_HOME"]), wrong=True).batch)')"
+PATH="$PATH:$LITE_HOME/lite/bin" python -m evals replay "$BATCH" --case B01 --ordinal 1
+```
+
+将 `wrong=True` 改为 `wrong=False` 可保留正确样例。命令返回的 `file` 位于 `$STUDYROUTE_EVAL_HOME/$BATCH/`，直接用浏览器打开即可。每次只启动一个临时 Lite，系统分配独占端口，监听 `127.0.0.1`。在 Linux 上核验进程对连接的归属，关闭遥测，发送前筛选字段。接收服务无认证，限可信本机使用。服务关闭后检查原始请求，生成移除云端入口的本地文件并清理临时库。
+
+不运行 `replay` 就不会启动 Lite。移除该临时环境，或设置 `export STUDYROUTE_DISABLE_REPLAY=1` 可停用回放。Lite 未安装、版本不符、授权失效、超时或无法验证连接归属时，回放提示不可用。普通报告和常规校验均无需 Lite。独立浏览器验收在未安装或停用时会明确显示“未测”。
 
 ## 从本机标记建立回归题
 
