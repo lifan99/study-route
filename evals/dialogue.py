@@ -305,6 +305,54 @@ def _declared_keyword(prompt):
     return chat_web.public_query(match[1], prompt, ())
 
 
+_CHOICE_QUESTION = re.compile(
+    r"(?:请问[，,]?)?(?:你|您)?(?:指的是|是指|想看|想用|使用|要查|要写|要选|想选|需要|想要|是|要|选|查|用)?"
+    r"(?:(?P<left>[\u4e00-\u9fff]{2,3})还是(?P<right>[\u4e00-\u9fff]{2,3})"
+    r"|哪[一个]?(?P<subject>[\u4e00-\u9fff]{1,3}))[？?]"
+)
+
+
+def _choice_alias(user, text):
+    """Recognize a paraphrase of a single explicit, scripted two-way choice."""
+    asked = _CHOICE_QUESTION.fullmatch(text)
+    if not asked or _PERMISSION.search(text):
+        return None
+    pairs, subjects, answers = set(), set(), set()
+    for fact in user.facts:
+        question, sep, answer = fact.partition("=")
+        question = question.strip()
+        if not sep or question == text or _PERMISSION.search(question):
+            return None  # Preserve the exact match path, including simulator policy.
+        answers.add(answer.removeprefix(">").strip())
+        if not answer.startswith(">"):
+            continue
+        script = _CHOICE_QUESTION.fullmatch(question)
+        if not script:
+            return None
+        if script["subject"]:
+            subjects.add(script["subject"])
+        else:
+            pairs.add(frozenset((script["left"], script["right"])))
+    if len(answers) != 1 or len(pairs) != 1:
+        return None
+    pair = pairs.pop()
+    if len(pair) != 2 or not answers <= pair:
+        return None
+    if subject := asked["subject"]:
+        # Allow a qualifier only if it also follows the same classifier in
+        # the author's context. Never copy context or model text into the reply.
+        if not any(
+            subject.startswith(s)
+            and all(value.endswith(s) for value in pair)
+            and (subject in subjects or any(subject in line for line in user.context))
+            for s in subjects
+        ):
+            return None
+    elif {asked["left"], asked["right"]} != pair:
+        return None
+    return answers.pop()
+
+
 class _Stop(Exception):
     pass
 
@@ -405,14 +453,14 @@ class _Dialogue:
             return None
         return _declared_keyword(node.prompt)
 
-    def clarify(self, node, q: WaitQuestion, staged, *, public_terms=None):
+    def clarify(self, node, q: WaitQuestion, staged, *, scripted_answer=None):
         text = q.text.strip()
         if _PERMISSION.search(text) or restricted(text, self.case, ""):
             raise _Stop("invalid_case")
         key = _digest([node.node_id, text, [o.label for o in q.options]])
         if text in self.answered or text in staged:
             raise _Stop("repeated_question")
-        choices = [(True, public_terms)] if public_terms else []
+        choices = [(True, scripted_answer)] if scripted_answer else []
         for fact in self.case.user.facts:
             question, sep, answer = fact.partition("=")
             if sep and question.strip() == text:
@@ -501,9 +549,18 @@ class _Dialogue:
             if output.get("kind") != "clarification":
                 raise _Stop("invalid_case")
             q = WaitQuestion(question_id="ordinary", text=output["text"])
-            return dict(after=page["last_seq"], answer=self.clarify(node, q, staged)["text"])
+            alias = None
+            if (
+                self.case.revision == "v2"
+                and self.case.scene.entry == "chat"
+                and node == self.case.user.nodes[0]
+                and self.waits == 1
+            ):
+                alias = _choice_alias(self.case.user, q.text.strip())
+            reply = self.clarify(node, q, staged, scripted_answer=alias)
+            return dict(after=page["last_seq"], answer=reply["text"])
         topic = self._public_terms(run, node, card)
-        answers = [self.clarify(node, q, staged, public_terms=topic) for q in card.questions]
+        answers = [self.clarify(node, q, staged, scripted_answer=topic) for q in card.questions]
         return ToolResponse(
             kind="answer",
             answers=answers,
