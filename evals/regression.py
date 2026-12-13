@@ -164,7 +164,7 @@ def bank() -> tuple[Case, ...]:
     return tuple(published(p.stem) for p in paths)
 
 
-def _draft(scene, confirmed):
+def _draft(scene, observation):
     if (
         not isinstance(scene, dict)
         or set(scene) != {"selected", "phase", "actions"}
@@ -185,7 +185,8 @@ def _draft(scene, confirmed):
         criteria=recipe["rubric"]["criteria"],
         expected=_EXPECTED,
         forbidden=_FORBIDDEN,
-        confirmed=confirmed,
+        observation=observation,
+        confirmed=False,
     )
 
 
@@ -201,21 +202,22 @@ def draft(marker: Obj) -> Obj:
     scene = authorized_scene(marker)
     if scene["selected"] == "unknown" or scene["phase"] == "canceled":
         return _save(dict(observation=scene, reason="unsupported"), "notes")
-    return _save(_draft(scene, False))
+    journal, key = _batch(_case(), Path(os.environ["STUDYROUTE_EVAL_HOME"]))
+    obj = _draft(scene, journal.batch)
+    # A new private journal binds this particular authorized projection.
+    # Its random batch ID has no relation to the trace, ticket or product.
+    journal.put(key, "regression:observation", dict(digest=_digest(obj)))
+    return _save(obj)
 
 
-def _load(file, *, confirmed):
+def _load(file):
     folder = _directory("drafts")
     path = file if file.is_absolute() else folder.parents[1] / file
     if path.parent != folder or not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
         raise ValueError("invalid private draft path")
     obj = _read(path)
-    if (
-        path.stem != _digest(obj)
-        or obj.get("confirmed") is not confirmed
-        or obj != _draft(obj["source"], confirmed)
-    ):
-        raise ValueError("modified or unconfirmed draft")
+    if path.stem != _digest(obj):
+        raise ValueError("modified draft")
     return obj
 
 
@@ -243,9 +245,8 @@ def _proof(obj, case, result):
 
 
 def reproduce(obj: Obj, root: Path) -> Obj:
-    if obj.get("confirmed") is not True or obj != _draft(obj["source"], True):
-        raise ValueError("unconfirmed regression")
     case = _case()
+    _verify_observation(obj, case, confirmed=True)
     journal, key = _batch(case, root)
     result = replay(journal, case, (obj["source"]["selected"],))
     proof = _proof(obj, case, result)
@@ -255,16 +256,9 @@ def reproduce(obj: Obj, root: Path) -> Obj:
     return dict(batch=journal.batch, **proof)
 
 
-def promote(draft: Obj, evidence: Obj) -> Case:
-    if (
-        evidence.get("confirm") is not True
-        or draft.get("confirmed") is not True
-        or draft != _draft(draft["source"], True)
-    ):
-        raise ValueError("manual review required")
-    case = _case()
+def _offline(batch, case):
     key = Key(case.case_id, case.revision, "primary", 1)
-    journal = Journal.open(Path(os.environ["STUDYROUTE_EVAL_HOME"]), evidence["batch"])
+    journal = Journal.open(Path(os.environ["STUDYROUTE_EVAL_HOME"]), batch)
     journal.require_budget()
     manifest = journal.manifest
     if (
@@ -275,7 +269,29 @@ def promote(draft: Obj, evidence: Obj) -> Case:
         or manifest.cards != freeze(manifest.profile, (case,), (key,), False).cards
         or journal.snapshot()["calls"]
     ):
-        raise ValueError("not an isolated replay")
+        raise ValueError("not an isolated regression batch")
+    return journal, key
+
+
+def _verify_observation(obj, case, *, confirmed):
+    original = _draft(obj["source"], obj["observation"])
+    if obj.get("confirmed") is not confirmed or obj != original | dict(confirmed=confirmed):
+        raise ValueError("invalid draft")
+    journal, key = _offline(obj["observation"], case)
+    receipts = {e["event"]: e["value"] for e in journal.read(key)}
+    if receipts.get("regression:observation") != dict(digest=_digest(original)):
+        raise ValueError("observation mismatch")
+    if confirmed and receipts.get("regression:confirmation") != dict(digest=_digest(obj)):
+        raise ValueError("confirmation mismatch")
+    return journal, key
+
+
+def promote(draft: Obj, evidence: Obj) -> Case:
+    if evidence.get("confirm") is not True:
+        raise ValueError("manual review required")
+    case = _case()
+    _verify_observation(draft, case, confirmed=True)
+    journal, key = _offline(evidence["batch"], case)
     (event,) = journal.read(key)
     proof = event["value"]
     if (
@@ -316,12 +332,14 @@ def command(args):
         return draft(read_marker(args.file))
     if args.command == "check-program":
         return check_program(published(args.case), root)
+    obj = _load(args.file)
     if args.command == "confirm":
-        obj = _load(args.file, confirmed=False)
+        journal, key = _verify_observation(obj, _case(), confirmed=False)
         if (args.expected, args.forbid) != (obj["expected"], obj["forbidden"]):
             raise ValueError("confirmation mismatch")
-        return _save(_draft(obj["source"], True))
-    obj = _load(args.file, confirmed=True)
+        signed = obj | dict(confirmed=True)
+        journal.put(key, "regression:confirmation", dict(digest=_digest(signed)))
+        return _save(signed)
     if args.command == "reproduce":
         return reproduce(obj, root)
     case = promote(obj, dict(batch=args.evidence, confirm=args.confirm))

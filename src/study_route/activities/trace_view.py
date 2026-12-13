@@ -202,7 +202,10 @@ def read_turn(
     project: str,
     session: str,
     turn: str,
+    *,
+    discard_invalid: bool = True,
 ) -> dict:
+    """Only the running app can distinguish revocation from missing offline capabilities."""
     base = {
         "schema": 1,
         "project_id": project,
@@ -245,7 +248,8 @@ def read_turn(
                 "delivery": {"phase": row["phase"], "reason": row["reason"]},
             }
         except _INVALID as exc:
-            store._discard(_digest([project, session]), turn)
+            if discard_invalid:
+                store._discard(_digest([project, session]), turn)
             return base | {
                 "status": "version_changed"
                 if getattr(exc, "reason", None) == "version_changed"

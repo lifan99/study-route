@@ -67,7 +67,9 @@ def _selection(db, project, turn, model):
 def _project(runtime, store, project, session, turn):
     with closing(runtime.open_db()) as db:
         db.execute("BEGIN")
-        view = read_turn(db, runtime, store, project, session, turn)
+        view = read_turn(
+            db, runtime, store, project, session, turn, discard_invalid=not store.readonly
+        )
         phase = view["delivery"].get("phase")
         if (
             view["status"] != "recorded"
@@ -166,7 +168,7 @@ def _reader(store, ticket):
 def _store():
     if os.getenv("ZHIBU_SHARED_DEMO") == "1":
         raise ValueError("演示环境不能标记会话")
-    return TraceStore(default_data_dir(), existing=True)
+    return TraceStore(default_data_dir(), readonly=True)
 
 
 def read_marker(file: Path):

@@ -411,3 +411,76 @@ def test_no_model_or_transport_for_program(root, monkeypatch):
     card = _case()
     j, _, _ = fixed_batch(root, card)
     assert replay(j, card, ("target",))["program"] == "pass"
+
+
+def test_draft_with_missing_web_route_preserves_authorized_trace(root, isolated, capsys):
+    from test_chat_tool_planning import set_web
+    from test_chat_web_sources import PROMPT, ROW, plan_web
+
+    pid, _, _ = setup(isolated, None)
+    trace = TraceConsole(TraceStore(isolated))
+    script = ModelScript(plan_web)
+    with chat_client(
+        isolated, base(pid), script=script, web=lambda _: [ROW], local_trace=trace
+    ) as c:
+        set_web(c, True)
+        trace.handle(f"on {pid} {SESSION}")
+        tid = submit(c, base(pid), "public", session_id=SESSION, prompt=PROMPT, tools=["web"])
+        finish(c, base(pid), tid)
+        marker = mark(trace, pid, tid)
+        command = f"show {pid} {SESSION} {tid}"
+        before = trace.handle(command)
+        assert "search_web_summaries" in before and PROMPT in before
+        local(capsys, "draft", marker, code=2)
+        assert trace.handle(command) == before
+        assert marker.is_file() and not list(root.rglob("*.json"))
+
+
+@pytest.mark.parametrize("stage", ["confirm", "reproduce", "manual_flag"])
+def test_rehashed_draft_must_match_registered_observation(root, isolated, capsys, stage):
+    from evals.profile import _digest
+
+    if stage == "reproduce":
+        path = approved(root, isolated, capsys, wrong=False)
+    else:
+        with incident(isolated, wrong=stage == "manual_flag") as (_, _, marker, _):
+            path = root / local(capsys, "draft", marker)["file"]
+    forged = json.loads(path.read_text())
+    if stage == "manual_flag":
+        forged["confirmed"] = True
+    else:
+        assert forged["source"]["selected"] == "target"
+        forged["source"]["selected"] = "other"
+    rewritten = path.with_name(_digest(forged) + ".json")
+    rewritten.write_text(json.dumps(forged, ensure_ascii=False))
+    rewritten.chmod(0o600)
+    if stage == "confirm":
+        local(
+            capsys,
+            "confirm",
+            rewritten,
+            "--expected",
+            "target_once",
+            "--forbid",
+            "other_edits",
+            code=2,
+        )
+    else:
+        local(capsys, "reproduce", rewritten, code=2)
+    assert not list(root.rglob("R-*.json"))
+
+
+def test_promotion_rechecks_observation_after_replay(root, isolated, capsys):
+    import sqlite3
+    from contextlib import closing
+
+    path = approved(root, isolated, capsys)
+    proof = local(capsys, "reproduce", path)
+    assert proof["reproduced"]
+    # Removing the independent enrollment receipt must disqualify a genuine
+    # replay too. No app database or original marker is used to promote.
+    for dbpath in root.glob("*/journal.sqlite3"):
+        with closing(sqlite3.connect(dbpath)) as db, db:
+            db.execute("DELETE FROM events WHERE event='regression:observation'")
+    local(capsys, "promote", path, "--evidence", proof["batch"], "--confirm", code=2)
+    assert not list(root.rglob("R-*.json"))

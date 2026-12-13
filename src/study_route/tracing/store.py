@@ -73,12 +73,13 @@ class TraceStore:
         clock: Callable[[], int] = lambda: int(time.time()),
         *,
         state_home: Path | None = None,
-        existing: bool = False,
+        readonly: bool = False,
     ):
         self.root = root.absolute()
         self.clock = clock
         self.path = _location(root, state_home)
-        if existing:
+        self.readonly = readonly
+        if readonly:
             with self._db():
                 return
         self.path.parents[2].mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -117,8 +118,11 @@ class TraceStore:
                     _private(sidecar, False)
                 except FileNotFoundError:
                     pass  # Another writer has just committed.
+        mode = "ro" if self.readonly else "rw"
         with (
-            closing(sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=0.5)) as db,
+            closing(
+                sqlite3.connect(self.path.as_uri() + "?mode=" + mode, uri=True, timeout=0.5)
+            ) as db,
             db,
         ):
             db.execute("PRAGMA secure_delete=ON")
