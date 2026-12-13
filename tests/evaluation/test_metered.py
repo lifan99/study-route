@@ -114,3 +114,36 @@ def test_runner_skips_unstarted_attempts_when_balance_falls_below_minimum(
     assert attempts == [keys[0]]
     assert _events(j, keys[1])["attempt:skipped"] == {"reason": "budget"}
     assert j.snapshot()["spent"] == 1
+
+
+@pytest.mark.parametrize("case_id", ["H02", "H03"])
+def test_local_verdict_needs_no_judge_price(cards, monkeypatch, case_id):
+    monkeypatch.setenv("ONLY_FOR_TEST", "unused")
+    item = next(c for c in cards if c.case_id == case_id)
+    keys = schedule(cards, "standard", only={case_id})
+    p = configured(item)
+    p = p.model_copy(update={"metered": True, "judge": p.judge.model_copy(update={"price": None})})
+    info = inspect(cards, p, keys, True, 28000)
+    assert info["live_ready"] and info["sends"] == 0
+    assert not info["roles"]["judge"]["cases"]
+    assert not inspect(cards, p, keys, True, 27999)["live_ready"]
+
+
+def test_mixed_schedule_can_start_only_an_affordable_card(cards, profile, root, monkeypatch):
+    items = {c.case_id: c for c in cards}
+    keys = schedule(cards, "standard", only={"A01", "H02"})
+    p = profile.model_copy(
+        update={"metered": True, "grants": profile.grants + configured(items["H02"]).grants}
+    )
+    assert inspect(cards, p, keys, True, 28000)["live_ready"]
+    unpriced = p.model_copy(update={"judge": p.judge.model_copy(update={"price": None})})
+    assert not inspect(cards, unpriced, keys, True, 28000)["live_ready"]
+    j = Journal.create(root, freeze(p, cards, keys, True), 28000)
+    attempts = []
+    with ExitStack() as stack:
+        driver = _Batch(j, items, None, stack, "standard")
+        monkeypatch.setattr(driver, "attempt", attempts.append)
+        assert not driver.run()
+    assert attempts == [keys[1]]
+    assert _events(j, keys[0])["attempt:skipped"] == {"reason": "budget"}
+    assert j.snapshot()["spent"] == 0

@@ -505,7 +505,8 @@ class _Batch:
             if self.profile.metered:
                 rows = _events(j, key)
                 if not rows.keys() & {"attempt:intent", "verdict:original", "attempt:skipped"} and (
-                    j.cap - snap["spent"] - snap["held"] < min_start(self.profile)
+                    j.cap - snap["spent"] - snap["held"]
+                    < min_start(self.profile, self.items[key.case_id])
                 ):
                     j.put(key, "attempt:skipped", dict(reason="budget"))
                     continue

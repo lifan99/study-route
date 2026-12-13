@@ -74,9 +74,10 @@ def issues(item: Case, profile: Profile, role: str, *, fixed: bool) -> list[str]
     return out
 
 
-def min_start(profile: Profile) -> int:
+def min_start(profile: Profile, case: Case) -> int:
     # Admission only. Journal.reserve independently prices each physical dispatch.
-    primary, judge = _price(profile.primary), _price(profile.judge)
+    primary = _price(profile.primary)
+    judge = _price(profile.judge) if judge_bound(case, 1) else 0
     if primary is None or judge is None:
         raise ValueError("missing metered price")
     return primary + judge
@@ -172,9 +173,12 @@ def inspect(
     if profile.metered:
         # A short run is useful only with full receiver/price checks.
         required.update(requests)
-        if any(c.revision != "v2" or c.scene.entry != "chat" for c in bank if counts[c.case_id]):
+        selected = [c for c in bank if counts[c.case_id]]
+        if not selected or any(c.revision != "v2" or c.scene.entry != "chat" for c in selected):
             raise ValueError("metered requires published chat v2")
-        if (upper is None or not cap or cap < min_start(profile)) and "budget" not in missing:
+        if "budget" not in missing and (
+            upper is None or not cap or cap < min(min_start(profile, c) for c in selected)
+        ):
             missing.append("budget")
     elif (
         any(c.revision == "v2" for c in bank)
