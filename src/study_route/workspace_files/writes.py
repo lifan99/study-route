@@ -10,7 +10,6 @@ from difflib import unified_diff
 from pathlib import Path
 from uuid import uuid4
 
-from study_route.activities import chat_evidence, chat_support, chat_web
 from study_route.runtime import effects
 from study_route.runtime.contracts import Conflict
 from study_route.runtime.gateway import Failure
@@ -30,6 +29,9 @@ def migrate(db):
         db.execute("ALTER TABLE workspace_file_intents ADD COLUMN previous_stamp TEXT")
     db.execute("""CREATE INDEX IF NOT EXISTS pending_file_operations
         ON workspace_file_intents(state,turn_id)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS workspace_file_commits(
+        effect_id TEXT PRIMARY KEY REFERENCES workspace_file_intents(effect_id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL, prior_origins TEXT NOT NULL, published_stamp TEXT)""")
     db.execute("""CREATE TABLE IF NOT EXISTS workspace_file_retired(
         effect_id TEXT PRIMARY KEY,project_id TEXT NOT NULL,object_name TEXT NOT NULL,
         stamp TEXT NOT NULL,digest TEXT NOT NULL)""")
@@ -104,7 +106,7 @@ def version(db, scope, area, target):
         raise Conflict("目标无效")
     pending = db.execute(
         """SELECT previous,state FROM workspace_file_intents
-        WHERE turn_id=? AND path=? AND state!='applied'""",
+        WHERE turn_id=? AND path=? AND state IN ('prepared','reconciliation_required')""",
         (scope.tid, target),
     ).fetchone()
     if pending and (
@@ -127,6 +129,8 @@ def _alternative(db, scope, path):
 
 
 def _sources(db, scope, proposals):
+    from study_route.activities import chat_evidence
+
     checked = chat_evidence.verify_refs(db, scope, proposals)
     return sorted(
         checked.sources + checked.external_sources + checked.file_sources,
@@ -150,6 +154,8 @@ def _footer(sources):
 
 def draft(db, scope, arguments):
     """Compute complete bytes, including an existing prefix, before asking for a decision."""
+    from study_route.activities import chat_support, chat_web
+
     path, op = arguments["path"], arguments["operation"]
     prior, before = _current(db, scope, path)
     body = arguments["content"]
@@ -333,10 +339,67 @@ def apply(db, scope, change):
     ):
         raise Failure("external_result_unknown")
     try:
+        prior = _target(db, scope.pid, change.target)
         receipt = publish_file(db, intent, origins={scope.tid: change.refs})
+        # Under commit_once's lock. A rolled back manifest or missing checkpoint
+        # must never turn a staged object into evidence of a completed change.
+        stamp = None
+        if intent.operation != "delete":
+            with paths.directory(db, scope.pid) as folder:
+                stamp = paths.identity(folder, paths.object_name(fid, number), intent.digest)
+        db.execute(
+            "INSERT INTO workspace_file_commits VALUES(?,?,?,?)",
+            (intent.effect_id, scope.files["revision"], prior["origins"] if prior else "{}", stamp),
+        )
     except (OSError, Conflict):
         raise Failure("external_result_unknown") from None
     return asdict(receipt)
+
+
+def require_known(db, tid):
+    """A missing input after an interrupted publication can require reconciliation."""
+    if db.execute(
+        """SELECT 1 FROM workspace_file_intents
+           WHERE state='reconciliation_required' AND turn_id=?""",
+        (tid,),
+    ).fetchone():
+        raise Failure("external_result_unknown")
+
+
+def committed(db, tid):
+    """Match both sides of a write. Management operations have no turn or checkpoint."""
+    for owner, receipt in effects.applied(db, tid, tool="write_file"):
+        row = db.execute(
+            """SELECT i.*,p.revision,p.prior_origins,p.published_stamp
+               FROM workspace_file_intents i JOIN workspace_file_commits p USING(effect_id)
+               WHERE i.turn_id=? AND i.effect_id=? AND i.state='applied'""",
+            (owner, receipt["effect_id"]),
+        ).fetchone()
+        if row and (row["file_id"], row["version"], row["path"], row["operation"]) == (
+            receipt["file_id"],
+            receipt["version"],
+            receipt["target"],
+            receipt["operation"],
+        ):
+            yield row
+
+
+def check_published(db, proof):
+    """Verify the exact final object without extending the frozen model read grant."""
+    current = _target(db, proof["project_id"], proof["path"])
+    if proof["operation"] == "delete":
+        if current and current["file_id"] == proof["file_id"]:
+            raise Failure("scope_changed")
+        return
+    if not current or any(current[k] != proof[k] for k in ("file_id", "version", "digest")):
+        raise Failure("scope_changed")
+    try:
+        with paths.directory(db, proof["project_id"]) as folder:
+            name = paths.object_name(proof["file_id"], proof["version"])
+            if paths.identity(folder, name, proof["digest"]) != proof["published_stamp"]:
+                raise Failure("scope_changed")
+    except OSError:
+        raise Failure("scope_changed") from None
 
 
 def _cleanup(db, effect_id=None):
@@ -368,8 +431,11 @@ def _discard_stopped(db, tid=None):
     rows = db.execute(
         """SELECT i.* FROM workspace_file_intents i JOIN runtime_turns t
            ON i.turn_id=t.id AND i.project_id=t.project_id
-           WHERE i.state IN ('prepared','reconciliation_required') AND (? IS NULL OR t.id=?)
-           AND (t.phase='canceled' OR (t.phase='failed' AND t.reason IN ('scope_changed','egress_denied')))""",
+           JOIN runtime_effects e ON e.effect_id=i.effect_id AND e.turn_id=t.id
+           JOIN runtime_calls c ON c.turn_id=e.turn_id AND c.step=e.step
+           WHERE i.state='prepared' AND (? IS NULL OR t.id=?) AND c.state!='completed'
+           AND (c.state='canceled' OR t.phase='canceled'
+                OR (t.phase='failed' AND t.reason IN ('scope_changed','egress_denied')))""",
         (tid, tid),
     ).fetchall()
     for row in rows:

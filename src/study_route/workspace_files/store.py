@@ -298,6 +298,18 @@ def input_refs(db, scope, packet, trail):
     return refs
 
 
+def retire_refs(refs, retired):
+    """A retired version cannot remain citable. Its access epoch still applies."""
+    keep = {_ACCESS_REF}
+    for ref in refs:
+        if ref.startswith(("file:", "slice:")):
+            parts = ref.split(":")
+            if len(parts) >= 3 and (parts[1], parts[2]) in retired:
+                continue
+        keep.add(ref)
+    return tuple(sorted(keep))
+
+
 def history_refs(refs):
     """Carry file permissions and versions across replies without granting new citable slices."""
     return tuple(ref for ref in refs if ref == _ACCESS_REF or ref.startswith("file:"))

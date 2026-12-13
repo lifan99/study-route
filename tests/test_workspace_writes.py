@@ -180,11 +180,19 @@ def test_own_read_then_overwrite_preserves_receipt_no_reuse(tmp_path):
         run = submit(c, base(pid), spec("own", "修改" + NAME))
         card = observed(c, run, "waiting")["chat_runtime"]["pending"]
         c.post(run + "/tool-response", json=choice(card)).raise_for_status()
-        # Once the previous input ceases to be current, stop subsequent model sends.
-        receipt = get_effect(c, run, "failed")
+        receipt = get_effect(c, run)
+        assert receipt["visible"] and receipt["can_open"]
         assert receipt["file_id"] == fid and receipt["version"] == 2
         assert c.get(item(pid, fid, 2)).text == "新内容"
-        assert script.plan_calls == 2 and "OLD-SENSITIVE" not in str(script.packets[2:])
+        assert script.plan_calls == 3 and "OLD-SENSITIVE" not in str(script.packets[2:])
+        with closing(connect(tmp_path)) as db:
+            assert (
+                db.execute(
+                    "SELECT count(*) FROM workspace_file_intents WHERE file_id=? AND state='applied'",
+                    (fid,),
+                ).fetchone()[0]
+                == 1
+            )
         assert history(c, base(pid))["chat_runtime"]["effects"] == [receipt]
 
 

@@ -106,11 +106,22 @@ def interaction_visible(db, runtime, pid, tid, *, read=None) -> bool:
 
 
 def chat_status(db, turn, *, visible: bool, output: dict | None = None) -> ChatRuntimeStatus:
-    from . import memory
+    from . import effect_visibility, memory
 
     snapshot = runtime_store.snapshot(turn)
     receipts = effects.receipts(db, snapshot.turn_id, local_only=not visible)
     for receipt in receipts or ():
+        if "file_id" in receipt:
+            view = effect_visibility.project(
+                db,
+                turn["project_id"],
+                snapshot.turn_id,
+                receipt["effect_id"],
+                allow_details=visible,
+            )
+            if view["applied"]:
+                receipt.pop("target", None)
+                receipt.update(view)
         if "memory_id" in receipt:
             receipt["can_undo"] = memory.can_undo(db, turn["project_id"], receipt)
     return ChatRuntimeStatus(

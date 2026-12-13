@@ -112,20 +112,36 @@ class TurnService:
             self._renew_at = 0.0
 
     @contextmanager
-    def _write(self, *, check_stop: str | None = None) -> Iterator[sqlite3.Connection]:
-        stopped = None
+    def _write(
+        self, *, check_stop: str | None = None, task_id=None
+    ) -> Iterator[sqlite3.Connection]:
+        checks = {check_stop} if check_stop else set()
+        stopped = []
         with closing(self.open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if self._task_chat and self.after_stop:
+                # Include interventions drained on behalf of another worker.
+                checks.update(row["current_turn_id"] for row in db.execute(task_commands.PENDING))
+                if task_id:
+                    row = db.execute(
+                        "SELECT current_turn_id FROM agent_tasks WHERE id=?", (task_id,)
+                    ).fetchone()
+                    if row:
+                        checks.add(row[0])
             yield db
-            if check_stop and self.after_stop:
-                stopped = db.execute(
-                    """SELECT 1 FROM runtime_turns t WHERE t.id=? AND t.phase IN ('canceled','failed')
-                       AND EXISTS(SELECT 1 FROM runtime_effects WHERE turn_id=t.id AND staged=1)""",
-                    (check_stop,),
-                ).fetchone()
-        # Run housekeeping only after the terminal transition was committed.
-        if check_stop and self.after_stop and stopped:
-            self.after_stop(self.open_db, check_stop)
+            if self.after_stop:
+                for tid in checks:
+                    if db.execute(
+                        """SELECT 1 FROM runtime_turns t JOIN runtime_effects e ON t.id=e.turn_id
+                           JOIN runtime_calls c USING(turn_id,step)
+                           WHERE t.id=? AND e.staged=1 AND c.state!='completed'
+                           AND (t.phase IN ('canceled','failed') OR c.state='canceled')""",
+                        (tid,),
+                    ).fetchone():
+                        stopped.append(tid)
+        # Releasing an invalidated stage is safe only after the command commits.
+        for tid in stopped:
+            self.after_stop(self.open_db, tid)
 
     def publish(self, db, row):
         if self._task_chat and row["capability"] == "chat":
@@ -326,7 +342,7 @@ class TurnService:
     def task_command(self, project_id: str, cmd: TaskCommand) -> dict:
         if not self._task_chat:
             raise Denied("任务命令尚未开放")
-        with self._write() as db:
+        with self._write(task_id=cmd.task_id if cmd.kind in {"cancel", "amend"} else None) as db:
             return task_commands.apply(
                 db, project_id, cmd, publisher=self, ports=self.capabilities["chat"].ports
             )

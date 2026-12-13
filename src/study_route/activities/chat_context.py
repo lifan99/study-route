@@ -192,6 +192,10 @@ def _history(
             break
         pair = {"prompt": saved.prompt}
         clarifications = jobs._clarifications(db, parent["id"])
+        if clarifications and authority and tool_scope.retired_input(db, parent["id"]):
+            # A stored answer may include a model-written option label. The
+            # questions and labels predate the safe, post-write final answer.
+            clarifications = []
         same_sources = _same_sources(spec, saved, parent, editions)
         if reply.get("external_sources"):
             same_sources = False

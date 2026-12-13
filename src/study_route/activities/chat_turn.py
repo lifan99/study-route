@@ -1236,6 +1236,7 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
     reasoning_effort = frozen.get("reasoning_effort")
     answer_policy = frozen.get("answer_policy", "legacy")
     searches: list[str] = []
+    first_visible_search = 0
     prior: list[BoundTool] = []
     observations: list[dict] = []
     clarification = None
@@ -1275,7 +1276,7 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
             "source_required": required,
             "selected_passage": frozen["source"]["passage_id"] if frozen["source"] else None,
             "selected_materials": len(state.editions),
-            "searches": list(searches),
+            "searches": searches[first_visible_search:],
             "may_clarify": clarification is None,
             "tool_protocol": protocol,
             "tool_results": list(observations),
@@ -1426,6 +1427,19 @@ def decide_tools(execution: Execution, request: StepInput, frozen: dict) -> Outc
                         refs=tuple(r["passage_id"] for r in refs),
                         status="found" if refs else "empty",
                     )
+                if (
+                    bound.tool == "write_file"
+                    and result.status == "applied"
+                    and (result.receipt["operation"] in {"append", "overwrite", "delete"})
+                ):
+                    # Replayed checkpoints take the same path. Keep slots for binding,
+                    # never restore an obsolete read, citation or derived model prose.
+                    observations = tool_scope.after_file_change(observations, result.receipt)
+                    frozen = frozen | {"history": [], "previous_quotes": []}
+                    first_visible_search = len(searches)
+                    resolved_question = None
+                    if clarification:
+                        clarification = {"answer": clarification["answer"]}
                 observations.append(tool_steps.observe(bound, result))
                 continue
             if result.receipt is None:

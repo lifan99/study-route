@@ -13,6 +13,7 @@ from study_route.source_library import selection
 from study_route.tools import library_tools
 from study_route.turns import store
 from study_route.workspace_files import store as file_store
+from study_route.workspace_files import writes as file_writes
 
 from . import chat_web, memory
 
@@ -265,6 +266,56 @@ def pin(db, pid: str, tid: str, recipient: str) -> ToolScope:
     return frozen
 
 
+def stored_scope(db, tid):
+    row = db.execute(
+        "SELECT json_extract(context,'$.tool_scope') FROM runtime_chat_context WHERE turn_id=?",
+        (tid,),
+    ).fetchone()
+    if not row or not row[0]:
+        raise Failure("scope_changed")
+    return ToolScope(**json.loads(row[0]))
+
+
+def _retired_versions(db, tid: str):
+    """None means no committed file operations. Only a continuous, same-task chain retires a read."""
+    proofs = list(file_writes.committed(db, tid))
+    if not proofs:
+        return None
+    viewer = stored_scope(db, tid)
+    file_store.require_access(db, viewer)
+    trail = file_store.Validation(viewer)
+    retired = set()
+    latest = {}
+    for proof in proofs:
+        if proof["project_id"] != viewer.pid or proof["revision"] != viewer.files["revision"]:
+            raise Failure("scope_changed")
+        fid = proof["file_id"]
+        if prior := latest.get(fid):
+            if (
+                proof["path"] != prior["path"]
+                or prior["operation"] == "delete"
+                or proof["previous_stamp"] != prior["published_stamp"]
+            ):
+                raise Failure("scope_changed")
+        if proof["previous"]:
+            old = proof["version"] - int(proof["operation"] != "delete")
+            if proof["previous"] != f"{fid}:{old}" or (prior and prior["version"] != old):
+                raise Failure("scope_changed")
+            retired.add((fid, str(old)))
+        for origin, refs in json.loads(proof["prior_origins"]).items():
+            viewer.check_origin(db, origin, refs, trail)
+        latest[fid] = proof
+    for proof in latest.values():
+        file_writes.check_published(db, proof)
+    return retired
+
+
+def active_refs(db, tid: str, refs: tuple[str, ...]) -> tuple[str, ...]:
+    """The historical union stays intact. Only retire proven self-replacements."""
+    retired = _retired_versions(db, tid)
+    return refs if retired is None else file_store.retire_refs(refs, retired)
+
+
 def dependencies(db, tid: str) -> tuple[str, ...]:
     """Never let an uncited source disappear when a result is saved or republished."""
     saved = memory.saved_refs(db, tid)
@@ -276,7 +327,7 @@ def dependencies(db, tid: str) -> tuple[str, ...]:
             (tid,),
         )
     }
-    return tuple(sorted(collected | saved))
+    return active_refs(db, tid, tuple(sorted(collected | saved)))
 
 
 def remember_inputs(db, tid: str, step: str, refs: tuple[str, ...]) -> None:
@@ -428,6 +479,8 @@ def checked(
         not scope.private_inputs or scope.private_inputs != _private_grant(db, pid)
     ):
         raise Failure("scope_changed")
+    if action != "history":
+        file_writes.require_known(db, tid)
     memory.check_refs(db, viewer or scope, refs)
     file_store.check_refs(db, viewer or scope, refs, trail)
     web = ctx.get("web")
@@ -467,3 +520,42 @@ def for_write(db, pid: str, tid: str, recipient: str) -> tuple[ToolScope, tuple[
         raise Failure("egress_denied")
     _, _, refs = require(db, scope, "commit", ())
     return scope, refs
+
+
+def retired_input(db, tid):
+    """Has this turn seen a version that it later replaced or deleted?"""
+    if not (retired := _retired_versions(db, tid)):
+        return False
+    seen = {
+        ref
+        for (ref,) in db.execute(
+            """SELECT j.value FROM chat_model_inputs i, json_each(i.refs) j
+               WHERE i.turn_id=? AND j.value LIKE 'file:%'""",
+            (tid,),
+        )
+    }
+    return any(f"file:{fid}:{version}" in seen for fid, version in retired)
+
+
+def after_file_change(observations, receipt):
+    """Keep sibling evidence intact. A slot is not permission to reuse its prior payload."""
+    old = receipt["version"] - int(receipt["operation"] != "delete")
+
+    def replaced(data):
+        return data.get("file_id") == receipt["file_id"] and data.get("version") == old
+
+    projected = []
+    for item in observations:
+        data = item["data"]
+        if data.get("kind") == "file_list":
+            files = [entry for entry in data.get("files", ()) if not replaced(entry)]
+            if len(files) != len(data.get("files", ())):
+                item = item | {
+                    "data": {"kind": "file_list", "files": files},
+                    "refs": [],
+                    "truncated": True,
+                }
+        elif replaced(data) or item["tool"] in {"update_plan", "ask_user"}:
+            item = item | {"data": {}, "refs": [], "status": "superseded"}
+        projected.append(item)
+    return projected

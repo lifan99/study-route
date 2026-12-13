@@ -625,6 +625,27 @@ def execute(execution, bound):
     return result
 
 
+def applied(db, tid: str, *, tool: str):
+    """Only the exact completed action and its checkpoint prove a commit.
+
+    A segmented task may have earlier turns. Unsegmented chat has only its own.
+    """
+    rows = db.execute(
+        """SELECT e.turn_id,e.effect_id,c.checkpoint FROM runtime_effects e
+           JOIN runtime_calls c USING(turn_id,step)
+           WHERE e.tool=? AND c.state='completed' AND e.turn_id IN (
+               SELECT ? UNION SELECT a.turn_id FROM agent_task_turns a
+               JOIN agent_task_turns b USING(task_id) WHERE b.turn_id=?
+           ) ORDER BY c.rowid""",
+        (tool, tid, tid),
+    )
+    for owner, eid, checkpoint in rows:
+        call = json.loads(checkpoint or "{}")
+        receipt = call.get("receipt", {})
+        if call.get("status") == "applied" and receipt.get("effect_id") == eid:
+            yield owner, receipt
+
+
 def receipts(db, tid, *, local_only=False):
     rows = db.execute(
         """SELECT checkpoint FROM runtime_calls WHERE turn_id=? AND step GLOB 'write.*'
