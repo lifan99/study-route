@@ -148,6 +148,11 @@ def report_stages(events: Obj, *, conflict: bool) -> tuple[Obj, ...]:
         return ()
 
 
+def history_only(events: Obj, reason: str) -> bool:
+    """A disqualified judge cannot stand in for an absent pre-judge verdict."""
+    return reason == "judge_conflict" and "verdict:objective" not in events
+
+
 def verdicts(snapshot: Obj, *, basis: str = "original") -> dict[Key, Verdict]:
     """Read adjudicated results with late identity conflicts excluded in both views."""
     if basis not in ("original", "reviewed"):
@@ -167,7 +172,7 @@ def verdicts(snapshot: Obj, *, basis: str = "original") -> dict[Key, Verdict]:
             if "verdict:objective" not in events:
                 # Old journals can lack the pre-judge delivery decision.
                 v = v.model_copy(update=dict(delivered=None, rescued=None))
-        if basis == "reviewed":
+        if basis == "reviewed" and not history_only(events, v.reason):
             original = _objective(events, v)
             for name, value in events.items():
                 if name.startswith("review:"):
@@ -255,7 +260,7 @@ def record(journal: Journal, key: Key, decision: Obj) -> None:
     if events.get(event) == value:
         return
     _safe_import(events, decision.revision, decision.reason)
-    if not v:
+    if not v or history_only(events, v.reason):
         raise ValueError("missing original verdict")
     original = Verdict.model_validate_json(_dump(events["verdict:original"]))
     objective = _objective(events, original)

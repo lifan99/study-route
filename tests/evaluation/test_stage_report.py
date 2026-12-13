@@ -20,7 +20,7 @@ from evals.__main__ import main
 from evals.cases import load_bank
 from evals.export import review_pack
 from evals.policy import grant_for
-from evals.review import record_stage
+from evals.review import record, record_stage, verdicts
 from evals.revisions import revised
 from evals.sandbox import _events
 
@@ -173,6 +173,30 @@ def test_legacy_judge_conflict_without_objective_never_claims_delivery(root):
     report_data = metrics.summarize(j.snapshot())
     assert report_data["first"] == [0, 0]
     assert report_data["delivery"] == [0, 0]
+
+
+def test_legacy_review_before_late_conflict_is_history_only(root, tmp_path):
+    j, bank = make_journal(root, ("A02",))
+    key = observe(j, bank["A02"], 1, True)
+    decision = dict(
+        revision="old", independent="fail", reason="漏答的旧意见", evidence_ids=["A02-attempt-1"]
+    )
+    record(j, key, decision)
+    assert verdicts(j.snapshot(), basis="reviewed")[key].independent == "fail"
+    j.put(key, "observation:late:result", dict(role="control", model="qwen"))
+    snapshot = j.snapshot()
+    for basis in ("original", "reviewed"):
+        v = verdicts(snapshot, basis=basis)[key]
+        assert (v.independent, v.reason) == ("pending", "judge_conflict")
+        summary = metrics.summarize(snapshot, basis=basis)
+        assert summary["first"] == summary["delivery"] == summary["correction"] == [0, 0]
+        assert summary["coverage"] == [0, 1]
+    html = report.render(snapshot, None, tmp_path / "legacy.html").read_text()
+    assert "评委身份冲突" in html and "漏答的旧意见" in html and "历史复核意见，不计分" in html
+    record(j, key, decision)
+    with pytest.raises(ValueError):
+        record(j, key, decision | dict(revision="new"))
+    assert j.snapshot() == snapshot
 
 
 def test_planned_attempts_only_and_incomplete_stage_is_pending(root):

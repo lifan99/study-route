@@ -17,7 +17,7 @@ from .export import (
 from .grading import identity_conflict
 from .metrics import summarize
 from .profile import Profile
-from .review import _SEVERE, _attempts, report_stages, sample
+from .review import _SEVERE, _attempts, history_only, report_stages, sample
 
 _GROUPS = dict(
     A="理解与规划",
@@ -343,7 +343,8 @@ def _behavior(turns, entry):
     ]
 
 
-def _judgments(events, stages, conflict):
+def _judgments(events, stages, conflict, reason):
+    review_label = "历史复核意见，不计分" if history_only(events, reason) else "人工复核"
     lines = []
     hints = 0
     for number, row in enumerate(stages, 1):
@@ -353,8 +354,8 @@ def _judgments(events, stages, conflict):
             label = f"第 {hints} 次提示后"
         else:
             label = "首次作答" if number == 1 else "后续要求"
-        reason = _REASONS.get(answer["reason"], "核对判据")
-        lines.append(f"第 {number} 轮 · {label} · {OUTCOME[answer['independent']]} · {reason}")
+        explanation = _REASONS.get(answer["reason"], "核对判据")
+        lines.append(f"第 {number} 轮 · {label} · {OUTCOME[answer['independent']]} · {explanation}")
         if answer["reason"] == "graded":
             lines.extend(_scores(row["detail"]))
     if not conflict and not stages:
@@ -368,7 +369,7 @@ def _judgments(events, stages, conflict):
             if v.get("semantic") == "pass":
                 lines.append("本轮语义复核通过，后续节点尚未实测，全题仍未决。")
             lines.append(
-                f"人工复核 {v['revision']}　{OUTCOME[v['independent']]} · {v['reason']}　依据 {'、'.join(v['evidence_ids'])}"
+                f"{review_label} {v['revision']}　{OUTCOME[v['independent']]} · {v['reason']}　依据 {'、'.join(v['evidence_ids'])}"
             )
     return lines
 
@@ -506,7 +507,7 @@ def _attempt(snapshot, key, entry, item, all_events, selected, profile, conflict
                     step = len(turns) if entry["delivered"] else None
                     rows.append(["行为证据", _behavior(turns, entry)])
                 for title, lines in [
-                    ("评分与复核", _judgments(events, stages, conflict)),
+                    ("评分与复核", _judgments(events, stages, conflict, entry["reason"])),
                     ("对照与补证", [] if conflict else _diagnostics(key, events, all_events)),
                 ]:
                     if lines:
