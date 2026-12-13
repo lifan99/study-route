@@ -4,7 +4,7 @@ from functools import partial
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from study_route.activities import chat_web
+from study_route.activities import chat_web, learning_handoff
 from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL
 from study_route.tools import (
     ToolCatalog,
@@ -114,6 +114,11 @@ def chat_tool_catalog(
         *(
             file_tools.definitions(gateway, native=protocol == NATIVE_TOOL_PROTOCOL)
             if general
+            else ()
+        ),
+        *(
+            (interaction_tools.learning_definition(learning_handoff.dispatch),)
+            if protocol == NATIVE_TOOL_PROTOCOL
             else ()
         ),
         *(memory_tools.definitions(gateway) if general else ()),

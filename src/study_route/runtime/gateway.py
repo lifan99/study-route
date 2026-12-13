@@ -509,6 +509,48 @@ class Execution:
             )
             return result
 
+    def handoff(self, bound, dispatch: Callable) -> dict:
+        """Run a local child under the parent's lease, action debit and wait slot."""
+        if not self._native_guard() or not bound.slot.startswith("interaction."):
+            raise Failure("model_output_invalid")
+        with self.write() as db:
+            task = task_commands.boundary(db, self.tid, self.generation)
+            _, limits, _ = self._scope(db, action="resume")
+            step = bound.slot
+            binding = dict(
+                tool=bound.tool, goal_revision=task["goal_revision"], binding=bound.digest()
+            )
+            saved = ledger.call(db, self.tid, step)
+            response = None
+            if saved:
+                raw = json.loads(saved["checkpoint"])
+                if any(raw.get(k) != v for k, v in binding.items()) or "handoff" not in raw:
+                    raise Failure("model_output_invalid")
+                if saved["state"] == "prepared" or not raw["handoff"].get("wait"):
+                    return raw["handoff"]
+                # Only interactions.accept may settle a pending selection.
+                response = interactions.responses(db, self.tid).get(step)
+                if saved["state"] != "completed" or not response or response["kind"] != "answer":
+                    raise Failure("model_output_invalid")
+            else:
+                self.check_action_budget(db, limits, step)
+            result = dispatch(db, task, bound.plan_arguments, response)
+            checkpoint = json.dumps(binding | {"handoff": result})
+            db.execute(
+                """INSERT INTO runtime_calls(turn_id,step,state,generation,attempts,checkpoint)
+                    VALUES(?,?,?,?,1,?)
+                    ON CONFLICT(turn_id,step) DO UPDATE SET checkpoint=excluded.checkpoint,
+                    state=excluded.state, generation=excluded.generation""",
+                (
+                    self.tid,
+                    step,
+                    "prepared" if result.get("wait") else "completed",
+                    self.generation,
+                    checkpoint,
+                ),
+            )
+            return result
+
     def mutate(self, bound) -> dict:
         if self._task:
             if not self._native_guard():

@@ -9,7 +9,7 @@ from uuid import uuid4
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
-from study_route.activities import lessons, paths, previews, reading, review
+from study_route.activities import learning_handoff, lessons, paths, previews, reading, review
 from study_route.materials import library
 from study_route.turns import questions, store
 from study_route.turns.review import review as attempt_review
@@ -80,7 +80,10 @@ def learning_routes(open_db, tutor) -> APIRouter:
                 review.queue(db, project_id, path_id, time.time())["next"] if path_id else None
             )
             target = None
-            if next_item:
+            if next_item and next_item["reason"] == "answer_pending":
+                item = learning_handoff.issued(db, project_id, path_id, next_item["issue_id"])
+                target = learning_handoff.home(db, item)["next"]
+            elif next_item:
                 oid = next_item["objective_id"]
                 goal = questions.objective_for(db, project, oid)["goal"]
                 qid = next_item.get("question_id")

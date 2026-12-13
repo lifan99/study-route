@@ -13,6 +13,59 @@ Label = Annotated[
 ]
 
 
+Selector = Annotated[str, Field(min_length=1, max_length=2000)]
+
+
+class ResumeLearning(WireModel):
+    path: Selector = Field(default_factory=str)
+    topic: Selector = Field(default_factory=str)
+    session: Selector = Field(default_factory=str)
+
+
+def _normalize_learning(args, context):
+    supplied = args.model_dump(exclude_unset=True)
+    if any(value not in context.prompt for value in supplied.values()):
+        raise ToolInputInvalid("请使用用户明确指定的路径、知识点或会话")
+    return supplied
+
+
+def _handoff_fact(bound, result):
+    data = result.information or {}
+    refs = data.get("refs", [])
+    ready = (
+        data.get("state") == "ready"
+        and data.get("issue_id")
+        and data.get("next") == "answer_pending"
+        and len(refs) == 1
+        and refs[0].startswith("issue:")
+    )
+    # Project only a minimal state. Receipt IDs can be arbitrary user input.
+    if not ready:
+        return ToolFact("learning", "invalid", (), {}, False)
+    return ToolFact("learning", "ok", tuple(refs), fields(data, "state", "next"), True)
+
+
+def learning_definition(dispatch):
+    def execute(bound, execution):
+        result = execution.handoff(bound, dispatch)
+        if wait := result.get("wait"):
+            return ToolResult("interaction", wait=wait)
+        return ToolResult("interaction", information=result)
+
+    return ToolDefinition(
+        name="resume_learning",
+        version="1.0.0",
+        channel="interaction",
+        description="继续已有待答原题。仅填写用户原话中的路径、知识点或会话编号。目标不唯一时等待用户指定，取消任务即关闭交接。仅返回继续入口，答题须在原题页单独提交。登记交接成果用 learning，check 填 resume_learning。",
+        parameters=ResumeLearning,
+        visible=lambda view: view.may_resume_learning,
+        normalize=_normalize_learning,
+        restore=lambda args, _: args,
+        execute=execute,
+        project=_handoff_fact,
+    )
+
+
 class PlanUpdate(WireModel):
     steps: list[Label] = Field(min_length=1, max_length=12)
     reason: Label | None = None

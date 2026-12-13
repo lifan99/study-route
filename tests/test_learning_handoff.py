@@ -292,3 +292,39 @@ def test_reissuing_same_quiz_question_does_not_revive_graded_issue(setup_app):
     )
     app.post("/questions", exam | {"request_id": "practice-again"})
     assert app.client.get(app.link(msg), params=params).status_code == 409
+
+
+def test_shared_quiz_item_settles_only_the_selected_session(setup_app):
+    app, _, _, _ = setup_app
+    base = app.seed("index")
+    doc = app.upload("index.txt", TEXT.encode())
+    paper = app.post(
+        "/quizzes",
+        {
+            "request_id": "paper",
+            "objective_id": base["objective_id"],
+            "material_ids": [doc],
+            "count": 1,
+            "difficulty": "medium",
+            "question_types": ["choice"],
+        },
+    )
+    exam = base | {"question_id": paper["questions"][0]["question_id"]}
+    for session in ("first", "practice"):
+        app.post("/questions", exam | dict(request_id="issue-" + session, session_id=session))
+    msg = app.send("继续原练习 practice")
+    app.post(
+        "/turns",
+        exam
+        | dict(session_id="first", submission_id="grade-first", answer="A", material_ids=[doc]),
+    )
+    params = {"path_id": base["path_id"]}
+    manual = (
+        app.client.get(app.api + "/learning-home", params=params).raise_for_status().json()["next"]
+    )
+    resumed = (
+        app.client.get(app.link(msg), params=params | dict(session_id="conversation"))
+        .raise_for_status()
+        .json()["next"]
+    )
+    assert manual == resumed and resumed["issue_id"] == "issue-practice"

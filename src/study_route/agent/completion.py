@@ -237,7 +237,17 @@ def assess(goal: dict, facts: tuple[ToolFact, ...], review: dict | None) -> Deci
         return partial
     if "directory" in goal and not directory_complete(facts, goal["directory"]):
         missing.append(current)
+    # A verified handoff delivers exactly one local entry, never a submitted answer.
+    handoffs = dict(goal.get("handoffs", {}))
     for item in items:
+        if item["kind"] == "learning":
+            refs = handoffs.pop(item["check"], None)
+            if not refs or not any(
+                f.kind == item["kind"] and f.status == "ok" and f.complete and f.refs == tuple(refs)
+                for f in facts
+            ):
+                return partial
+            continue
         if item["kind"] not in ("answer", "effect") and not _observed(item, facts):
             if item["quote"] not in missing and item["kind"] != "directory":
                 # A claim of a completed read without matching coverage is unverifiable.

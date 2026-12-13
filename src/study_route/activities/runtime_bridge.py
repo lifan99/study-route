@@ -182,11 +182,19 @@ class ActivityProjection:
         activity = {}
         if row["capability"] == "chat":
             previous = db.execute(
-                """SELECT legacy_seq FROM runtime_events WHERE turn_id=?
-                AND phase='waiting_input' ORDER BY seq DESC LIMIT 1""",
+                """SELECT e.legacy_seq,json_type(c.checkpoint,'$.handoff') AS handoff
+                   FROM runtime_events e LEFT JOIN runtime_waits w USING(turn_id,wait_id)
+                   LEFT JOIN runtime_calls c ON c.turn_id=e.turn_id AND c.step=w.step
+                   WHERE e.turn_id=? AND e.phase='waiting_input' ORDER BY e.seq DESC LIMIT 1""",
                 (row["id"],),
             ).fetchone()
-            if previous and (pair := interactions.clarification(db, row["id"], previous[0])):
+            # Local handoff selectors stay in the wait receipt. Ordinary chat
+            # clarifications can enter later model history, including across turns.
+            if (
+                previous
+                and not previous["handoff"]
+                and (pair := interactions.clarification(db, row["id"], previous[0]))
+            ):
                 db.execute(
                     "INSERT INTO chat_clarifications VALUES(?,?,?,?)",
                     (row["id"], previous[0], *pair),

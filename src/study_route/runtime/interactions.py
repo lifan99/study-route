@@ -161,7 +161,7 @@ def accept(db, snapshot: Snapshot, cmd: ToolResponse, *, ports=None) -> str:
             raise Conflict("回答与问题不匹配")
     payload = cmd.model_dump_json(include={"kind", "answers"})
     changed = db.execute(
-        """UPDATE runtime_calls SET state='completed',checkpoint='{}'
+        """UPDATE runtime_calls SET state='completed',checkpoint=coalesce(checkpoint,'{}')
         WHERE turn_id=? AND state='prepared' AND step=(
           SELECT step FROM runtime_waits WHERE turn_id=? AND wait_id=?)""",
         (snapshot.turn_id, snapshot.turn_id, cmd.wait_id),
@@ -201,6 +201,8 @@ def _status(row, snapshot, data):
         return "failed"
     if state == "completed" and row["step"] != "answer":
         if isinstance(data, dict):
+            if "handoff" in data:
+                return "completed" if data["handoff"].get("state") == "ready" else "failed"
             status = data.get("status") or data.get("information", {}).get("status")
             if status == "unknown":
                 return "unknown"
@@ -237,6 +239,8 @@ def _labels(db, tid, action, data):
     channel = action.get("channel")
     if action["action"] == "answer":
         return {"回答", "拟答", "组织答复", "回答问题", "整理回答", "生成回答"}
+    if action.get("tool") == "resume_learning":
+        return {"继续待答题", "继续原题", "继续练习", "继续待答会话"}
     if action["action"] == "recommend_learning":
         return {"推荐待答练习", "推荐学习"}
     if action["action"] == "clarify" or channel == "interaction":

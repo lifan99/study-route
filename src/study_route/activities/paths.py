@@ -112,7 +112,10 @@ def validate_spec(conn, project_id, spec):
 
 def pending_questions(conn: sqlite3.Connection, project_id: str, path_id: str) -> Iterator[dict]:
     for row in pending_issues(conn, project_id, path_id):
-        yield {key: row[key] for key in ("question_id", "objective_id", "session_id")}
+        yield {
+            "issue_id": row["request_id"],
+            **{key: row[key] for key in ("question_id", "objective_id", "session_id")},
+        }
 
 
 def pending_issues(
@@ -123,7 +126,9 @@ def pending_issues(
         JOIN study_questions q ON q.id=r.question_id JOIN issue_context c
         ON c.project_id=r.project_id AND c.request_id=r.request_id WHERE r.project_id=? AND c.path_id=?
         AND NOT EXISTS (SELECT 1 FROM study_turns t JOIN attempt_paths a ON a.turn_id=t.id WHERE t.question_id=r.question_id
-        AND a.path_id=c.path_id AND t.seq>c.after_seq AND t.state='completed') ORDER BY c.issued_at,c.rowid""",
+        AND a.path_id=c.path_id AND t.seq>c.after_seq
+        AND (c.session_id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM turn_sessions ts WHERE ts.turn_id=t.id AND ts.session_id<>c.session_id)) AND t.state='completed') ORDER BY c.issued_at,c.rowid""",
         (project_id, path_id),
     )
 

@@ -148,6 +148,21 @@ def revise(db: sqlite3.Connection, task_id: str, expected_revision: int, goal: d
     return expected_revision
 
 
+def handoffs(db, task):
+    """Local entry points belong to one parent revision, including across segments."""
+    return {
+        tool: json.loads(receipt)
+        for tool, receipt in db.execute(
+            """SELECT json_extract(c.checkpoint,'$.tool'),json_extract(c.checkpoint,'$.handoff')
+               FROM runtime_calls c JOIN agent_task_turns t USING(turn_id)
+               WHERE t.task_id=? AND c.step GLOB 'interaction.*' AND c.state='completed'
+               AND json_extract(c.checkpoint,'$.goal_revision')=?
+               AND json_extract(c.checkpoint,'$.handoff.state')='ready' ORDER BY c.rowid""",
+            (task["id"], task["goal_revision"]),
+        )
+    }
+
+
 def goal(db: sqlite3.Connection, tid: str) -> dict:
     """Private assessment input. The original is immutable, amendments are full replacements."""
     from . import effects
@@ -163,6 +178,7 @@ def goal(db: sqlite3.Connection, tid: str) -> dict:
         raise Conflict("任务已改变")
     required, results = effects.obligations(db, row["id"], row["goal_revision"], row["goal"])
     return dict(
+        handoffs={tool: r["refs"] for tool, r in handoffs(db, row).items()},
         task_id=row["id"],
         original=row["prompt"],
         original_allowed=False,

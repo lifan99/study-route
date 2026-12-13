@@ -119,15 +119,14 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                     )
                     # Keep safe controls (including cancel) without reviving earlier answers.
                     status = {"chat_runtime": details}
+                handoff = output.get("learning_handoff") if visible else None
+                if visible and not handoff and row["engine_version"] == 2:
+                    handoff = learning_handoff.task_target(db, project_id, session_id, row["id"])
                 history.append(
                     {
                         "id": row["id"],
                         **status,
-                        **(
-                            {"learning_handoff": output["learning_handoff"]}
-                            if visible and output.get("learning_handoff")
-                            else {}
-                        ),
+                        **({"learning_handoff": handoff} if handoff else {}),
                         "request_id": row["request_id"],
                         "prompt": job["prompt"],
                         "state": job["workflow_state"],

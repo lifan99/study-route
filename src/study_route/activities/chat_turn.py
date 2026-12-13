@@ -424,6 +424,14 @@ class ChatGateway(TurnGateway):
                 web_route=self.web_route,
                 web_fetch=self.web_fetch_available,
             )
+            if self.tool_protocol_version == NATIVE_TOOL_PROTOCOL and action in (
+                "send",
+                "resume",
+                "publish",
+            ):
+                from . import learning_handoff
+
+                learning_handoff.require_live(db, tid)
             if blocked := self.dispatch_blocker(
                 pid, verified if verified is not None else ctx["editions"]
             ):
@@ -727,6 +735,11 @@ def _tool_view(
         searches=tuple(searches),
         remaining_searches=remaining,
         may_search_local=(bool(state.editions) and not frozen.get("source") and remaining > 0),
+        may_resume_learning=bool(
+            (frozen.get("tool_scope") or {}).get("private")
+            and not frozen["tool_scope"].get("demo")
+            and not frozen.get("source")
+        ),
         may_use_memory=(frozen.get("tool_scope") or {}).get("memories") is not None,
         may_use_files=bool(
             (frozen.get("tool_scope") or {}).get("files") and not frozen.get("source")
@@ -1844,6 +1857,14 @@ class NativeHost:
                     "write", status=raw["status"], receipt=receipt, effect_id=row["effect_id"]
                 )
             if bound.channel == "interaction":
+                if "handoff" in raw:
+                    if (
+                        raw.get("binding") != bound.digest()
+                        or raw.get("goal_revision")
+                        != json.loads(row["checkpoint"])["goal_revision"]
+                    ):
+                        raise Failure("model_output_invalid")
+                    return ToolResult("interaction", information=raw["handoff"])
                 if raw.get("binding"):
                     args = bound.plan_arguments
                     binding = interactions.binding(
