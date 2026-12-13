@@ -4,9 +4,11 @@ import json
 import sqlite3
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from uuid import uuid4
+
+from study_route.tracing.calls import TraceSink
 
 from . import gateway, interactions, ledger, store
 from .contracts import (
@@ -66,6 +68,7 @@ class TurnService:
         if not 0 < lease_seconds <= 3600:
             raise ValueError("执行期限须大于零且不超过一小时")
         self.open_db = open_db
+        self.trace_for_turn: Callable[[str, str], TraceSink | None] | None = None
         self.after_stop = after_stop
         self.projection = projection
         self.capabilities = dict(capabilities)
@@ -604,7 +607,12 @@ class TurnService:
         if isinstance(claim.capability, NativeCapability):
             return claim.capability.execute(self._native(claim))
         if isinstance(claim.capability, gateway.GatewayCapability):
-            return self._gateway(claim).run(claim.context)
+            execution = self._gateway(claim)
+            trace = self.trace_for_turn
+            if trace and claim.capability is self.capabilities.get("chat"):
+                with suppress(Exception):
+                    execution.trace_sink = trace(claim.project_id, claim.turn_id)
+            return execution.run(claim.context)
         return claim.capability.step(claim.context)
 
     def calls(self, project_id: str, tid: str) -> ledger.History:

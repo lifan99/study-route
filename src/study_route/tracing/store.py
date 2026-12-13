@@ -216,6 +216,23 @@ class TraceStore:
         with self._db() as db:
             return db.execute("DELETE FROM events WHERE scope=? AND turn=?", (scope, turn)).rowcount
 
+    def still_current(self, project, session, turn, events) -> bool:
+        """A long inspection must not release records that expired while rendering."""
+        live = {
+            (
+                r["step"],
+                r["generation"],
+                r["attempt"],
+                "unknown" if r["conflict"] else r["state"],
+            ): r["detail"] is not None
+            for r in self._events(project, session, turn)
+        }
+        for event in events:
+            key = tuple(event[k] for k in ("step", "generation", "attempt", "state"))
+            if key not in live or ("detail" in event and not live[key]):
+                return False
+        return True
+
     def _events(self, project, session, turn):
         now = self.clock()
         with self._db() as db:

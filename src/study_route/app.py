@@ -3,7 +3,7 @@
 import json
 import os
 import time
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, nullcontext, suppress
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -77,6 +77,8 @@ from study_route.source_library import folders, management
 from study_route.source_library import selection as library_selection
 from study_route.tools import ToolDefinition
 from study_route.tools.searches import chat_tool_catalog
+from study_route.tracing.console import TraceConsole
+from study_route.tracing.store import TraceStore
 from study_route.turns import native as study_native
 from study_route.turns import projection as study_projection
 from study_route.turns import questions, service
@@ -146,6 +148,8 @@ def create_app(
     chat_tool_protocol: int | None = None,
     chat_web_transport: "PublicTransport | None" = None,
     chat_tool_definitions: tuple[ToolDefinition, ...] = (),
+    local_trace: TraceConsole | None = None,
+    trace_console: bool = False,
 ) -> FastAPI:
     demo = os.getenv("ZHIBU_SHARED_DEMO") == "1"
     sample = TemporaryDirectory(prefix="zhibu-sample-") if demo else None
@@ -317,7 +321,14 @@ def create_app(
             with sample:
                 yield
             return
-        with worker.running(runtime):
+        # Only the local app factory owns a personal trace store. Embedded
+        # workspaces (including evaluations) must inject their own isolated store.
+        trace = local_trace
+        if trace is None and data_dir is None:
+            with suppress(Exception):
+                trace = TraceConsole(TraceStore(root))
+        tracing = trace.running(runtime, trace_console) if trace else nullcontext()
+        with tracing, worker.running(runtime):
             yield
 
     app = FastAPI(
@@ -847,6 +858,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="启动知步本机学习工作台")
     parser.add_argument("--study-v2", action="store_true", help="为新正式作答启用共享执行服务")
     parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument(
+        "--trace-console", action="store_true", help="允许本机交互终端选择聊天会话并复盘"
+    )
     parser.add_argument("--chat-v2-project", action="append", default=[], metavar="PROJECT_ID")
     parser.add_argument(
         "--chat-v2-material", action="append", default=[], metavar="PROJECT_ID:MATERIAL_ID"
@@ -973,6 +987,7 @@ def main() -> None:
             chat_gateway=chat_gateway,
             chat_tool_protocol=GENERAL_TOOL_PROTOCOL,
             study_v2=args.study_v2,
+            trace_console=args.trace_console,
             solve_v2=args.solve_v2,
             research_v2=args.research_v2,
             book_v2=args.book_v2,

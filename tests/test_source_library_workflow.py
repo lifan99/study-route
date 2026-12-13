@@ -138,6 +138,7 @@ def cli(root, model_url, *flags):
         if not k.startswith(("ZHIBU_", "LANGCHAIN_", "LANGSMITH_"))
     }
     env.update(
+        HOME=str(root.parent / (root.name + "-home")),
         ZHIBU_DATA_DIR=str(root),
         ZHIBU_CHAT_MODEL_BASE_URL=model_url + "/v1",
         ZHIBU_CHAT_MODEL="fixture",
