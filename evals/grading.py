@@ -1,4 +1,4 @@
-"""A single tool-free judge request per attempt, grounded in authorized evidence."""
+"""Tool-free grading of sealed attempts and individual revised stages."""
 
 import re
 import unicodedata
@@ -73,6 +73,9 @@ def _identities(snapshot):
             name, value = event["event"], event["value"]
             if name.startswith("observation:") and name.endswith(":result"):
                 add(value.get("role"), value.get("model"), value.get("alias"))
+            elif name.startswith("stage:") and name.endswith(":facts"):
+                for fact in value["facts"]:
+                    add(attempt["key"]["role"], *(r.get("model") for r in fact["responses"]))
             elif name.startswith("facts:"):
                 add(attempt["key"]["role"], *(r.get("model") for r in value.get("responses", [])))
     return agents, judges
@@ -140,7 +143,7 @@ def _anonymous(text, case, names):
     return text
 
 
-def _packet(case, facts, names, dimensions):
+def _packet(case, facts, names, dimensions, hints=0):
     prompts, points, evidence, references = [], [], {}, {}
     nodes = {n.node_id: n for n in case.user.nodes}
     stages = {s.node_id: s for s in case.rubric.stages}
@@ -157,6 +160,8 @@ def _packet(case, facts, names, dimensions):
     for f in facts:
         prompts.append(blind(nodes[f.node_id].prompt))
         stage = stages[f.node_id]
+        if hints:
+            prompts[-1] += "\n" + "\n".join(map(blind, stage.hints[:hints]))
         points.append(
             dict(
                 required=list(map(blind, stage.required)),
@@ -235,6 +240,21 @@ def _sources(case, facts):
     return frozenset(refs)
 
 
+def review_scope(case, facts, events):
+    """A later node or a regrade must honor all previously frozen withdrawals."""
+    effective = _effective(case, events)
+    for f in facts:
+        for change in f.permissions.get("changes", []):
+            effective = effective.restrict(change["node_id"], change["phase"])
+    if case.revision == "v2":
+        for name, data in events.items():
+            if name.startswith("stage:") and name.endswith(":facts"):
+                for raw in data["facts"]:
+                    for change in raw["permissions"].get("changes", []):
+                        effective = effective.restrict(change["node_id"], change["phase"])
+    return effective, _sources(case, facts)
+
+
 @dataclass(frozen=True)
 class Judge:
     journal: Journal
@@ -246,13 +266,18 @@ class Judge:
     def call_id(self):
         return _digest(["grade", asdict(self.key)])
 
-    def sealed(self, case, facts):
-        events = _events(self.journal, self.key)
+    def validate_card(self, case):
         digest = _digest(case.model_dump(mode="json"))
         if (case.case_id, case.revision) != (self.key.case_id, self.key.revision) or not any(
             c.card == digest for c in self.journal.manifest.cards
         ):
             raise ValueError("unknown grading case")
+
+    def sealed(self, case, facts):
+        self.validate_card(case)
+        if case.revision == "v2":
+            raise ValueError("revised cards require individual stage decisions")
+        events = _events(self.journal, self.key)
         if any(
             f.key != self.key
             or f.batch != self.journal.batch
@@ -267,25 +292,30 @@ class Judge:
         case, facts = request["case"], request["facts"]
         j, key = self.journal, self.key
         profile = j.manifest.profile
-        events = self.sealed(case, facts)
-        objective = events.get("verdict:objective", {})
-        if not objective.get("needs_judge") or objective.get("evidence_ids") != [
-            f.run_id for f in facts
-        ]:
-            raise ValueError("no sealed referral")
+        stage = case.revision == "v2"
+        hints = 0
+        if stage:
+            from .stages import referral
+
+            events, call_id, hints = referral(self, case, facts, request["attempt"])
+            dimensions = judge_dimensions(case, facts) or {"content": True}
+        else:
+            events = self.sealed(case, facts)
+            objective = events.get("verdict:objective", {})
+            if not objective.get("needs_judge") or objective.get("evidence_ids") != [
+                f.run_id for f in facts
+            ]:
+                raise ValueError("no sealed referral")
+            call_id = self.call_id
+            dimensions = judge_dimensions(case, facts)
         snap = j.snapshot()
-        if not j.registered(self.call_id, key, "judge", "grade") and (
-            self.call_id in snap["calls"]
-            or any(e.startswith(f"observation:{self.call_id}:") for e in events)
+        if not j.registered(call_id, key, "judge", "grade") and (
+            call_id in snap["calls"] or any(e.startswith(f"observation:{call_id}:") for e in events)
         ):
             return dict(status="judge_unresolved")
         if self.disabled:
             return dict(status="judge_unavailable")
-        effective = _effective(case, events)
-        refs = _sources(case, facts)
-        for f in facts:
-            for change in f.permissions.get("changes", []):
-                effective = effective.restrict(change["node_id"], change["phase"])
+        effective, refs = review_scope(case, facts, events)
         if not allowed(effective, profile, "judge", "grade", refs):
             return dict(status="judge_denied")
         agents, judges = _identities(snap)
@@ -296,14 +326,13 @@ class Judge:
                 return dict(status="judge_identity_unknown")
         if agents & judges:
             return dict(status="judge_conflict")
-        dimensions = judge_dimensions(case, facts)
-        payload, references = _packet(case, facts, agents | judges, dimensions)
+        payload, references = _packet(case, facts, agents | judges, dimensions, hints)
         grant = grant_for(effective, profile, "judge", "grade")
         labelled = {k: dict(text=v, refs=sorted(refs)) for k, v in payload.items()}
         projected = project(labelled, grant)
         if projected != payload:
             return dict(status="judge_denied")
-        ctx = CallContext(key, "judge", "grade", self.call_id, refs, grant, effective)
+        ctx = CallContext(key, "judge", "grade", call_id, refs, grant, effective)
         args = (j, profile, case, lambda: ctx)
         transport = (
             guarded(direct(), *args)
@@ -312,7 +341,7 @@ class Judge:
         )
         with transport:
             reply = ask(transport, profile, "judge", projected)
-        receipt = _events(j, key).get(f"observation:{self.call_id}:result", {})
+        receipt = _events(j, key).get(f"observation:{call_id}:result", {})
         if receipt.get("status") != "ok" or not (receipt.get("model") or profile.judge.model_id):
             return dict(status="judge_unresolved")
         if identity_conflict(j.snapshot()):
@@ -326,10 +355,24 @@ class Judge:
             facts_digest=_digest([f.model_dump(mode="json") for f in facts]),
             dimensions=dimensions,
             earlier_dimensions=judge_dimensions(case, facts[:-1]),
-            final_dimensions=judge_dimensions(case, facts[-1:]),
+            final_dimensions=dimensions if stage else judge_dimensions(case, facts[-1:]),
             references=references,
             scores=scores,
             independent=response.independent,
+        )
+
+
+def restrictions(j, key, case):
+    # Keep only lengths and fingerprints so manual imports can be checked offline.
+    if case.rubric.blocked_markers:
+        j.put(
+            key,
+            "grading:restrictions",
+            dict(
+                markers=[
+                    dict(length=len(m), digest=_digest(m)) for m in case.rubric.blocked_markers
+                ]
+            ),
         )
 
 
@@ -343,17 +386,7 @@ def grade(
     events = judge.sealed(case, facts)
     if assess(case, facts) != verdict:
         raise ValueError("unmatched objective verdict")
-    # Keep only lengths and fingerprints so manual imports can be checked offline.
-    if case.rubric.blocked_markers:
-        j.put(
-            key,
-            "grading:restrictions",
-            dict(
-                markers=[
-                    dict(length=len(m), digest=_digest(m)) for m in case.rubric.blocked_markers
-                ]
-            ),
-        )
+    restrictions(j, key, case)
     j.put(
         key, "grading:seal", dict(facts_digest=_digest([f.model_dump(mode="json") for f in facts]))
     )

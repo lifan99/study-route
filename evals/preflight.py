@@ -15,6 +15,7 @@ from .journal import _money
 from .policy import allowed
 from .profile import Profile, Route, freeze
 from .sandbox import _references
+from .stages import judge_bound, turn_bound
 
 _PURPOSE = dict(
     primary="answer", simulator="simulate", judge="grade", probe="verify", control="answer"
@@ -80,7 +81,12 @@ def inspect(
         _money(cap)
     if profile.mode == "live" and any(c.case_id != "SMOKE" for c in bank):
         # Re-read pinned recipes before live use, including when called without the CLI.
-        published = {c.case_id: c for c in load_bank(Path(__file__).with_name("bank"))}
+        from .revisions import revised
+
+        base = load_bank(Path(__file__).with_name("bank"))
+        published = {
+            c.case_id: c for c in (revised(base) if all(c.revision == "v2" for c in bank) else base)
+        }
         if any(published.get(c.case_id) != c for c in bank):
             raise ValueError("unpublished or changed live card")
     manifest = freeze(profile, bank, keys, profile.mode == "live")
@@ -107,8 +113,9 @@ def inspect(
         n = counts[c.case_id]
         if not n:
             continue
-        turns += n * c.user.max_turns
-        maximum = c.user.max_turns * CHAT_LIMITS.max_model_calls
+        limit = turn_bound(c)
+        turns += n * limit
+        maximum = limit * CHAT_LIMITS.max_model_calls
         smoke = c.case_id == "SMOKE"
         uses = {"primary": n * maximum}
         if not smoke:
@@ -119,8 +126,10 @@ def inspect(
                 "=" in fact and not fact.partition("=")[2].startswith(">") for fact in c.user.facts
             ):
                 uses["simulator"] = 2 * (n + 1)
-            if any(a.kind == "judge" for s in c.rubric.stages for a in s.assertions):
-                uses["judge"] = n + 1
+            if checks := judge_bound(c, n):
+                uses["judge"] = checks
+                if c.revision == "v2":
+                    required.add("judge")
         requests.update(uses)
         for role in uses:
             roles[role]["cases"].append(c.case_id)
@@ -142,6 +151,12 @@ def inspect(
             else None
         )
         upper = upper + total * amount if amount is not None and upper is not None else None
+    if (
+        any(c.revision == "v2" for c in bank)
+        and (upper is None or cap is None or cap < upper)
+        and "budget" not in missing
+    ):
+        missing.append("budget")
     return dict(
         cases=len(counts),
         attempts=len(keys),

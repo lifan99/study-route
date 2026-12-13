@@ -12,11 +12,12 @@ from .diagnosis import select
 from .evidence import Facts, verified_observation
 from .grading import Judge, grade
 from .journal import Journal, _private
-from .preflight import inspect, issues
+from .preflight import _price, inspect, issues
 from .probes import observed
 from .profile import Manifest, Profile, _digest, freeze
 from .revisions import resolve_cards
 from .sandbox import _database, _events, _settled, stopped
+from .stages import _stages, adoptable, stage_requests
 from .transport import _charge
 
 
@@ -45,7 +46,7 @@ def _terminal(rows):
     ).get("status") in ("observed", "skipped")
 
 
-def _charges(j):
+def _charges(j, items):
     """Only a receipt bound to the original dispatch can settle a hold."""
     snap = j.snapshot()
     for cid in snap["pending"]:
@@ -54,6 +55,15 @@ def _charges(j):
             continue
         key = Key(**call["key"])
         events = _events(j, key)
+        if (
+            key.revision == "v2"
+            and call["role"] == "judge"
+            and (
+                call["phase"] != "grade"
+                or cid not in stage_requests(j, key, items[key.case_id], events)
+            )
+        ):
+            continue
         obs = verified_observation(j, cid, call, events)
         if obs is None:
             continue
@@ -63,13 +73,21 @@ def _charges(j):
             j.settle(cid, amount, failed=obs.status not in ("ok", "unknown"))
 
 
-def _linked(j, key, events, calls):
+def _linked(j, key, events, calls, case=None):
     """A settled charge alone cannot prove that the next activity was never started."""
     if key.role == "probe":
         return True
+    stages = {}
+    if key.revision == "v2":
+        if case is None:
+            case = next(c for c in published(j.manifest) if c.case_id == key.case_id)
+        stages = stage_requests(j, key, case, events)
     for cid, call in calls.items():
         if call["role"] == "judge":
-            if cid != Judge(j, key).call_id or "attempt:complete" not in events:
+            if key.revision == "v2":
+                if cid not in stages or call["phase"] != "grade" or call["key"] != asdict(key):
+                    return False
+            elif cid != Judge(j, key).call_id or "attempt:complete" not in events:
                 return False
             continue
         if call["role"] == "simulator":
@@ -241,11 +259,28 @@ def _sealed(j, key, events):
     turns = tuple(Facts.model_validate_json(_dump(f)) for f in facts)
     if any(f.batch != j.batch or f.key != key or "facts:" + f.run_id not in events for f in turns):
         raise ValueError("unmatched attempt identity")
+    if key.revision == "v2":
+        saved = {f.run_id: (prefix, f) for prefix, _, f in _stages(j, key, events)}
+        for turn in turns:
+            if turn.run_id not in saved:
+                raise ValueError("missing stage")
+            prefix, f = saved[turn.run_id]
+            if (
+                prefix + ":decision" not in events
+                or f.request_id != turn.request_id
+                or f.session_id != turn.session_id
+                or f.delivery != turn.delivery
+                or f.sent != turn.sent
+                or f.tools != turn.tools
+                or f.responses != turn.responses
+                or f.permissions != turn.permissions
+            ):
+                raise ValueError("unmatched stage evidence")
     return turns
 
 
 def _account(j, items):
-    _charges(j)
+    _charges(j, items)
     snap = j.snapshot()
     if snap["paused"]:
         return False
@@ -257,9 +292,11 @@ def _account(j, items):
         events = _events(j, key)
         role = row["role"]
         judge = Judge(j, key, disabled=True)
+        staged = role == "judge" and key.revision == "v2"
         if row["state"] != "registered":
             if (
-                cid == judge.call_id
+                not staged
+                and cid == judge.call_id
                 and role == "judge"
                 and "attempt:complete" in events
                 and not _terminal(events)
@@ -269,7 +306,9 @@ def _account(j, items):
                 grade(item, turns, assess(item, turns), judge)
             return False
         identities = {
-            "judge": {judge.call_id},
+            "judge": stage_requests(j, key, items[key.case_id], events)
+            if staged
+            else {judge.call_id},
             "probe": {_digest(["supplement", asdict(key)])},
             "simulator": {
                 _digest(["simulate", asdict(key), i])
@@ -277,11 +316,21 @@ def _account(j, items):
                 if f"dialogue:simulate:{i}" in events
             },
         }
+        if staged and (
+            row["amount"] != (_price(j.manifest.profile.judge) if j.manifest.live else 0)
+            or not adoptable(j, items[key.case_id], events, cid, identities["judge"].get(cid))
+        ):
+            return False
         if (
             len(snap["pending"]) != 1
-            or _terminal(events)
+            or (
+                _terminal(events) and not (staged and ":retry:" in identities["judge"].get(cid, ""))
+            )
             or cid not in identities.get(role, ())
-            or (role == "judge" and "attempt:complete" not in events)
+            or (
+                role == "judge"
+                and (row["phase"] != "grade" or (not staged and "attempt:complete" not in events))
+            )
             or any(
                 k.startswith(f"observation:{cid}:") and not k.endswith(":dispatch") for k in events
             )
@@ -306,7 +355,7 @@ def _inspect(j, items, apps):
             cid in snap["pending"] and not j.registered(cid, key, v["role"], v["phase"])
             for cid, v in calls.items()
         )
-        pending |= not _linked(j, key, events, calls)
+        pending |= not _linked(j, key, events, calls, items[key.case_id])
         if "attempt:complete" in events:
             _sealed(j, key, events)
         if "sandbox:created" in events:

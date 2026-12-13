@@ -263,3 +263,30 @@ def save_reassessment(journal: Journal, rubric: Obj) -> Obj:
     for row in revision["attempts"]:
         journal.put(Key(**row["key"]), event, dict(rubric=revision["rubric"], **row))
     return revision
+
+
+def record_stage(journal: Journal, key: Key, node: str, hints: int, decision: Obj) -> Verdict:
+    """Append a human finding against this node, leaving its automatic decision intact."""
+    from .stages import _serial, _stages
+
+    d = _Decision.model_validate(decision)
+    with _serial(journal):
+        events = {e["event"]: e["value"] for e in journal.read(key)}
+        _safe_import(events, d.revision, d.reason)
+        snap = journal.snapshot()
+        if snap["paused"] or snap["pending"]:
+            raise ValueError("unsettled batch")
+        prefix = next(
+            (p for p, slot, _ in _stages(journal, key, events) if slot == (node, hints)), None
+        )
+        if not prefix or prefix + ":decision" not in events:
+            raise ValueError("missing stage decision")
+        original = Verdict.model_validate_json(_dump(events[prefix + ":objective"]))
+        verdict = Verdict.model_validate_json(_dump(events[prefix + ":decision"]))
+        if not original.needs_judge:
+            raise ValueError("no subjective stage")
+        finding = _manual(original, verdict, d)
+        journal.put(
+            key, prefix + ":review:" + d.revision, d.model_dump(mode="json", exclude_none=True)
+        )
+        return finding
