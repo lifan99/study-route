@@ -180,6 +180,40 @@ def test_reenable_after_clear_only_next_model_request(tmp_path):
         assert "Private question" in result and "离线固定回答" in result
 
 
+def test_revoke_while_rendering_drops_previously_authorized_body(tmp_path, monkeypatch):
+    from study_route.tracing import console
+
+    root = tmp_path / "workspace"
+    pid, _, _ = setup_library(root)
+    trace = TraceConsole(TraceStore(root))
+    with chat_client(root, base(pid), script=ModelScript(search), local_trace=trace) as c:
+        trace.handle(f"on {pid} s")
+        tid = submit(c, base(pid), "find", session_id="s", prompt="Find quartzsignal")
+        finish(c, base(pid), tid)
+        command = f"show {pid} s {tid}"
+        assert "REV-TEXT" in trace.handle(command)
+        sanitize = console._safe
+        revoked = []
+
+        def revoke(rows):
+            monkeypatch.setattr(console, "_safe", sanitize)
+            content = sanitize(rows)
+            if "REV-TEXT" in str(content):
+                revoked.append(
+                    c.put(
+                        base(pid) + "/chat-library-selection/s",
+                        json={"mode": "none", "library_ids": []},
+                    ).status_code
+                )
+            return content
+
+        monkeypatch.setattr(console, "_safe", revoke)
+        result = trace.handle(command)
+        assert revoked == [200]
+        assert "REV-TEXT" not in result
+        assert not trace.store._turns()
+
+
 def test_detail_expires_while_rendering(tmp_path, monkeypatch):
     from study_route.runtime import effects
 

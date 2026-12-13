@@ -124,6 +124,11 @@ class TraceConsole:
                 "聊天交付": view["delivery"],
             }
         result = json.dumps(_safe(rows), ensure_ascii=False, indent=2)
+        # Rendering may overlap revocation. Reopen the business snapshot and
+        # release only the projection that is still authorized in full.
+        with closing(self.runtime.open_db()) as db:
+            if read_turn(db, self.runtime, self.store, project, session, turn) != view:
+                return "追踪内容或权限已变化，请重新查看"
         if not self.store.still_current(project, session, turn, view["events"]):
             return "记录已过期或清除，请重新查看"
         return result
