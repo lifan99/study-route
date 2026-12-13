@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import re
 from pathlib import Path
 
 from .cases import Key, Obj, _dump
@@ -300,11 +301,53 @@ def _scores(detail):
     return lines
 
 
+_PLAN_ISSUES = {
+    "invalid_envelope": "模型响应格式异常或未正常结束",
+    "invalid_json": "规划内容不是有效的 JSON，或存在重复字段",
+    "non_object": "规划内容应为单个 JSON 对象",
+    "plan_shape": "规划结构不符或包含多余字段",
+    "plan_action": "动作缺失或不在可选范围内",
+    "plan_tool": "工具名或参数格式不符",
+    "plan_source": "本地资料要求缺失或不是布尔值",
+    "plan_fields": "动作与所填字段不匹配",
+    "plan_update": "附带计划格式不符或当前动作不支持附带计划",
+    "plan_label": "计划标题或原因含有不允许的字符",
+    "plan_label_omitted": "已省略不合规的计划标题或原因，动作格式有效",
+}
+
+
+def _plan_notes(turns):
+    for index, turn in enumerate(turns, 1):
+        for row in turn["responses"]:
+            issue = row.get("plan_issue")
+            if (
+                row.get("stage") != "plan"
+                or not isinstance(issue, str)
+                or issue not in _PLAN_ISSUES
+            ):
+                continue
+            step = row.get("step_id")
+            if not isinstance(step, str) or not re.fullmatch(r"plan\.[0-9]{1,6}", step):
+                step = "步骤未知"
+            yield f"第 {index} 轮 · {step}　{_PLAN_ISSUES[issue]}"
+
+
 def _behavior(turns, entry):
     """Describe actions, never infer an internal plan or understanding from sent text."""
     replies = [r for f in turns for r in f["responses"] if r.get("status") == "ok"]
     proposals = sum(r.get("action") == "use_tool" for r in replies)
-    plans = sum(r.get("action") == "update_plan" for r in replies)
+    plans = sum(
+        r.get("attached_plan") is True
+        or (r.get("action") == "use_tool" and r.get("tool") == "update_plan")
+        for r in replies
+    )
+    # Older receipts identify direct calls but did not record attached updates.
+    incomplete = any(r.get("stage") == "plan" and r.get("attached_plan") is None for r in replies)
+    plan_count = (
+        f"已确认提出 {plans} 次计划更新，旧记录未统计附带计划"
+        if incomplete
+        else f"提出 {plans} 次计划更新"
+    )
     tools = [t for f in turns for t in f["tools"] if t.get("attempts")]
     starts = sum(t["attempts"] for t in tools)
     obstacles = any(
@@ -351,7 +394,7 @@ def _behavior(turns, entry):
     duration = "未记录" if elapsed is None else f"{elapsed} 毫秒"
     return [
         f"自主完成　{OUTCOME[entry['independent']]} · {help_note}",
-        f"任务拆解　提出 {plans} 次计划更新，未要求明示计划时不据此扣分。",
+        f"任务拆解　{plan_count}，未要求明示计划时不据此扣分。",
         f"工具选择　提出 {proposals} 次 · 实际启动 {starts} 次。启动不代表已交付。",
         "应变　" + recovery,
         f"任务耗时　{duration} · 已知输入 / 输出 {entry['input']} / {entry['output']} Token · 用量未知 {entry['unknown_usage']} 次",
@@ -529,6 +572,11 @@ def _attempt(snapshot, key, entry, item, all_events, selected, profile, conflict
                 if key.revision == "v2":
                     step = len(turns) if entry["delivered"] else None
                     rows.append(["行为证据", _behavior(turns, entry)])
+                if notes := list(_plan_notes(turns)):
+                    notes.append(
+                        "这里只核对规划回复的结构。工具参数、权限和执行结果请查看产品回执。"
+                    )
+                    rows.append(["规划诊断", notes])
                 for title, lines in [
                     ("评分与复核", _judgments(events, stages, conflict, entry["reason"])),
                     ("对照与补证", [] if conflict else _diagnostics(key, events, all_events)),

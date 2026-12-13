@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, NonNegativeInt
 from pydantic.dataclasses import dataclass
 
 from study_route.activities import research, solve
-from study_route.activities.chat_turn import _validated
+from study_route.activities.chat_turn import PlanIssue, _validated, parse_tool_plan
 from study_route.agent.model import _parse_envelope
 from study_route.runtime.gateway import Failure
 
@@ -90,6 +90,8 @@ class Observation(BaseModel):
     finish_reason: Id | None = None
     action: Id | None = None
     tool: Id | None = None
+    plan_issue: PlanIssue | Literal["invalid_envelope", "invalid_json", "non_object"] | None = None
+    attached_plan: bool | None = None
     arguments_digest: Digest | None = None
     output_digest: Digest | None = None
     answer: str | None = None
@@ -221,6 +223,10 @@ def receipt(
 ) -> Obj:
     """Keep independent usage even when a duplicate key invalidates the reply."""
     result = {"status": "invalid" if code == 200 else "pending"}
+    stage = packet.get("stage")
+    planning = not ask_role and case.scene.entry == "chat" and stage == "plan" and code == 200
+    if planning:
+        result["plan_issue"] = "invalid_envelope"
     try:
         body, duplicate = _parse_envelope(raw, strict=True)
         if not isinstance(body.get("usage") or {}, dict):
@@ -239,14 +245,27 @@ def receipt(
             or any(message.get(k) for k in ("tool_calls", "server_tool_calls", "refusal"))
         ):
             return result
+        if planning:
+            if not isinstance(message.get("content"), str):
+                return result
+            result["plan_issue"] = "invalid_json"
         reply = json.loads(message["content"], object_pairs_hook=_object)
         if not isinstance(reply, dict):
+            if planning:
+                result["plan_issue"] = "non_object"
             return result
-        stage = packet.get("stage")
         if ask_role:
             check_auxiliary(reply, ask_role, case, secret)
         elif case.scene.entry == "chat" and stage in ("plan", "answer", "verify"):
-            public = _validated(stage, reply, packet)
+            if stage == "plan":
+                # Parse once without notifying the product tracer or retaining invalid text.
+                public, issue = parse_tool_plan(reply, packet)
+                result["plan_issue"] = issue
+                if public is None:
+                    return result
+                result["attached_plan"] = public.get("update_plan") is not None
+            else:
+                public = _validated(stage, reply, packet)
             # Compare complete validated public outputs, never a truncated excerpt
             # or provider envelope. A withheld result has no comparable digest.
             if stage in ("plan", "answer") and not restricted(

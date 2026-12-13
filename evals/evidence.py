@@ -315,6 +315,8 @@ def _transport(app, request, run, calls, events, visible, hits, passages):
                 "http_status",
                 "model",
                 "finish_reason",
+                "plan_issue",
+                "attached_plan",
                 "action",
                 "tool",
                 "arguments_digest",
