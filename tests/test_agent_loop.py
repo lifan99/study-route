@@ -1232,3 +1232,47 @@ def test_many_missing_items_reordered_after_wait_are_still_one_problem(tmp_path)
         page = observed(client, run, "completed")
     assert facts(script.requests[2])["missing"] == [first, second]
     assert len(script.requests) == 3 and page["reason"] == "partial"
+
+
+def test_rewording_a_plan_cannot_replace_real_progress(tmp_path):
+    from itertools import chain
+
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid)
+    steps = [["列文件", end] for end in ("回答", "回答问题", "回答用户问题")]
+
+    def offered(request):
+        return {t["function"]["name"] for t in request["tools"]}
+
+    class Rewording(NativeScript):
+        def __call__(self, request):
+            # A model keeps rewording the plan whenever the host offers that action.
+            if len(self.requests) == 2 and "update_plan" in offered(json.loads(request.content)):
+                self.replies = chain([call("third", "update_plan", steps=steps[2])], self.replies)
+            return super().__call__(request)
+
+    script = Rewording(
+        [
+            call("first", "update_plan", steps=steps[0]),
+            call("second", "update_plan", steps=steps[1]),
+            call("miss", "search_files", query="不存在的内容"),
+            call("list", "list_files"),
+            call("after", "update_plan", steps=steps[2]),
+            answer("一份文件。"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("plan-reword", "列出文件"))
+        observed(client, run, "completed")
+        assert output(client, run)["text"] == "一份文件。"
+    with closing(connect(tmp_path)) as db:
+        saved = db.execute("select steps from runtime_plans order by revision")
+        assert [json.loads(row[0]) for row in saved] == steps
+    assert len(script.requests) == 6
+    assert facts(script.requests[2])["blocked"] == "plan_needs_progress"
+    for request in script.requests[2:4]:
+        assert "update_plan" not in offered(request) and "list_files" in offered(request)
+    assert facts(script.requests[3])["tool_results"][-1]["status"] == "empty"
+    assert "update_plan" in offered(script.requests[4])

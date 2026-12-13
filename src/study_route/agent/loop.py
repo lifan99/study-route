@@ -227,9 +227,13 @@ class _Run:
         entry = Observation(bound, fact, node, revision or self.revision)
         self.results.append(entry)
         if fact.kind == "plan" and fact.complete:
-            self.plans.setdefault(bound.tool, set()).add(
-                interaction_tools.plan_content(bound.arguments)
-            )
+            # One initial plan and one correction per interval of real progress.
+            # Changing titles or expected outcomes cannot start another interval.
+            plans = self.plans.setdefault(bound.tool, set())
+            plans.add(interaction_tools.plan_content(bound.arguments))
+            if len(plans) >= 2:
+                self.paused_plans.add(bound.tool)
+                self.problem = self.problem or "plan_needs_progress"
         elif fact.status in {"found", "ok", "applied", "text"} and (
             set(fact.refs) - self.confirmed or (fact.kind == "question" and fact.complete)
         ):
