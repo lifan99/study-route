@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import httpx
 
-from . import evidence
+from . import evidence, product_reader
 from .cases import Case, Key, _dump
 from .evidence import Facts
 from .journal import Journal
@@ -184,16 +184,9 @@ def _resolve_windows(app, sent, events, editions):
             for i, w in enumerate(windows):
                 if w.kind != "passage":
                     continue
-                row = db.execute(
-                    """SELECT p.material_id,p.version,p.page,sha256(p.text)
-                       FROM material_passages p JOIN materials m
-                       ON p.material_id=m.id AND p.version=m.version
-                       WHERE p.id=? AND m.project_id=?""",
-                    (w.id, app.project_id),
-                ).fetchone()
-                if row and editions.get(row[0]) == row[1]:
-                    origin = dict(material_id=row[0], version=row[1], page=row[2])
-                    position = origin | dict(passage_id=w.id, text_sha256=row[3])
+                position = product_reader.passage_origin(db, app.project_id, w.id, editions)
+                if position:
+                    origin = evidence._only(position, "material_id", "version", "page")
                     call["evidence"][i] = evidence._window(
                         app, w.model_copy(update=origin), [], [position]
                     )

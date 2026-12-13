@@ -1,21 +1,18 @@
 """Reconcile durable product and transport receipts before continuing an interrupted batch."""
 
 import fcntl
-import json
 import os
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
-from study_route.runtime.contracts import ToolResponse
-
+from . import product_reader
 from .cases import Case, Key, Obj, _dump, load_bank
 from .checks import assess
 from .diagnosis import select
-from .evidence import Facts
+from .evidence import Facts, verified_observation
 from .grading import Judge, grade
 from .journal import Journal, _private
-from .observations import Observation
 from .preflight import inspect, issues
 from .probes import observed
 from .profile import Manifest, Profile, _digest, freeze
@@ -53,40 +50,6 @@ def _terminal(rows):
     ).get("status") in ("observed", "skipped")
 
 
-def _verified(j, cid, call, events):
-    prefix = f"observation:{cid}:"
-    if not (raw := events.get(prefix + "result")) or not (sent := events.get(prefix + "dispatch")):
-        return None
-    obs = Observation.model_validate_json(_dump(raw))
-    original = Observation.model_validate_json(_dump(sent))
-    if (
-        obs.call_id != cid
-        or obs.role != call["role"]
-        or obs.phase != call["phase"]
-        or obs.fixed == j.manifest.live
-        or original.status != "dispatch"
-        or obs.status == "dispatch"
-        or any(
-            getattr(obs, k) != getattr(original, k)
-            for k in (
-                "call_id",
-                "role",
-                "phase",
-                "fixed",
-                "request_id",
-                "step_id",
-                "alias",
-                "fingerprint",
-            )
-        )
-    ):
-        return None
-    route = j.manifest.profile.route(obs.role)
-    if route.model != obs.alias or (j.manifest.live and not route.price):
-        return None
-    return obs
-
-
 def _charges(j):
     """Only a receipt bound to the original dispatch can settle a hold."""
     snap = j.snapshot()
@@ -96,53 +59,13 @@ def _charges(j):
             continue
         key = Key(**call["key"])
         events = _events(j, key)
-        obs = _verified(j, cid, call, events)
+        obs = verified_observation(j, cid, call, events)
         if obs is None:
             continue
         route = j.manifest.profile.route(obs.role)
         amount = 0 if obs.fixed else _charge(route, obs.usage)
         if amount is not None:
             j.settle(cid, amount, failed=obs.status not in ("ok", "unknown"))
-
-
-def _receipt(db, run, cmd):
-    """Match the exact product command, never a later page or a same-label wait."""
-    action = cmd["action"]
-    origin = "legacy" if "fingerprint" in cmd and action != "tool-response" else "activity"
-    cid = f"answer-{cmd['after']}" if action == "answer" else cmd["command_id"]
-    record = db.execute(
-        """SELECT request,receipt->>'$.turn_id',receipt->>'$.revision'
-           FROM runtime_commands WHERE turn_id=? AND origin=? AND command_id=?""",
-        (run, origin, cid),
-    ).fetchone()
-    if not record or record[1] != run:
-        return False
-    req = json.loads(record[0])
-    if req["command_id"] != cid or record[2] != req["expected_revision"] + 1:
-        return False
-    if action == "tool-response":
-        payload = ToolResponse.model_validate(req, strict=True).model_dump(exclude_none=True)
-        return _digest([action, payload]) == cmd["fingerprint"] and all(
-            req.get(k) == cmd.get(k) for k in ("wait_id", "expected_revision", "choice")
-        )
-    if action == "cancel" and "fingerprint" in cmd:
-        return req["action"] == "cancel" and _digest(["cancel", {}]) == cmd["fingerprint"]
-    prior = db.execute(
-        "SELECT revision,wait_id,artifact_revision FROM runtime_events WHERE turn_id=? AND legacy_seq=?",
-        (run, cmd["after"]),
-    ).fetchone()
-    if not prior or prior[0] != req["expected_revision"]:
-        return False
-    if action == "answer":
-        return (
-            req["action"] == action
-            and req["wait_id"] == prior[1]
-            and _digest([action, dict(after=cmd["after"], answer=req["answer"])])
-            == cmd["fingerprint"]
-        )
-    return req["action"] in (action, "retry-partial" if action == "retry" else action) and req.get(
-        "artifact_revision"
-    ) == cmd.get("artifact_revision")
 
 
 def _linked(j, key, events, calls):
@@ -165,7 +88,7 @@ def _linked(j, key, events, calls):
             return False
         if call["state"] == "not_sent":
             continue
-        obs = _verified(j, cid, call, events)
+        obs = verified_observation(j, cid, call, events)
         if not obs or not obs.step_id or not obs.request_id:
             return False
         if obs.phase == "chat":
@@ -206,13 +129,7 @@ def _finish_saved(app, events):
 def _commands(app, events):
     j, key = app.journal, app.key
     with _database(app.root) as db:
-        runs = dict(
-            db.execute(
-                """SELECT request_id,id FROM activity_runs WHERE project_id=? AND engine_version=2
-               AND activity=? AND spec->>'$.session_id'=?""",
-                (app.project_id, app.case.scene.entry, app.session_id),
-            )
-        )
+        runs = product_reader.session_runs(db, app.project_id, app.case.scene.entry, app.session_id)
         if app.case.scene.entry == "chat":
             expected = {
                 v["request_id"]: v for k, v in events.items() if k.startswith("chat:submit:")
@@ -243,7 +160,7 @@ def _commands(app, events):
                     return False
             elif name.startswith("chat:command:"):
                 run = name.removeprefix("chat:command:").removesuffix(":" + cmd["command_id"])
-                if run not in runs.values() or not _receipt(db, run, cmd):
+                if run not in runs.values() or not product_reader.command_receipt(db, run, cmd):
                     return False
                 j.put(
                     key, "chat:result:" + name, dict(status="accepted", origin="runtime_commands")
@@ -252,7 +169,9 @@ def _commands(app, events):
                 name.startswith("workflow:command:")
                 and "workflow:accepted:" + cmd["action"] not in events
             ):
-                if not _receipt(db, events["workflow:receipt"]["run_id"], cmd):
+                if not product_reader.command_receipt(
+                    db, events["workflow:receipt"]["run_id"], cmd
+                ):
                     return False
                 j.put(
                     key,
@@ -265,7 +184,7 @@ def _commands(app, events):
             ):
                 return False
         # A sent or unknown product call is never an invitation to restart its worker.
-        if db.execute("SELECT 1 FROM runtime_calls WHERE state IN ('sent','unknown')").fetchone():
+        if product_reader.has_unresolved_calls(db):
             return False
     return True
 
@@ -283,14 +202,16 @@ def _confirm_unknown(app, events, calls):
                 continue
             if f["branch"] == "unknown_command":
                 commands = [c for c in f["product"]["commands"] if c.get("status") is None]
-                if not commands or any(not _receipt(db, run, c) for c in commands):
+                if not commands or any(
+                    not product_reader.command_receipt(db, run, c) for c in commands
+                ):
                     continue
             for step in unknown:
                 cid = _digest([run, step])
                 call = calls.get(cid)
                 if not call or call["state"] != "complete":
                     break
-                obs = _verified(j, cid, call, events)
+                obs = verified_observation(j, cid, call, events)
                 if (
                     not obs
                     or obs.status != "ok"
@@ -298,10 +219,7 @@ def _confirm_unknown(app, events, calls):
                     or obs.step_id != step
                     or obs.request_id != f["request_id"]
                     or obs.role != key.role
-                    or not db.execute(
-                        "SELECT 1 FROM runtime_calls WHERE turn_id=? AND step=? AND state='completed'",
-                        (run, step),
-                    ).fetchone()
+                    or not product_reader.call_completed(db, run, step)
                 ):
                     break
             else:
@@ -316,7 +234,7 @@ def _probe(j, key, events, calls):
     call = calls.get(cid)
     if not call or call["state"] != "complete" or call["role"] != "probe":
         return
-    obs = _verified(j, cid, call, events)
+    obs = verified_observation(j, cid, call, events)
     if obs and obs.status == "ok" and obs.stage == plan["stage"]:
         j.put(key, "diagnosis:result", observed(plan, obs.model_dump()))
 

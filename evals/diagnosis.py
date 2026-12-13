@@ -199,6 +199,14 @@ def _trace(stage, f):
         if len(answers) != 1:
             return [_finding("unknown", f)]
         s, _ = answers[0]
+        # An unresolved window with the same locator can be the very hit we
+        # are looking for. Its missing provenance cannot prove it was dropped.
+        if any(
+            not w.get("ref")
+            and any(h["id"] == w.get("id") and h["kind"] == w.get("kind") for h in hits)
+            for w in s.get("evidence", [])
+        ):
+            return [_finding("unknown", f, s["call_id"])]
         windows = [w for w in s.get("evidence", []) if _source(e, w)]
         matched = [
             w

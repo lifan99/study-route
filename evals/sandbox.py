@@ -33,7 +33,7 @@ from study_route.app import create_app
 from study_route.db import default_data_dir
 from study_route.runtime import effects
 
-from . import fixtures, web_snapshot
+from . import fixtures, product_reader, web_snapshot
 from .cases import Case, Key, Obj, _dump
 from .journal import Journal, _private
 from .observations import CallContext
@@ -165,17 +165,10 @@ def _workflow_limit(journal, key, events, request, turn, step):
 def _context(journal, key, case, root, data):
     # before_send in the product commits this unique claim before HTTPX can call us.
     with _database(root) as db:
-        rows = db.execute(
-            """SELECT r.request_id,c.step,c.turn_id,
-                    r.editions, r.spec
-                FROM runtime_calls c JOIN activity_runs r ON r.id=c.turn_id
-                WHERE c.state='sent' AND r.project_id=? AND r.engine_version=2
-                    AND r.activity=?""",
-            (data["project_id"], case.scene.entry),
-        ).fetchall()
-    if len(rows) != 1:
+        row = product_reader.active_send(db, data["project_id"], case.scene.entry)
+    if not row:
         raise ModelFailure("evaluation_ambiguous_call")
-    request, step, turn, editions, raw = rows[0]
+    request, step, turn, editions, raw = row
     spec = json.loads(raw)
     memory = spec.get("memory", True)
     events = _events(journal, key)

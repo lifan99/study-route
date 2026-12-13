@@ -19,7 +19,7 @@ from study_route.agent.vision import Vision
 from study_route.runtime.gateway import Failure
 from study_route.tools.searches import chat_tool_catalog
 
-from . import web_snapshot
+from . import product_reader, web_snapshot
 from .cases import Case, Key, Obj
 from .diagnosis import failure_evidence, permission_blocked
 from .evidence import Facts
@@ -143,15 +143,22 @@ def _original(db, f):
     if len(slots) != 1:
         raise _Skip("ambiguous_original_query")
     slot = slots[0]
-    row = db.execute(
-        """SELECT checkpoint ->> '$.arguments.query' FROM runtime_calls
-        WHERE turn_id=? AND step=? AND state='completed'
-        AND checkpoint ->> '$.tool'='search_materials' AND checkpoint ->> '$.slot'=?""",
-        (f.run_id, slot["plan_step"], slot["step"]),
-    ).fetchone()
-    if not row or not row[0]:
-        raise ValueError("unavailable query")
-    return row[0]
+    if "hits" not in slot:
+        raise _Skip("unavailable_search_receipt")
+    query = product_reader.original_query(db, f.run_id, slot["plan_step"], slot["step"])
+    proposals = [
+        r
+        for r in f.responses
+        if r.get("request_id") == f.request_id
+        and r.get("step_id") == slot["plan_step"]
+        and r.get("call_id") == _digest([f.run_id, slot["plan_step"]])
+        and r.get("tool") == slot["tool"]
+        and r.get("action") == "use_tool"
+        and r.get("status") == "ok"
+    ]
+    if len(proposals) != 1 or proposals[0].get("arguments_digest") != _digest({"query": query}):
+        raise _Skip("unmatched_original_query")
+    return query
 
 
 def search_pair(instance: Instance, case: Case, facts: Facts) -> Obj:

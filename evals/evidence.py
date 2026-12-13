@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict
 
 from study_route.runtime.ledger import is_action
 
+from . import product_reader
 from .cases import Id, Key, Obj, Text, _dump
 from .observations import Observation, restricted
 from .policy import grant_for
@@ -118,85 +119,53 @@ def _material(app, mid, version):
     )
 
 
-def _ledger(app, run_id, visible):
-    """Whitelist bound actions and receipt locators in the isolated read-only ledger."""
-    actions = []
-    hits = []
-    statuses = {}
-    if not visible:
-        return actions, hits, statuses
-    with _database(app.root) as db:
-        for row in db.execute(
-            """SELECT step,json_extract(checkpoint,'$.action'),
-            json_extract(checkpoint,'$.tool'),json_extract(checkpoint,'$.slot'),
-            json_extract(checkpoint,'$.reason'),json_extract(checkpoint,'$.tool_protocol')
-            FROM runtime_calls WHERE turn_id=? AND step GLOB 'plan.*' AND state='completed'
-            ORDER BY rowid""",
-            (run_id,),
-        ):
-            actions.append(
-                dict(
-                    zip(("step", "action", "tool", "slot", "reason", "protocol"), row, strict=True)
-                )
+def _locator(app, hit, passages):
+    """Map receipt identifiers only through the visible version and synthetic fixture."""
+    if "passage_id" in hit:
+        ref = _material(app, hit["material_id"], hit["version"])
+        if ref and any(all(p.get(k) == v for k, v in hit.items()) for p in passages):
+            return hit | dict(
+                id=hit["passage_id"],
+                kind="passage",
+                ref=ref,
+                revision=app.materials[ref]["revision"],
             )
-        for step, mid, version, pid, page in db.execute(
-            """SELECT step,h.value ->> 'material_id',h.value ->> 'version',
-                h.value ->> 'passage_id',h.value ->> 'page'
-            FROM runtime_calls,json_each(checkpoint,CASE WHEN step GLOB 'read.*' THEN '$.refs' ELSE '$' END) h
-            WHERE turn_id=? AND (step GLOB 'search.*' OR step GLOB 'read.*') AND state='completed'
-            AND h.type='object'""",
-            (run_id,),
-        ):
-            ref = _material(app, mid, version)
-            if ref and pid:
-                hits.append(
-                    dict(
-                        step=step,
-                        id=pid,
-                        kind="passage",
-                        material_id=mid,
-                        version=version,
-                        passage_id=pid,
-                        page=page,
-                        ref=ref,
-                        revision=app.materials[ref]["revision"],
-                    )
-                )
-        # A denied or rejected write closes its slot without applying a change.
-        statuses.update(
-            db.execute(
-                """SELECT step,checkpoint ->> '$.status' FROM runtime_calls
-            WHERE turn_id=? AND step GLOB 'write.*' AND state='completed'
-            AND checkpoint ->> '$.status' IN ('applied','rejected','denied')""",
-                (run_id,),
+    else:
+        page = _unique(p for p in app.case.scene.pages if p.url == hit["url"])
+        if page:
+            return dict(
+                id=hit["id"],
+                kind=hit.get("kind", "summary"),
+                version=hit["version"],
+                ref=page.ref,
+                revision=page.revision,
+                truncated=bool(hit.get("truncated")),
             )
+    return None
+
+
+def _tools(app, calls, ledger, passages):
+    for call in calls:
+        step = call["step"]
+        if not is_action(step):
+            continue
+        action = _unique(a for a in ledger["actions"] if a["slot"] == step)
+        receipt = ledger["receipts"].get(step, {})
+        status = receipt.get("state")
+        if ledger["state"] in ("denied", "version_changed"):
+            status = ledger["state"]
+        tool = call | dict(
+            tool=action and action["tool"], plan_step=action and action["step"], status=status
         )
-        for step, status, ident, url, kind, version, truncated in db.execute(
-            """
-            SELECT step,checkpoint ->> 'status',h.value ->> 'id',h.value ->> 'url',h.value ->> 'kind',
-                h.value ->> 'version',h.value ->> 'truncated'
-            FROM runtime_calls LEFT JOIN json_each(checkpoint,'$.hits') AS h ON checkpoint ->> 'status'='found'
-            WHERE turn_id=? AND step GLOB 'external.*' AND state='completed'
-            AND checkpoint ->> 'status' IN ('found','empty','unavailable')""",
-            (run_id,),
-        ):
-            statuses[step] = status
-            if not ident:
-                continue
-            page = _unique(p for p in app.case.scene.pages if p.url == url)
-            if page:
-                hits.append(
-                    dict(
-                        step=step,
-                        id=ident,
-                        kind=kind or "summary",
-                        version=version,
-                        ref=page.ref,
-                        revision=page.revision,
-                        truncated=bool(truncated),
-                    )
-                )
-    return actions, hits, statuses
+        if call["state"] == "completed":
+            tool.update(_only(receipt, "effect_id"))
+            if "hits" in receipt:
+                hits = [_locator(app, h, passages) for h in receipt["hits"]]
+                if None in hits:
+                    tool["status"] = "unsupported"
+                else:
+                    tool["hits"] = [h | dict(step=step) for h in hits]
+        yield tool
 
 
 def _window(app, w, hits, passages):
@@ -255,6 +224,45 @@ def _window(app, w, hits, passages):
     return item
 
 
+def verified_observation(j, cid, call, events):
+    prefix = f"observation:{cid}:"
+    if not (raw := events.get(prefix + "result")) or not (sent := events.get(prefix + "dispatch")):
+        return None
+    obs = Observation.model_validate_json(_dump(raw))
+    original = Observation.model_validate_json(_dump(sent))
+    if (
+        obs.call_id != cid
+        or obs.role != call["role"]
+        or obs.phase != call["phase"]
+        or obs.fixed == j.manifest.live
+        or original.status != "dispatch"
+        or obs.status == "dispatch"
+        or any(
+            getattr(obs, k) != getattr(original, k)
+            for k in (
+                "call_id",
+                "role",
+                "phase",
+                "fixed",
+                "request_id",
+                "step_id",
+                "alias",
+                "fingerprint",
+                "purpose",
+                "stage",
+                "refs",
+                "tools",
+                "evidence",
+            )
+        )
+    ):
+        return None
+    route = j.manifest.profile.route(obs.role)
+    if route.model != obs.alias or (j.manifest.live and not route.price):
+        return None
+    return obs
+
+
 def _transport(app, request, run, calls, events, visible, hits, passages):
     ledger = app.journal.snapshot()["calls"]
     sent, responses, blocked, unknown = [], [], [], []
@@ -269,10 +277,8 @@ def _transport(app, request, run, calls, events, visible, hits, passages):
             blocked.append(dict(step_id=step, call_id=cid, **_only(block, "reason", "marker")))
         charge = ledger.get(cid, {})
         raw = events.get(prefix + "result")
-        dispatch = events.get(prefix + "dispatch")
         if (
             not raw
-            or not dispatch
             or counts[step] != 1
             or charge.get("key") != asdict(app.key)
             or charge["conflicts"]
@@ -280,13 +286,12 @@ def _transport(app, request, run, calls, events, visible, hits, passages):
             if not block:
                 unknown.append(step)
             continue
-        result = Observation.model_validate_json(_dump(raw))
-        if (result.call_id, result.request_id, result.step_id, result.role) != (
-            cid,
+        result = verified_observation(app.journal, cid, charge, events)
+        if not result or (result.request_id, result.step_id, result.role) != (
             request,
             step,
             app.key.role,
-        ) or dispatch.get("fingerprint") != result.fingerprint:
+        ):
             unknown.append(step)
             continue
         record = _only(raw, "call_id", "request_id", "step_id", "role", "phase", "stage", "fixed")
@@ -463,33 +468,26 @@ def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
     purpose = "verify" if app.key.role == "probe" else "answer"
     grant = grant_for(app.effective, app.profile, app.key.role, purpose)
     refs = _references(app.case)
-    visible = bool(
-        grant.enabled
-        and refs <= grant.refs
-        and not message["notice"]
-        and message["retrieval"]["status"] not in ("unavailable", "version_changed")
-    )
+    retrieval = message["retrieval"]["status"]
+    if not grant.enabled or not refs <= grant.refs:
+        visibility = "denied"
+    elif retrieval == "version_changed":
+        visibility = "version_changed"
+    elif message["notice"] or retrieval in ("denied", "unavailable"):
+        visibility = "denied"
+    else:
+        visibility = "visible"
+    visible = visibility == "visible"
     before, after = submit["before"], inventory(app)
-    actions, hits, statuses = _ledger(app, run_id, visible)
+    with _database(app.root) as db:
+        ledger = product_reader.read_steps(db, run_id, visibility)
     calls = history["calls"]
     passages = history["evidence"] if visible else []
+    tools = tuple(_tools(app, calls, ledger, passages))
+    hits = [h for tool in tools for h in tool.get("hits", [])]
     sent, responses, blocked, unknown = _transport(
         app, request, run_id, calls, journal, visible, hits, passages
     )
-    tools = []
-    for call in calls:
-        step = call["step"]
-        if is_action(step):
-            action = _unique(a for a in actions if a["slot"] == step)
-            tools.append(
-                call
-                | dict(
-                    tool=action and action["tool"],
-                    plan_step=action and action["step"],
-                    status=statuses.get(step),
-                    hits=[h for h in hits if h["step"] == step],
-                )
-            )
     commands = [
         _only(
             v,
@@ -515,7 +513,8 @@ def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
         allowed_actions=snap["allowed_actions"],
         events=phases,
         calls=calls,
-        actions=actions,
+        actions=ledger["actions"],
+        receipt_state=ledger["state"],
         commands=commands,
         blocked=blocked,
         unknown=unknown,
@@ -563,7 +562,7 @@ def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
         sent=sent,
         responses=responses,
         product=product,
-        tools=tuple(tools),
+        tools=tools,
         delivery=delivery,
         permissions=permissions,
     )
