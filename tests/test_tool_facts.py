@@ -343,3 +343,51 @@ def test_file_receipt_and_slice_survive_only_their_own_window(tmp_path):
         assert chat_evidence.verify_refs(db, scope, [args | {"quote": "第一段"}]).file_sources
         with pytest.raises(Failure, match="model_output_invalid"):
             chat_evidence.verify_refs(db, scope, [args | {"offset": 4, "quote": "第二段"}])
+
+
+def test_approved_create_collision_recovers_one_overwrite_fact(tmp_path, monkeypatch):
+    from test_activity_runs import observed
+    from test_chat_tool_planning import setup
+    from test_runtime_kernel import observed as runtime_observed
+    from test_workspace_files import item, seed
+    from test_workspace_writes import NAME, interrupt, plans, routine, write
+
+    from study_route.tools import ToolCatalog
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, NAME, "原文")
+    script = plans(write())
+    run = interrupt(tmp_path, pid, script, "receipt", monkeypatch, approval="approve")
+
+    # Observe the real replay from the durable write, before protocol 3 displays it.
+    recovered = []
+    execute = ToolCatalog.execute
+
+    def capture(catalog, bound, execution):
+        result = execute(catalog, bound, execution)
+        if bound.channel == "write":
+            recovered.append((catalog, bound, result))
+        return result
+
+    monkeypatch.setattr(ToolCatalog, "execute", capture)
+    with routine(tmp_path, pid, script) as c:
+        snapshot = run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/")
+        runtime_observed(c, snapshot, "completed")
+        (effect,) = observed(c, run, "completed")["chat_runtime"]["effects"]
+        assert (effect["file_id"], effect["version"], effect["operation"]) == (fid, 2, "overwrite")
+        assert c.get(item(pid, fid, 2)).text == "新内容"
+    ((catalog, bound, result),) = recovered
+    assert bound.arguments["operation"] == "create"
+    fact = catalog.fact(bound, result)
+    assert fact.complete and fact.status == "applied"
+    assert fact.refs == ("effect:" + effect["effect_id"],)
+    assert (fact.data["operation"], fact.data["target"], fact.data["version"]) == (
+        "overwrite",
+        NAME,
+        2,
+    )
+    for change in ({"target": "other.md"}, {"operation": "delete"}, {"version": 1}):
+        wrong = replace(result, receipt=result.receipt | change)
+        assert not catalog.fact(bound, wrong).refs
+    for status in ("denied", "rejected"):
+        assert not catalog.fact(bound, replace(result, status=status)).refs

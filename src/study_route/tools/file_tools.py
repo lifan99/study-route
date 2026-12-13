@@ -93,14 +93,22 @@ def _execute(gateway, operation, bound, execution):
 def _write_fact(bound, result):
     receipt = result.receipt or {}
     args = bound.arguments
+    # effects.propose turns a create collision into a confirmed overwrite.
+    # Only the applied receipt can attest to that transition, never the request.
+    collision = (
+        args.get("operation") == "create"
+        and receipt.get("operation") == "overwrite"
+        and type(receipt.get("version")) is int
+        and receipt["version"] > 1
+    )
     matches = (
         receipt.get("area") == "file"
         and bool(receipt.get("file_id"))
         and not bound.receipt_only
         and (
             (
-                receipt.get("operation") == args["operation"]
-                and receipt.get("target") == args["path"]
+                receipt.get("target") == args["path"]
+                and (receipt.get("operation") == args["operation"] or collision)
             )
             or _repeated_save_as(args, args, receipt)
         )
