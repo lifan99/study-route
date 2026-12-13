@@ -260,6 +260,12 @@ def propose(db, scope: ToolScope, change: Change) -> Decision:
         return Decision("deny", change)
     if change.operation != "create" and not change.expected_version:
         return Decision("deny", change)
+    if task and not memory:
+        applied_ids, pending = task_effects(db, task["id"])
+        if pending:
+            raise Conflict("请先核对上次操作")
+        if applied_ids and change.operation == "overwrite" and not change.diff:
+            return Decision("deny", change)
     if change.operation == "delete":
         return Decision("confirm" if span else "deny", change)
     if change.operation == "overwrite" or (memory and change.operation == "append"):
@@ -268,11 +274,13 @@ def propose(db, scope: ToolScope, change: Change) -> Decision:
     if (
         span
         and not db.execute(
-            """SELECT 1 FROM runtime_effects WHERE turn_id=? AND (
+            """SELECT 1 FROM runtime_effects WHERE turn_id IN (
+              SELECT ? UNION SELECT turn_id FROM agent_task_turns WHERE task_id=?
+              ) AND (
               (kind IN ('apply','confirm') AND json_extract(draft,'$.instruction_span')=json(?))
               OR (kind='confirm' AND ?='file' AND json_extract(draft,'$.area')='file'
                   AND json_extract(draft,'$.operation')='overwrite'))""",
-            (scope.tid, json.dumps(span), change.area),
+            (scope.tid, task["id"] if task else None, json.dumps(span), change.area),
         ).fetchone()
     ):
         return Decision("apply", change)
@@ -623,6 +631,38 @@ def execute(execution, bound):
         # the final tool protocol, catalog and current policy.
         writer.after_commit(execution.open_db, ports, pid, result["receipt"])
     return result
+
+
+def task_effects(db, task_id: str) -> tuple[set[str], set[str]]:
+    """Recovery can reuse a fact, never its original authorization or a pending action."""
+    from .gateway import Failure
+
+    done, pending = set(), set()
+    rows = db.execute(
+        """SELECT c.state,c.checkpoint,e.effect_id FROM agent_task_turns t
+        JOIN runtime_calls c USING(turn_id) LEFT JOIN runtime_effects e USING(turn_id,step)
+        WHERE task_id=? AND (c.step GLOB 'write.*' OR e.effect_id IS NOT NULL)""",
+        (task_id,),
+    )
+    for state, raw, eid in rows:
+        if state == "canceled":
+            continue
+        if state == "prepared" and eid:
+            pending.add(eid)
+            continue
+        if state != "completed":
+            raise Failure("external_result_unknown")
+        call = json.loads(raw or "{}")
+        if call.get("status") in {"rejected", "denied"}:
+            continue
+        if (
+            not eid
+            or call.get("status") != "applied"
+            or call.get("receipt", {}).get("effect_id") != eid
+        ):
+            raise Failure("external_result_unknown")
+        done.add(eid)
+    return done, pending
 
 
 def applied(db, tid: str, *, tool: str):

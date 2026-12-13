@@ -446,7 +446,7 @@ def _binding(hit):
     return "web:" + hashlib.sha256(data).hexdigest() + ":"
 
 
-def input_refs(db, tid, packet):
+def input_refs(db, tid, packet, *, strict=False):
     shown = list(observations(packet))
     if not shown:
         return
@@ -456,6 +456,8 @@ def input_refs(db, tid, packet):
         text = item.get("text")
         if hit and text and hit["text"].startswith(text):
             yield _binding(hit) + str(len(text))
+        elif strict:
+            raise Failure("scope_changed")
 
 
 def visible_hit(hit, refs):
@@ -475,3 +477,15 @@ def matches_public(refs: list[dict], hits: list[dict]) -> bool:
             return False
 
     return all(any(matches(ref, hit) for hit in hits) for ref in refs)
+
+
+def check_inputs(db, tid, refs):
+    """A checkpoint is reusable only for the very same snapshot and visible prefix."""
+    windows = {ref for ref in refs if ref.startswith("web:")}
+    if not windows:
+        return
+    sizes = {_binding(hit): len(hit["text"]) for hit in completed_hits(db, tid)}
+    for ref in windows:
+        prefix, _, length = ref.rpartition(":")
+        if not length.isdigit() or not 0 < int(length) <= sizes.get(prefix + ":", 0):
+            raise Failure("scope_changed")

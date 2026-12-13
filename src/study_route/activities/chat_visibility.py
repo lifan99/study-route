@@ -9,7 +9,7 @@ from study_route.runtime import ledger
 from study_route.runtime.contracts import Conflict, PublicVisibility, ReadScope
 from study_route.runtime.gateway import Failure
 
-from . import chat_context, chat_evidence, chat_web
+from . import chat_context, chat_evidence, chat_web, task_inputs
 
 if TYPE_CHECKING:
     from .chat_turn import ChatGateway
@@ -41,6 +41,7 @@ def runtime_visibility(
     if chat_gateway is None or (editions and gateway_version != row["capability_version"]):
         return PublicVisibility("unavailable")
     try:
+        task_inputs.require_current(db, tid)
         verified, authority = chat_gateway.checked_sources(
             db, pid, tid, check_memory=False, action="history"
         )

@@ -1,5 +1,6 @@
 """Freeze the chat's authorized lineage at admission and recheck revocation before dispatch."""
 
+import hashlib
 import json
 import sqlite3
 from dataclasses import asdict
@@ -167,6 +168,9 @@ def _history(
                 break
         if authority:
             try:
+                from . import task_inputs
+
+                task_inputs.require_current(db, parent["id"])
                 prior = tool_scope.pin(db, pid, parent["id"], gateway.model.route_id)
                 if not prior.private or prior.route != gateway.route_id:
                     break
@@ -487,3 +491,78 @@ def checked_library_scope(db, pid, tid, purpose, policy=None, ctx=None):
         return scope.check(db, frozen, policy or scope.Policy(True, frozen.route), purpose)
     except scope.ScopeChanged:
         raise Failure("scope_changed") from None
+
+
+def task_editions(db, ctx, packet, refs):
+    """Bind only material identities present in the final packet, not every frozen edition."""
+    mids = {ref.removeprefix("material:") for ref in refs if ref.startswith("material:")}
+    passages = {p["id"] for p in packet.get("passages", ())}
+    for item in packet.get("tool_results", ()):
+        page = item["data"].get("page_ref")
+        if page:
+            if page.get("version") != ctx["editions"].get(page["material_id"]):
+                raise Failure("scope_changed")
+            mids.add(page["material_id"])
+        if item["tool"] == "kb_files":
+            view = item["data"]
+            if any(
+                entry.get("version") != ctx["editions"].get(entry["id"]) for entry in view["files"]
+            ):
+                raise Failure("scope_changed")
+            # A name filter may itself contain private text.
+            window = [
+                ctx.get("library_ids"),
+                view.get("name"),
+                view.get("offset"),
+                view.get("next_offset"),
+                view.get("total"),
+                [f["id"] for f in view["files"]],
+            ]
+            yield "directory:" + hashlib.sha256(json.dumps(window).encode()).hexdigest()
+    if passages:
+        rows = db.execute(
+            """SELECT id,material_id,version FROM material_passages
+            WHERE id IN (SELECT value FROM json_each(?))""",
+            (json.dumps(sorted(passages)),),
+        )
+        for pid, mid, version in rows:
+            if ctx["editions"].get(mid) != version:
+                raise Failure("scope_changed")
+            passages.remove(pid)
+            mids.add(mid)
+        if passages:
+            raise Failure("scope_changed")
+    for mid in mids:
+        if mid not in ctx["editions"]:
+            raise Failure("scope_changed")
+        yield f"edition:{mid}:{ctx['editions'][mid]}"
+
+
+def check_task_editions(db, ctx, refs):
+    """Existing pins can reopen a historical edition. A new draft needs current inputs."""
+    if any(r.startswith("directory:") for r in refs):
+        if not ctx.get("library_pin"):
+            raise Failure("scope_changed")
+        frozen = scope.Pin(**ctx["library_pin"])
+        current = scope.pin(db, frozen.pid, frozen.sid, scope.Policy(True, frozen.route))
+        if current.owners != frozen.owners or current.grants != frozen.grants:
+            raise Failure("scope_changed")
+    mids = set()
+    for ref in refs:
+        if ref.startswith(("material:", "edition:")):
+            kind, _, value = ref.partition(":")
+            mid, _, version = value.partition(":")
+            if kind == "edition" and version != ctx["editions"].get(mid):
+                raise Failure("scope_changed")
+            mids.add(mid)
+    if not mids:
+        return {}
+    rows = db.execute(
+        """SELECT id,version FROM current_materials
+                       WHERE id IN (SELECT value FROM json_each(?))""",
+        (json.dumps(sorted(mids)),),
+    )
+    actual = dict(rows)
+    if actual != {mid: ctx["editions"].get(mid) for mid in mids}:
+        raise Failure("scope_changed")
+    return actual

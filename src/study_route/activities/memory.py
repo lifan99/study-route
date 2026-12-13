@@ -356,17 +356,18 @@ def saved_refs(db, tid):
     }
 
 
-def input_refs(packet):
+def input_refs(packet, *, strict=False):
     refs = set()
-    for pref in packet.get("memories", ()):
-        refs.add("memory")
-        if "memory_id" in pref:
-            refs.add(f"memory:{pref['memory_id']}:{pref['version']}")
+    shown = list(packet.get("memories", ()))
     for item in packet.get("tool_results", ()):
         if item["data"].get("kind") == "preferences":
-            for pref in item["data"].get("memories", ()):
-                refs.add("memory")
-                refs.add(f"memory:{pref['memory_id']}:{pref['version']}")
+            shown.extend(item["data"].get("memories", ()))
+    for pref in shown:
+        refs.add("memory")
+        if "memory_id" in pref and "version" in pref:
+            refs.add(f"memory:{pref['memory_id']}:{pref['version']}")
+        elif strict:
+            raise Failure("scope_changed")
     return refs
 
 

@@ -1,0 +1,197 @@
+"""Task-local lineage. References live in chat_model_inputs; never store a second payload."""
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from hashlib import sha256
+
+from study_route.runtime import effects
+from study_route.runtime.contracts import Conflict
+from study_route.runtime.gateway import Failure
+from study_route.workspace_files import writes
+
+from . import chat_context, chat_web, tool_scope
+
+
+def key(tid: str, step: str) -> str:
+    return json.dumps([tid, step], separators=(",", ":"))
+
+
+def _digest(node, refs, parents):
+    return sha256(json.dumps([node, refs, parents]).encode()).hexdigest()
+
+
+def record(
+    db: sqlite3.Connection, tid: str, step: str, inputs: tuple[str, ...], parents: tuple[str, ...]
+) -> None:
+    """Write once in the dispatch transaction. Only earlier steps of this task are parents."""
+    row = db.execute("SELECT task_id FROM agent_task_turns WHERE turn_id=?", (tid,)).fetchone()
+    if not row:
+        raise Conflict("步骤没有关联的任务")
+    edges = {p if p.startswith("[") else key(tid, p) for p in parents}
+    if edges:
+        redo, reused, _ = _scan(db, row[0], set(), live=True)
+        if edges & redo:
+            raise Failure("scope_changed")
+        if not edges <= reused:
+            raise Conflict("上游步骤不可用")
+    # The file writer snapshots only the current turn's refs. Carry earlier
+    # roots by identity, never by copying their evidence or citation grants.
+    inherited = {"upstream:" + p for p in edges if json.loads(p)[0] != tid}
+    refs = json.dumps(sorted(set(inputs) | inherited))
+    upstream = json.dumps(sorted(edges))
+    db.execute("INSERT INTO chat_model_inputs VALUES(?,?,?)", (tid, step, refs))
+    db.execute(
+        """INSERT INTO agent_task_inputs(window_order,turn_id,step,parents,digest)
+               VALUES(last_insert_rowid(),?,?,?,?)""",
+        (tid, step, upstream, _digest(key(tid, step), refs, upstream)),
+    )
+
+
+@dataclass(frozen=True)
+class Recovery:
+    redo: set[str]
+    reused: set[str]
+    restart_at: str | None
+    applied: set[str]
+    pending: set[str]
+    needs_revision: set[str]
+
+
+def _rows(db, task_id):
+    # Cross-check both sides and the model ledger. A lost edge must not look
+    # like an independent root. Unplaceable calls invalidate the whole suffix.
+    return db.execute(
+        """
+        WITH turns AS (SELECT turn_id FROM agent_task_turns WHERE task_id=?),
+        nodes AS (
+            SELECT turn_id,step FROM turns JOIN chat_model_inputs USING(turn_id)
+            UNION SELECT turn_id,step FROM turns JOIN agent_task_inputs USING(turn_id)
+            UNION SELECT turn_id,step FROM turns JOIN runtime_calls USING(turn_id)
+              WHERE max_tokens>0 AND state='completed' AND checkpoint IS NOT NULL
+        )
+        SELECT n.turn_id,n.step,i.refs,g.parents,g.digest,c.state FROM nodes n
+        JOIN agent_task_turns t USING(turn_id)
+        LEFT JOIN runtime_calls c USING(turn_id,step)
+        LEFT JOIN chat_model_inputs i USING(turn_id,step)
+        LEFT JOIN agent_task_inputs g USING(turn_id,step)
+        ORDER BY t.rowid,coalesce(i.rowid,g.window_order),i.rowid""",
+        (task_id,),
+    )
+
+
+def _current(db, tid, refs, *, projection):
+    scope = tool_scope.stored_scope(db, tid)
+    # A proven self-replacement may leave a publishable answer, but does
+    # not entitle a future decision to replay an earlier draft.
+    if projection:
+        refs = tool_scope.active_refs(db, tid, refs)
+    ctx, _ = tool_scope.checked(db, scope, "resume", refs, viewer=scope)
+    chat_context.check_task_editions(db, ctx, refs)
+    chat_web.check_inputs(db, tid, refs)
+
+
+def _scan(db, task_id, changed, *, live=False, projection=False):
+    redo, reused = set(), set()
+    gap_turn = None
+    last = None
+    for tid, step, raw, parents, digest, state in _rows(db, task_id):
+        node = key(tid, step)
+        if gap_turn == tid or digest is None or _digest(node, raw, parents) != digest:
+            gap_turn = tid
+            redo.add(node)
+            continue
+        inputs = tuple(json.loads(raw))
+        upstream = set(json.loads(parents))
+        # Append-only order makes forward references and cycles untrustworthy.
+        if not upstream <= (redo | reused):
+            gap_turn = tid
+        unfinished = not projection and state not in (None, "completed")
+        if (
+            gap_turn == tid
+            or unfinished
+            or upstream & redo
+            or node in changed
+            or changed.intersection(inputs)
+        ):
+            redo.add(node)
+            continue
+        if live:
+            try:
+                _current(db, tid, inputs, projection=projection)
+            except Failure as exc:
+                if exc.reason not in {"scope_changed", "egress_denied"}:
+                    raise
+                redo.add(node)
+                continue
+        reused.add(node)
+        last = node
+    return redo, reused, last
+
+
+def invalidated(db: sqlite3.Connection, task_id: str, changed: set[str]) -> set[str]:
+    return _scan(db, task_id, changed)[0]
+
+
+def inherited_inputs(db, tid, refs):
+    """Reopen only ancestors of the frozen roots, excluding later steps and siblings."""
+    roots = {ref.removeprefix("upstream:") for ref in refs if ref.startswith("upstream:")}
+    if not roots:
+        return
+    task = db.execute("SELECT task_id FROM agent_task_turns WHERE turn_id=?", (tid,)).fetchone()
+    if not task or not roots <= _scan(db, task[0], set())[1]:
+        raise Failure("scope_changed")
+    for origin, step, raw, parents, _, _ in reversed(list(_rows(db, task[0]))):
+        node = key(origin, step)
+        if node in roots:
+            roots.remove(node)
+            roots.update(json.loads(parents))
+            yield origin, tuple(ref for ref in json.loads(raw) if not ref.startswith("upstream:"))
+        if not roots:
+            return
+    raise Failure("scope_changed")
+
+
+def _revisions(db, tid):
+    """Cross-check delivered files against immutable intents before considering a revision."""
+    expected = {r["effect_id"] for _, r in effects.applied(db, tid, tool="write_file")}
+    proofs = list(writes.committed(db, tid))
+    if {p["effect_id"] for p in proofs} != expected:
+        raise Failure("external_result_unknown")
+    latest = {p["file_id"]: p for p in proofs}
+    for proof in latest.values():
+        if proof["operation"] == "delete":
+            continue
+        refs = db.execute(
+            "SELECT json_extract(draft,'$.refs') FROM runtime_effects WHERE effect_id=?",
+            (proof["effect_id"],),
+        ).fetchone()[0]
+        try:
+            _current(db, proof["turn_id"], tuple(json.loads(refs)), projection=True)
+        except Failure as exc:
+            if exc.reason not in {"scope_changed", "egress_denied"}:
+                raise
+            yield proof["effect_id"]
+
+
+def recover(db: sqlite3.Connection, task_id: str) -> Recovery:
+    """Return only stable IDs. Reconciliation precedes reconstruction, even after a gap."""
+    applied, pending = effects.task_effects(db, task_id)
+    for (tid,) in db.execute("SELECT turn_id FROM agent_task_turns WHERE task_id=?", (task_id,)):
+        writes.require_known(db, tid)
+    current = db.execute(
+        "SELECT current_turn_id FROM agent_tasks WHERE id=?", (task_id,)
+    ).fetchone()
+    if not current:
+        raise Conflict("任务不存在")
+    revisions = set(_revisions(db, current[0]))
+    return Recovery(*_scan(db, task_id, set(), live=True), applied, pending, revisions)
+
+
+def require_current(db, tid):
+    """No stale answer, summary or derived history may leave the original turn."""
+    task = db.execute("SELECT task_id FROM agent_task_turns WHERE turn_id=?", (tid,)).fetchone()
+    if task:
+        redo, _, _ = _scan(db, task[0], set(), live=True, projection=True)
+        if any(json.loads(node)[0] == tid for node in redo):
+            raise Failure("scope_changed")

@@ -6,7 +6,7 @@ from contextlib import closing
 from dataclasses import asdict, dataclass
 
 from study_route.agent.model import endpoint_identity
-from study_route.runtime import effects, ledger
+from study_route.runtime import effects, ledger, tasks
 from study_route.runtime.contracts import Conflict, Denied
 from study_route.runtime.gateway import Failure
 from study_route.source_library import selection
@@ -318,6 +318,9 @@ def active_refs(db, tid: str, refs: tuple[str, ...]) -> tuple[str, ...]:
 
 def dependencies(db, tid: str) -> tuple[str, ...]:
     """Never let an uncited source disappear when a result is saved or republished."""
+    from . import task_inputs
+
+    task_inputs.require_current(db, tid)
     saved = memory.saved_refs(db, tid)
     collected = {
         row[0]
@@ -330,7 +333,17 @@ def dependencies(db, tid: str) -> tuple[str, ...]:
     return active_refs(db, tid, tuple(sorted(collected | saved)))
 
 
-def remember_inputs(db, tid: str, step: str, refs: tuple[str, ...]) -> None:
+def remember_inputs(
+    db, tid: str, step: str, refs: tuple[str, ...], *, parents: tuple[str, ...] = ()
+) -> None:
+    if tasks.is_task_turn(db, tid):
+        from . import task_inputs
+
+        task_inputs.record(db, tid, step, refs, parents)
+        if parents:
+            # The sender's old grant alone cannot authorize a new receiving turn.
+            task_inputs.require_current(db, tid)
+        return
     db.execute(
         "INSERT INTO chat_model_inputs VALUES(?,?,?)", (tid, step, json.dumps(sorted(set(refs))))
     )
@@ -355,6 +368,12 @@ def check_origin(db, scope, tid, refs, trail):
     ):
         raise Failure("scope_changed")
     ctx, _ = checked(db, owner, "history", refs, trail=trail, viewer=scope)
+    required = ctx["editions"]
+    if tasks.is_task_turn(db, tid):
+        from . import chat_context
+
+        required = chat_context.check_task_editions(db, ctx, refs) or required
+        chat_web.check_inputs(db, tid, refs)
     # Both the original grant and the requesting session have to admit private sources.
     # Reopening a saved file does not require live web access.
     private = ctx.get("attachments") or ctx.get("external_conversation")
@@ -365,7 +384,7 @@ def check_origin(db, scope, tid, refs, trail):
         if not current or ("memory" in refs and not current["memory"]):
             raise Failure("scope_changed")
         selected = json.loads(current["context"])
-        if not ctx["editions"].items() <= selected["editions"].items():
+        if not required.items() <= selected["editions"].items():
             raise Failure("scope_changed")
         if private and (
             scope.private_inputs != owner.private_inputs
@@ -403,7 +422,8 @@ def packet_refs(db, tid, packet):
         refs.add("goal")
     if packet.get("question"):
         refs.add("question")
-    refs.update(memory.input_refs(packet))
+    task = tasks.is_task_turn(db, tid)
+    refs.update(memory.input_refs(packet, strict=task))
     if packet.get("attachments"):
         refs.update("attachment:" + aid for aid in ctx["attachment_ids"])
     if packet.get("external_conversation"):
@@ -426,7 +446,12 @@ def packet_refs(db, tid, packet):
         refs.add("slot:" + chat_web.STEP)
     memory.check_refs(db, viewer, refs)
     refs.update(file_store.input_refs(db, viewer, packet, trail))
-    refs.update(chat_web.input_refs(db, tid, packet))
+    refs.update(chat_web.input_refs(db, tid, packet, strict=task))
+    if task:
+        from . import chat_context
+
+        refs.update(chat_context.task_editions(db, ctx, packet, refs))
+        chat_context.check_task_editions(db, ctx, refs)
     return tuple(sorted(refs))
 
 
@@ -442,7 +467,7 @@ def checked(
     trail=None,
     viewer=None,
 ):
-    from . import chat_context
+    from . import chat_context, task_inputs
 
     if action not in {"read", "send", "external", "commit", "publish", "resume", "history"}:
         raise Failure("scope_changed")
@@ -481,6 +506,8 @@ def checked(
         raise Failure("scope_changed")
     if action != "history":
         file_writes.require_known(db, tid)
+    for origin, inherited in task_inputs.inherited_inputs(db, tid, refs):
+        check_origin(db, viewer or scope, origin, inherited, trail)
     memory.check_refs(db, viewer or scope, refs)
     file_store.check_refs(db, viewer or scope, refs, trail)
     web = ctx.get("web")

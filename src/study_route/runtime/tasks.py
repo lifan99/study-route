@@ -57,6 +57,11 @@ def migrate(db: sqlite3.Connection) -> None:
         turn_id TEXT PRIMARY KEY REFERENCES runtime_turns(id),
         task_id TEXT NOT NULL REFERENCES agent_tasks(id))""")
     db.execute("CREATE INDEX IF NOT EXISTS agent_turns_by_task ON agent_task_turns(task_id)")
+    # Keep the order of the original fitted windows even if a dependency row is lost.
+    db.execute("""CREATE TABLE IF NOT EXISTS agent_task_inputs(
+        turn_id TEXT NOT NULL REFERENCES agent_task_turns(turn_id),
+        step TEXT NOT NULL, window_order INTEGER NOT NULL, parents TEXT NOT NULL, digest TEXT NOT NULL,
+        PRIMARY KEY(turn_id,step))""")
     db.execute("""CREATE TABLE IF NOT EXISTS agent_task_segments(
         turn_id TEXT PRIMARY KEY REFERENCES agent_task_turns(turn_id),
         task_id TEXT NOT NULL REFERENCES agent_tasks(id), progress TEXT NOT NULL,
