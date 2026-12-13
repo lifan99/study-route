@@ -137,6 +137,13 @@ def attempted(body: bytes) -> None:
     call.started = perf_counter_ns()
 
 
+def omit_plan_update() -> None:
+    """Remove rejected display data before even an opt-in detailed trace is released."""
+    call = _current.get()
+    if call and call.response:
+        call.response.get("response", {}).pop("update_plan", None)
+
+
 def received(state: str, usage: dict[str, int], content: str | None = None) -> None:
     """Only public JSON content is eligible. Never accept a provider envelope."""
     call = _current.get()

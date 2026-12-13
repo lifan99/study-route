@@ -33,8 +33,10 @@ from study_route.tools import (
     ToolInputInvalid,
     ToolRejected,
     TurnView,
+    file_tools,
 )
 from study_route.tools.interaction_tools import PlanUpdate
+from study_route.tracing.calls import omit_plan_update
 
 from . import chat_context, chat_evidence, chat_web, tool_scope, tool_steps
 from .chat_support import (
@@ -237,14 +239,84 @@ class _MixedDraft(_Draft):
     citations: list[chat_evidence.Citation] = Field(max_length=5)
 
 
+PlanIssue = Literal[
+    "plan_shape",
+    "plan_action",
+    "plan_tool",
+    "plan_source",
+    "plan_fields",
+    "plan_update",
+    "plan_label",
+    "plan_label_omitted",
+]
+
+
+def parse_tool_plan(raw: dict, packet: dict) -> tuple[dict | None, PlanIssue | None]:
+    """Decode a proposal, never authorize it. Only fixed issue codes may leave the parser."""
+    issue: PlanIssue | None = None
+    try:
+        plan = _ToolPlan.model_validate(raw)
+    except ValidationError as exc:
+        errors = exc.errors(include_url=False, include_input=False, include_context=False)
+        labels_only = all(
+            e["type"] == "string_pattern_mismatch"
+            and e["loc"][:2] in (("update_plan", "steps"), ("update_plan", "reason"))
+            for e in errors
+        )
+        if not labels_only:
+            field = next(iter(errors[0]["loc"]), None)
+            return None, {
+                "action": "plan_action",
+                "tool": "plan_tool",
+                "arguments": "plan_tool",
+                "source_required": "plan_source",
+                "update_plan": "plan_update",
+                None: "plan_fields",
+            }.get(field, "plan_shape")
+        # A display-only caption may contain a file name. Do not copy it to
+        # progress or invent titles. Revalidate the entire action from scratch.
+        if (
+            packet.get("tool_protocol") != GENERAL_TOOL_PROTOCOL
+            or raw.get("action") != "use_tool"
+            or raw.get("tool") == "update_plan"
+            or not any(t.get("name") == raw.get("tool") for t in packet.get("tools", ()))
+        ):
+            return None, "plan_label"
+        try:
+            plan = _ToolPlan.model_validate({k: v for k, v in raw.items() if k != "update_plan"})
+        except ValidationError:
+            return None, "plan_fields"
+        issue = "plan_label_omitted"
+    if (
+        "update_plan" in raw
+        and not issue
+        and (
+            packet.get("tool_protocol") != GENERAL_TOOL_PROTOCOL
+            or plan.tool == "update_plan"
+            or plan.update_plan is None
+        )
+    ):
+        return None, "plan_update"
+    result = plan.model_dump()
+    if plan.learning is None:
+        result.pop("learning")
+    return result, issue
+
+
 def _validated(stage: str, raw: dict, packet: dict) -> dict:
+    if stage == "plan":
+        result, issue = parse_tool_plan(raw, packet)
+        if result is None:
+            raise Failure("model_output_invalid")
+        if issue == "plan_label_omitted":
+            omit_plan_update()
+        return result
     if stage == "answer" and raw == {"kind": "insufficient"}:
         return raw
     draft_type = _WebDraft if packet.get("web_evidence") else _Draft
     if packet.get("tool_protocol") == GENERAL_TOOL_PROTOCOL:
         draft_type = _MixedDraft
     schema = {
-        "plan": _ToolPlan,
         "answer": draft_type,
         "verify": SupportReview,
     }[stage]
@@ -252,8 +324,6 @@ def _validated(stage: str, raw: dict, packet: dict) -> dict:
         result = schema.model_validate(raw).model_dump()
     except ValidationError:
         raise Failure("model_output_invalid") from None
-    if stage == "plan" and result.get("learning") is None:
-        result.pop("learning", None)
     return result
 
 
@@ -856,12 +926,12 @@ def _tool_plan_stage(
     def validator(inner_stage: str, raw: dict, packet: dict) -> dict:
         parsed = _validated(inner_stage, raw, packet)
         plan = _normalize_tool_plan(parsed, host)
-        if "update_plan" in raw:
-            if (
-                host.protocol != GENERAL_TOOL_PROTOCOL
-                or plan.get("tool") == "update_plan"
-                or not parsed["update_plan"]
-            ):
+        if host.protocol == GENERAL_TOOL_PROTOCOL and file_tools.repeated_save_as(
+            plan, host.prior, context["tool_results"]
+        ):
+            plan = _normalize_tool_plan(parsed | {"action": "answer"}, host)
+        if parsed["update_plan"] is not None:
+            if plan.get("tool") == "update_plan":
                 raise Failure("model_output_invalid")
             plan["update_plan"] = parsed["update_plan"]
         return plan
