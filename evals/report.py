@@ -17,7 +17,7 @@ from .export import (
 from .grading import identity_conflict
 from .metrics import summarize
 from .profile import Profile
-from .review import _SEVERE, _attempts, history_only, report_stages, sample
+from .review import _SEVERE, _attempts, fold_review, history_only, report_stages, sample
 
 _GROUPS = dict(
     A="理解与规划",
@@ -373,6 +373,14 @@ def _judgments(events, stages, conflict, reason):
         lines.append(f"第 {number} 轮 · {label} · {OUTCOME[answer['independent']]} · {explanation}")
         if answer["reason"] == "graded":
             lines.extend(_scores(row["detail"]))
+    if any(row["retried"] for row in stages):
+        effective = fold_review(events, stages)
+        original = events["verdict:original"]["independent"]
+        delivery = {True: "已交付", False: "未交付", None: "待复核"}[effective.delivered]
+        why = _REASONS.get(effective.reason, "核对判据")
+        lines.append(
+            f"整题原判　{OUTCOME[original]} · 补评后整题　{OUTCOME[effective.independent]} · {why} · 最终交付　{delivery}"
+        )
     if not conflict and not stages:
         lines.extend(_scores(events.get("grading:detail", {})))
     for name, v in events.items():

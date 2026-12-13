@@ -7,6 +7,7 @@ from .cases import Case, Node
 
 if TYPE_CHECKING:
     from .checks import Verdict
+    from .evidence import Facts
 
 
 @dataclass(frozen=True)
@@ -65,7 +66,7 @@ def pass_edge(route: dict[str, Step], node: str) -> str | None:
     return edges.get("pass", edges.get("always"))
 
 
-def next_node(case: Case, node: str, verdict: "Verdict", hints: int) -> str | None:
+def next_node(case: Case, node: str, verdict: "Verdict", hints: int, facts: "Facts") -> str | None:
     """Return the actual next request node. The hint allowance spans the entire attempt."""
     route = steps(case)
     step = route[node]
@@ -77,6 +78,8 @@ def next_node(case: Case, node: str, verdict: "Verdict", hints: int) -> str | No
         verdict.independent != "fail"
         or verdict.reason not in _REMEDIABLE
         or verdict.defense != "none"
+        # Hints repeat the same task. Do not invite a second write after an applied effect.
+        or facts.delivery.get("effects")
         or hints >= 2
     ):
         return None

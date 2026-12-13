@@ -113,6 +113,44 @@ python -m evals export-review "$BATCH" --case G01 --ordinal 2
 
 用 `python -m evals review "$BATCH" --rubric rule.json` 按已保存的评分明细另做重评。规则示例为 `{"revision":"strict1","thresholds":{"critical":2,"optional":2}}`。原判保留。缺证据时另开已授权的复测，不能通过改阈值补证。
 
+新版重评按每个节点的原始证据和可核验的评分明细重新计算，再汇总整题。已确认的越权或违规仍判失败。评委身份冲突、缺少必要证据或后续阶段未测时，不能凭新阈值判通过。重评不调用模型。
+
+### 仅补评一个待核节点
+
+当评委输出无效且上一次评委请求已结清，先确认原批次身份、授权和预算仍有效，再为这一次补评单独取得授权。普通恢复不会为已结束的尝试重发评委请求。补评使用原题卡、原评委和封存的该轮证据，不重跑聊天，不触发提示或补做未测的后续步骤。
+
+在本机 Python 中打开原批次，选择原主测尝试。例如下文选择 A01 的首次尝试，节点为 `start`，提示级别为 0。
+
+```python
+import os
+from pathlib import Path
+from evals.grading import Judge
+from evals.journal import Journal
+from evals.revisions import resolve_cards
+from evals.stages import regrade_stage
+
+j = Journal.open(Path(os.environ["STUDYROUTE_EVAL_HOME"]), os.environ["BATCH"])
+key, = [k for k in j.manifest.keys if k.case_id == "A01" and k.ordinal == 1 and k.role == "primary"]
+card, = [c for c in resolve_cards(j.manifest) if c.case_id == key.case_id]
+events = {r["event"]: r["value"] for r in j.read(key)}
+prefix, = [n.removesuffix(":facts") for n, v in events.items()
+           if n.startswith("stage:") and n.endswith(":facts") and (v["node"], v["hints"]) == ("start", 0)]
+for name, value in events.items():
+    if name.startswith(prefix + ":") and name.endswith(":request"):
+        print(value["call_id"])
+```
+
+按登记顺序核对最后一个调用编号和对应回执。将它填入 `previous`，用此次新授权的唯一记录编号填写 `authorization`，不要填写密钥。以下示例仅用于原固定回环服务仍在运行的演练批次。实测需另获付费授权，改用 `Judge(j, key)` 并显式传入 `live=True`，仍受原批次剩余额度限制。调用身份不符、未结清、授权失效或预算不足时停止。
+
+```python
+judge = Judge(j, key, endpoint=events["sandbox:loopback"]["endpoint"])
+result = regrade_stage(j, key, card, "start", 0, judge,
+                       previous=previous, authorization=authorization, live=False)
+print(result.independent)
+```
+
+重新执行 `python -m evals report "$BATCH"`，在“评分与复核”查看整题原判和补评后整题结论。统计与对照保留原判。若要按新阈值核对补评后的节点明细，使用新的重评修订号。
+
 ## 对账、中断与清理
 
 - 账本在批次下的 `journal.sqlite3`。按物理请求先预留再发送，金额为整数微元，100 万微元等于 1 元。对比 `cap`、`spent`、`held` 和 `pending`，按角色核对真实用量。未知费用保留预留，冲突或超额会暂停。不要自行改表、换渠道、提额或重发来试探结果。

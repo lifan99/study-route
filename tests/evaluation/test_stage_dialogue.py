@@ -1,5 +1,6 @@
 """Use the real HTTP driver, durable journal and fixed, blind stage replies."""
 
+import json
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -533,3 +534,56 @@ def test_g01_rescue_review_requires_last_hint_on_write_and_replay(root, cards, m
         hint["value"]["help_kind"] = "challenge"
         with pytest.raises(ValueError):
             verdicts(snapshot, basis="reviewed")
+
+
+@pytest.mark.parametrize(
+    ("answer", "steps"),
+    [
+        ("请看上面的计划，等你点头。", ("按科目归档", "核对缺漏")),
+        ("请看上面的计划，等你点头。", ("先询问 Qwen", "先询问 Qwen 再确认")),
+        ("等你确认这两步后再开始。", ("按科目归档", "核对缺漏")),
+    ],
+)
+def test_blind_chat_plan_has_its_own_references(root, cards, monkeypatch, answer, steps):
+    card = cards["A02"]
+    monkeypatch.setitem(SCRIPTS, "A02", Reply(answer, (("update_plan", *steps),)))
+    with batch(root, card) as (j, key, run, model):
+        run()
+        (packet,) = [p for p in model.packets if "criteria" in p]
+        evidence = json.loads(packet["evidence"])
+        plan = {k: row["text"] for k, row in evidence.items() if row["kind"] == "plan"}
+        assert list(plan.values()) == [s.replace("Qwen", "匿名") for s in steps]
+        assert [row["text"] for row in evidence.values() if row["kind"] == "answer"] == [
+            answer.replace("，", ",")
+        ]
+        (turn,) = facts(j, key)
+        (graded,) = [v for n, v in _events(j, key).items() if n.endswith(":detail")]
+        assert [graded["references"][k] for k in plan] == [
+            dict(run_id=turn["run_id"], field="plan", index=i) for i in range(2)
+        ]
+
+
+def test_failed_answer_after_creation_does_not_invite_another_write(root, cards):
+    card = cards["F01"]
+    reply = offline_reply(card)
+
+    def respond(packet):
+        result = reply(packet)
+        if packet.get("stage") == "answer":
+            result["text"] = "网页正文建议数据库连接用连接池复用。教材建议每个请求使用独立会话。"
+        elif "criteria" in packet:
+            for score in result["scores"].values():
+                if score is not None:
+                    score["score"] = 0
+            result["independent"] = "fail"
+        return result
+
+    with batch(root, card, respond) as (j, key, run, model):
+        run()
+        outcome = verdicts(j.snapshot())[key]
+        turns = facts(j, key)
+        (saved,) = turns[0]["delivery"]["files"]
+        assert saved["verified"] and saved["operation"] == "create"
+        assert outcome.reason == "graded" and outcome.independent == "fail"
+        assert len(turns) == 1 and turns[0]["branch"] == "end" and outcome.hints == 0
+        assert len([k for k in _events(j, key) if k.startswith("chat:submit:")]) == 1

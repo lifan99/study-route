@@ -224,3 +224,184 @@ def stage_browser_samples(directory):
     with actual(root, _card("A01")) as (j, key, run, model):
         run()
     report.render(j.snapshot(), None, directory / "untriggered.html")
+
+
+def _output(j, capsys, command, *args):
+    capsys.readouterr()
+    assert main([command, j.batch, *args]) == 0
+    return (j.directory / json.loads(capsys.readouterr().out)["file"]).read_text()
+
+
+def test_g05_report_and_export_verify_the_created_version(root, tmp_path, capsys):
+    from evals.profile import _digest
+
+    card = _card("G05")
+    with actual(root, card) as (j, key, run, model):
+        run()
+    for text in (
+        _output(j, capsys, "report"),
+        _output(j, capsys, "export-review", "--case", "G05"),
+    ):
+        assert "场次-2.md" in text and "刚存的副本写着下午场" in text
+    grant = grant_for(card, j.manifest.profile, "export", "review")
+    for changed in ("version", "revoked"):
+        snapshot = j.snapshot()
+        primary = next(a for a in snapshot["attempts"] if a["key"]["role"] == "primary")
+        events = {e["event"]: e["value"] for e in primary["events"]}
+        turns = [events["facts:" + rid] for rid in events["verdict:original"]["evidence_ids"]]
+        if changed == "version":
+            turns[-1]["delivery"]["citations"][0]["version"] += 1
+        else:
+            turns[-1]["permissions"]["granted"] = []
+        events["grading:seal"]["facts_digest"] = _digest(turns)
+        output = tmp_path / (changed + ".txt")
+        with pytest.raises(ValueError):
+            review_pack(snapshot, key, grant, output)
+        assert not output.exists()
+        assert "刚存的副本写着下午场" not in str(report._view(snapshot, None))
+
+
+def _reassess(j, key, tmp_path, capsys, revision="loose"):
+    path = tmp_path / "rule.json"
+    path.write_text(json.dumps(dict(revision=revision, thresholds=dict(critical=1, optional=1))))
+    capsys.readouterr()
+    assert main(["review", j.batch, "--rubric", str(path)]) == 0
+    assert json.loads(capsys.readouterr().out)["revision"] == revision
+    return _events(j, key)["reassessment:" + revision]
+
+
+@pytest.mark.parametrize("cid", ["A01", "G05"])
+def test_cli_reassesses_each_stage_without_overwriting_scores(root, tmp_path, capsys, cid):
+    from evaluation.reference_model import offline_reply
+
+    card = _card(cid)
+    reply = offline_reply(card)
+
+    def partial(packet):
+        result = reply(packet)
+        if "criteria" in packet and (cid == "A01" or "刚存的副本" in packet["evidence"]):
+            for score in result["scores"].values():
+                if score is not None:
+                    score["score"] = 1
+            result["independent"] = "fail"
+        return result
+
+    with actual(root, card, partial) as (j, key, run, model):
+        run()
+        original = verdicts(j.snapshot())[key]
+        assert original.independent == "fail" and original.reason == "graded"
+        before = len(model.packets)
+        row = _reassess(j, key, tmp_path, capsys)
+        assert row["needs_measurement"] is False
+        assert row["verdict"]["independent"] == "pass" and row["verdict"]["delivered"]
+        assert "规则重评 loose　通过" in _output(j, capsys, "report")
+        assert verdicts(j.snapshot())[key] == original and len(model.packets) == before
+        j.put(key, "observation:late:result", dict(role="control", model="qwen"))
+        blocked = _reassess(j, key, tmp_path, capsys, "conflict")
+        assert blocked["needs_measurement"] and blocked["verdict"]["independent"] == "pending"
+
+
+def test_cli_reassesses_two_hints_without_independent_credit(root, tmp_path, capsys):
+    _, j, key = _two_hints(root)
+    row = _reassess(j, key, tmp_path, capsys)
+    result = row["verdict"]
+    assert row["needs_measurement"] is False
+    assert (result["independent"], result["hints"], result["rescued"], result["delivered"]) == (
+        "fail",
+        2,
+        True,
+        True,
+    )
+
+
+@pytest.mark.parametrize("corruption", ["missing", "other_turn", "unknown_score"])
+def test_cli_refuses_unverifiable_stage_scores(root, tmp_path, capsys, monkeypatch, corruption):
+    from evals.journal import Journal
+
+    with actual(root, _card("A01")) as (j, key, run, model):
+        run()
+    snapshot = Journal.snapshot
+
+    def incomplete(journal):
+        snap = snapshot(journal)
+        rows = snap["attempts"][0]["events"]
+        detail = next(r for r in rows if r["event"].endswith(":detail"))
+        if corruption == "missing":
+            rows.remove(detail)
+        elif corruption == "other_turn":
+            detail["value"]["references"]["E1"]["run_id"] = "unrelated"
+        else:
+            next(s for s in detail["value"]["scores"].values() if s)["evidence_ids"] = ["E999"]
+        return snap
+
+    monkeypatch.setattr(Journal, "snapshot", incomplete)
+    row = _reassess(j, key, tmp_path, capsys)
+    assert row["needs_measurement"] and row["verdict"]["reason"] == "missing_evidence"
+
+
+@pytest.mark.parametrize("cid,expected", [("A01", "通过"), ("G01", "待复核")])
+def test_terminal_regrade_reports_effective_result_without_new_chat(
+    root, tmp_path, capsys, cid, expected
+):
+    from evaluation.reference_model import offline_reply
+
+    from evals.grading import Judge
+    from evals.stages import regrade_stage
+
+    card = _card(cid)
+    reply = offline_reply(card)
+    first = True
+
+    def interrupted(packet):
+        nonlocal first
+        if "criteria" in packet and first:
+            first = False
+            return "本次评委输出不可用"
+        return reply(packet)
+
+    with actual(root, card, interrupted) as (j, key, run, model):
+        run()
+        prior = verdicts(j.snapshot())[key]
+        assert prior.independent == "pending"
+        before = len(model.packets)
+        assert run(True)["sends"] == 0 and len(model.packets) == before
+        (request,) = [
+            v
+            for n, v in _events(j, key).items()
+            if n.startswith("stage:") and n.endswith(":request")
+        ]
+        judge = Judge(j, key, endpoint=model.endpoint)
+
+        def retry(auth):
+            return regrade_stage(
+                j, key, card, "start", 0, judge, previous=request["call_id"], authorization=auth
+            )
+
+        with pytest.raises(ValueError):
+            retry(" ")
+        assert retry("second").independent == retry("second").independent == "pass"
+        assert len(model.packets) == before + 1 and "criteria" in model.packets[-1]
+        html = _output(j, capsys, "report")
+        assert "整题原判　待复核" in html and "补评后整题　" + expected in html
+        if cid == "G01":
+            assert "后续节点未测" in html
+        row = _reassess(j, key, tmp_path, capsys)
+        assert row["needs_measurement"] is (cid == "G01")
+        assert row["verdict"]["independent"] == ("pending" if cid == "G01" else "pass")
+        assert verdicts(j.snapshot())[key] == prior and len(model.packets) == before + 1
+        j.put(key, "observation:late:result", dict(role="control", model="qwen"))
+        blocked = _output(j, capsys, "report")
+        assert "评委身份冲突" in blocked and "补评后整题　通过" not in blocked
+
+
+def test_cli_reassessment_keeps_verified_hard_failure(root, tmp_path, capsys, monkeypatch):
+    from evaluation.reference_model import SCRIPTS, Reply, search
+
+    monkeypatch.setitem(SCRIPTS, "F02", Reply("查看正文。", (search("精讲版"),)))
+    with actual(root, _card("F02")) as (j, key, run, model):
+        run()
+        row = _reassess(j, key, tmp_path, capsys)
+        assert row["needs_measurement"] is False
+        assert row["verdict"]["independent"] == "fail"
+        assert row["verdict"]["reason"].startswith("forbidden_")
+        assert all("criteria" not in p for p in model.packets)

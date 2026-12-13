@@ -140,6 +140,7 @@ def stage_rows(events: dict, *, conflict: bool = False) -> tuple[dict, ...]:
                 hints=data["hints"],
                 help_kind=fact["help_kind"],
                 run_id=fact["run_id"],
+                retried=attempt != prefix,
                 decision=decision,
                 objective=objective,
                 detail=detail,

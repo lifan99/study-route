@@ -56,7 +56,7 @@ def expected_node(journal, key, case, events, session):
             return None
         hints += int(step.node.help_kind == "hint")
         v = Verdict.model_validate_json(_dump(row["decision"]))
-        expected = next_node(case, expected, v, hints)
+        expected = next_node(case, expected, v, hints, raw)
         if turn["branch"] != expected or saved.get("branch") != expected:
             return None
     return expected
@@ -745,7 +745,7 @@ class _Dialogue:
             ):
                 stop = "stopped"
             if revised:
-                target = None if stop else next_node(self.case, node.node_id, verdict, hints)
+                target = None if stop else next_node(self.case, node.node_id, verdict, hints, facts)
             else:
                 edges = {b.when: b.target for b in node.branches}
                 target = None if stop else edges.get(outcome, edges.get("always"))

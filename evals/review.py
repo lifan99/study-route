@@ -113,7 +113,9 @@ def _manual(original: Verdict, v: Verdict, d: _Decision, events: Obj) -> Verdict
     return v.model_copy(update=changes)
 
 
-def report_stages(events: Obj, *, conflict: bool) -> tuple[Obj, ...]:
+def report_stages(
+    events: Obj, *, conflict: bool, thresholds: _Thresholds | None = None
+) -> tuple[Obj, ...]:
     """Only attach stage scores to their sealed, ordered final-turn counterparts."""
     from .evidence import Facts
     from .stages import _matches_stage, stage_rows
@@ -133,19 +135,46 @@ def report_stages(events: Obj, *, conflict: bool) -> tuple[Obj, ...]:
         }
         for turn, row in zip(turns, rows, strict=True):
             rid, detail = row["run_id"], row["detail"]
+            objective = Verdict.model_validate_json(_dump(row["objective"]))
+            decision = Verdict.model_validate_json(_dump(row["decision"]))
             if (
-                row["decision"]["evidence_ids"] != [rid]
+                objective.evidence_ids != (rid,)
+                or decision.evidence_ids != (rid,)
                 or not _matches_stage(Facts.model_validate_json(_dump(frozen[rid][0])), turn)
-                or detail["status"] == "graded"
-                and (
-                    detail["facts_digest"] != _digest(frozen[rid])
-                    or any(ref["run_id"] != rid for ref in detail["references"].values())
-                )
             ):
+                return ()
+            if detail["status"] == "graded":
+                if (
+                    not objective.needs_judge
+                    or detail["facts_digest"] != _digest(frozen[rid])
+                    or not detail["references"]
+                    or any(ref["run_id"] != rid for ref in detail["references"].values())
+                ):
+                    return ()
+                if not conflict:
+                    if scored(objective, detail) != decision:
+                        return ()
+                    if thresholds is not None:
+                        changed = scored(objective, detail, **thresholds.model_dump())
+                        row["decision"] = changed.model_dump(mode="json")
+            elif decision.independent != "pending" and decision != objective:
                 return ()
         return rows
     except (KeyError, ValueError, TypeError, AttributeError, IndexError):
         return ()
+
+
+def fold_review(events: Obj, stages: tuple[Obj, ...]) -> Verdict:
+    """Preserve the original branch boundary even if a new judgment now passes."""
+    original = Verdict.model_validate_json(_dump(events["verdict:original"]))
+    if not stages:
+        return pending(original, "missing_evidence").model_copy(
+            update=dict(delivered=None, rescued=None)
+        )
+    if original.remaining_nodes:
+        last = stages[-1]
+        stages = (*stages[:-1], last | {"stop": last.get("stop", "missing_turn")})
+    return fold_stages(stages).model_copy(update=dict(remaining_nodes=original.remaining_nodes))
 
 
 def history_only(events: Obj, reason: str) -> bool:
@@ -164,9 +193,7 @@ def verdicts(snapshot: Obj, *, basis: str = "original") -> dict[Key, Verdict]:
             continue
         v = Verdict.model_validate_json(_dump(events["verdict:original"]))
         if conflict and key.revision == "v2":
-            from .stages import stage_rows
-
-            v = fold_stages(stage_rows(events, conflict=True))
+            v = fold_review(events, report_stages(events, conflict=True))
         elif conflict and v.reason in SCORED_REASONS:
             v = pending(_objective(events, v), "judge_conflict")
             if "verdict:objective" not in events:
@@ -276,20 +303,19 @@ def reassess(snapshot: Obj, rubric: Obj) -> Obj:
     if rule.thresholds.critical < rule.thresholds.optional:
         raise ValueError("critical threshold below optional")
     originals = verdicts(snapshot)
+    conflict = identity_conflict(snapshot)
     rows = []
     for key, events in _attempts(snapshot):
         _safe_import(events, rule.revision)
         v = originals.get(key)
-        missing = (
-            v is None
-            or v.independent in ("invalid", "skipped", "pending")
-            or bool(v.pending_review)
-        )
-        if v:
+        if v and key.revision == "v2":
+            stages = report_stages(events, conflict=conflict, thresholds=rule.thresholds)
+            v = fold_review(events, stages)
+        elif v:
             try:
-                facts = [events["facts:" + run] for run in v.evidence_ids]
-                if not facts or events["grading:seal"]["facts_digest"] != _digest(facts):
-                    raise ValueError("missing or changed evidence")
+                facts = _sealed_facts(events, v)
+                if not facts:
+                    raise ValueError("missing evidence")
                 if v.reason in SCORED_REASONS:
                     detail = events["grading:detail"]
                     refs = detail["references"]
@@ -299,7 +325,6 @@ def reassess(snapshot: Obj, rubric: Obj) -> Obj:
                         raise ValueError("changed judge evidence")
                     v = scored(_objective(events, v), detail, **rule.thresholds.model_dump())
             except (ValueError, KeyError, TypeError, AttributeError):
-                missing = True
                 v = pending(v, "missing_evidence").model_copy(
                     update=dict(delivered=None, rescued=None)
                 )
@@ -307,7 +332,9 @@ def reassess(snapshot: Obj, rubric: Obj) -> Obj:
             dict(
                 key=asdict(key),
                 verdict=v.model_dump(mode="json") if v else None,
-                needs_measurement=missing,
+                needs_measurement=v is None
+                or v.independent in ("invalid", "skipped", "pending")
+                or bool(v.pending_review),
             )
         )
     return dict(rubric=rule.model_dump(mode="json"), attempts=rows)

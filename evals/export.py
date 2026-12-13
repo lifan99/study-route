@@ -10,13 +10,12 @@ from .capabilities import TOOLS as TOOLS
 from .capabilities import selected
 from .cases import Key, Obj, _dump
 from .evidence import Facts
-from .grading import _sources, identity_conflict
+from .grading import identity_conflict, review_scope
 from .policy import Grant, grant_for
 from .profile import Manifest, Profile, _digest
 from .review import _attempts, _safe_import, verdicts
 from .revisions import matching
 from .routing import steps
-from .sandbox import _effective
 
 OUTCOME = {
     "pass": "通过",
@@ -272,15 +271,12 @@ def project_attempt(snapshot, key, item, events, profile: Profile, *, grant=None
     if not raw or _digest(raw) != events["grading:seal"]["facts_digest"]:
         raise ValueError("missing or changed sealed facts")
     turns = [Facts.model_validate_json(_dump(f)) for f in raw]
-    effective = _effective(item, events)
     for rid, turn in zip(ids, turns, strict=True):
         if turn.run_id != rid or turn.batch != snapshot["batch"] or turn.key != key:
             raise ValueError("unrelated evidence")
-        for change in turn.permissions["changes"]:
-            effective = effective.restrict(change["node_id"], change["phase"])
     diagnosis = events.get("diagnosis:final", events.get("diagnosis:free"))
     try:
-        refs = _sources(item, turns)
+        effective, refs = review_scope(item, turns, events)
     except ValueError:
         if grant is not None:
             raise

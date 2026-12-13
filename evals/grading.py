@@ -205,6 +205,13 @@ def _packet(case, facts, names, dimensions, hints=0):
         if d.get("visible") is not True:
             raise ValueError("hidden turn")
         answer = add(f.run_id, "answer", d["answer"]) if d.get("answer") else None
+        if (
+            case.revision == "v2"
+            and case.scene.entry == "chat"
+            and any(a.kind == "plan" for a in stage.assertions)
+        ):
+            for i, step in enumerate(f.product["plan"]["steps"]):
+                add(f.run_id, "plan", step["text"], index=i)
         for i, file in enumerate(d.get("files", [])):
             if file.get("verified") is True:
                 add(f.run_id, "files", _file_text(case, f, file["text"]), index=i)
