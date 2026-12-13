@@ -21,14 +21,14 @@ from .journal import Journal, _private, _root
 from .metrics import summarize
 from .observations import CallContext
 from .policy import grant_for
-from .preflight import _price, inspect, issues
+from .preflight import _price, inspect, issues, min_start
 from .probes import ProbeSender, search_pair, supplement
 from .profile import Profile, _digest, freeze
 from .review import sample, verdicts
 from .routing import pass_edge, steps
 from .sandbox import Instance, _events, _references, cleanup, instance, receipts_complete
 from .stages import measure, stage_rows
-from .suites import is_partial, schedule
+from .suites import execution_order, is_partial, schedule
 from .transport import ask, direct, guarded, offline_guarded
 
 Fixed = Callable[[Case, Key], AbstractContextManager[str]]
@@ -233,7 +233,10 @@ class _Batch:
                     ordinal=f.key.ordinal,
                     role=f.key.role,
                     node=f.node_id,
-                    position=j.manifest.keys.index(f.key) + 1 if f.key.role == "primary" else None,
+                    position=execution_order(j.manifest.keys, self.profile, self.suite).index(f.key)
+                    + 1
+                    if f.key.role == "primary"
+                    else None,
                     planned=len(j.manifest.keys),
                     spent=s["spent"],
                     held=s["held"],
@@ -494,9 +497,18 @@ class _Batch:
     def run(self):
         j = self.journal
         keys = j.manifest.keys
-        for key in keys:
-            if unresolved(j.snapshot()):
+        ordered = execution_order(keys, self.profile, self.suite)
+        for key in ordered:
+            snap = j.snapshot()
+            if unresolved(snap):
                 return False
+            if self.profile.metered:
+                rows = _events(j, key)
+                if not rows.keys() & {"attempt:intent", "verdict:original", "attempt:skipped"} and (
+                    j.cap - snap["spent"] - snap["held"] < min_start(self.profile)
+                ):
+                    j.put(key, "attempt:skipped", dict(reason="budget"))
+                    continue
             self.attempt(key)
         if unresolved(j.snapshot()):
             return False

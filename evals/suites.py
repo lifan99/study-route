@@ -13,6 +13,15 @@ _GROUPS = {
 }
 
 
+def execution_order(keys, profile, suite):
+    """Prioritize the eight first attempts without changing published identities."""
+    if profile.metered and suite == "standard":
+        return tuple(
+            sorted(keys, key=lambda k: k.ordinal != 1 or k.case_id not in _GROUPS["quick"])
+        )
+    return keys
+
+
 def is_partial(keys: tuple[Key, ...], suite: str, case_ids=None) -> bool:
     """Detect a filtered case group without adding metadata to attempt identities."""
     if suite == "regression" and case_ids is None:

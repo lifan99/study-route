@@ -74,6 +74,14 @@ def issues(item: Case, profile: Profile, role: str, *, fixed: bool) -> list[str]
     return out
 
 
+def min_start(profile: Profile) -> int:
+    # Admission only. Journal.reserve independently prices each physical dispatch.
+    primary, judge = _price(profile.primary), _price(profile.judge)
+    if primary is None or judge is None:
+        raise ValueError("missing metered price")
+    return primary + judge
+
+
 def inspect(
     bank: tuple[Case, ...], profile: Profile, keys: tuple[Key, ...], live: bool, cap: int | None
 ) -> Obj:
@@ -161,7 +169,14 @@ def inspect(
             else None
         )
         upper = upper + total * amount if amount is not None and upper is not None else None
-    if (
+    if profile.metered:
+        # A short run is useful only with full receiver/price checks.
+        required.update(requests)
+        if any(c.revision != "v2" or c.scene.entry != "chat" for c in bank if counts[c.case_id]):
+            raise ValueError("metered requires published chat v2")
+        if (upper is None or not cap or cap < min_start(profile)) and "budget" not in missing:
+            missing.append("budget")
+    elif (
         any(c.revision == "v2" for c in bank)
         and (upper is None or cap is None or cap < upper)
         and "budget" not in missing
@@ -173,6 +188,7 @@ def inspect(
         turns=turns,
         sends=0,
         live_requested=live,
+        metered=profile.metered,
         live_ready=not required.union({"budget", "live_profile"}).intersection(missing),
         missing=missing,
         roles=roles,

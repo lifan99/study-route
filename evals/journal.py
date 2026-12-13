@@ -236,6 +236,15 @@ class Journal:
         with self._transaction(write=True) as db:
             self._check_budget(db)
             spent, held, paused = _balance(db)
+            # Metered runs have one owner. No subsequent dispatch until this
+            # physical request has a receipt, even within the same attempt.
+            if (
+                self.manifest.profile.metered
+                and db.execute(
+                    "SELECT 1 FROM calls WHERE actual IS NULL AND state != 'not_sent' LIMIT 1"
+                ).fetchone()
+            ):
+                return False
             allowed = not paused and spent + held + amount <= self.cap
             state = "registered" if allowed else "not_sent"
             cursor = db.execute(

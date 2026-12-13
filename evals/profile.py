@@ -109,6 +109,7 @@ class Authorization(Permission):
 
 
 class Profile(_Frozen):
+    metered: bool = Field(default=False, exclude_if=lambda v: not v)
     mode: Literal["offline", "live"]
     primary: Route
     control: Route
