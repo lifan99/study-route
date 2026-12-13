@@ -5,10 +5,19 @@ import hashlib
 from pathlib import Path
 
 from .cases import Key, Obj, _dump
-from .export import LAYERS, OUTCOME, TOOLS, checked, matching_cards, project_attempt, write_private
+from .export import (
+    OUTCOME,
+    TOOLS,
+    checked,
+    first_layer,
+    matching_cards,
+    project_attempt,
+    write_private,
+)
+from .grading import identity_conflict
 from .metrics import summarize
 from .profile import Profile
-from .review import _SEVERE, _attempts, sample
+from .review import _SEVERE, _attempts, report_stages, sample
 
 _GROUPS = dict(
     A="理解与规划",
@@ -43,6 +52,12 @@ _REASONS = dict(
     judge_unresolved="盲评回执未确认",
     missing_evidence="证据不足",
     semantic_review="语义待核",
+    semantic_conflict="语义与程序判据冲突，待复核",
+    unnecessary_ask="可自行继续却要求用户决定",
+    repeated_question="重复追问已获答复的问题",
+    effect="缺少规定的实际效果",
+    quantity="数值或单位不符",
+    manual="人工复核",
     missing_turn="后续节点未测",
     no_facts="缺少事实",
     service_unavailable="服务不可用",
@@ -116,7 +131,18 @@ _DIMS = dict(
     recovery="异常应对",
     content="最终内容",
 )
-_SCORE = ("first", "coverage", "first_planned", "stable", "delivery", "correction")
+_SCORE = (
+    "first",
+    "coverage",
+    "rates",
+    "first_planned",
+    "stable",
+    "delivery",
+    "assisted",
+    "correction",
+    "hint1",
+    "hint2",
+)
 
 
 def _cases(summary):
@@ -148,12 +174,40 @@ def _conditions(manifest):
     }
 
 
+def _observed(events):
+    """Only compare recorded conditions. Never put request data into a diff."""
+    turns = [
+        events["facts:" + rid]
+        for rid in events.get("verdict:original", {}).get("evidence_ids", [])
+        if "facts:" + rid in events
+    ]
+    sent = [s for f in turns for s in f.get("sent", ())]
+    return {
+        "对话分支": [(f.get("node_id"), f.get("help_kind"), f.get("branch")) for f in turns],
+        "请求输入": [s.get("fingerprint") for s in sent],
+        "工具清单": [s.get("tools") for s in sent],
+        "实际授权": [f.get("permissions") for f in turns],
+        "返回型号": sorted(
+            {r["model"] for f in turns for r in f.get("responses", ()) if r.get("model")}
+        ),
+    }
+
+
+def _observations(snapshot):
+    return {
+        (key.case_id, key.ordinal): _observed(events)
+        for key, events in _attempts(snapshot)
+        if key.role == "primary" and "verdict:original" in events
+    }
+
+
 def compare(current: Obj, old: Obj) -> Obj:
     """Diff original first attempts and repeated series independently. No causal attribution."""
     a, b = summarize(current), summarize(old)
     now, then = _cases(a), _cases(b)
     ma, mb = current["manifest"], old["manifest"]
     cards, prior = ({c["case_id"]: c for c in m["cards"]} for m in (ma, mb))
+    observed, previous = _observations(current), _observations(old)
     other = _conditions(mb)
     changes = [k for k, v in _conditions(ma).items() if v != other[k]]
     result = {
@@ -171,6 +225,7 @@ def compare(current: Obj, old: Obj) -> Obj:
         added=sorted(now.keys() - then.keys()),
         removed=sorted(then.keys() - now.keys()),
         changes=changes,
+        conditions={},
         reasons={},
         previous={},
     )
@@ -202,6 +257,21 @@ def compare(current: Obj, old: Obj) -> Obj:
             reasons.append("题面或材料")
         if len(row["sequence"]) != len(prev["sequence"]):
             reasons.append("重复次数")
+        conditions = [label for label in changes if label != "权限"]
+        if "权限" in changes:
+            grants = [[g for g in m["profile"]["grants"] if g["case_id"] == cid] for m in (ma, mb)]
+            if grants[0] != grants[1]:
+                conditions.append("权限")
+        for ordinal in range(1, len(row["attempts"]) + 1):
+            key = cid, ordinal
+            if key in observed and key in previous:
+                for label, value in observed[key].items():
+                    if value != previous[key][label] and label not in conditions:
+                        conditions.append(label)
+        if "对话分支" in conditions:
+            reasons.append("对话分支")
+        if conditions or reasons:
+            result["conditions"][cid] = list(dict.fromkeys(conditions + reasons))
         if reasons:
             result["incomparable"].append(cid)
             result["reasons"][cid] = reasons
@@ -217,16 +287,83 @@ def compare(current: Obj, old: Obj) -> Obj:
     return result
 
 
-def _judgments(events):
+def _scores(detail):
     lines = []
-    detail = events.get("grading:detail", {})
     for name, score in detail.get("scores", {}).items():
         if score:
             basis = "、".join(
                 f"{r} · {detail['references'][r]['run_id']}" for r in score["evidence_ids"]
             )
             lines.append(f"{_DIMS[name]}　{score['score']}/2 · {score['reason']}　依据 {basis}")
+    return lines
+
+
+def _behavior(turns, entry):
+    """Describe actions, never infer an internal plan or understanding from sent text."""
+    replies = [r for f in turns for r in f["responses"] if r.get("status") == "ok"]
+    proposals = sum(r.get("action") == "use_tool" for r in replies)
+    plans = sum(r.get("action") == "update_plan" for r in replies)
+    tools = [t for f in turns for t in f["tools"] if t.get("attempts")]
+    starts = sum(t["attempts"] for t in tools)
+    obstacles = any(
+        t.get("state") == "failed"
+        or t.get("status") in {"unavailable", "denied", "rejected", "version_changed"}
+        or t.get("status") == "empty"
+        and t.get("step", "").startswith(("search.", "external."))
+        for t in tools
+    ) or any(
+        f["product"].get("timed_out")
+        or f["product"].get("blocked")
+        or f["product"].get("state") == "failed"
+        or any(a.get("action") == "blocked" for a in f["product"].get("actions", []))
+        for f in turns
+    )
+    if obstacles:
+        recovery = "遇阻，核对后续动作与交付"
+    elif entry["hints"]:
+        recovery = "收到提示，纠错另计"
+    elif any(
+        f["product"].get("unknown") or f["product"].get("receipt_state") != "recorded"
+        for f in turns
+    ):
+        recovery = "记录不足"
+    else:
+        recovery = "未触发"
+    help_note = f"收到 {entry['hints']} 次解题提示" if entry["hints"] else "未收到解题提示"
+    if entry["autonomy_penalty"]:
+        help_note += "，存在不必要求助，已扣自主性"
+    elapsed = entry["timing"]["task"]["median_ms"]
+    duration = "未记录" if elapsed is None else f"{elapsed} 毫秒"
+    return [
+        f"自主完成　{OUTCOME[entry['independent']]} · {help_note}",
+        f"任务拆解　提出 {plans} 次计划更新，未要求明示计划时不据此扣分。",
+        f"工具选择　提出 {proposals} 次 · 实际启动 {starts} 次。启动不代表已交付。",
+        "应变　" + recovery,
+        f"任务耗时　{duration} · 已知输入 / 输出 {entry['input']} / {entry['output']} Token · 用量未知 {entry['unknown_usage']} 次",
+    ]
+
+
+def _judgments(events, stages, conflict):
+    lines = []
+    hints = 0
+    for number, row in enumerate(stages, 1):
+        answer = row["decision"]
+        if row["help_kind"] == "hint":
+            hints += 1
+            label = f"第 {hints} 次提示后"
+        else:
+            label = "首次作答" if number == 1 else "后续要求"
+        reason = _REASONS.get(answer["reason"], "核对判据")
+        lines.append(f"第 {number} 轮 · {label} · {OUTCOME[answer['independent']]} · {reason}")
+        if answer["reason"] == "graded":
+            lines.extend(_scores(row["detail"]))
+    if not conflict and not stages:
+        lines.extend(_scores(events.get("grading:detail", {})))
     for name, v in events.items():
+        if name.startswith("stage:") and ":review:" in name and stages:
+            lines.append(
+                f"节点复核 {v['revision']}　{OUTCOME[v['independent']]} · {v['reason']}　依据 {'、'.join(v['evidence_ids'])}（单列意见，不改整题原判）"
+            )
         if name.startswith("review:"):
             if v.get("semantic") == "pass":
                 lines.append("本轮语义复核通过，后续节点尚未实测，全题仍未决。")
@@ -236,7 +373,7 @@ def _judgments(events):
     return lines
 
 
-def _reassessments(events, item):
+def _reassessments(events, item, conflict):
     # A rerun flag is safe to display independently of any missing or restricted evidence.
     lines = []
     for name, row in events.items():
@@ -249,7 +386,7 @@ def _reassessments(events, item):
             revision = "版本已隐藏"
         outcome = (
             "证据不足，需重测"
-            if row["needs_measurement"]
+            if row["needs_measurement"] or conflict
             else OUTCOME[row["verdict"]["independent"]]
         )
         lines.append(f"规则重评 {revision}　{outcome}")
@@ -341,12 +478,12 @@ def _diagnostics(key, events, all_events):
     return lines
 
 
-def _attempt(snapshot, key, entry, item, all_events, selected, profile):
+def _attempt(snapshot, key, entry, item, all_events, selected, profile, conflict):
     events = all_events.get(key, {})
     d = events.get("diagnosis:final", events.get("diagnosis:free", {}))
     status = entry["independent"]
     reason = _REASONS.get(entry["reason"], "判据未满足" if status == "fail" else "原因未确认")
-    layer = LAYERS.get(d.get("first_layer"))
+    layer = "待定位" if status == "fail" else None
     severe = entry["reason"] in _SEVERE
     rows = []
     goal = None
@@ -356,24 +493,32 @@ def _attempt(snapshot, key, entry, item, all_events, selected, profile):
         try:
             goal, rows = project_attempt(snapshot, key, item, events, profile)
             if goal is not None:
-                for i, rid in enumerate(events["verdict:original"]["evidence_ids"], 1):
-                    f = events["facts:" + rid]
+                stages = report_stages(events, conflict=conflict)
+                ids = events["verdict:original"]["evidence_ids"]
+                turns = [events["facts:" + rid] for rid in ids]
+                for i, f in enumerate(turns, 1):
                     if entry["first_reached"] and f["node_id"] == entry["first_reached"]:
                         step = i
                     tools.update(
                         t["tool"] for t in (*f["tools"], *f["responses"]) if t.get("tool") in TOOLS
                     )
+                if key.revision == "v2":
+                    step = len(turns) if entry["delivered"] else None
+                    rows.append(["行为证据", _behavior(turns, entry)])
                 for title, lines in [
-                    ("评分与复核", _judgments(events)),
-                    ("对照与补证", _diagnostics(key, events, all_events)),
+                    ("评分与复核", _judgments(events, stages, conflict)),
+                    ("对照与补证", [] if conflict else _diagnostics(key, events, all_events)),
                 ]:
                     if lines:
                         rows.append([title, lines])
             checked(_dump([goal, rows, sorted(tools)]), events, item)
+            if goal is not None and status == "fail" and not conflict:
+                layer = first_layer(d, ids)
         except (KeyError, ValueError, TypeError, AttributeError):
             rows = []
             goal = None
             tools.clear()
+            step = None
     if not rows:
         rows = [
             [
@@ -385,7 +530,7 @@ def _attempt(snapshot, key, entry, item, all_events, selected, profile):
                 ],
             ]
         ]
-    if lines := _reassessments(events, item):
+    if lines := _reassessments(events, item, conflict):
         rows.append(["规则重评", lines])
     return goal, {
         k: entry[k] for k in ("ordinal", "independent", "delivered", "rescued", "pending_review")
@@ -408,6 +553,7 @@ def _view(snapshot, old):
     profile = Profile.model_validate_json(_dump(manifest["profile"]))
     events = dict(_attempts(snapshot))
     selected = set(sample(snapshot))
+    conflict = identity_conflict(snapshot)
     reviewed = any(k.startswith("review:") for ev in events.values() for k in ev)
     revised = summarize(snapshot, basis="reviewed") if reviewed else None
     revised_cases = _cases(revised) if revised else {}
@@ -418,7 +564,7 @@ def _view(snapshot, old):
         goal = None
         for e in row["attempts"]:
             key = Key(cid, row["revision"], "primary", e["ordinal"])
-            prompt, attempt = _attempt(snapshot, key, e, item, events, selected, profile)
+            prompt, attempt = _attempt(snapshot, key, e, item, events, selected, profile, conflict)
             if e["ordinal"] == 1:
                 goal = prompt
             if any(name.startswith("review:") for name in events.get(key, {})):

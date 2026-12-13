@@ -4,11 +4,23 @@ from collections import Counter, defaultdict
 from statistics import median
 
 from .cases import Key, Obj
-from .review import verdicts
+from .grading import identity_conflict
+from .review import _attempts, report_stages, verdicts
 from .suites import is_partial
 
 _EMPTY = "暂无可判样本"
 _DECIDED = {"pass", "fail"}
+
+
+def rates(passed: int, failed: int, planned: int) -> Obj:
+    """A missing denominator has no rate. A planned but wholly pending set has zero coverage."""
+    decided = passed + failed
+    if min(passed, failed, planned) < 0 or decided > planned:
+        raise ValueError("inconsistent sample counts")
+    return dict(
+        coverage=decided / planned if planned else None,
+        success=passed / decided if decided else None,
+    )
 
 
 def _duration(values):
@@ -203,19 +215,21 @@ def _limit_reason(turns):
     return "evaluation_limit"
 
 
-def _attempt(key, events, v, calls):
+def _attempt(key, events, v, calls, conflict):
     skipped = events.get("attempt:skipped")
     outcome = "skipped" if skipped else "not_started"
     reason = (
         skipped["reason"] if skipped else events.get("dialogue:stop", {}).get("reason", outcome)
     )
     if not skipped and any(
-        k.startswith(("facts:", "chat:submit:", "workflow:submit", "attempt:")) for k in events
+        k.startswith(("facts:", "stage:", "chat:submit:", "workflow:submit", "attempt:"))
+        for k in events
     ):
         outcome = "pending"
         if reason == "not_started":
             reason = "no_verdict"
     first_reached = None
+    turns = []
     if v:
         outcome, reason = v.independent, v.reason
         turns = [events.get("facts:" + rid, {}) for rid in v.evidence_ids]
@@ -234,6 +248,10 @@ def _attempt(key, events, v, calls):
             )
             first_reached = reached.get("node_id")
     pending = list(v.pending_review) if v else []
+    # v1 kept help only on the turns. A stage's slot number is not a hint count.
+    hints = sum(t.get("help_kind") == "hint" for t in turns)
+    stages = report_stages(events, conflict=conflict) if key.revision == "v2" else ()
+    corrections = [r["decision"]["independent"] for r in stages if r["help_kind"] == "hint"]
     return dict(
         ordinal=key.ordinal,
         independent=outcome,
@@ -241,6 +259,9 @@ def _attempt(key, events, v, calls):
         delivered=v.delivered if v else None,
         rescued=v.rescued if v else None,
         pending_review=pending,
+        hints=v.hints if v and key.revision == "v2" else hints,
+        hint_results=corrections,
+        autonomy_penalty=bool(v and v.autonomy_penalty),
         first_reached=first_reached,
         timing=_timing([events]),
         **_usage(calls),
@@ -269,13 +290,18 @@ def _outcomes(rows, field):
     return [sum(decisions), len(decisions)], dict(reasons)
 
 
-def _table(keys, events, results, ledger):
+def _hint_scores(rows, index):
+    outcomes = [r["hint_results"][index] for r in rows if len(r["hint_results"]) > index]
+    return [outcomes.count("pass"), sum(s in _DECIDED for s in outcomes)]
+
+
+def _table(keys, events, results, ledger, conflict):
     cases = {}
     for key in sorted(keys, key=lambda k: (k.case_id, k.ordinal)):
         case = cases.setdefault(key.case_id, dict(revision=key.revision, attempts=[]))
         if case["revision"] != key.revision or key.ordinal != len(case["attempts"]) + 1:
             raise ValueError("ambiguous revision or nonconsecutive schedule")
-        case["attempts"].append(_attempt(key, events[key], results.get(key), ledger[key]))
+        case["attempts"].append(_attempt(key, events[key], results.get(key), ledger[key], conflict))
 
     rows = []
     firsts = []
@@ -298,16 +324,22 @@ def _table(keys, events, results, ledger):
     first = _scores(firsts)
     first_unknown = Counter(a["reason"] for a in firsts if a["independent"] not in _DECIDED)
     delivery, undelivered = _outcomes(rows, "delivered")
+    assisted, assisted_unknown = _outcomes([r for r in rows if r["hints"]], "delivered")
     correction, uncorrected = _outcomes(rows, "rescued")
     reasons = dict(
         first=dict(first_unknown),
         delivery=undelivered,
+        assisted=assisted_unknown,
         correction=uncorrected,
         stable={"incomplete": len(repeated) - len(valid)} if repeated else {"no_repeats": 1},
     )
     facts = (value for k in keys for name, value in events[k].items() if name.startswith("facts:"))
     return dict(
         first=first,
+        rates=rates(first[0], first[1] - first[0], len(firsts)),
+        assisted=assisted,
+        hint1=_hint_scores(rows, 0),
+        hint2=_hint_scores(rows, 1),
         coverage=[first[1], len(firsts)],
         first_planned=[first[0], len(firsts)],
         ratio_text=f"{first[0]}/{first[1]}" if first[1] else _EMPTY,
@@ -325,10 +357,8 @@ def _table(keys, events, results, ledger):
 def summarize(snapshot: Obj, *, basis: str = "original") -> Obj:
     """The headline describes main chat (or workflow-only) scores plus batch-wide costs."""
     results = verdicts(snapshot, basis=basis)
-    events = {
-        Key(**row["key"]): {e["event"]: e["value"] for e in row["events"]}
-        for row in snapshot["attempts"]
-    }
+    events = dict(_attempts(snapshot))
+    conflict = identity_conflict(snapshot)
     manifest = snapshot["manifest"]
     keys = tuple(Key(**k) for k in manifest["keys"])
     for key in keys:
@@ -340,7 +370,7 @@ def summarize(snapshot: Obj, *, basis: str = "original") -> Obj:
     for key in events:
         if key.role != "primary":
             grouped[key.role].append(key)
-        elif suite != "smoke":
+        elif suite != "smoke" and key in keys:
             entry = entries[key.case_id, key.revision]
             grouped["chat" if entry == "chat" else "workflow"].append(key)
     ledger = defaultdict(list)
@@ -350,7 +380,9 @@ def summarize(snapshot: Obj, *, basis: str = "original") -> Obj:
     calls = [c for group in ledger.values() for c in group]
     main = "workflow" if "workflow" in grouped and "chat" not in grouped else "chat"
     grouped.setdefault(main, [])
-    groups = {name: _table(group, events, results, ledger) for name, group in grouped.items()}
+    groups = {
+        name: _table(group, events, results, ledger, conflict) for name, group in grouped.items()
+    }
     return groups[main] | dict(
         basis=basis,
         suite=suite,

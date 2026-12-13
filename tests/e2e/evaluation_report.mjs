@@ -16,14 +16,16 @@ try {
     "import sys",
     "from pathlib import Path",
     "from evaluation.test_report import browser_samples",
+    "from evaluation.test_stage_report import stage_browser_samples",
     "browser_samples(Path(sys.argv[1]))",
+    "stage_browser_samples(Path(sys.argv[1]))",
   ].join("\n"), directory], {cwd: repo, env: {...process.env, PYTHONPATH: join(repo, "tests")}});
   browser = await chromium.launch();
   const context = await browser.newContext({offline: true});
   const page = await context.newPage();
   const unexpectedRequests = [], executedPayloads = [], errors = [];
   const file = name => pathToFileURL(join(directory, name)).href;
-  const allowed = [file("report.html"), file("empty.html"), file("revised.html")];
+  const allowed = [file("report.html"), file("empty.html"), file("revised.html"), file("stages.html"), file("untriggered.html")];
   page.on("request", request => {
     if (!allowed.includes(request.url())) unexpectedRequests.push(request.url());
   });
@@ -68,6 +70,9 @@ try {
   await page.goto(allowed[1]);
   await expect(page.locator("body")).toContainText("暂无可判样本");
   await expect(page.locator("body")).toContainText("未开始");
+  await expect(page.locator(".metric").first()).toContainText("暂无可判样本");
+  await expect(page.locator(".metric").first()).not.toContainText("0%");
+  await expect(page.locator(".metric").nth(1)).toContainText("0/1");
   await page.goto(allowed[2]);
   const reviewed = cases.filter({hasText:"G01"});
   await reviewed.locator("summary").first().click();
@@ -84,10 +89,27 @@ try {
     await expect(row.getByText("规则重评 标准二　证据不足，需重测")).toBeVisible();
   }
   await expect(page.locator("body")).not.toContainText("损坏内容请勿显示");
+  await page.goto(allowed[3]);
+  const metrics = page.locator(".metrics");
+  await expect(metrics).toContainText("0/1");
+  await expect(metrics).toContainText("100%");
+  await expect(page.locator(".line")).toContainText("提示后交付　1/1");
+  await expect(page.locator(".history")).toContainText("不可比");
+  await expect(page.locator(".history")).toContainText("题目修订");
+  await cases.locator(":scope > summary").click();
+  await expect(cases.getByText("首次作答 · 失败", {exact:false})).toBeVisible();
+  await expect(cases.getByText("第 1 次提示后 · 失败", {exact:false})).toBeVisible();
+  await expect(cases.getByText("第 2 次提示后 · 通过", {exact:false})).toBeVisible();
+  await expect(cases).toContainText("独立失败");
+  await expect(cases).toContainText("交付成功");
+  await page.goto(allowed[4]);
+  await cases.locator(":scope > summary").click();
+  await expect(cases.getByText("应变　未触发", {exact:false})).toBeVisible();
+  await expect(metrics).toContainText("1/1");
   assert.deepEqual(errors, []);
   assert.equal(unexpectedRequests.length, 0);
   assert.equal(executedPayloads.length, 0);
-  console.log("Chromium file: 4 filters, keyboard, narrow screen, empty sample, review and remeasurement. 0 unexpected requests, 0 executed payloads.");
+  console.log("Chromium file: 4 filters, keyboard, narrow screen, empty sample, review, remeasurement, v2 stage decisions and coverage. 0 unexpected requests, 0 executed payloads.");
 } finally {
   await browser?.close();
   await rm(directory, {recursive:true,force:true});

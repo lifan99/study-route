@@ -10,11 +10,12 @@ from .capabilities import TOOLS as TOOLS
 from .capabilities import selected
 from .cases import Key, Obj, _dump
 from .evidence import Facts
-from .grading import _sources
+from .grading import _sources, identity_conflict
 from .policy import Grant, grant_for
 from .profile import Manifest, Profile, _digest
 from .review import _attempts, _safe_import, verdicts
 from .revisions import matching
+from .routing import steps
 from .sandbox import _effective
 
 OUTCOME = {
@@ -201,13 +202,30 @@ def _delivery(turn):
             yield f"{area}回执　{_ACTIONS.get(effect.get('operation'), '变更')} · 版本 {effect.get('version', '未知')}"
 
 
-def _findings(diagnosis):
-    for f in diagnosis.get("findings", []):
+def first_layer(diagnosis, ids):
+    """Use the earliest finding only, and require the current run as evidence."""
+    findings = diagnosis.get("findings", [])
+    if findings:
+        first = findings[0]
+        linked = set(first.get("evidence_ids", ())) & set(ids)
+        if (
+            first.get("layer") == diagnosis.get("first_layer")
+            and linked
+            and ("run_id" not in diagnosis or diagnosis["run_id"] in linked)
+        ):
+            return LAYERS.get(first["layer"], "待定位")
+    return "待定位"
+
+
+def _findings(diagnosis, ids):
+    for index, f in enumerate(diagnosis.get("findings", [])):
         location = f.get("source")
         if location and not re.fullmatch(
             r"(?:src/study_route|evals)/(?:[\w-]+/)*[\w-]+\.py(?::\d+)?", location
         ):
             raise ValueError("unsupported source location")
+        if index or first_layer(diagnosis, ids) == "待定位":
+            continue
         confidence = {"low": "低", "medium": "中", "high": "高"}.get(f.get("confidence"), "未知")
         layer = LAYERS.get(f.get("layer"), "待定位")
         yield f"优先检查　{layer} · 可信度{confidence}"
@@ -295,12 +313,25 @@ def project_attempt(snapshot, key, item, events, profile: Profile, *, grant=None
             or not refs <= (grant.refs & frozen.refs)
         ):
             raise ValueError("not authorized for local export")
-    nodes = {n.node_id: n for n in item.user.nodes}
+    route = steps(item)
+    hints = 0
     stages = {s.node_id: s for s in item.rubric.stages}
     result = []
     for i, t in enumerate(turns, 1):
-        node = nodes[t.node_id]
+        actual = events.get("chat:submit:" + t.request_id, {}).get("node_id", t.node_id)
+        step = route[actual]
+        node = step.node
+        staged_chat = item.revision == "v2" and item.scene.entry == "chat"
+        if (
+            step.stage != t.node_id
+            or (t.help_kind and node.help_kind != t.help_kind)
+            or (staged_chat and t.request_id != _digest([t.session_id, actual]))
+        ):
+            raise ValueError("mismatched prompt")
         kind = _ACTIONS.get(node.help_kind, "用户要求")
+        if node.help_kind == "hint":
+            hints += 1
+            kind = f"第 {hints} 次提示"
         lines = [
             "用户　" + _short(node.prompt),
             "判据　" + " ".join(stages[t.node_id].required),
@@ -311,17 +342,18 @@ def project_attempt(snapshot, key, item, events, profile: Profile, *, grant=None
         ]
         result.append([f"第 {i} 轮 · {kind}", lines])
     verdict = events["verdict:original"]
-    if verdict.get("semantic_ids"):
+    if verdict.get("semantic_ids") and verdict["independent"] == "pending":
         lines = ["语义待核 · 证据编号　" + "、".join(verdict["semantic_ids"])]
         if missing := verdict.get("remaining_nodes"):
             lines.append(
                 "若该回答正确，仍需实测后续节点　" + "、".join(missing) + "。本题交付尚未核实。"
             )
         result.append(["语义复核", lines])
-    if diagnosis and diagnosis.get("findings"):
-        result.append(["诊断依据", list(_findings(diagnosis))])
+    if diagnosis and diagnosis.get("findings") and not identity_conflict(snapshot):
+        if lines := list(_findings(diagnosis, ids)):
+            result.append(["诊断依据", lines])
     checked(_dump(result), events, item)
-    return Projection(_short(nodes[turns[0].node_id].prompt).splitlines()[0], result)
+    return Projection(_short(route[turns[0].node_id].node.prompt).splitlines()[0], result)
 
 
 def review_pack(snapshot: Obj, key: Key, grant: Grant, out: Path) -> Path:

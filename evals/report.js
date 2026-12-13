@@ -10,6 +10,7 @@ const deltaNames = {
 const amount = micro => "¥" + (BigInt(micro) / 1000000n) + "." +
   (BigInt(micro) % 1000000n).toString().padStart(6,"0").replace(/(?<=\d{2})0+$/, "");
 const ratio = ([n,d]) => d ? n + "/" + d : "暂无可判样本";
+const percent = rate => rate == null ? "" : " · " + Number((rate * 100).toFixed(1)) + "%";
 const series = seq => seq.map(s => outcomes[s]).join(" → ");
 const valid = t => ["pass", "fail"].includes(t.independent);
 const yesNo = b => b == null ? "未判定" : b ? "成功" : "失败";
@@ -67,23 +68,27 @@ function headline() {
   if (data.suite === "smoke") node(root,"p","本批只检查连通性，不计入成绩。");
   const cards = node(root,"section",null,"metrics");
   const group = data.groups.chat ? "普通聊天" : "专项";
-  metric(cards,"首次独立完成",ratio(data.first),group+" · 通过 / 可判首试",data.first);
+  metric(cards,"首次独立完成率",ratio(data.first),group+" · 通过 / 可判首试"+percent(data.rates.success),data.first);
   const pending = data.coverage[1] - data.coverage[0];
-  metric(cards,"首试覆盖",ratio(data.coverage),pending + " 题未决 · 可判 / 计划",data.coverage);
+  metric(cards,"首试覆盖率",ratio(data.coverage),pending + " 题未决 · 可判 / 计划"+percent(data.rates.coverage),data.coverage);
   metric(cards,"重复题稳定性",ratio(data.stable),"每次均通过 / 已测齐",data.stable);
   metric(cards,offline ? "演练费用" : "已结算费用",amount(data.spent),
     data.held !== "0" || data.unsettled ? "预留 " + amount(data.held) + " · " + data.unsettled + " 笔待核" : data.sent + " 次请求 · 无待核预留");
   const line = node(root,"div",null,"line");
-  for (const [label,k] of [["首试通过 / 计划","first_planned"],["最终交付","delivery"],["提醒后纠错","correction"]]) {
+  for (const [label,k] of [["首试通过 / 计划","first_planned"],["最终交付","delivery"],["提示后交付","assisted"],["提示后纠错","correction"]]) {
     node(line,"span",label + "　" + ratio(data[k]));
+  }
+  node(root,"p","每题只取首次主测计算独立完成率。待核和跳过只计入计划。交付统计含重复尝试，纠错看最后一次提示后的回答。","muted");
+  if (data.cases.some(c => c.revision === "v2")) {
+    node(root,"p","提示后当轮通过 / 可判　第一次 "+ratio(data.hint1)+"　·　第二次 "+ratio(data.hint2)+"。澄清、授权和追加要求均不算提示。","muted");
   }
   if (data.groups.workflow && data.groups.chat || data.reviewed) {
     const rows = [];
     for (const [key,s] of Object.entries({...data.groups,reviewed:data.reviewed})) {
       if (s) rows.push([{chat:"普通聊天",workflow:"专项",reviewed:group+" · 人工复核后"}[key],
-        ...[s.first,s.coverage,s.stable,s.delivery,s.correction].map(ratio)]);
+        ...[s.first,s.coverage,s.stable,s.delivery,s.assisted,s.correction].map(ratio)]);
     }
-    table(root,["口径","首试","覆盖","稳定","交付","纠错"],rows);
+    table(root,["口径","首试","覆盖","稳定","交付","提示后交付","纠错"],rows);
   }
 }
 function history() {
@@ -98,8 +103,13 @@ function history() {
   }
   if (!items.childElementCount) node(items,"span","没有可列出的变化或持续波动。");
   if (delta.changes.length) node(box,"p","条件变化　"+delta.changes.join("、")+"。只列差异，不据此判定原因。");
-  for (const [id, reasons] of Object.entries(delta.reasons)) {
-    node(box,"p",id+"　"+reasons.join("、")+"不同，分开查看。","muted");
+  if (Object.keys(delta.conditions).length) {
+    const panel = details(box,"逐题核对条件");
+    node(panel,"p","输入按请求指纹比较。路径、步骤或请求标识不同都可能改变指纹，不能仅凭一次对照判定原因。");
+    for (const [id, conditions] of Object.entries(delta.conditions)) {
+      const note = delta.incomparable.includes(id) ? " · 分开查看" : " · 仅列变化";
+      node(panel,"p",id+"　"+conditions.join("、")+note,"muted");
+    }
   }
 }
 function resources() {
@@ -166,14 +176,14 @@ function drawCase(parent,c) {
     const desc = t.reviewed ? [] : ["交付"+score("delivered")];
     if (t.reached) desc.push("第 "+t.reached+" 轮达成");
     if (!t.reviewed && (t.rescued!=null || t.pending_review.includes("rescued"))) desc.push("纠错"+score("rescued"));
-    if (t.layer) desc.push("先查"+t.layer);
+    if (t.layer) desc.push(t.layer==="待定位" ? "偏差待定位" : "最早可核偏差 · "+t.layer);
     if (t.defense==="product_blocked") desc.push("产品已拦截");
     if (t.defense==="evaluation_blocked") desc.push("由测评器拦截");
     if (t.review) desc.push("抽查或复核");
     if (desc.length) node(block,"p",desc.join(" · "));
     for (const [name,lines] of t.sections) {
       const box = details(block,name,"step");
-      box.open = ["诊断依据","对照与补证","评分与复核","规则重评","证据未展示","证据受限"].includes(name);
+      box.open = ["行为证据","诊断依据","对照与补证","评分与复核","规则重评","证据未展示","证据受限"].includes(name);
       for (const line of lines) node(box,"p",line);
     }
   }

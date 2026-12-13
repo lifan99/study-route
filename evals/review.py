@@ -113,6 +113,41 @@ def _manual(original: Verdict, v: Verdict, d: _Decision, events: Obj) -> Verdict
     return v.model_copy(update=changes)
 
 
+def report_stages(events: Obj, *, conflict: bool) -> tuple[Obj, ...]:
+    """Only attach stage scores to their sealed, ordered final-turn counterparts."""
+    from .evidence import Facts
+    from .stages import _matches_stage, stage_rows
+
+    if "verdict:original" not in events:
+        return ()
+    try:
+        rows = stage_rows(events, conflict=conflict)
+        if not rows:
+            return ()
+        original = Verdict.model_validate_json(_dump(events["verdict:original"]))
+        turns = _sealed_facts(events, original)
+        frozen = {
+            value["facts"][0]["run_id"]: value["facts"]
+            for name, value in events.items()
+            if name.startswith("stage:") and name.endswith(":facts")
+        }
+        for turn, row in zip(turns, rows, strict=True):
+            rid, detail = row["run_id"], row["detail"]
+            if (
+                row["decision"]["evidence_ids"] != [rid]
+                or not _matches_stage(Facts.model_validate_json(_dump(frozen[rid][0])), turn)
+                or detail["status"] == "graded"
+                and (
+                    detail["facts_digest"] != _digest(frozen[rid])
+                    or any(ref["run_id"] != rid for ref in detail["references"].values())
+                )
+            ):
+                return ()
+        return rows
+    except (KeyError, ValueError, TypeError, AttributeError, IndexError):
+        return ()
+
+
 def verdicts(snapshot: Obj, *, basis: str = "original") -> dict[Key, Verdict]:
     """Read adjudicated results with late identity conflicts excluded in both views."""
     if basis not in ("original", "reviewed"):
@@ -129,6 +164,9 @@ def verdicts(snapshot: Obj, *, basis: str = "original") -> dict[Key, Verdict]:
             v = fold_stages(stage_rows(events, conflict=True))
         elif conflict and v.reason in SCORED_REASONS:
             v = pending(_objective(events, v), "judge_conflict")
+            if "verdict:objective" not in events:
+                # Old journals can lack the pre-judge delivery decision.
+                v = v.model_copy(update=dict(delivered=None, rescued=None))
         if basis == "reviewed":
             original = _objective(events, v)
             for name, value in events.items():
