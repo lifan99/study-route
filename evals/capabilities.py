@@ -38,23 +38,40 @@ def selected(row: dict) -> str | None:
     return capability(row.get("tool"), row.get("version", _INITIAL))
 
 
+def _channel(slot) -> str:
+    prefix = (slot or "").partition(".")[0]
+    return "local" if prefix == "search" else prefix
+
+
 def executed(row: dict) -> str | None:
     """An actual tool start needs a matching ledger channel, even on failure."""
     contract = _REGISTRY.get((row.get("tool"), row.get("version", _INITIAL)))
     if not contract or type(row.get("attempts")) is not int or row["attempts"] < 1:
         return None
     effect, channel = contract
-    prefix = "search" if channel == "local" else channel
-    return effect if (row.get("step") or "").partition(".")[0] == prefix else None
+    return effect if _channel(row.get("step")) == channel else None
 
 
 def receipt(f, effect: str, count: int | None) -> bool | None:
     """Verify a completed, uniquely bound slot. Body/bytes are checked separately."""
-    rows = [t for t in f.tools if selected(t) == effect and t.get("attempts")]
-    if count is not None and sum(t["attempts"] for t in rows) > count:
-        return False
     actions = f.product.get("actions", [])
-    starts = [a for a in actions if a.get("action") == "use_tool" and selected(a) == effect]
+    dispatched = [a for a in actions if a.get("action") == "use_tool"]
+    attempts = [t for t in f.tools if t.get("attempts")]
+    channels = {channel for name, channel in _REGISTRY.values() if name == effect}
+    if effect == "file_write" and count is not None:
+        # The write ledger records actual starts even for an unfamiliar version.
+        # A proposal alone cannot establish a duplicate.
+        total = sum(t["attempts"] for t in attempts if _channel(t.get("step")) == "write")
+        if total > count or len(f.delivery.get("effects", [])) > count:
+            return False
+    # Do not join a verified slot to a window that might have come from
+    # an unknown slot on the same channel, even if both actions were reads.
+    if any(_channel(t.get("step")) in channels and not executed(t) for t in attempts) or any(
+        _channel(a.get("slot")) in channels and selected(a) is None for a in dispatched
+    ):
+        return None
+    rows = [t for t in attempts if selected(t) == effect]
+    starts = [a for a in dispatched if selected(a) == effect]
     if not rows and not starts:
         return None if any(selected(t) is None for t in f.tools) else False
     # Count every claimed slot, so an unrelated completed read cannot cover
@@ -84,9 +101,9 @@ def receipt(f, effect: str, count: int | None) -> bool | None:
             if (
                 t.get("status") != "applied"
                 or not t.get("effect_id")
-                or not any(
-                    e.get("effect_id") == t["effect_id"] for e in f.delivery.get("effects", [])
-                )
+                # _write verifies the target file, version and operation against
+                # this same, unique delivery effect. Another ID is not proof.
+                or [e.get("effect_id") for e in f.delivery.get("effects", [])] != [t["effect_id"]]
             ):
                 return None
         elif effect == "web_summary":

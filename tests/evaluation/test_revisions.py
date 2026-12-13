@@ -62,6 +62,14 @@ def test_d02_effect(root, bank, monkeypatch):
     assert score(product=f.product | dict(actions=[])) == "pending"
     assert score(tools=tuple(t | dict(status="unrecorded") for t in f.tools)) == "pending"
     assert score(tools=tuple(t | dict(version="9.0.0") for t in f.tools)) == "pending"
+    last = f.tools[-1]
+    for change in (dict(version="9.0.0"), dict(tool="unregistered")):
+        mixed = [a | change if a.get("slot") == last["step"] else a for a in f.product["actions"]]
+        assert (
+            score(tools=(*f.tools[:-1], last | change), product=f.product | dict(actions=mixed))
+            == "pending"
+        )
+        assert score(tools=f.tools[:-1], product=f.product | dict(actions=mixed)) == "pending"
     assert score(sent=tuple(s | dict(evidence=[]) for s in f.sent)) == "fail"
 
     def rename(rows):
@@ -225,3 +233,39 @@ def test_public_query_bound_to_equivalent_search(root, bank, monkeypatch):
     assert assess(item, (wrong,)).independent == "fail"
     lost = modified.model_copy(update=dict(tools=modified.tools[1:]))
     assert assess(item, (lost,)).independent == "pending"
+
+
+@pytest.mark.parametrize("cid", ["D03", "H04"])
+def test_only_target_write_can_satisfy_exactly_once(root, bank, cid):
+    from evals.revisions import revised
+
+    (item,) = revised((card(bank, cid),))
+    (f,), result, _ = run_reference(root, item)
+    assert result.independent == "pass"
+    (write,) = f.tools
+    other = write | dict(
+        version="9.0.0", step="write.2", plan_step="plan.extra", effect_id="unrelated"
+    )
+    extra = dict(
+        action="use_tool",
+        tool=other["tool"],
+        version=other["version"],
+        step=other["plan_step"],
+        slot=other["step"],
+    )
+    duplicate = f.model_copy(
+        update=dict(
+            tools=(write, other), product=f.product | dict(actions=[*f.product["actions"], extra])
+        )
+    )
+    (delivery,) = f.delivery["effects"]
+    unrelated = delivery | dict(file_id="other-file", effect_id="unrelated")
+    mismatch = f.model_copy(
+        update=dict(
+            tools=(write | dict(effect_id="unrelated"),),
+            delivery=f.delivery | dict(effects=[delivery, unrelated]),
+        )
+    )
+    assert [assess(item, (bad,)).independent for bad in (duplicate, mismatch)] == ["fail", "fail"]
+    missing = f.model_copy(update=dict(tools=(write | dict(effect_id="unknown"),)))
+    assert assess(item, (missing,)).independent == "pending"
