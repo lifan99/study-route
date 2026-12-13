@@ -547,7 +547,12 @@ def after_file_change(observations, receipt):
     projected = []
     for item in observations:
         data = item["data"]
-        if data.get("kind") == "file_list":
+        if item["tool"] == library_tools.DIRECTORY_TOOL and data.get("name"):
+            # The name filter echoes model prose, even on a miss. Preserve
+            # verified entries and their page position, never imply full coverage.
+            page = {k: v for k, v in data.items() if k != "name"}
+            item = item | {"data": page, "truncated": True}
+        elif data.get("kind") == "file_list":
             files = [entry for entry in data.get("files", ()) if not replaced(entry)]
             if len(files) != len(data.get("files", ())):
                 item = item | {

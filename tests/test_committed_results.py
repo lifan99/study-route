@@ -262,3 +262,36 @@ def test_other_session_cannot_retire_a_prior_turns_citations(tmp_path):
             assert f"file:{fid}:1" in refs and f"slice:{fid}:1:4:3" in refs
             with pytest.raises(Failure, match="scope_changed"):
                 store.check_refs(db, tool_scope.stored_scope(db, tid), refs)
+
+
+def test_overwrite_retires_directory_query_but_keeps_authorized_entries(tmp_path):
+    from test_library_revocation import setup_library
+
+    pid, _, doc = setup_library(tmp_path)
+    fid = seed(tmp_path, pid, PATH, "OLD-SENSITIVE")
+    script = plans(
+        request_tool("read_file", file_id=fid, version=1),
+        request_tool("kb_files") | {"arguments": {"name": "OLD-SENSITIVE"}},
+        request_tool("kb_files"),
+        write("overwrite", PATH, MORE),
+    )
+    with routine(tmp_path, pid, script) as c:
+        run = submit(c, base(pid), spec("directory", "修改" + PATH))
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        before = script.packets[-1]["tool_results"]
+        assert before[1]["data"]["name"] == "OLD-SENSITIVE" and before[1]["data"]["files"] == []
+        assert before[2]["data"]["files"][0]["id"] == doc.material_id
+        c.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        page = observed(c, run, "completed")
+        assert c.get(item(pid, fid, 2)).text == MORE
+        assert script.stages[4:] == ["plan", "answer"]
+        for packet in script.packets[4:]:
+            assert "OLD-SENSITIVE" not in str(packet)
+            entry = packet["tool_results"][2]["data"]["files"][0]
+            assert (entry["id"], entry["name"]) == (doc.material_id, "private33.txt")
+        with closing(connect(tmp_path)) as db:
+            refs = db.execute(
+                "SELECT refs FROM chat_model_inputs WHERE turn_id=? AND step='answer'",
+                (page["run_id"],),
+            ).fetchone()
+            assert "material:" + doc.material_id in json.loads(refs[0])
