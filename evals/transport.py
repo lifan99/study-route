@@ -468,11 +468,11 @@ class _Guard(httpx.BaseTransport):
             return response
         observed = _Observed(response, finish)
         # The gateway rejects non-2xx status codes without opening the stream.
-        # A bounded JSON error may still contain billing evidence. Never read
-        # redirects or replace the gateway's rejection with a body-read error.
-        if observed.is_error and "json" in observed.headers.get("content-type", "").lower():
+        # Error bodies may carry usage regardless of Content-Type. Keep the
+        # same byte cap, skip redirects and preserve the gateway's rejection.
+        if observed.is_error:
             with suppress(httpx.HTTPError):
-                for _ in observed.iter_bytes(chunk_size=4096):
+                for _ in observed.iter_bytes():
                     pass
         return observed
 

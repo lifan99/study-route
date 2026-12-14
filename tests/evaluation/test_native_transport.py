@@ -217,17 +217,23 @@ def test_judge_and_simulator_keep_their_own_schema(setup, role, payload, result)
     assert not observations(env)[0].native
 
 
-def test_failed_http_stream_keeps_independent_usage(setup):
+@pytest.mark.parametrize(
+    ("code", "headers", "reason"),
+    [
+        (400, {"content-type": "application/json"}, "model_request_rejected"),
+        (400, {}, "model_request_rejected"),
+        (400, {"content-type": "text/plain"}, "model_request_rejected"),
+        (503, {}, "model_result_unknown"),
+    ],
+)
+def test_failed_http_stream_keeps_independent_usage(setup, code, headers, reason):
     from evaluation.test_transport import Chunks, stage
 
     env = setup()
     raw = {"error": {"message": "untrusted body"}, "usage": envelope()["usage"]}
     stream = Chunks(json.dumps(raw).encode())
-    transport = wrap(
-        env,
-        lambda _: httpx.Response(400, stream=stream, headers={"content-type": "application/json"}),
-    )
-    with pytest.raises(ModelFailure, match="model_request_rejected"):
+    transport = wrap(env, lambda _: httpx.Response(code, stream=stream, headers=headers))
+    with pytest.raises(ModelFailure, match=reason):
         stage(transport)
     assert stream.closed == 1 and stream.reads == 1
     assert env.journal.snapshot()["spent"] == 23 and not env.journal.snapshot()["pending"]
@@ -318,3 +324,17 @@ def test_edited_or_unbacked_history_is_never_forwarded(setup):
     with pytest.raises(ModelFailure, match="evaluation_input"):
         native(env, proposal(), facts=FACTS | {"tool_results": []})
     assert not env.journal.snapshot()["calls"]
+
+
+@pytest.mark.parametrize(
+    "first", [b"x" * 65537, httpx.ReadTimeout("private")], ids=["oversized", "timeout"]
+)
+def test_unreadable_error_stream_keeps_the_original_rejection_and_hold(setup, first):
+    from evaluation.test_transport import Chunks, stage
+
+    env = setup()
+    stream = Chunks(first, b"unused")
+    with pytest.raises(ModelFailure, match="model_request_rejected"):
+        stage(wrap(env, lambda _: httpx.Response(400, stream=stream)))
+    assert stream.closed == 1 and stream.reads == 1
+    assert env.journal.snapshot()["pending"] == ["call-1"]

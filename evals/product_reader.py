@@ -3,11 +3,13 @@
 import json
 import sqlite3
 
-from study_route.runtime.contracts import ToolResponse
+from study_route.runtime import interactions
+from study_route.runtime.contracts import ToolResponse, WaitCard
 from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
+from study_route.tools import BoundTool, ToolResult
 from study_route.tracing.calls import call_reference
 
-from .capabilities import NATIVE_SPECS
+from .capabilities import NATIVE_CATALOG, NATIVE_SPECS
 from .cases import Obj, _object
 from .profile import _digest
 
@@ -89,6 +91,111 @@ def _external(value):
     return {"state": status, "hits": hits}
 
 
+def _accepted_answer(db, turn, bound):
+    """The completed question slot contains {}. Its evidence is the accepted wait."""
+    row = db.execute(
+        """SELECT w.wait_id,w.card,a.answer,a.receipt FROM runtime_waits w
+           JOIN runtime_answers a USING(turn_id,wait_id) WHERE w.turn_id=? AND w.step=?""",
+        (turn, bound.slot),
+    ).fetchone()
+    if not row:
+        return None
+    wait_id, raw_card, raw_answer, raw_receipt = row
+    card = WaitCard.model_validate_json(raw_card)
+    answer = json.loads(raw_answer, object_pairs_hook=_object)
+    receipt = json.loads(raw_receipt, object_pairs_hook=_object)
+    if (
+        card.wait_id != wait_id
+        or card.kind != "answer"
+        or card.model_dump()["questions"] != bound.arguments["questions"]
+        or receipt["turn_id"] != turn
+        or receipt["revision"] != card.expected_revision + 1
+        or answer["kind"] != "answer"
+        or sorted(a["question_id"] for a in answer["answers"])
+        != sorted(q.question_id for q in card.questions)
+    ):
+        return None
+    return {"answers": answer["answers"], "questions": bound.arguments["questions"]}
+
+
+def _interaction_info(db, turn, step, bound, revision, value):
+    if bound.tool == "ask_user":
+        return _accepted_answer(db, turn, bound) if not value else None
+    if type(value.get("goal_revision")) is not int or value["goal_revision"] != revision:
+        return None
+    if bound.tool == "resume_learning":
+        if value.get("tool") == bound.tool and value.get("binding") == bound.digest():
+            return value.get("handoff")
+        return None
+    fields = {"binding", "goal_revision", "revision"}
+    if type(value.get("revision")) is not int:
+        return None
+    if bound.tool == "declare_goal" and value.keys() == fields | {"count"}:
+        if (
+            value["binding"] == interactions.binding(None, bound.plan_arguments)
+            and value["revision"] == revision
+            and type(value["count"]) is int
+        ):
+            return value
+    if bound.tool == "update_plan" and value.keys() == fields | {"steps"}:
+        if (
+            value["binding"] == interactions.binding(bound.plan_arguments, None)
+            and db.execute(
+                "SELECT 1 FROM runtime_plans WHERE turn_id=? AND step=? AND revision=?",
+                (turn, step, value["revision"]),
+            ).fetchone()
+        ):
+            return value
+    return None
+
+
+def _interaction(db, turn, decision, value):
+    """Use the same slot binding and pure fact projection as the host. Export only status."""
+    if not decision or not isinstance(value, dict):
+        return "unsupported"
+    step, plan = decision
+    definition = NATIVE_CATALOG.get(plan["tool"])
+    revision = plan.get("goal_revision")
+    if (
+        definition.channel != "interaction"
+        or plan.get("channel") != definition.channel
+        or plan["tool_version"] != definition.version
+        or type(revision) is not int
+        or revision < 1
+    ):
+        return "unsupported"
+    try:
+        args = plan["arguments"]
+        parsed = definition.parameters.model_validate(args, strict=True)
+        bound = BoundTool(
+            definition.name,
+            definition.version,
+            definition.channel,
+            plan["slot"],
+            parsed.model_dump(mode="json"),
+            args,
+        )
+        if plan.get("binding_digest") != bound.digest():
+            return "unsupported"
+        info = _interaction_info(db, turn, step, bound, revision, value)
+        if not isinstance(info, dict):
+            return "unsupported"
+        if bound.tool == "resume_learning":
+            if info == dict(state="unavailable", issue_id=None, next="select", refs=[]):
+                return "unavailable"
+            refs = info.get("refs")
+            if (
+                not _strings(info, "issue_id")
+                or not isinstance(refs, list)
+                or not all(isinstance(ref, str) for ref in refs)
+            ):
+                return "unsupported"
+        fact = NATIVE_CATALOG.fact(bound, ToolResult("interaction", information=info))
+        return fact.status if fact.complete else "unsupported"
+    except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
+        return "unsupported"
+
+
 def _decode(channel, value):
     if channel == "search":
         return decode_read({"refs": value})
@@ -111,6 +218,7 @@ def _decode(channel, value):
 def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
     """Never open checkpoints after withdrawal. Only completed slots prove results."""
     actions, receipts = [], {}
+    decisions, results = {}, {}
     result = dict(state=visibility, actions=actions, receipts=receipts)
     if visibility != "visible":
         return result
@@ -153,6 +261,9 @@ def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
                         _strings(value, "slot", "tool", "tool_version")
                         and value["tool"] in NATIVE_SPECS
                     ):
+                        slot = value["slot"]
+                        if slot.startswith("interaction."):
+                            decisions[slot] = (step, value) if slot not in decisions else None
                         actions.append(
                             decision
                             | dict(
@@ -173,8 +284,12 @@ def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
                         protocol=value.get("tool_protocol"),
                     )
                 )
+        elif channel == "interaction":
+            results[step] = value
         else:
             receipts[step] = _decode(channel, value)
+    for slot, value in results.items():
+        receipts[slot] = {"state": _interaction(db, turn, decisions.get(slot), value)}
     return result
 
 

@@ -764,3 +764,121 @@ def test_native_obstacle_preserves_second_search_result(root, index):
         assert retry["status"] == "found" and retry["data"]["passage_count"] > 0
         assert len(facts.tools) == 2 and facts.delivery["answer"] == quote
         assert facts.delivery["citations"][0]["opened"]
+
+
+def _assert_receipt_mismatch(db, run, slot, *, decision=None, **changes):
+    from evals.product_reader import read_steps
+
+    for field, wrong in changes.items():
+        db.execute("BEGIN")
+        db.execute(
+            """UPDATE runtime_calls SET checkpoint=json_set(checkpoint,?,json(?))
+               WHERE turn_id=? AND step=?""",
+            ("$." + field, json.dumps(wrong), run, decision or slot),
+        )
+        assert read_steps(db, run, "visible")["receipts"][slot] == {"state": "unsupported"}, field
+        db.rollback()
+
+
+def test_native_interaction_receipts_require_their_own_plan_and_reply(root, case):
+    from evaluation.test_chat import wait
+    from evaluation.test_native_transport import proposal
+    from test_tool_waits import ask, reply
+
+    from evals.chat import Chat
+    from evals.evidence import collect
+    from evals.product_reader import read_steps
+
+    item = card(case)
+    batch, (key,), profile = fixed_batch(root, item)
+    goal = dict(quote="help", kind="answer", check="private-criterion")
+    choices = iter(
+        [
+            proposal("declare_goal", "goal-id", json.dumps(dict(items=[goal]))),
+            proposal("update_plan", "plan-id", json.dumps(dict(steps=["私有步骤", "回答"]))),
+            proposal("ask_user", "question-id", json.dumps(ask()["arguments"])),
+            dict(
+                text="普通回答。",
+                citations=[],
+                review=dict(items=[dict(quote="help", status="done")], missing=[]),
+            ),
+        ]
+    )
+    with (
+        fixed_model(lambda _: next(choices)) as model,
+        instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        chat = Chat(app, batch, key)
+        run = chat.send("help", "questions")
+        pending = wait(app, run, "waiting")["chat_runtime"]["pending"]
+        chat.respond(run, reply(pending))
+        wait(app, run)
+        facts = collect(app, run, batch.read(key))
+        assert [t["tool"] for t in facts.tools] == ["declare_goal", "update_plan", "ask_user"]
+        assert [t["status"] for t in facts.tools] == ["ok"] * 3
+        goal_call, plan, question = facts.tools
+        with closing(connect(app.root)) as db:
+            ledger = read_steps(db, run, "visible")
+            assert all(r == {"state": "ok"} for r in ledger["receipts"].values())
+            exported = str(ledger) + str(facts.tools) + str(batch.read(key))
+            for marker in ("private-criterion", "私有步骤", "使用哪一组教材", "先讲第一章"):
+                assert marker not in exported
+            _assert_receipt_mismatch(
+                db,
+                run,
+                goal_call["step"],
+                count=2,
+                goal_revision=2,
+                revision=True,
+                tool="update_plan",
+            )
+            _assert_receipt_mismatch(
+                db, run, plan["step"], binding="wrong", revision=99, steps=["错误步骤"]
+            )
+            slot = question["step"]
+            _assert_receipt_mismatch(db, run, slot, tool="resume_learning")
+            _assert_receipt_mismatch(
+                db,
+                run,
+                slot,
+                decision=question["plan_step"],
+                tool_version="2.0.0",
+                binding_digest="wrong",
+            )
+            for change in (
+                "UPDATE runtime_answers SET receipt=json_set(receipt,'$.revision',999)",
+                "UPDATE runtime_answers SET answer=json_set(answer,'$.answers[0].question_id','wrong')",
+                "DELETE FROM runtime_answers",
+            ):
+                db.execute("BEGIN")
+                db.execute(change + " WHERE turn_id=?", (run,))
+                assert read_steps(db, run, "visible")["receipts"][slot] == {"state": "unsupported"}
+                db.rollback()
+
+
+def test_native_learning_handoff_receipt_is_bound_to_the_original_goal(tmp_path):
+    from test_agent_loop import answer, call
+    from test_chat_web_sources import spec
+    from test_task_handoff import workspace
+
+    from evals.product_reader import read_steps
+
+    with workspace(tmp_path, call("resume", "resume_learning"), answer("可继续原题。")) as (app, _):
+        app.seed("代数", "private-issue")
+        url = submit(app.client, app.api, spec("resume", "继续代数待答题"))
+        observed(app.client, url, "completed")
+        run = url.rsplit("/", 1)[1]
+        with closing(connect(tmp_path)) as db:
+            ledger = read_steps(db, run, "visible")
+            (slot,) = ledger["receipts"]
+            assert ledger["receipts"][slot] == {"state": "ok"}
+            assert "private-issue" not in str(ledger)
+            _assert_receipt_mismatch(
+                db,
+                run,
+                slot,
+                tool="ask_user",
+                goal_revision=2,
+                binding="wrong",
+                **{"handoff.next": "select", "handoff.refs": [], "handoff.issue_id": None},
+            )
