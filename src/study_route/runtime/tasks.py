@@ -148,12 +148,13 @@ def revise(db: sqlite3.Connection, task_id: str, expected_revision: int, goal: d
     return expected_revision
 
 
-def authorized_start(db, task):
+def authorized_start(db, task, *, include_editions=False):
     """The receipt remains anchored on the first turn, authority may move forward."""
     row = db.execute(
         """SELECT turn_id FROM agent_task_segments WHERE task_id=? AND progress='unblocked'
-           AND receipt LIKE 'consent:%' ORDER BY rowid DESC LIMIT 1""",
-        (task["id"],),
+           AND (receipt LIKE 'consent:%' OR (? AND receipt LIKE 'editions:%'))
+           ORDER BY rowid DESC LIMIT 1""",
+        (task["id"], include_editions),
     ).fetchone()
     return row[0] if row else task["scope_turn_id"]
 

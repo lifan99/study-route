@@ -161,6 +161,18 @@ class ChatGateway(TurnGateway):
             )
             object.__setattr__(self, "route_id", route)
 
+    @property
+    def native_tools(self):
+        from study_route.agent.chat_model import supports_native
+
+        model = self.model
+        return bool(
+            model
+            and supports_native(
+                model.route_id, getattr(model, "model", ""), getattr(model, "config_revision", "")
+            )
+        )
+
     def model_project(self, pid):
         return self.all_model_projects or pid in self.allowed_projects
 
@@ -271,6 +283,32 @@ class ChatGateway(TurnGateway):
                 raise Failure("scope_changed")
             return verified, pinned
         return None, pinned
+
+    def refresh_materials(self, db, task):
+        from . import task_inputs
+
+        pid, tid = task["project_id"], task["current_turn_id"]
+        if editions := self._refreshed_editions(db, pid, tid):
+            return editions, task_inputs.reusable_passages(db, task, editions)
+        return None
+
+    def _refreshed_editions(self, db, pid, tid):
+        """Only an explicit resume can follow replacements within the same library grant."""
+        frozen = scope.load_pin(db, pid, tid)
+        if not frozen or not frozen.editions:
+            return None
+        try:
+            current = scope.refresh(db, frozen)
+            if current.editions == frozen.editions:
+                return None
+            ctx, verified = chat_context.checked_context(
+                db, pid, tid, policy=self.library_policy(db, pid), purpose="resume"
+            )
+            if ctx.get("source") or verified != frozen.editions:
+                raise Failure("scope_changed")
+            return current.editions
+        except (scope.ScopeChanged, Failure) as exc:
+            raise Conflict("资料范围已改变，请核对并重新授权") from exc
 
     def library_policy(self, db, pid):
         return scope.Policy(
@@ -1101,13 +1139,35 @@ class NativeHost:
         with closing(ex.open_db()) as db:
             db.execute("BEGIN")
             ex.review_goal(db)
-            self.ports.guard(db, ex.pid, tid, action="send")
             raw = json.loads(row["result"])
+            previous = (
+                scope.load_pin(db, ex.pid, tid)
+                if tid != ex.tid and not row.get("before_consent")
+                else None
+            )
+            viewer = None
+            if previous and previous.editions != self.frozen["editions"]:
+                # The decision window and its result have different dependencies.
+                # A search can have been issued before the first sight of a retired page.
+                if bound.channel not in ("local", "read", "write"):
+                    return None
+                from . import task_inputs
+
+                if bound.channel != "write" and not task_inputs.current_result(
+                    raw, self.frozen["editions"]
+                ):
+                    return None
+                viewer = tool_scope.stored_scope(db, ex.tid)
+                task_inputs.check_decision(db, viewer, tid, row["step"])
+            else:
+                self.ports.guard(db, ex.pid, tid, action="send")
             if bound.channel == "write":
                 receipt = raw["receipt"]
                 if (
                     receipt.get("area") == "file"
-                    and not effect_visibility.project(db, ex.pid, tid, row["effect_id"])["visible"]
+                    and not effect_visibility.project(
+                        db, ex.pid, tid, row["effect_id"], viewer=viewer
+                    )["visible"]
                 ):
                     raise Failure("scope_changed")
                 return ToolResult(

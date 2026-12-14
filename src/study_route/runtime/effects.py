@@ -249,12 +249,17 @@ def _instruction(prompt: str, change: Change) -> tuple[int, int] | None:
     return None
 
 
-def _rejected(db, tid, change):
+def _rejected(db, tid, change, *, any_revision=False):
     # Plain clarifications share runtime_answers. CASE guards JSON parsing regardless of join order.
     return db.execute(
         """SELECT 1 FROM runtime_effects e JOIN runtime_waits w USING(turn_id,step)
            JOIN runtime_answers a USING(turn_id,wait_id)
-           WHERE e.turn_id=:tid
+           WHERE e.turn_id IN (
+               SELECT :tid UNION SELECT turn_id FROM agent_task_turns
+               WHERE task_id=(SELECT task_id FROM agent_task_turns WHERE turn_id=:tid)
+           )
+           AND (:any_revision OR json_extract(e.draft,'$.goal_revision') IS NULL
+                OR json_extract(e.draft,'$.goal_revision')=:revision)
            AND CASE WHEN json_valid(a.answer) AND json_extract(w.card,'$.kind')='decision'
                     THEN json_extract(a.answer,'$.choice') END='reject'
            AND json_extract(e.draft,'$.area')=:area
@@ -265,6 +270,8 @@ def _rejected(db, tid, change):
                  AND json_extract(e.draft,'$.operation') IN ('create','overwrite')))""",
         dict(
             tid=tid,
+            revision=change.goal_revision,
+            any_revision=any_revision,
             area=change.area,
             target=change.target,
             operation=change.operation,
@@ -326,6 +333,12 @@ def propose(db, scope: ToolScope, change: Change) -> Decision:
     # One open-ended instruction to create a file never grants a batch of writes.
     if (
         span
+        # Editing the goal can reopen a rejected proposal, but does not sign it.
+        and not (
+            task
+            and task["goal_revision"] > 1
+            and _rejected(db, scope.tid, change, any_revision=True)
+        )
         and not db.execute(
             """SELECT 1 FROM runtime_effects WHERE turn_id IN (
               SELECT ? UNION SELECT turn_id FROM agent_task_turns WHERE task_id=?
@@ -359,7 +372,15 @@ def discard(db, tid, step=None):
             draft = json.loads(raw)
             keep = {
                 k: draft[k]
-                for k in ("area", "operation", "effect_id", "digest", "instruction_span", "refs")
+                for k in (
+                    "area",
+                    "operation",
+                    "effect_id",
+                    "digest",
+                    "instruction_span",
+                    "refs",
+                    "goal_revision",
+                )
                 if k in draft
             }
             keep["target_hash"] = hashlib.sha256(draft["target"].encode()).hexdigest()

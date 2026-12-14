@@ -789,3 +789,190 @@ def test_slash_session_authorizes_only_its_own_library_selection(tmp_path):
         assert listing(c, url, "team")[0]["scope_diff"] == []
         tasks = c.get(url + "/chat-tasks", params={"session_id": "team/tasks"}).json()["tasks"]
         assert tasks[0]["scope_diff"] == ["selection"]
+
+
+def test_rejected_write_cannot_change_filename_in_next_segment(tmp_path):
+    from test_workspace_files import endpoint
+
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    seed(tmp_path, pid, "A.md", "原内容")
+    prompt = "整理为文件，保存在这里"
+    script = NativeScript(
+        [
+            call("first", "write_file", path="A.md", operation="create", content="内容"),
+            call("listing", "list_files"),
+            call("second", "write_file", path="B.md", operation="create", content="内容"),
+            review(prompt),
+            answer("已保存"),
+        ]
+    )
+    with chat_client(tmp_path, url, script=script, gateway_options=dict(max_model_calls=3)) as c:
+        run = submit(c, url, spec("segments", prompt, limits={"max_model_calls": 6}))
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        c.post(run + "/tool-response", json=choice(card, "reject")).raise_for_status()
+        observed(c, run, "completed")
+        (task,) = listing(c, url)
+        assert task["current_turn_id"] != task["original_turn_id"]
+        observed(c, url + "/runs/activity/" + task["current_turn_id"], "completed")
+        assert len(script.requests) >= 3
+        assert [(f["path"], f["version"]) for f in c.get(endpoint(pid)).json()["files"]] == [
+            ("A.md", 1)
+        ]
+
+
+def test_edit_after_rejection_requires_a_new_decision(tmp_path):
+    from test_tool_waits import ask
+    from test_workspace_files import endpoint
+
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid, "A.md", "原内容")
+    url = base(pid)
+    prompt = "整理为文件，保存在这里"
+    revised = prompt + "，使用短句"
+    script = NativeScript(
+        [
+            call("first", "write_file", path="A.md", operation="create", content="内容"),
+            call("question", "ask_user", **ask()["arguments"]),
+            call("retry", "write_file", path="B.md", operation="create", content="短句"),
+            review(revised),
+        ]
+    )
+    with chat_client(tmp_path, url, script=script) as c:
+        run = submit(c, url, spec("revision", prompt))
+        first = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        c.post(run + "/tool-response", json=choice(first, "reject")).raise_for_status()
+        observed(c, run, "waiting")
+        (task,) = listing(c, url)
+        command(c, url, task, "amend", text=revised).raise_for_status()
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["target"] == "B.md"
+        assert [f["path"] for f in c.get(endpoint(pid)).json()["files"]] == ["A.md"]
+        c.post(
+            run + "/tool-response", json=choice(card) | {"command_id": "approve-revised"}
+        ).raise_for_status()
+        observed(c, run, "completed")
+        assert {f["path"] for f in c.get(endpoint(pid)).json()["files"]} == {"A.md", "B.md"}
+
+
+def test_directory_uses_only_selected_libraries(tmp_path):
+    from contextlib import closing
+
+    from test_library_revocation import put, setup_library
+
+    from study_route.db import connect
+    from study_route.source_library import catalog, selection
+
+    pid, a, _ = setup_library(tmp_path)
+    with closing(connect(tmp_path)) as db, db:
+        b = catalog.create(db, "第二个库")
+        put(db, tmp_path, b, "unselected.txt", b"unselected content")
+        selection.set_defaults(db, pid, [a, b])
+    url = base(pid)
+    script = NativeScript([call("dir", "kb_files"), answer("有一份资料 private33.txt")])
+    with chat_client(tmp_path, url, script=script) as c:
+        recipient = c.get(url + "/chat-recipient").json()["revision"]
+        body = spec(
+            "subset",
+            "请列出资料库的目录",
+            selection={"mode": "selected", "library_ids": [a]},
+            recipient_revision=recipient,
+        )
+        observed(c, submit(c, url, body), "completed")
+        assert len(script.requests) == 2
+        assert "private33.txt" in str(script.requests[1]) and "unselected.txt" not in str(
+            script.requests
+        )
+
+
+def test_resume_after_replacement_reuses_current_evidence_only(tmp_path):
+    from contextlib import closing
+
+    from test_agent_loop import facts, output
+    from test_library_revocation import put, setup_library
+
+    from study_route.db import connect
+
+    pid, lid, _ = setup_library(tmp_path)
+    with closing(connect(tmp_path)) as db, db:
+        put(db, tmp_path, lid, "A.txt", b"anchorsignal FIRST")
+        put(db, tmp_path, lid, "B.txt", b"anchorsignal SECOND")
+    url = base(pid)
+    prompt = "请新建进度.md，内容为开始，再查找 anchorsignal 和 quartzsignal"
+    waiting, release = Event(), Event()
+
+    class Replacement(NativeScript):
+        def __call__(self, request):
+            response = super().__call__(request)
+            if len(self.requests) == 4:
+                waiting.set()
+                assert release.wait(15)
+            return response
+
+    replies = [
+        call("write", "write_file", path="进度.md", operation="create", content="开始"),
+        call("a", "search_materials", query="anchorsignal"),
+        call("c", "search_materials", query="quartzsignal"),
+        answer("停在这里"),
+        call("new", "search_materials", query="quartzsignal"),
+    ]
+    script = Replacement(replies)
+    with chat_client(tmp_path, url, script=script) as c:
+        run = submit(
+            c,
+            url,
+            spec(
+                "replace",
+                prompt,
+                tools=["materials"],
+                limits={"max_model_calls": 10, "max_searches": 3},
+            ),
+        )
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        c.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        try:
+            assert waiting.wait(12)
+            assert "REV-TEXT" in str(script.requests[-1])
+            (task,) = listing(c, url)
+            command(c, url, task, "pause").raise_for_status()
+        finally:
+            release.set()
+        observed(c, run, "interrupted")
+        with closing(connect(tmp_path)) as db, db:
+            new = put(db, tmp_path, lid, "private33.txt", b"quartzsignal NEW-TEXT")
+            passage = db.execute(
+                "select id from material_passages where material_id=? and version=?",
+                (new.material_id, new.version),
+            ).fetchone()[0]
+        quote = "quartzsignal NEW-TEXT"
+        replies.extend(
+            [
+                answer(
+                    dict(
+                        text=quote,
+                        review=dict(items=[dict(quote=prompt, status="done")], missing=[]),
+                        citations=[dict(passage_id=passage, quote=quote)],
+                    )
+                ),
+                answer(
+                    dict(
+                        answers_question=True,
+                        checks=[dict(claim=0, verdict="supported", sources=[0])],
+                    )
+                ),
+            ]
+        )
+        (paused,) = listing(c, url)
+        resumed = command(c, url, paused, "resume").raise_for_status().json()
+        assert resumed["task_id"] == task["task_id"]
+        current = url + "/runs/activity/" + resumed["current_turn_id"]
+        assert current != run
+        assert resumed["budget"]["remaining"]["max_searches"] == 1
+        done = observed(c, current, "completed")
+        assert "REV-TEXT" not in str(script.requests[4:])
+        assert facts(script.requests[4])["searches"] == ["anchorsignal"]
+        assert "FIRST" in str(script.requests[4]) and "SECOND" in str(script.requests[4])
+        with closing(connect(tmp_path)) as db:
+            assert db.execute("select count(*) from workspace_file_commits").fetchone()[0] == 1
+        assert done.get("reason") is None, done
+        assert output(c, current)["sources"][0]["passage_id"] == passage

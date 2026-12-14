@@ -48,6 +48,22 @@ def pin(db, pid, sid, policy, *, choice=None):
         if not requested <= ids:
             raise ScopeChanged("所选资料库超出会话可用范围")
         ids = requested
+    return _snapshot(db, pid, sid, policy, ids)
+
+
+def refresh(db, frozen: Pin) -> Pin:
+    """Recheck only the original grant, never widen it to session defaults."""
+    ids = set(frozen.grants)
+    if not ids <= selection.effective(db, frozen.pid, frozen.sid):
+        raise ScopeChanged("所选资料库已不可用")
+    policy = Policy(True, frozen.route, frozen.vision)
+    current = _snapshot(db, frozen.pid, frozen.sid, policy, ids)
+    if current.grants != frozen.grants or current.owners != frozen.owners:
+        raise ScopeChanged("资料库授权或成员已改变")
+    return current
+
+
+def _snapshot(db, pid, sid, policy, ids):
     rows = db.execute(
         """SELECT id,library_id,version FROM current_materials
     WHERE library_id IN (SELECT value FROM json_each(?)) ORDER BY id""",

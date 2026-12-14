@@ -14,6 +14,8 @@ export const runStates: Record<RunState, string> = {
 };
 
 export const runReasons: Record<string, string> = {
+  web_search_empty: '网页检索没有找到可核对的结果', web_search_unavailable: '网页检索服务暂时不可用',
+  web_search_not_allowed: '本次任务未获网页检索许可', web_search_revoked: '网页检索许可已撤销',
   waiting_model:'当前模型仅支持普通聊天。请更换支持工具调用的模型。', model_output_invalid:'模型答复未通过核验',
   budget_exhausted: '已达到本次运行的执行上限', model_unavailable: '模型暂时不可用',
   invalid_output: '生成内容未通过核对', source_gap: '报告有来源缺口', chapter_gap: '教材有未完成章节',
@@ -39,6 +41,7 @@ export function taskState(task:TaskView) {
     if (task.state === 'running') return '正在暂停';
     if (task.pause_reason === 'restart') return '等待继续';
     if (task.pause_reason === 'preempted') return '插队暂停';
+    if (task.pause_reason === 'waiting_model') return '等待切换到支持工具的模型';
     if (task.pause_reason === 'authorization') return '等待核对授权';
     return '已暂停';
   }

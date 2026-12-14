@@ -316,3 +316,22 @@ def test_cancel_releases_slot_without_changing_pinned_scope(tmp_path):
         after = tasks.snapshot(db, pid, task_id)
         assert dict(ledger.scope(db, after["scope_turn_id"])) == frozen
         assert after["generation"] == 1 and after["active"] == 1
+
+
+def test_blocked_admission_revision_is_stable_before_worker_starts(tmp_path):
+    from test_task_api import base, command, listing, spec
+    from test_task_api import submit as submit_chat
+
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    script = NativeScript([])
+    options = dict(allowed_projects=frozenset(), open_admission=True)
+    with chat_client(
+        tmp_path, url, script=script, start_worker=False, gateway_options=options
+    ) as client:
+        submit_chat(client, url, spec("blocked", "你好"))
+        (task,) = listing(client, url)
+        assert task["pause_reason"] == "authorization"
+        assert worker(tmp_path, pid, script).claim() is None
+        command(client, url, task, "cancel").raise_for_status()
+        assert not script.requests

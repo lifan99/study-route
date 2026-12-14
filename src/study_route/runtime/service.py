@@ -253,6 +253,10 @@ class TurnService:
         self.projection.reserve(db, project_id, tid, req, editions)
         if self._task_chat and req.capability == "chat":
             task_commands.pin(db, tid)
+            # A known admission blocker must be visible before the first task read.
+            # Otherwise the worker can invalidate a just-issued cancellation revision.
+            if ledger.scope(db, tid)["dispatch_blocker"]:
+                task_commands.pause_revoked(db, task_commands.current(db, tid))
         return store.snapshot(store.transition(db, self, row, "queued"))
 
     def _admit_activity(self, db, project_id, req, cap):
@@ -374,6 +378,23 @@ class TurnService:
             task_budget.configure_requested(db, task["id"], cmd.limits, cap)
         choice = cmd.selection
         if not choice and not cmd.recipient_revision:
+            if task["state"] == "interrupted" and not set(diff["changes"]) - {"budget"}:
+                refresh = getattr(cap.ports, "refresh_materials", None)
+                if refresh and (materials := refresh(db, task)):
+                    old = store.load(db, pid, tid)
+                    if old["capability_version"] != cap.version:
+                        raise Conflict("原聊天版本不可继续")
+                    effects.discard(db, tid)
+                    db.execute(
+                        "UPDATE runtime_calls SET state='canceled' WHERE turn_id=? AND state='prepared'",
+                        (tid,),
+                    )
+                    try:
+                        self._start_segment(
+                            db, task, old, "unblocked", "editions:" + tid, materials
+                        )
+                    except gateway.Failure as exc:
+                        raise Conflict("仍有未结算的操作或缺少可用额度") from exc
             return
         if (
             not choice
@@ -849,6 +870,11 @@ class TurnService:
             receipt == "effect:" + e["effect_id"] for e in goal["effects"]
         ):
             raise gateway.Failure("external_result_unknown")
+        return self._start_segment(db, task, row, progress, receipt)
+
+    def _start_segment(self, db, task, row, progress, receipt, materials=None):
+        editions, passages = materials or (None, None)
+        tid = row["id"]
         successor = uuid4().hex
         new = db.execute(
             """INSERT INTO runtime_turns(id,project_id,capability,capability_version,replay_safe,prompt,phase)
@@ -858,13 +884,21 @@ class TurnService:
         ).fetchone()
         db.execute(
             """INSERT INTO runtime_gateway_scopes
-               SELECT ?,selection,editions,limits_json,route_id,dispatch_blocker
+               SELECT ?,selection,coalesce(?,editions),limits_json,route_id,dispatch_blocker
                FROM runtime_gateway_scopes WHERE turn_id=?""",
-            (successor, tid),
+            (successor, json.dumps(editions) if editions is not None else None, tid),
         )
         db.execute("INSERT INTO agent_task_turns VALUES(?,?)", (successor, task["id"]))
-        self.projection.continue_chat(db, tid, successor)
-        if refs := ledger.evidence(db, tid):
+        refs = ledger.evidence(db, tid)
+        self.projection.continue_chat(db, tid, successor, editions)
+        if editions is not None:
+            refs = [
+                ref
+                for ref in refs
+                if ref["passage_id"] in passages
+                and editions.get(ref["material_id"]) == ref["version"]
+            ]
+        if refs:
             db.execute(
                 """INSERT INTO runtime_calls(turn_id,step,state,generation,checkpoint)
                           VALUES(?,'search.seed','completed',0,?)""",
@@ -932,6 +966,14 @@ class TurnService:
                 return True
             if isinstance(claim.capability, gateway.GatewayCapability):
                 result = decision if isinstance(decision, gateway.Outcome) else gateway.Outcome()
+                if (
+                    self._task_chat
+                    and row["capability"] == "chat"
+                    and result.reason == "waiting_model"
+                ):
+                    task_commands.wait_for_model(db, claim.turn_id)
+                    store.transition(db, self, row, "interrupted", reason="waiting_model")
+                    return True
                 if self._task_chat and row["capability"] == "chat" and result.continuation:
                     db.execute("SAVEPOINT successor")
                     try:

@@ -432,7 +432,7 @@ class Execution:
         goal = tasks.goal(db, self.tid)
         if not self._native_guard():
             return goal
-        origin = tasks.authorized_start(db, current)
+        origin = tasks.authorized_start(db, current, include_editions=True)
         if origin != current["scope_turn_id"]:
             # This consent covers the goal being continued, not superseded user input.
             goal["original"] = store.load(db, self.pid, origin)["prompt"]

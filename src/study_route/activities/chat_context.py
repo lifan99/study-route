@@ -554,9 +554,10 @@ def check_task_editions(db, ctx, refs):
         if not ctx.get("library_pin"):
             raise Failure("scope_changed")
         frozen = scope.Pin(**ctx["library_pin"])
-        current = scope.pin(db, frozen.pid, frozen.sid, scope.Policy(True, frozen.route))
-        if current.owners != frozen.owners or current.grants != frozen.grants:
-            raise Failure("scope_changed")
+        try:
+            scope.refresh(db, frozen)
+        except scope.ScopeChanged as exc:
+            raise Failure("scope_changed") from exc
     mids = set()
     for ref in refs:
         if ref.startswith(("material:", "edition:")):

@@ -73,7 +73,7 @@ function TaskRow({task, owner, project, session, onCommand, refresh, recipient, 
   const effects = task.results.filter(r => r.area && r.applied !== false);
   const authChanged = task.scope_diff.some(diff => diff !== 'budget');
   const viewOptions = authChanged ? 'authorize' : options;
-  const needsConsent = authChanged || task.pause_reason === 'authorization';
+  const needsConsent = authChanged || task.pause_reason === 'authorization' || task.pause_reason === 'waiting_model';
   const replace = edit?.kind === 'replace';
   const changed = edit?.revision !== task.revision;
   const target = replace ? text.trim() : (task.goal + '\n' + text.trim());

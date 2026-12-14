@@ -38,7 +38,6 @@ def activity_routes(
     r = APIRouter(prefix="/api/projects/{project_id}")
 
     from study_route.activities.chat_turn import ChatGateway
-    from study_route.agent.chat_model import supports_native
     from study_route.api.chat_history import history_routes
     from study_route.api.chat_tasks import task_routes
     from study_route.runtime.gateway import GatewayCapability
@@ -68,10 +67,7 @@ def activity_routes(
         efforts = reasoning_efforts(project_id)
         native = {}
         if gateway and gateway.model:
-            model = gateway.model
-            native["native_tools"] = supports_native(
-                model.route_id, getattr(model, "model", ""), getattr(model, "config_revision", "")
-            )
+            native["native_tools"] = gateway.native_tools
         return [
             {
                 "name": name,

@@ -371,8 +371,41 @@ def test_unsupported_route_is_text_only(tmp_path):
         tmp_path, base(pid), script=script, gateway_options=dict(model=gate)
     ) as client:
         observed(client, submit(client, base(pid), spec("hello", "你好")), "completed")
-        observed(client, submit(client, base(pid), spec("job", "请保存为笔记.md")), "failed")
+        from test_task_api import command, listing
+
+        url = base(pid)
+        run = submit(client, url, spec("job", "请保存为笔记.md"))
+        observed(client, run, "interrupted")
+        task = next(t for t in listing(client, url) if t["current_turn_id"] == run.split("/")[-1])
+        assert task["pause_reason"] == "waiting_model" and "resume" not in task["allowed"]
+        assert command(client, url, task, "resume").status_code == 409
     assert len(script.requests) == 1 and "tools" not in script.requests[0]
+    supported = NativeScript(
+        [
+            call("write", "write_file", path="笔记.md", operation="create", content="内容"),
+            review("请保存为笔记.md"),
+        ]
+    )
+    with chat_client(tmp_path, url, script=supported) as client:
+        resumed = next(t for t in listing(client, url) if t["task_id"] == task["task_id"])
+        assert "resume" in resumed["allowed"] and resumed["pause_reason"] == "waiting_model"
+        assert command(client, url, resumed, "resume").status_code == 409
+        revision = client.get(url + "/chat-recipient").json()["revision"]
+        result = (
+            command(
+                client,
+                url,
+                resumed,
+                "resume",
+                recipient_revision=revision,
+                selection={"mode": "inherit", "digest": resumed["scope_digest"], "memory": True},
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert result["task_id"] == task["task_id"]
+        observed(client, url + "/runs/activity/" + result["current_turn_id"], "completed")
+        assert len(supported.requests) == 2
 
 
 def test_repeat_partial_then_full_window_has_real_coverage(tmp_path):

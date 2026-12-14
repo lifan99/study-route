@@ -257,7 +257,7 @@ def _queue_position(db, task):
     ).fetchone()[0]
 
 
-def _controls(db, task, changes, recipient):
+def _controls(db, task, changes, recipient, native_tools):
     from study_route.runtime import task_commands
 
     allowed = ["explain"]
@@ -270,6 +270,8 @@ def _controls(db, task, changes, recipient):
     if task["pause_reason"]:
         # A blocked admission needs an explicit new grant. Until an operator
         # makes a recipient available, even that form cannot resume the task.
+        if task["pause_reason"] == "waiting_model" and not native_tools:
+            return allowed
         if "egress" in changes and not recipient["recipient"]:
             return allowed
         if (
@@ -345,7 +347,7 @@ def _task_details(db, runtime, task, turn, view):
 def task_view(db, runtime, task, *, acknowledgement=False):
     """Project the live turn separately from its immutable submission and user commands."""
     from study_route.runtime import task_budget, task_commands
-    from study_route.workflows import PUBLIC_REASONS, TaskView
+    from study_route.workflows import EVIDENCE_GAPS, PUBLIC_REASONS, TaskView
 
     from . import tool_scope
 
@@ -357,7 +359,7 @@ def task_view(db, runtime, task, *, acknowledgement=False):
     recipient = tool_scope.status(db, pid, ports)
     state = task["state"]
     reason = turn["reason"] if turn["reason"] in PUBLIC_REASONS else None
-    if state == "completed" and reason in {"partial", "missing_evidence", "unverified_evidence"}:
+    if state == "completed" and (reason == "partial" or reason in EVIDENCE_GAPS):
         state = "partial"
     view = TaskView(
         task_id=key,
@@ -378,7 +380,9 @@ def task_view(db, runtime, task, *, acknowledgement=False):
         scope_diff=diff["changes"],
         scope_digest=diff["digest"],
         recipient_revision=recipient["revision"],
-        allowed=_controls(db, task, diff["changes"], recipient),
+        allowed=_controls(
+            db, task, diff["changes"], recipient, getattr(ports, "native_tools", False)
+        ),
     )
     if not acknowledgement:
         view.progress = [

@@ -738,3 +738,27 @@ test('返回会话后旧页面收到 409，继续写乙不能覆盖已退回的�
   await expect(page.getByLabel('模型调用上限')).toHaveValue('4');
   expect(api.posts).toHaveLength(1);
 });
+
+test('工具模型不可用时保留原任务，切换后先核对授权', async ({page}) => {
+  const waiting:Task = {...proposal,...paused,state:'interrupted',pause_reason:'waiting_model',reason:'waiting_model'};
+  const api = await scenario(page,[{...waiting,allowed:['explain','cancel','amend']}]);
+  api.native = false;
+  await page.goto(chat);
+  await expect(page.getByText('等待切换到支持工具的模型',{exact:true})).toBeVisible();
+  await expect(button(page,'继续任务')).toHaveCount(0);
+  api.native = true;
+  api.tasks = [waiting];
+  await page.reload();
+  await expect(button(page,'核对本任务授权')).toBeEnabled();
+  await expect(button(page,'继续任务')).toHaveCount(0);
+  expect(api.commands).toEqual([]);
+});
+
+test('网页查空后刷新仍能看到部分完成和原因', async ({page}) => {
+  await scenario(page,[{...proposal,...paused,state:'partial',reason:'web_search_empty',pause_reason:null,allowed:['explain']}]);
+  await page.goto(chat);
+  await expect(page.getByText('网页检索没有找到可核对的结果')).toBeVisible();
+  await page.reload();
+  await expect(page.getByText('部分完成',{exact:true})).toBeVisible();
+  await expect(page.getByText('网页检索没有找到可核对的结果')).toBeVisible();
+});

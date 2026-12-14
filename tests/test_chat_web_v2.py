@@ -358,6 +358,12 @@ def test_provider_empty_known_failure_and_unknown_are_distinct(tmp_path, respons
         tid, url = submit_web(client, pid)
         result = observed(client, url, phase)
         assert result["reason"] == reason
+        if phase == "completed":
+            from test_task_api import listing
+
+            (task,) = listing(client, f"/api/projects/{pid}", "s")
+            assert task["state"] == "partial" and task["reason"] == reason
+            assert not any(r["kind"] == "answer" for r in task["results"])
         assert not result["external_sources"]
         assert "private" not in str(result)
         assert submit_web(client, pid)[0] == tid

@@ -190,6 +190,40 @@ def inherited_inputs(db, tid, refs):
     raise Failure("scope_changed")
 
 
+def current_result(raw, editions):
+    """A query can be valid even though the returned page has since changed."""
+    refs = list(raw if isinstance(raw, list) else raw["refs"])
+    if isinstance(raw, dict) and (page := raw.get("information", {}).get("page_ref")):
+        refs.append(page)
+    return bool(refs) and all(editions.get(r["material_id"]) == r["version"] for r in refs)
+
+
+def check_decision(db, viewer, tid, step):
+    tool_scope.check_origin(db, viewer, tid, ("upstream:" + key(tid, step), WINDOW), None)
+
+
+def reusable_passages(db, task, editions):
+    """Do not seed a new segment from searches derived from a retired window."""
+    from study_route.runtime import tasks
+
+    _, live, _ = _scan(db, task["id"], set(), live=True)
+    rows = db.execute(
+        """SELECT a.turn_id,p.step,c.checkpoint FROM agent_task_turns a
+           JOIN runtime_calls p USING(turn_id)
+           JOIN runtime_calls c ON c.turn_id=p.turn_id AND c.step=json_extract(p.checkpoint,'$.slot')
+           WHERE a.task_id=? AND a.rowid >= (SELECT rowid FROM agent_task_turns WHERE turn_id=?)
+           AND p.state='completed' AND c.state='completed'
+           AND (c.step GLOB 'search.*' OR c.step GLOB 'read.*')""",
+        (task["id"], tasks.authorized_start(db, task)),
+    )
+    keep = set()
+    for tid, step, raw in rows:
+        if key(tid, step) in live and current_result(result := json.loads(raw), editions):
+            refs = result if isinstance(result, list) else result["refs"]
+            keep.update(r["passage_id"] for r in refs)
+    return keep
+
+
 def _revisions(db, tid):
     """Cross-check delivered files against immutable intents before considering a revision."""
     expected = {r["effect_id"] for _, r in effects.applied(db, tid, tool="write_file")}

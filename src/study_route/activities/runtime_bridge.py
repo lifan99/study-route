@@ -6,6 +6,7 @@ import time
 
 from study_route.runtime import interactions, tasks
 from study_route.runtime.contracts import ActivitySubmission, Denied, Submission
+from study_route.workflows import EVIDENCE_GAPS
 
 from . import chat_context, learning_handoff
 from .jobs import Request
@@ -158,19 +159,24 @@ class ActivityProjection:
                 defer_history=tasks.is_task_turn(db, turn_id),
             )
 
-    def continue_chat(self, db, tid, successor):
-        """Copy only the frozen admission. Never refresh history or expand a task grant."""
+    def continue_chat(self, db, tid, successor, editions=None):
+        """Carry the grant forward. A new edition may invalidate prior chat quotes."""
+        updated = json.dumps(editions) if editions is not None else None
         db.execute(
             """INSERT INTO activity_runs(id,project_id,request_id,activity,spec,editions,state,engine_version)
-               SELECT ?,project_id,?,activity,json_set(spec,'$.request_id',?),editions,'queued',2
+               SELECT ?,project_id,?,activity,json_set(spec,'$.request_id',?),coalesce(?,editions),'queued',2
                FROM activity_runs WHERE id=?""",
-            (successor, successor, successor, tid),
+            (successor, successor, successor, updated, tid),
         )
         db.execute(
             """INSERT INTO runtime_chat_context
-               SELECT ?,parent,memory,epoch,json_set(context,'$.tool_scope.tid',?)
+               SELECT ?,CASE WHEN ? IS NULL THEN parent END,memory,epoch,
+               json_set(CASE WHEN ? IS NULL THEN context ELSE
+                 json_set(context,'$.editions',json(?),'$.library_pin.editions',json(?),
+                          '$.history',json_array(),'$.history_ids',json_array(),'$.previous_quotes',json_array())
+               END,'$.tool_scope.tid',?)
                FROM runtime_chat_context WHERE turn_id=?""",
-            (successor, successor, tid),
+            (successor, updated, updated, updated, updated, successor, tid),
         )
         db.execute(
             "INSERT INTO chat_epochs SELECT ?,epoch FROM chat_epochs WHERE run_id=?",
@@ -239,16 +245,7 @@ class ActivityProjection:
         if text is not None:
             kind = (
                 "insufficient_evidence"
-                if row["capability"] == "chat"
-                and reason
-                in {
-                    "missing_evidence",
-                    "unverified_evidence",
-                    "web_search_not_allowed",
-                    "web_search_revoked",
-                    "web_search_unavailable",
-                    "web_search_empty",
-                }
+                if row["capability"] == "chat" and reason in EVIDENCE_GAPS
                 else "answer"
             )
             output = {"kind": kind, "text": text, "sources": json.loads(row["sources"])}

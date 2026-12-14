@@ -12,7 +12,19 @@ RunKind = Literal["study", "activity"]
 RunState = Literal[
     "queued", "running", "waiting", "completed", "partial", "failed", "canceled", "interrupted"
 ]
+EVIDENCE_GAPS = frozenset(
+    {
+        "missing_evidence",
+        "unverified_evidence",
+        "web_search_not_allowed",
+        "web_search_revoked",
+        "web_search_unavailable",
+        "web_search_empty",
+    }
+)
 PUBLIC_REASONS = {
+    *EVIDENCE_GAPS,
+    "waiting_model",
     "awaiting_confirmation",
     "confirm_proposal",
     "confirm_outline",
@@ -31,8 +43,6 @@ PUBLIC_REASONS = {
     "canceled",
     "material_changed",
     "scope_changed",
-    "missing_evidence",
-    "unverified_evidence",
     "execution_failed",
     "external_result_unknown",
     "capability_changed",

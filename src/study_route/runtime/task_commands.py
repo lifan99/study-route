@@ -110,6 +110,10 @@ def _hold(db, task, reason, other=None):
     )
 
 
+def wait_for_model(db, tid):
+    _hold(db, current(db, tid), "waiting_model")
+
+
 def activate(db, task, ports=None):
     """At admission to the slot, compare a fresh view with the immutable original."""
     if task["pause_reason"] or task["pending"]:
@@ -272,7 +276,13 @@ def _execute(db, task, cmd, ports, publisher):
             (task["project_id"], task["session_id"], task["id"]),
         ).fetchone():
             raise Conflict("会话中已有执行任务")
-        if cmd.has_task_options:
+        if task["pause_reason"] == "waiting_model" and (
+            not getattr(ports, "native_tools", False)
+            or not cmd.selection
+            or not cmd.recipient_revision
+        ):
+            raise Conflict("请先选择支持工具的模型并确认授权")
+        if cmd.has_task_options or (publisher and state == "interrupted"):
             if not publisher:
                 raise Conflict("请从任务入口确认范围和额度")
             publisher.resume_options(db, task, cmd)
