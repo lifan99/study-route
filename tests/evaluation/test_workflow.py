@@ -442,8 +442,23 @@ def test_revocation_before_first_dispatch_blocks_native_model(root, case):
         assert not facts.delivery["visible"] and QUOTE not in facts.model_dump_json()
 
 
-def test_deadline_applies_before_next_send_even_when_driver_is_delayed(root, case):
+@pytest.mark.parametrize("rollback_s", [0, 30])
+def test_deadline_applies_before_next_send_even_when_driver_is_delayed(
+    root, case, monkeypatch, rollback_s
+):
     import time
+
+    from evals import workflow
+
+    # Simulate a backward clock adjustment after submission, including for
+    # the separate worker process, without changing the host clock.
+    clock = SimpleNamespace(offset=rollback_s)
+    if rollback_s:
+        monkeypatch.setattr(
+            workflow,
+            "time",
+            SimpleNamespace(time=lambda: time.time() + clock.offset, sleep=time.sleep),
+        )
 
     data = workflow_card(case, "solve").model_dump(mode="json")
     data["user"]["timeout_s"] = 2
@@ -452,6 +467,7 @@ def test_deadline_applies_before_next_send_even_when_driver_is_delayed(root, cas
 
     def slow_plan(packet):
         if packet["stage"] == "solve_plan":
+            clock.offset = 0
             time.sleep(2.1)
         return native_reply(packet)
 
@@ -469,6 +485,10 @@ def test_deadline_applies_before_next_send_even_when_driver_is_delayed(root, cas
         (facts,) = play(app, item, batch, key)
         assert [p["stage"] for p in model.packets] == ["solve_plan"]
         assert facts.product["blocked"][0]["reason"] == "evaluation_deadline"
+        assert facts.product["timed_out"]
+        if rollback_s:
+            events = {e["event"]: e["value"] for e in batch.read(key)}
+            assert events["workflow:progress:initial"]["timed_out"]
         assert len(facts.sent) == len(batch.snapshot()["calls"]) == 1
 
 

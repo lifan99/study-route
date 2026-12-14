@@ -37,6 +37,15 @@ CREATE TABLE conflicts (
 """
 
 
+def deadline_expired(
+    deadline: float | None, monotonic_deadline: float | None, *, now: float
+) -> bool:
+    """A backward wall-clock adjustment must not extend the elapsed-time budget."""
+    return (deadline is not None and now >= deadline) or (
+        monotonic_deadline is not None and time.monotonic() >= monotonic_deadline
+    )
+
+
 def _private(path: Path, *, directory: bool = False) -> None:
     info = path.lstat()
     expected = stat.S_IFDIR | 0o700 if directory else stat.S_IFREG | 0o600
@@ -281,6 +290,7 @@ class Journal:
         call: str,
         *,
         deadline: float | None = None,
+        monotonic_deadline: float | None = None,
         owner_alive: Callable[[], bool] | None = None,
     ) -> bool:
         """Claim the single handoff to transport. A crash after this point is pending."""
@@ -291,7 +301,7 @@ class Journal:
             if paused or spent + held > self.cap:
                 return False
             # Acquiring the SQLite writer lock can itself cross the deadline.
-            expired = deadline is not None and time.time() >= deadline
+            expired = deadline_expired(deadline, monotonic_deadline, now=time.time())
             detached = owner_alive is not None and not owner_alive()
             changed = db.execute(
                 "UPDATE calls SET state=? WHERE id=? AND state='registered'",

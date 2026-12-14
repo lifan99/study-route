@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-本地分支 `codex/agent-planning-fix` 已切换普通聊天执行入口。**T17 实现已完成，已暂停。修正测试后的整套验收留待项目负责人本地复跑。** 整分支终审待完整验收后另行进行。所有演练只用了隔离副本、合成内容、固定模型、模拟 HTTP 和本机回环地址。未操作用户数据库，未调用付费服务，未推送、合并或部署。
+本地分支 `codex/agent-planning-fix` 已切换普通聊天执行入口。**T17 已实现。交接后复跑发现测评超时问题，现已修复并通过针对性复验，完整复验待执行。** 整分支终审待完整验收后另行进行。所有演练只用了隔离副本、合成内容、固定模型、模拟 HTTP 和本机回环地址。未操作用户数据库，未调用付费服务，未推送、合并或部署。
 
 | 节点 | Git 对象 |
 |---|---|
@@ -16,6 +16,21 @@
 | 该候选代码树 | `e94be8660944fe132fba625d7e603e29d914a08f` |
 
 用 `git diff --stat 1b341d4..9d0485e` 查看 T17 的改动。下文先列阶段测试及回退证据，最后列本轮结果与完整复跑命令。
+
+## 交接后复跑与超时修复
+
+`93079a3` 上六条命令串行执行。原两项 `test_study_fences` 已确认通过。`make check` 为 2,730 通过、4 跳过、1 失败，`make check-evals` 为 972 通过、1 失败，均退出 2。两次均在 `test_deadline_applies_before_next_send_even_when_driver_is_delayed` 失败。其余四条命令退出 0。日志见私有证据目录下的 `rerun-93079a3-7E2WJ9/`。
+
+两份合成账本显示规划分别用时 2,111 和 2,140 毫秒，超出 2 秒上限后又发出三次模拟请求。单独执行原用例时未复现。通过在提交后模拟系统时钟回拨，修复前重现了该现象。原始记录没有直接捕获系统校时事件，无法据此确定当时的系统行为。
+
+新工作流提交保留绝对截止时间，并记录同一主机的单调时钟截止点。进度查询、重试、工作进程和取得写锁后的最终发送检查均以先到的时间为准。旧记录继续使用已有的绝对截止时间。此次只修改离线评测和对应测试，没有改变产品 Agent 循环。
+
+在隔离环境执行下列命令，分别通过 127 项和 8 项，范围有重叠。两个时钟场景均只发送一次规划请求。最后发送前超时会释放预算预留。修改文件的 Ruff 检查、格式检查和 Git 差异检查通过。修复后尚未重跑整套验收。
+
+```bash
+python -m pytest -q -rs --tb=short tests/evaluation/test_{workflow,transport,journal,sandbox}.py
+STUDYROUTE_REQUIRE_BROWSER=1 python -m pytest -v --tb=short tests/evaluation/test_workflow.py::test_deadline_applies_before_next_send_even_when_driver_is_delayed tests/evaluation/test_transport.py::test_expiry_while_claiming_budget_never_sends_or_keeps_hold tests/evaluation/test_recovery.py::test_resume_deadline_preserves_original_result tests/evaluation/test_recovery.py::test_simulator_cannot_dispatch_after_the_chat_deadline
+```
 
 ## 入口与边界
 
@@ -107,7 +122,7 @@ WSL Ubuntu，Python 3.12.3、SQLite 3.45.1、pytest 9.2.0、Ruff 0.17.6、Node 2
 
 `make check` 的两处失败都在 `tests/test_study_fences.py`。第一处是模拟时钟缺少工作进程使用的单调计时方法。第二处是字段清单缺少 T12 新增的三个可选项。提交 `9d0485e` 只更新这个测试文件，保留实际 SQLite 锁等待和过期后不得发布的检查。另核对旧请求省略可选值、非聊天请求拒用这些选项和相对导入的模块边界。先单独复现两项失败，修改后两项通过，该文件共 18 项通过。
 
-跳过的是两项真实模型检查、本机语音引擎和扫描 OCR。相关结果来自日志与收集顺序。日志 `t17-{check,check-evals,e2e}-dce9f2a.{log,exit}` 保留原始结果。针对性结果在 `.superpowers/sdd/2026-12-14-agent-core/t17-fences-*.log`。修复后没有重新执行整套检查。该提交与 `dce9f2a` 之间没有生产代码或公共接口变化。
+跳过的是两项真实模型检查、本机语音引擎和扫描 OCR。相关结果来自日志与收集顺序。日志 `t17-{check,check-evals,e2e}-dce9f2a.{log,exit}` 保留原始结果。针对性结果在 `.superpowers/sdd/2026-12-14-agent-core/t17-fences-*.log`。该阶段修复后只做了定向检查，后来在 `93079a3` 上的完整复跑见文首。该提交与 `dce9f2a` 之间没有生产代码或公共接口变化。
 
 ### 本地完整复跑
 

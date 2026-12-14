@@ -645,20 +645,26 @@ def test_auxiliary_escaped_marker_blocks_delivery_and_bills_failed_once(setup):
     assert "marker" not in str(env.journal.read(KEY))
 
 
-def test_expiry_while_claiming_budget_never_sends_or_keeps_hold(setup, monkeypatch):
+@pytest.mark.parametrize("rollback", [False, True])
+def test_expiry_while_claiming_budget_never_sends_or_keeps_hold(setup, monkeypatch, rollback):
     import time
 
     from evals import journal
 
     env = setup()
-    clock = SimpleNamespace(now=time.time())
+    clock = SimpleNamespace(now=time.time(), elapsed=0.0)
     env.ctx = replace(env.ctx, deadline=clock.now + 1)
-    monkeypatch.setattr(journal, "time", SimpleNamespace(time=lambda: clock.now))
+    if rollback:
+        env.ctx = replace(env.ctx, monotonic_deadline=1.0)
+    monkeypatch.setattr(
+        journal, "time", SimpleNamespace(time=lambda: clock.now, monotonic=lambda: clock.elapsed)
+    )
     reserve = Journal.reserve
 
     def delayed(*args, **kwargs):
         ok = reserve(*args, **kwargs)
-        clock.now += 2
+        clock.now += -30 if rollback else 2
+        clock.elapsed += 1
         return ok
 
     monkeypatch.setattr(Journal, "reserve", delayed)

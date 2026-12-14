@@ -2,6 +2,7 @@
 
 import os
 import time
+from time import monotonic
 from uuid import uuid4
 
 import httpx
@@ -13,7 +14,7 @@ from .journal import Journal
 from .observations import Observation
 from .policy import grant_for
 from .profile import _digest
-from .sandbox import Instance, _database, _events, _references
+from .sandbox import Instance, _database, _events, _references, workflow_expired
 
 
 def _inventory(app):
@@ -74,6 +75,9 @@ def _submit(app, node, events):
         before=_inventory(app),
         editions=editions,
         tools=tools,
+        # Driver and worker share the host's monotonic clock. Keep the wall
+        # deadline too so resuming a submission never grants a fresh timeout.
+        monotonic_deadline=monotonic() + app.case.user.timeout_s,
         deadline=time.time() + app.case.user.timeout_s,
     )
     app.journal.put(app.key, "workflow:submit", submit)
@@ -102,7 +106,7 @@ def _progress(app, run, submit):
         terminal = page["state"] not in {"queued", "running"} and not (
             page["state"] == "interrupted" and page["reason"] == "worker_lost"
         )
-        late = prior["timed_out"] if prior else time.time() >= submit["deadline"]
+        late = prior["timed_out"] if prior else workflow_expired(submit, time.time())
         if terminal or late:
             # Record the first terminal observation, or the first timeout even
             # if cancellation isn't available. A restart must not regrade either.
@@ -144,7 +148,7 @@ def _may_retry(app, node, page, job, submit):
         and job["workflow_state"] == page["state"]
         and job["id"] == page["run_id"]
         and job["editions"] == submit["editions"]
-        and time.time() < submit["deadline"]
+        and not workflow_expired(submit, time.time())
         and not _events(app.journal, app.key)["workflow:progress:initial"]["timed_out"]
         and "workflow:command:retry" not in _events(app.journal, app.key)
         and any(s["unavailable"] and not s["text"].strip() for s in job["output"]["sections"])

@@ -426,7 +426,10 @@ class _Guard(httpx.BaseTransport):
         self.journal.put(ctx.key, event + "dispatch", intent.model_dump(mode="json"))
         try:
             if not self.journal.mark_sent(
-                ctx.call_id, deadline=ctx.deadline, owner_alive=self.owner_alive
+                ctx.call_id,
+                deadline=ctx.deadline,
+                monotonic_deadline=ctx.monotonic_deadline,
+                owner_alive=self.owner_alive,
             ):
                 block("claim")
         except TimeoutError:

@@ -49,6 +49,7 @@ class CallContext:
     task_id: Id | None = None
     goal_revision: NonNegativeInt | None = None
     max_tokens: NonNegativeInt | None = None
+    monotonic_deadline: float | None = None
 
 
 class Window(BaseModel):

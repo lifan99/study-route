@@ -38,7 +38,7 @@ from study_route.tracing.calls import CallKey
 from . import fixtures, product_reader, web_snapshot
 from .capabilities import native_issues
 from .cases import Case, Key, Obj, _dump
-from .journal import Journal, _private
+from .journal import Journal, _private, deadline_expired
 from .observations import CallContext
 from .policy import grant_for
 from .profile import Profile, _digest, require_current
@@ -148,13 +148,18 @@ def _block_call(journal, key, call_id, reason):
     raise ModelFailure(reason)
 
 
+def workflow_expired(submit, now):
+    # Older submissions only recorded an absolute deadline.
+    return deadline_expired(submit["deadline"], submit.get("monotonic_deadline"), now=now)
+
+
 def _workflow_limit(journal, key, events, request, call_id):
     # Native activities run independently of the polling client. Their own
     # teaching budget is larger; this evaluation also counts pre-restart calls.
     submit = events.get("workflow:submit")
     if not submit or submit["request_id"] != request:
         reason = "authorization"
-    elif time.time() >= submit["deadline"]:
+    elif workflow_expired(submit, time.time()):
         reason = "evaluation_deadline"
     elif (
         sum(
@@ -195,6 +200,7 @@ def _context(journal, key, case, root, data):
         case.scene.entry == "chat" and memory and not case.scene.memory_enabled
     ):
         grant = replace(grant, enabled=False)
+    monotonic_deadline = None
     if case.scene.entry == "chat":
         if reason := _chat_intent(journal, key, case, data, events, request, spec=spec, turn=turn):
             _block_call(journal, key, call_id, reason)
@@ -202,6 +208,7 @@ def _context(journal, key, case, root, data):
     else:
         _workflow_limit(journal, key, events, request, call_id)
         deadline = events["workflow:submit"]["deadline"]
+        monotonic_deadline = events["workflow:submit"].get("monotonic_deadline")
     if (
         case.scene.entry == "chat"
         and case.scene.fault == "before_answer"
@@ -236,6 +243,7 @@ def _context(journal, key, case, root, data):
         request_id=request,
         step_id=step,
         deadline=deadline,
+        monotonic_deadline=monotonic_deadline,
         call_key=identity,
         max_tokens=cap,
         task_id=task,
