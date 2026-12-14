@@ -5,7 +5,7 @@ import os
 from contextlib import closing, contextmanager
 
 import pytest
-from chat_activity_client import chat_client
+from chat_activity_client import chat_client, continue_after_restart
 from test_activity_runs import observed, submit
 from test_chat_read_tools import request_tool
 from test_chat_tool_planning import ModelScript, answer_plan, setup
@@ -13,6 +13,7 @@ from test_chat_web_sources import spec
 from test_library_revocation import setup_library
 from test_materials import pdf_bytes
 from test_mixed_evidence import QUOTE, SUMMARY, history
+from test_native_protocol import choice as native_choice
 from test_public_search import PROMPT, mode, web
 from test_runtime_kernel import observed as runtime_observed
 from test_tool_effects import choice
@@ -107,6 +108,7 @@ def test_collision_preview_and_races(tmp_path, decide):
         assert c.get(item(pid, fid)).text == "原文"
     with routine(tmp_path, pid, script) as c:
         assert c.get(run).json()["chat_runtime"]["pending"] == card
+        continue_after_restart(c, base(pid), run=run)
         if decide == "cancel":
             c.post(run + "/cancel").raise_for_status()
         elif decide == "revoke":
@@ -145,7 +147,9 @@ def test_collision_preview_and_races(tmp_path, decide):
 
 def test_new_append_delete_and_final_failure(tmp_path):
     pid, _, _ = setup(tmp_path, None)
-    script = plans(write(), answer=lambda _: {"malformed": "failure after write"})
+    script = plans(
+        write(), answer=lambda _: native_choice(finish="length", content="failure after write")
+    )
     with routine(tmp_path, pid, script) as c:
         run = submit(c, base(pid), spec("new", "创建" + NAME))
         receipt = get_effect(c, run, "failed")
@@ -168,8 +172,39 @@ def test_new_append_delete_and_final_failure(tmp_path):
         card = observed(c, run, "waiting")["chat_runtime"]["pending"]
         assert card["preview"]["operation"] == "delete"
         c.post(run + "/tool-response", json=choice(card)).raise_for_status()
-        assert get_effect(c, run)["operation"] == "delete"
+        # The earlier append is in the implicit history. Its evidence cannot be
+        # replayed once this object has disappeared. Preserve the committed effect.
+        page = observed(c, run, "failed")
+        assert page["reason"] == "scope_changed"
+        (effect,) = page["chat_runtime"]["effects"]
+        assert effect["operation"] == "delete" and effect["applied"] and not effect["can_open"]
+        assert not effect["visible"] and "target" not in effect
+        with closing(connect(tmp_path)) as db:
+            steps = list(
+                db.execute(
+                    "SELECT step,attempts FROM runtime_calls WHERE turn_id=? ORDER BY rowid",
+                    (page["run_id"],),
+                )
+            )
+            assert [tuple(row) for row in steps] == [("plan.0", 1), ("write.1", 1)]
         assert c.get(item(pid, fid, 2)).status_code == 404
+
+
+def test_confirmed_delete_without_a_stale_history_finishes_once(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, NAME, "原文")
+    script = plans(write("delete", content=""))
+    with routine(tmp_path, pid, script) as c:
+        run = submit(c, base(pid), spec("delete", "删除文件" + NAME))
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["operation"] == "delete"
+        body = choice(card)
+        c.post(run + "/tool-response", json=body).raise_for_status()
+        receipt = get_effect(c, run)
+        assert receipt["operation"] == "delete" and receipt["visible"] and not receipt["can_open"]
+        c.post(run + "/tool-response", json=body).raise_for_status()
+        assert get_effect(c, run) == receipt and len(script.requests) == 2
+        assert c.get(item(pid, fid)).status_code == 404
 
 
 def test_own_read_then_overwrite_preserves_receipt_no_reuse(tmp_path):
@@ -236,7 +271,6 @@ def test_commit_rechecks_material_and_web_then_revalidates_offline(tmp_path, inv
         tmp_path,
         base(pid),
         script=script,
-        chat_tool_protocol=3,
         web=lambda q: [SUMMARY],
         chat_web_transport=Fake(page(b"<p>Use a connection pool.</p>")),
     ) as c:
@@ -361,6 +395,7 @@ def test_recover_after_publish(tmp_path, point, monkeypatch):
     assert len(original) == 1
     inode = original[0].stat().st_ino
     with routine(tmp_path, pid, script) as c:
+        continue_after_restart(c, base(pid), run=run)
         runtime_observed(
             c, run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/"), "completed"
         )
@@ -406,17 +441,24 @@ def test_newer_target_and_tombstone_win(tmp_path, conflict, monkeypatch):
         copy.replace(obj)
     elif conflict == "newer":
         seed(tmp_path, pid, NAME, "newer")
-    with chat_client(
-        tmp_path, base(pid), script=script, chat_tool_protocol=3, start_worker=False
-    ) as c:
+    with chat_client(tmp_path, base(pid), script=script, start_worker=False) as c:
         if conflict == "revoked":
             set_access(c, pid, False)
         if conflict == "cancel":
             c.post(run + "/cancel").raise_for_status()
     with routine(tmp_path, pid, script) as c:
-        expected = {"cancel": "canceled", "revoked": "failed"}.get(
-            conflict, "reconciliation_required"
-        )
+        if conflict == "revoked":
+            from test_task_api import listing
+
+            (task,) = listing(c, base(pid), "private-chat")
+            assert not task["active"] and task["pause_reason"] in {"restart", "authorization"}
+            assert not c.get(run).json()["chat_runtime"].get("effects")
+            assert c.get(endpoint(pid)).json()["files"] == [] and script.plan_calls == 1
+            assert c.post(run + "/cancel").is_success
+            return
+        if conflict != "cancel":
+            continue_after_restart(c, base(pid), run=run)
+        expected = {"cancel": "canceled"}.get(conflict, "reconciliation_required")
         runtime_observed(
             c, run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/"), expected
         )
@@ -458,6 +500,7 @@ def test_intent_cannot_redirect_the_previously_approved_path(tmp_path, monkeypat
     with closing(connect(tmp_path)) as db, db:
         db.execute("UPDATE workspace_file_intents SET path='other.md'")
     with routine(tmp_path, pid, script) as c:
+        continue_after_restart(c, base(pid), run=run)
         snapshot = run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/")
         result = runtime_observed(c, snapshot, "reconciliation_required")
         assert result["allowed_actions"] == ["cancel"]
@@ -490,9 +533,7 @@ def test_canceled_staging_discarded_at_reopen(tmp_path, point, monkeypatch):
     script = plans(write())
     run = interrupt(tmp_path, pid, script, point, monkeypatch)
     folder = tmp_path / "workspace-files" / pid
-    with chat_client(
-        tmp_path, base(pid), script=script, chat_tool_protocol=3, start_worker=False
-    ) as c:
+    with chat_client(tmp_path, base(pid), script=script, start_worker=False) as c:
         c.post(run + "/cancel").raise_for_status()
     with routine(tmp_path, pid, script) as c:
         assert not c.get(endpoint(pid)).json()["files"]
@@ -590,6 +631,7 @@ def test_recover_edits_once(tmp_path, point, operation, prompt, approval, monkey
         else:
             assert not old.exists() and row[0] == 2
     with routine(tmp_path, pid, script) as c:
+        continue_after_restart(c, base(pid), run=run)
         snapshot = run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/")
         runtime_observed(c, snapshot, "completed")
         receipt = get_effect(c, run)
@@ -632,6 +674,7 @@ def test_recovery_rejects_equal_byte_prior_substitution(tmp_path, monkeypatch, a
     other.write_bytes(old.read_bytes())
     other.replace(old)
     with routine(tmp_path, pid, script) as c:
+        continue_after_restart(c, base(pid), run=run)
         snapshot = run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/")
         runtime_observed(c, snapshot, "reconciliation_required")
         assert old.read_bytes() == b"same"
@@ -651,7 +694,7 @@ def test_reclaim_uncommitted_stage_only_with_operation_proof(tmp_path, monkeypat
     os.setxattr(unowned, "user.studyroute.effect", b"9" * 32)
     alias = folder / ("2" * 32 + ".0")
     alias.symlink_to(unowned)
-    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3, start_worker=False):
+    with chat_client(tmp_path, base(pid), script=script, start_worker=False):
         assert not stage.exists()
         assert unowned.read_bytes() == b"unowned" and alias.is_symlink()
 
@@ -717,9 +760,7 @@ def test_versioned_cancel_only_reclaims_bound_candidate(tmp_path, monkeypatch, c
     script = plans(write())
     run = interrupt(tmp_path, pid, script, "object", monkeypatch)
     (obj,) = (tmp_path / "workspace-files" / pid).iterdir()
-    with chat_client(
-        tmp_path, base(pid), script=script, chat_tool_protocol=3, start_worker=False
-    ) as c:
+    with chat_client(tmp_path, base(pid), script=script, start_worker=False) as c:
         snapshot = run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/")
         revision = c.get(snapshot).raise_for_status().json()["revision"]
         cmd = {"action": "cancel", "expected_revision": revision, "command_id": "cancel-v2"}
@@ -787,11 +828,12 @@ def test_closed_draft_loses_all_candidate_copies_before_restart(tmp_path, monkey
                 c.post(run + "/tool-response", json=choice(card, "reject")).json()
                 == response.json()
             )
+            continue_after_restart(c, base(pid), run=run)
             next_card = observed(c, run, "waiting")["chat_runtime"]["pending"]
             c.post(run + "/tool-response", json=reply(next_card)).raise_for_status()
             observed(c, run, "completed")
             assert script.packets[-1]["tool_results"][0]["status"] == "rejected"
-            assert script.stages == ["plan", "plan", "plan", "answer"]
+            assert script.stages == ["decide"] * 3
         assert "DISCARDED-SECRET" not in str(script.packets)
         assert c.get(item(pid, fid)).text == "PREVIOUS-CONTENT"
 
@@ -808,6 +850,7 @@ def test_revocation_only_discards_affected_waits(tmp_path):
         assert c.post(runs[0] + "/tool-response", json=choice(one)).status_code == 409
         assert c.get(runs[1]).json()["chat_runtime"]["pending"] == other
     with two(tmp_path, a, b, script) as c:
+        continue_after_restart(c, base(b), run=runs[1])
         c.post(runs[1] + "/tool-response", json=choice(other)).raise_for_status()
         receipt = get_effect(c, runs[1])
         assert c.get(item(b, receipt["file_id"])).text == "TWO-UNSENT"

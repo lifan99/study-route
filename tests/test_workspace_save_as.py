@@ -3,6 +3,7 @@
 from contextlib import closing
 
 import pytest
+from chat_activity_client import continue_after_restart
 from test_activity_runs import observed, submit
 from test_chat_read_tools import request_tool
 from test_chat_tool_planning import ModelScript, setup
@@ -38,13 +39,13 @@ def report(packet):
 def test_repeated_save_after_save_as_answers_from_the_only_receipt(tmp_path, target):
     pid, _, _ = setup(tmp_path, None)
     fid = seed(tmp_path, pid, ORIGINAL, "原文")
-    script = plans(
-        write(path=ORIGINAL, content=BODY), write(path=target, content=BODY), answer=report
-    )
+    actions = iter([write(path=ORIGINAL, content=BODY), write(path=target, content=BODY), None])
+    script = ModelScript(lambda *_: next(actions), answer=report)
     with routine(tmp_path, pid, script) as c:
         run = start(c, pid)
         (result,) = observed(c, run, "completed")["chat_runtime"]["effects"]
-        assert script.stages == ["plan", "plan", "answer"]
+        assert script.stages == ["decide"] * 3
+        assert script.packets[-1]["blocked"] == "already_applied"
         assert history(c, base(pid))["text"] == "已另存为晨读-2.md。"
         assert (result["target"], result["version"], result["operation"]) == (COPY, 1, "create")
         assert c.get(item(pid, fid)).text == "原文"
@@ -57,15 +58,18 @@ def test_repeated_save_after_save_as_answers_from_the_only_receipt(tmp_path, tar
 def test_restart_after_save_as_reuses_the_committed_receipt_before_answering(tmp_path, monkeypatch):
     pid, _, _ = setup(tmp_path, None)
     seed(tmp_path, pid, NAME, "原文")
-    script = plans(write(), write(), answer=report)
+    actions = iter([write(), write(), None])
+    script = ModelScript(lambda *_: next(actions), answer=report)
     run = interrupt(tmp_path, pid, script, "receipt", monkeypatch, approval="save_as")
     with routine(tmp_path, pid, script) as c:
         turn = run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/")
+        continue_after_restart(c, base(pid), run=run)
         runtime_observed(c, turn, "completed")
         (effect,) = observed(c, run, "completed")["chat_runtime"]["effects"]
         assert effect["target"] == "笔记/结果-2.md"
         assert history(c, base(pid))["text"] == "已另存为笔记/结果-2.md。"
-        assert script.stages == ["plan", "plan", "answer"]
+        assert script.stages == ["decide"] * 3
+        assert script.packets[-1]["blocked"] == "already_applied"
         assert len(c.get(endpoint(pid)).json()["files"]) == 2
 
 
@@ -105,11 +109,15 @@ def test_save_as_does_not_acknowledge_a_different_request(tmp_path, different):
     seed(tmp_path, pid, ORIGINAL, "原文")
     script = plans(write(path=ORIGINAL, content=BODY), different)
     with routine(tmp_path, pid, script) as c:
-        status = observed(c, start(c, pid), "failed")
-        assert status["reason"] == "scope_changed"
+        append = different["arguments"]["operation"] == "append"
+        status = observed(c, start(c, pid), "failed" if append else "completed")
+        assert status["reason"] == ("scope_changed" if append else "partial")
+        if not append:
+            assert script.packets[-1]["blocked"] == "already_applied"
         (effect,) = status["chat_runtime"]["effects"]
         assert c.get(item(pid, effect["file_id"])).text == BODY
-        assert "answer" not in script.stages
+        assert len(c.get(endpoint(pid)).json()["files"]) == 2
+        assert "不同的新请求" not in (history(c, base(pid))["text"] or "")
 
 
 def test_rejected_save_has_no_success_to_reuse(tmp_path):
@@ -119,7 +127,10 @@ def test_rejected_save_has_no_success_to_reuse(tmp_path):
     with routine(tmp_path, pid, script) as c:
         status = observed(c, start(c, pid, "reject"), "completed")
         assert not status["chat_runtime"].get("effects")
-        assert [r["status"] for r in script.packets[-1]["tool_results"]] == ["rejected", "denied"]
+        from test_tool_effects import write_statuses
+
+        assert write_statuses(tmp_path) == ["rejected", "denied"]
+        assert len(c.get(endpoint(pid)).json()["files"]) == 1
 
 
 def test_repeated_save_cannot_send_a_receipt_after_file_access_was_revoked(tmp_path):
@@ -134,9 +145,14 @@ def test_repeated_save_cannot_send_a_receipt_after_file_access_was_revoked(tmp_p
 
     script = ModelScript(plan)
     with routine(tmp_path, pid, script) as c:
-        status = observed(c, start(c, pid), "failed")
-        assert status["reason"] == "scope_changed"
-        assert script.stages == ["plan", "plan"]
+        from test_task_api import listing
+
+        run = start(c, pid)
+        observed(c, run, "interrupted")
+        (task,) = listing(c, base(pid))
+        assert task["pause_reason"] == "authorization" and not task["active"]
+        assert COPY not in str(task)
+        assert script.stages == ["decide"] * 2
         assert len(c.get(endpoint(pid)).json()["files"]) == 2
 
 
@@ -175,7 +191,14 @@ def test_revocation_after_history_freeze_blocks_the_first_follow_up_send(tmp_pat
         follow_up = submit(c, base(pid), spec("queued", "继续。"))
         set_access(c, pid, False)
         set_access(c, pid, True)
-        claim = service.claim()
-        assert service.finish(claim, service.execute(claim))
-        assert observed(c, follow_up, "failed")["reason"] == "scope_changed"
+        from test_task_api import listing
+
+        assert service.claim() is None
+        (task,) = [
+            t
+            for t in listing(c, base(pid), "private-chat")
+            if follow_up.endswith(t["current_turn_id"])
+        ]
+        assert task["pause_reason"] == "authorization" and not task["active"]
+        assert COPY not in str(task)
         assert not script.packets

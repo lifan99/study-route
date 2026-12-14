@@ -1,10 +1,11 @@
 """Real chat activity, disposable SQLite targets and a fixed offline planner."""
 
+import json
 from contextlib import closing
 from typing import Literal
 
 import pytest
-from chat_activity_client import chat_client, prepare_chat
+from chat_activity_client import chat_client, continue_after_restart, prepare_chat
 from pydantic import BaseModel, ConfigDict
 from test_activity_runs import observed, submit
 from test_chat_clarifications import request
@@ -17,7 +18,7 @@ from study_route.activities import tool_scope
 from study_route.db import connect
 from study_route.runtime import effects
 from study_route.tools import ToolDefinition
-from study_route.tools.catalog import WriteTool
+from study_route.tools.catalog import WriteTool, effect_fact
 
 
 class Suggestion(BaseModel):
@@ -47,7 +48,7 @@ def save(db, scope, change):
     db.execute(
         "INSERT INTO writes VALUES(?,?,?)", (change.effect_id, change.target, change.content)
     )
-    return {"version": "v2"}
+    return {"version": 2}
 
 
 def tool(name, *, stage=None, apply=save):
@@ -61,6 +62,9 @@ def tool(name, *, stage=None, apply=save):
         lambda suggestion, _: suggestion.model_dump(),
         lambda data, _: data,
         WriteTool(tool_scope.for_write, draft, version, apply, stage=stage),
+        project=lambda bound, result: effect_fact(
+            result, matches=(result.receipt or {}).get("area") == bound.arguments.get("area")
+        ),
     )
 
 
@@ -76,17 +80,26 @@ def setup(root, *plans, **callbacks):
         db.execute("CREATE TABLE targets(name TEXT PRIMARY KEY, version TEXT)")
         db.execute("INSERT INTO targets VALUES('旧.md', 'v1')")
         db.execute("CREATE TABLE writes(effect_id TEXT, name TEXT, content TEXT)")
-    items = iter([*plans, {"action": "answer", "source_required": False}])
-    script = ModelScript(lambda *_: next(items))
+    items = iter(plans)
+    script = ModelScript(lambda *_: next(items, None))
     options = dict(
         script=script,
-        chat_tool_protocol=3,
         chat_tool_definitions=(
             tool("save_result", **callbacks),
             tool("alternate_save", **callbacks),
         ),
     )
     return url, options
+
+
+def write_statuses(root):
+    with closing(connect(root)) as db:
+        return [
+            json.loads(row[0])["status"]
+            for row in db.execute(
+                "SELECT checkpoint FROM runtime_calls WHERE step GLOB 'write.*' AND state='completed' ORDER BY rowid"
+            )
+        ]
 
 
 def writes(root):
@@ -204,12 +217,10 @@ def test_authority_is_bound_to_operation(tmp_path, prompt, action, expected):
             assert card["preview"]["content"] == action["arguments"]["content"]
         else:
             status = observed(c, run, "completed")["chat_runtime"]
-            assert options["script"].packets[-1]["tool_results"][0]["status"] == (
-                "applied" if expected == "apply" else "denied"
-            )
+            assert write_statuses(tmp_path) == [("applied" if expected == "apply" else "denied")]
             if expected == "apply":
                 assert history(c, url)["chat_runtime"]["effects"] == status["effects"]
-                assert status["effects"][0]["version"] == "v2"
+                assert status["effects"][0]["version"] == 2
         args = action["arguments"]
         assert writes(tmp_path) == (
             [(args["target"], args["content"])] if expected == "apply" else []
@@ -223,7 +234,7 @@ def test_reject_follows_target_even_after_switching_tools(tmp_path):
         card = observed(c, run, "waiting")["chat_runtime"]["pending"]
         c.post(run + "/tool-response", json=choice(card, "reject")).raise_for_status()
         observed(c, run, "completed")
-        assert [r["status"] for r in options["script"].packets[-1]["tool_results"]] == [
+        assert write_statuses(tmp_path) == [
             "rejected",
             "denied",
         ]
@@ -240,6 +251,7 @@ def test_clarification_cannot_sign_and_duplicate_approval_writes_once(tmp_path):
         assert card["preview"]["kind"] == "preview" and not writes(tmp_path)
     with chat_client(tmp_path, url, **options) as c:
         assert card == c.get(run).json()["chat_runtime"]["pending"]
+        continue_after_restart(c, url, session="reader", run=run)
         endpoint = run + "/tool-response"
         assert c.post(endpoint, json=choice(card, "save_as")).status_code == 409
         body = choice(card)
@@ -320,10 +332,11 @@ def test_commit_rechecks_after_durable_stage_and_rolls_back_on_failure(tmp_path,
         with closing(connect(tmp_path)) as db:
             row = db.execute("""SELECT e.staged,c.state,c.checkpoint FROM runtime_effects e
               JOIN runtime_calls c USING(turn_id,step)""").fetchone()
-            assert tuple(row) == (1, "failed", None)
+            assert tuple(row) == (0 if failure == "revocation" else 1, "failed", None)
 
 
-def test_replay_uses_the_committed_receipt_and_never_repeats_the_intent(tmp_path):
+@pytest.mark.parametrize("area", ["workspace_memory", "file"])
+def test_replay_uses_the_committed_receipt_and_never_repeats_the_intent(tmp_path, area):
     stages = []
 
     def stage(db, scope, change):
@@ -337,21 +350,29 @@ def test_replay_uses_the_committed_receipt_and_never_repeats_the_intent(tmp_path
             "content": "never show",
         }
 
-    url, options = setup(tmp_path, propose(), ask(), stage=stage, apply=apply)
-    prompt = "整理为文件，保存在这里"
+    content = "用中文" if area == "workspace_memory" else "新内容"
+    url, options = setup(
+        tmp_path, propose(area=area, content=content), ask(), stage=stage, apply=apply
+    )
+    prompt = "以后都只在这个项目用中文" if area == "workspace_memory" else "整理为文件，保存在这里"
     with chat_client(tmp_path, url, **options) as c:
         run = submit(c, url, request() | {"prompt": prompt})
         state = observed(c, run, "waiting")["chat_runtime"]
         receipt = state["effects"][0]
-        assert receipt["target"] == "报告.md"
+        assert receipt["target"] == ("工作区记忆" if area == "workspace_memory" else "报告.md")
         assert "private_path" not in receipt and "content" not in receipt
-        assert writes(tmp_path) == [("报告.md", "新内容")]
+        assert writes(tmp_path) == [("报告.md", content)]
         c.post(run + "/tool-response", json=reply(state["pending"])).raise_for_status()
-        assert observed(c, run, "completed")["chat_runtime"]["effects"] == [receipt]
+        # The synthetic extension has no physical workspace file to reopen.
+        # Its committed action is still recorded, but cannot prove file visibility.
+        page = observed(c, run, "failed" if area == "file" else "completed")
+        if area == "file":
+            assert page["reason"] == "scope_changed" and options["script"].plan_calls == 2
+        assert page["chat_runtime"]["effects"] == [receipt]
         assert len(stages) == 1
         assert stages[0].instruction_span == (0, len(prompt))
         assert stages[0].effect_id == receipt["effect_id"]
-        assert writes(tmp_path) == [("报告.md", "新内容")]
+        assert writes(tmp_path) == [("报告.md", content)]
         with closing(connect(tmp_path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             replay = effects.commit_once(db, receipt["effect_id"], lambda: pytest.fail("duplicate"))
@@ -377,7 +398,7 @@ def test_cancel_after_a_write_preserves_receipt_without_stale_grants(tmp_path):
         assert not history(c, url).get("chat_runtime", {}).get("effects")
 
 
-def test_direct_grant_binds_the_staged_draft_and_recovery(tmp_path):
+def test_direct_grant_binds_the_staged_draft_and_recovery(tmp_path, monkeypatch):
     attempts = []
 
     def stage(db, scope, change):
@@ -394,21 +415,48 @@ def test_direct_grant_binds_the_staged_draft_and_recovery(tmp_path):
         assert state["reason"] == "scope_changed" and "effects" not in state["chat_runtime"]
         assert not attempts and not writes(tmp_path)
 
-    # Reopen the interrupted state just after the intent was persisted, before publication.
-    with closing(connect(tmp_path)) as db, db:
-        db.execute("UPDATE runtime_calls SET state='prepared' WHERE step='write.1'")
-        db.execute("UPDATE runtime_turns SET phase='interrupted',reason='worker_lost'")
-    with chat_client(tmp_path, url, **options) as c:
-        # Ignore the previous activity projection until the recovered worker has finished.
+    # Interrupt a second real task between staging and commit. Reopening the application
+    # leaves it paused until a user resumes it. The changed target remains invalid.
+    from contextlib import contextmanager
+
+    from test_workspace_writes import PowerLoss
+
+    from study_route.runtime import worker
+
+    services = []
+
+    @contextmanager
+    def manual(service):
+        services.append(service)
+        yield
+
+    def crash(*args, **kwargs):
+        raise PowerLoss
+
+    root = tmp_path / "recovery"
+    url, options = setup(root, propose(), stage=stage, apply=apply)
+    with monkeypatch.context() as m:
+        m.setattr(worker, "running", manual)
+        with chat_client(root, url, **options) as c:
+            run = submit(c, url, request() | {"prompt": "请保存为报告.md"})
+            worker_service = services[0]
+            claim = worker_service.claim()
+            m.setattr(effects, "commit_once", crash)
+            with pytest.raises(PowerLoss):
+                worker_service.execute(claim)
+    with closing(connect(root)) as db, db:
+        db.execute("update runtime_turns set lease_until=0 where id=?", (claim.turn_id,))
+    with chat_client(root, url, **options) as c:
         turn = run.replace("/api/projects/", "/api/v2/projects/").replace(
             "/runs/activity/", "/turns/"
         )
+        continue_after_restart(c, url, session="reader", run=run)
         runtime_observed(c, turn, "failed")
         state = observed(c, run, "failed")
         assert state["reason"] == "scope_changed" and "effects" not in state["chat_runtime"]
-        assert not attempts and not writes(tmp_path)
+        assert not attempts and not writes(root)
         assert options["script"].plan_calls == 1
-        with closing(connect(tmp_path)) as db:
+        with closing(connect(root)) as db:
             assert db.execute("SELECT generation FROM runtime_turns").fetchone()[0] == 2
 
 
@@ -424,7 +472,7 @@ def test_collision_consumes_create_grant_across_target_and_tool_changes(tmp_path
         if action == "reject":
             observed(c, run, "completed")
             assert not writes(tmp_path)
-            assert options["script"].packets[-1]["tool_results"][-1]["status"] == "denied"
+            assert write_statuses(tmp_path) == ["rejected", "denied"]
         else:
             next_card = observed(c, run, "waiting")["chat_runtime"]["pending"]
             assert next_card["preview"]["target"] == "换名.md"

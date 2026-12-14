@@ -109,7 +109,7 @@ def test_web_page_summary_material_and_file_are_distinct():
     from study_route.activities import chat_web, web_fetch
     from study_route.tools import BoundTool, web_tools
 
-    catalog = chat_tool_catalog(None, None, protocol=4)
+    catalog = chat_tool_catalog(None, None)
     text = "同一句话"
     hit = {"title": "Example", "url": "https://example.org/", "text": text}
     found = chat_web.lookup(lambda _: [hit], "test")
@@ -174,7 +174,7 @@ def test_changed_visible_metadata_with_unchanged_body_is_rejected(tmp_path, fiel
 
 
 def test_only_committed_effect_identifies_a_write():
-    catalog = chat_tool_catalog(None, None, protocol=4)
+    catalog = chat_tool_catalog(None, None)
     bound = bind(catalog, "write_file", path="a.md", operation="create", content="secret")
     data = dict(area="file", operation="create", target="copy.md", version=1)
     receipt = data | {"effect_id": "e", "file_id": "a" * 32, "private": "secret"}
@@ -192,7 +192,9 @@ def test_unknown_information_and_wait_are_private():
 
     from study_route.tools import ToolCatalog
 
-    catalog = ToolCatalog((definition("custom", Directory, lambda *_: None, "probe"),))
+    catalog = ToolCatalog(
+        (replace(definition("custom", Directory, lambda *_: None, "probe"), project=None),)
+    )
     bound = bind(catalog, "custom")
     info = {"kind": "web_page", "private": "secret"}
     fact = catalog.fact(bound, ToolResult("read", information=info, receipt=info))
@@ -208,7 +210,7 @@ def test_only_fitted_probe_entries_become_dependencies(tmp_path):
     from study_route.agent.runtime import MAX_CONTEXT_CHARS
 
     service, _, docs, tid, _ = admitted(tmp_path)
-    catalog = chat_tool_catalog(None, None, protocol=4)
+    catalog = chat_tool_catalog(None, None)
     bound = bind(catalog, "kb_files")
     files = [
         {"id": doc.material_id, "name": key * 500, "version": doc.version}
@@ -237,7 +239,7 @@ def test_search_result_is_local_to_the_slot(tmp_path):
 
     service, _, _, _, _ = admitted(tmp_path)
     execution = service._gateway(service.claim())
-    catalog = chat_tool_catalog(execution.ports, None, protocol=4)
+    catalog = chat_tool_catalog(execution.ports, None)
     context = BindContext(replace(VIEW, may_search_local=True), "", max_local_starts=2)
     search = catalog.get("search_materials")
     one = catalog.bind(search, {"query": "original"}, context)
@@ -250,7 +252,7 @@ def test_search_result_is_local_to_the_slot(tmp_path):
 
 
 def test_invalid_receipt_cannot_establish_an_effect():
-    catalog = chat_tool_catalog(None, None, protocol=4)
+    catalog = chat_tool_catalog(None, None)
     bound = bind(catalog, "write_file", path="a.md", operation="append", content="secret")
     original = dict(
         area="file", operation="append", target="a.md", version=2, effect_id="e", file_id="a" * 32
@@ -261,7 +263,7 @@ def test_invalid_receipt_cannot_establish_an_effect():
 
 
 def test_unavailable_or_malformed_results_do_not_invent_success():
-    catalog = chat_tool_catalog(None, None, protocol=4)
+    catalog = chat_tool_catalog(None, None)
     for name in ("read_memory", "list_files", "kb_files"):
         view = replace(VIEW, may_use_memory=True)
         bound = catalog.bind(catalog.get(name), {}, BindContext(view, ""))
@@ -272,7 +274,7 @@ def test_unavailable_or_malformed_results_do_not_invent_success():
 def test_non_citable_metadata_projections():
     from test_tool_waits import ask
 
-    catalog = chat_tool_catalog(None, None, protocol=4)
+    catalog = chat_tool_catalog(None, None)
     plan = bind(catalog, "update_plan", steps=["核对目录"])
     question = bind(catalog, "ask_user", **ask()["arguments"])
     for bound, kind, data in (
@@ -313,7 +315,7 @@ def test_wrong_or_stale_web_snapshot_never_becomes_a_fact(changed):
     from study_route.activities import chat_web
     from study_route.tools import BoundTool
 
-    catalog = chat_tool_catalog(None, None, protocol=4)
+    catalog = chat_tool_catalog(None, None)
     hit = {"title": "Example", "url": "https://example.org/", "text": "same"}
     found = chat_web.lookup(lambda _: [hit], "q")
     found["hits"][0].update(changed)
@@ -331,7 +333,7 @@ def test_file_receipt_and_slice_survive_only_their_own_window(tmp_path):
 
     service, _, _, tid, _ = admitted(tmp_path, files=True)
     execution = service._gateway(service.claim())
-    catalog = chat_tool_catalog(execution.ports, None, protocol=4)
+    catalog = chat_tool_catalog(execution.ports, None)
     args = dict(file_id="a" * 32, version=1, offset=0)
     read = bind(catalog, "read_file", **args, limit=3)
     fact = catalog.fact(read, catalog.execute(read, execution))
@@ -359,26 +361,29 @@ def test_approved_create_collision_recovers_one_overwrite_fact(tmp_path, monkeyp
     script = plans(write())
     run = interrupt(tmp_path, pid, script, "receipt", monkeypatch, approval="approve")
 
-    # Observe the real replay from the durable write, before protocol 3 displays it.
-    recovered = []
-    execute = ToolCatalog.execute
+    from chat_activity_client import continue_after_restart
+    from test_workspace_files import base
 
-    def capture(catalog, bound, execution):
-        result = execute(catalog, bound, execution)
+    # Observe the restored fact. A completed write must never execute again.
+    recovered = []
+    project = ToolCatalog.fact
+
+    def capture(catalog, bound, result):
         if bound.channel == "write":
             recovered.append((catalog, bound, result))
-        return result
+        return project(catalog, bound, result)
 
-    monkeypatch.setattr(ToolCatalog, "execute", capture)
+    monkeypatch.setattr(ToolCatalog, "fact", capture)
     with routine(tmp_path, pid, script) as c:
         snapshot = run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/")
+        continue_after_restart(c, base(pid), run=run)
         runtime_observed(c, snapshot, "completed")
         (effect,) = observed(c, run, "completed")["chat_runtime"]["effects"]
         assert (effect["file_id"], effect["version"], effect["operation"]) == (fid, 2, "overwrite")
         assert c.get(item(pid, fid, 2)).text == "新内容"
     ((catalog, bound, result),) = recovered
     assert bound.arguments["operation"] == "create"
-    fact = catalog.fact(bound, result)
+    fact = project(catalog, bound, result)
     assert fact.complete and fact.status == "applied"
     assert fact.refs == ("effect:" + effect["effect_id"],)
     assert (fact.data["operation"], fact.data["target"], fact.data["version"]) == (
@@ -388,6 +393,6 @@ def test_approved_create_collision_recovers_one_overwrite_fact(tmp_path, monkeyp
     )
     for change in ({"target": "other.md"}, {"operation": "delete"}, {"version": 1}):
         wrong = replace(result, receipt=result.receipt | change)
-        assert not catalog.fact(bound, wrong).refs
+        assert not project(catalog, bound, wrong).refs
     for status in ("denied", "rejected"):
-        assert not catalog.fact(bound, replace(result, status=status)).refs
+        assert not project(catalog, bound, replace(result, status=status)).refs

@@ -98,7 +98,7 @@ def test_workspace_filtered_before_paging(tmp_path):
         seed(tmp_path, pid, f"课堂/{n:02d}.txt", str(n))
     own = seed(tmp_path, pid)
     script = ModelScript(answer_plan)
-    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base(pid), script=script) as c:
         url = endpoint(pid)
         first = c.get(url, params={"folder": "课堂"}).raise_for_status().json()
         assert len(first["files"]) == 8 and first["next_cursor"]
@@ -171,7 +171,7 @@ def test_reject_path_escape_and_stale_reference(tmp_path, case, monkeypatch):
             obj.write_text("private outsider")
         if case == "fifo":
             os.mkfifo(obj)
-    with chat_client(tmp_path, base(pid), chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base(pid)) as c:
         response = c.get(item(pid, fid))
         assert response.status_code == 404
         assert not any(s in response.text for s in ("SECRET", "private outsider", str(tmp_path)))
@@ -200,10 +200,10 @@ def test_file_evidence_and_revocation(tmp_path):
     foreign = seed(tmp_path, other, text="FOREIGN-SECRET")
     fid = seed(tmp_path, pid)
     script = file_script(fid)
-    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base(pid), script=script) as c:
         tid = submit(c, base(pid), "read", session_id="s")
         result = finish(c, base(pid), tid)
-        assert script.stages == ["plan"] * 4 + ["answer", "verify"]
+        assert script.stages == ["decide"] * 4 + ["verify"]
         assert "file_id" in script.systems[-1]
         directory, search, part = [row["data"] for row in script.packets[-1]["tool_results"]]
         assert directory["files"][0]["file_id"] == fid
@@ -227,7 +227,7 @@ def test_file_evidence_and_revocation(tmp_path):
         assert not finish(c, base(pid), tid).get("text")
         script.packets.clear()
         script._plan = answer_plan
-        script._answer = None
+        script._answer = lambda _: {"text": "已完成。", "citations": []}
         follow = submit(c, base(pid), "after", session_id="s")
         finish(c, base(pid), follow)
         assert "第二段" not in str(script.packets)
@@ -248,7 +248,7 @@ def test_only_visible_slice_can_support_a_quote(tmp_path, wrong):
     pid, _, _ = setup(tmp_path, None)
     fid = seed(tmp_path, pid)
     script = file_script(fid, bad=wrong)
-    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base(pid), script=script) as c:
         result = finish(c, base(pid), submit(c, base(pid), "bad"))
         assert not result["file_sources"] and not result.get("sources")
         assert "第二段" not in result["text"]
@@ -266,7 +266,7 @@ def test_new_version_not_granted_in_old_turn(tmp_path):
         return answer_plan(p, s)
 
     script = ModelScript(next_step)
-    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base(pid), script=script) as c:
         finish(c, base(pid), submit(c, base(pid), "switch"))
         assert not script.packets[-1]["tool_results"][0]["data"]["files"]
         assert c.get(item(pid, fid)).status_code == 404
@@ -277,7 +277,7 @@ def test_derived_file_loses_agent_access_but_not_local_copy(tmp_path):
     pid, _, _ = setup(tmp_path, None)
     fid = seed(tmp_path, pid)
     script = file_script(fid)
-    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base(pid), script=script) as c:
         tid = submit(c, base(pid), "read")
         assert finish(c, base(pid), tid)["file_sources"]
         derived = seed(tmp_path, pid, name="derived.txt", text="sensitive", origins=(tid,))
@@ -286,7 +286,7 @@ def test_derived_file_loses_agent_access_but_not_local_copy(tmp_path):
         script._plan = lambda p, s: (
             answer_plan(p, s) if p["tool_results"] else request_tool("list_files")
         )
-        script._answer = None
+        script._answer = lambda _: {"text": "已完成。", "citations": []}
         finish(c, base(pid), submit(c, base(pid), "inspect"))
         assert "derived.txt" not in json.dumps(script.packets)
         assert c.get(item(pid, derived)).text == "sensitive"
@@ -297,7 +297,7 @@ def test_public_demo_cannot_see_or_change_managed_root(tmp_path, monkeypatch):
     pid, _, _ = setup(tmp_path, None)
     fid = seed(tmp_path, pid)
     monkeypatch.setenv("ZHIBU_SHARED_DEMO", "1")
-    with chat_client(tmp_path, base(pid), chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base(pid)) as c:
         assert c.get(item(pid, fid)).status_code == 404
         project = c.get("/api/projects").json()[0]["id"]
         assert c.get(endpoint(project)).json()["files"] == []
@@ -312,7 +312,7 @@ def test_closed_library_never_leaks_through_another_sessions_file(tmp_path):
 
     pid, lid, _ = setup_library(tmp_path)
     script = ModelScript(search)
-    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base(pid), script=script) as c:
         tid = submit(c, base(pid), "book", session_id="allowed")
         assert finish(c, base(pid), tid)["sources"]
         fid = seed(tmp_path, pid, name="PRIVATE-DERIVATIVE.txt", text="REV-TEXT", origins=(tid,))
@@ -344,7 +344,7 @@ def test_read_cursor_tracks_visible_escaped_text(tmp_path):
         return answer_plan(p, s)
 
     script = ModelScript(plan)
-    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base(pid), script=script) as c:
         finish(c, base(pid), submit(c, base(pid), "escaped"))
         data = script.packets[1]["tool_results"][0]["data"]
         assert data["text"] and data["next_offset"] == len(data["text"]) < len(text)
@@ -361,7 +361,7 @@ def test_read_metadata_never_claims_body(tmp_path, claim):
         lambda p, s: answer_plan(p, s) if p["tool_results"] else request_tool("list_files"),
         answer=lambda p: dict(text=claim, citations=[]),
     )
-    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base(pid), script=script) as c:
         view = finish(c, base(pid), submit(c, base(pid), "names"))
         assert claim not in view["text"]
 
@@ -370,7 +370,7 @@ def test_unsupported_platform_keeps_chat_available(tmp_path, monkeypatch):
     pid, _, _ = setup(tmp_path, None)
     monkeypatch.setattr(paths, "AVAILABLE", False)
     script = ModelScript(answer_plan)
-    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base(pid), script=script) as c:
         cfg = c.get(endpoint(pid)).raise_for_status().json()
         assert not cfg["available"] and cfg["notice"]
         finish(c, base(pid), submit(c, base(pid), "portable"))
@@ -384,7 +384,7 @@ def test_private_entries_filtered_before_model_search_cursor(tmp_path):
 
     pid, _, _ = setup_library(tmp_path)
     script = ModelScript(search)
-    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base(pid), script=script) as c:
         tid = submit(c, base(pid), "input", session_id="book")
         assert finish(c, base(pid), tid)["sources"]
         secret = seed(tmp_path, pid, name="00-hidden.txt", text="目标", origins=(tid,))
@@ -424,9 +424,19 @@ def test_file_access_changed_during_a_model_call_prevents_read(tmp_path):
         return request_tool("read_file", file_id=fid, version=1)
 
     script = ModelScript(revoke)
-    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3) as c:
-        view = finish(c, base(pid), submit(c, base(pid), "late"), "failed")
-        assert view["reason"] == "scope_changed" and script.stages == ["plan"]
+    with chat_client(tmp_path, base(pid), script=script) as c:
+        tid = submit(c, base(pid), "late")
+        finish(c, base(pid), tid, "interrupted")
+        with closing(connect(tmp_path)) as db:
+            task = db.execute(
+                "select active,pause_reason from agent_tasks where current_turn_id=?", (tid,)
+            ).fetchone()
+            assert tuple(task) == (0, "authorization")
+            assert [
+                row[0]
+                for row in db.execute("select step from runtime_calls where turn_id=?", (tid,))
+            ] == ["plan.0"]
+        assert script.stages == ["decide"]
         assert "SECRET" not in str(script.packets)
 
 
@@ -436,14 +446,12 @@ def test_unsupported_content_is_rejected(raw):
         paths.decode(raw)
 
 
-def test_prior_protocol_three_receipt_stays_readable_without_file_grant(tmp_path):
+def test_history_with_missing_file_grant_stays_readable_without_new_permissions(tmp_path):
     from study_route.runtime.gateway import Failure
 
     pid, _, _ = setup(tmp_path, None)
     seed(tmp_path, pid)
-    with chat_client(
-        tmp_path, base(pid), script=ModelScript(answer_plan), chat_tool_protocol=3
-    ) as c:
+    with chat_client(tmp_path, base(pid), script=ModelScript(answer_plan)) as c:
         tid = submit(c, base(pid), "before-files")
         before = finish(c, base(pid), tid)
         with closing(connect(tmp_path)) as db, db:
@@ -471,7 +479,7 @@ def test_shared_file_ancestors_checked_once_per_validation(tmp_path, monkeypatch
     script = ModelScript(
         lambda p, s: answer_plan(p, s) if p["tool_results"] else request_tool("list_files")
     )
-    with chat_client(tmp_path, base(pid), script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base(pid), script=script) as c:
         fids = [seed(tmp_path, pid, "0.txt")]
         for i in range(1, 7):
             tid = submit(c, base(pid), f"round-{i}")
@@ -537,7 +545,7 @@ def test_derived_files_require_the_selected_private_input_and_live_grant(tmp_pat
         return {"import_id": row["id"]}
 
     script = plans(request_tool("list_files"))
-    options = dict(script=script, chat_tool_protocol=3)
+    options = dict(script=script)
     with chat_client(tmp_path, url, private=True, **options) as c:
         source = select(c, "source", "PRIVATE-INPUT")
         other = select(c, "other", "OTHER-INPUT")
@@ -557,13 +565,13 @@ def test_derived_files_require_the_selected_private_input_and_live_grant(tmp_pat
             assert all(x not in str(script.packets) for x in (a, b, "DERIVED", "CHAINED"))
 
     wait = plans(request_tool("read_file", file_id=b, version=1), ask())
-    with chat_client(tmp_path, url, private=True, script=wait, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, url, private=True, script=wait) as c:
         tid = submit(c, url, "waiting", session_id="source", **source)
         run = url + "/runs/activity/" + tid
         card = observed(c, run, "waiting")["chat_runtime"]["pending"]
         assert "LOCAL" in str(wait.packets)
     wait.packets.clear()
-    with chat_client(tmp_path, url, private=False, script=wait, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, url, private=False, script=wait) as c:
         assert "pending" not in c.get(run).json()["chat_runtime"]
         assert c.post(run + "/tool-response", json=reply(card)).status_code == 409
         assert not wait.packets
@@ -577,6 +585,6 @@ def test_derived_files_require_the_selected_private_input_and_live_grant(tmp_pat
             scope = tool_scope.ToolScope(**json.loads(route[0])["tool_scope"])
             with pytest.raises(Failure):
                 tool_scope.require(db, scope, "resume", ())
-    with chat_client(tmp_path, url, private=True, script=wait, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, url, private=True, script=wait) as c:
         assert c.post(run + "/tool-response", json=reply(card)).status_code == 409
         assert not wait.packets

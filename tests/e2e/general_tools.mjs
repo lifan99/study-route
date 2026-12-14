@@ -253,9 +253,13 @@ try {
   assert.ok(queries.every(q => q.q === 'FastAPI' && q.format === 'json'));
   assert.equal(sends.length, 4);
   await page.goto(origin + '/#/projects/' + project + '/chat?session=' + first.session);
-  await expect(first.article).toContainText('原答复暂不可展示');
-  await expect(first.article.getByRole('link', {name:'FastAPI Sessions'})).toHaveCount(0);
-  await expect(first.article).not.toContainText(site.quote);
+  // A saved public snapshot remains readable locally without renewing the network grant.
+  await expect(first.article).toContainText(record.text);
+  await expect(first.article.getByRole('link', {name:'FastAPI Sessions'})).toHaveAttribute('href', related);
+  await expect(first.article).toContainText(site.quote);
+  assert.deepEqual(await get('/fixture'), before);
+  assert.equal(queries.length, 3);
+  assert.equal(sends.length, 4);
   const changedRow = page.locator('.task-row').filter({hasText:'文件操作已生效'});
   await expect(changedRow).toContainText('当前不可打开');
   await expect(changedRow.getByRole('link', {name:'下载'})).toHaveCount(0);

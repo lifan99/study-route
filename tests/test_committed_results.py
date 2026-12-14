@@ -4,18 +4,21 @@ import json
 from contextlib import closing
 
 import pytest
+from chat_activity_client import continue_after_restart
 from test_activity_runs import observed, submit
 from test_chat_read_tools import request_tool
-from test_chat_tool_planning import setup
+from test_chat_tool_planning import ModelScript, setup
 from test_chat_web_sources import spec
+from test_native_protocol import choice as native_choice
 from test_runtime_kernel import observed as runtime_observed
+from test_task_api import listing
 from test_task_commands import issue
 from test_tool_effects import choice
 from test_workspace_files import base, endpoint, item, seed, set_access
 from test_workspace_writes import NAME, interrupt, plans, routine, write
 
 from study_route.db import connect
-from study_route.runtime import task_commands, tasks
+from study_route.runtime import tasks
 from study_route.workspace_files import writes
 
 PATH = "进度.md"
@@ -88,8 +91,13 @@ def test_sibling_revoked_in_same_listing(tmp_path, monkeypatch, revoke):
     monkeypatch.setattr(writes, "after_commit", revoke_after)
     with routine(tmp_path, pid, script) as c:
         run = submit(c, base(pid), spec("append", "追加到" + PATH))
-        page = observed(c, run, "failed")
-        assert page["reason"] == "scope_changed"
+        if revoke == "access":
+            page = observed(c, run, "interrupted")
+            (task,) = listing(c, base(pid))
+            assert not task["active"] and task["pause_reason"] == "authorization"
+        else:
+            page = observed(c, run, "failed")
+            assert page["reason"] == "scope_changed"
         assert len(script.packets) == 3 and sibling in str(script.packets[2])
         (receipt,) = page["chat_runtime"]["effects"]
         assert receipt["applied"] and receipt["version"] == 2
@@ -133,6 +141,7 @@ def test_concurrent_edit_or_lost_response(tmp_path, monkeypatch, point):
         seed(tmp_path, pid, NAME, "外部修改", file_id=fid, version=2)
     with routine(tmp_path, pid, script) as c:
         route = run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/")
+        continue_after_restart(c, base(pid), run=run)
         runtime_observed(c, route, "completed" if point == "receipt" else "reconciliation_required")
         assert c.get(item(pid, fid, 2)).text == (
             BEFORE + MORE if point == "receipt" else "外部修改"
@@ -155,12 +164,12 @@ def test_reply_failed_after_edit(tmp_path):
     script = plans(
         request_tool("read_file", file_id=fid, version=1),
         write("append", PATH, MORE),
-        answer=lambda _: {"malformed": True},
+        answer=lambda _: native_choice(finish="length", content="截断"),
     )
     with routine(tmp_path, pid, script) as c:
         run = submit(c, base(pid), spec("reply", "追加到" + PATH))
         page = observed(c, run, "failed")
-        assert script.stages[-1] == "answer" and page["reason"] != "scope_changed"
+        assert script.stages[-1] == "decide" and page["reason"] == "model_output_truncated"
         (result,) = page["chat_runtime"]["effects"]
         assert result["applied"] and result["visible"] and result["can_open"]
         assert PATH in result["summary"] and "2" in result["summary"]
@@ -185,8 +194,7 @@ def test_task_command_releases_only_invalidated_stage(tmp_path, monkeypatch, kin
     service.after_stop = writes.after_stop
     with service._write() as db:
         (tid, eid) = db.execute("SELECT turn_id,effect_id FROM workspace_file_intents").fetchone()
-        tasks.admit(db, pid, "one", "first", tid, {"prompt": "保存为" + NAME})
-        task_commands.pin(db, tid)
+        assert tasks.is_task_turn(db, tid)
     stage = tmp_path / "workspace-files" / pid / (eid + ".0")
     assert stage.exists()
     issue(service, pid, tid, kind, **({"text": "只读"} if kind == "amend" else {}))
@@ -202,9 +210,15 @@ def test_retired_question_does_not_return_in_later_history(tmp_path):
     fid = seed(tmp_path, pid, PATH, "OLD-SENSITIVE")
     question = ask()
     question["arguments"]["questions"][0]["text"] = "采用 OLD-SENSITIVE 吗？"
-    script = plans(
-        request_tool("read_file", file_id=fid, version=1), question, write("append", PATH, MORE)
+    actions = iter(
+        [
+            request_tool("read_file", file_id=fid, version=1),
+            question,
+            write("append", PATH, MORE),
+            None,
+        ]
     )
+    script = ModelScript(lambda *_: next(actions))
     with routine(tmp_path, pid, script) as c:
         run = submit(c, base(pid), spec("ask", "追加到" + PATH))
         card = observed(c, run, "waiting")["chat_runtime"]["pending"]
@@ -231,8 +245,7 @@ def test_task_cancel_preserves_committed_and_uncertain_objects(tmp_path, monkeyp
     service.after_stop = writes.after_stop
     with service._write() as db:
         tid, eid = db.execute("SELECT turn_id,effect_id FROM workspace_file_intents").fetchone()
-        tasks.admit(db, pid, "one", "first", tid, {"prompt": "保存为" + NAME})
-        task_commands.pin(db, tid)
+        assert tasks.is_task_turn(db, tid)
         if point == "intent":
             db.execute("UPDATE workspace_file_intents SET state='reconciliation_required'")
     (obj,) = (tmp_path / "workspace-files" / pid).iterdir()
@@ -264,34 +277,44 @@ def test_other_session_cannot_retire_a_prior_turns_citations(tmp_path):
                 store.check_refs(db, tool_scope.stored_scope(db, tid), refs)
 
 
-def test_overwrite_retires_directory_query_but_keeps_authorized_entries(tmp_path):
+@pytest.mark.parametrize("independent", [True, False])
+def test_overwrite_retires_directory_query_but_keeps_independent_entries(tmp_path, independent):
     from test_library_revocation import setup_library
 
     pid, _, doc = setup_library(tmp_path)
     fid = seed(tmp_path, pid, PATH, "OLD-SENSITIVE")
-    script = plans(
+    # A directory request made after seeing the old file depends on its contents.
+    # Reading the directory first establishes a separate, still valid fact.
+    choices = [
         request_tool("read_file", file_id=fid, version=1),
-        request_tool("kb_files") | {"arguments": {"name": "OLD-SENSITIVE"}},
-        request_tool("kb_files"),
-        write("overwrite", PATH, MORE),
-    )
+        request_tool("kb_files", name="OLD-SENSITIVE"),
+    ]
+    choices.insert(0 if independent else 2, request_tool("kb_files"))
+    actions = iter([*choices, write("overwrite", PATH, MORE), None])
+    script = ModelScript(lambda *_: next(actions))
     with routine(tmp_path, pid, script) as c:
         run = submit(c, base(pid), spec("directory", "修改" + PATH))
         card = observed(c, run, "waiting")["chat_runtime"]["pending"]
         before = script.packets[-1]["tool_results"]
-        assert before[1]["data"]["name"] == "OLD-SENSITIVE" and before[1]["data"]["files"] == []
-        assert before[2]["data"]["files"][0]["id"] == doc.material_id
+        filtered = before[2 if independent else 1]["data"]
+        assert filtered["name"] == "OLD-SENSITIVE" and filtered["files"] == []
+        assert before[0 if independent else 2]["data"]["files"][0]["id"] == doc.material_id
         c.post(run + "/tool-response", json=choice(card)).raise_for_status()
         page = observed(c, run, "completed")
         assert c.get(item(pid, fid, 2)).text == MORE
-        assert script.stages[4:] == ["plan", "answer"]
+        assert script.stages[4:] == ["decide"]
         for packet in script.packets[4:]:
             assert "OLD-SENSITIVE" not in str(packet)
-            entry = packet["tool_results"][2]["data"]["files"][0]
-            assert (entry["id"], entry["name"]) == (doc.material_id, "private33.txt")
+            entries = [e for r in packet["tool_results"] for e in r["data"].get("files", [])]
+            assert [(e["id"], e["name"]) for e in entries] == (
+                [(doc.material_id, "private33.txt")] if independent else []
+            )
+            assert [r["status"] for r in packet["tool_results"] if r["tool"] == "write_file"] == [
+                "applied"
+            ]
         with closing(connect(tmp_path)) as db:
             refs = db.execute(
-                "SELECT refs FROM chat_model_inputs WHERE turn_id=? AND step='answer'",
+                "SELECT refs FROM chat_model_inputs WHERE turn_id=? AND step='plan.4'",
                 (page["run_id"],),
             ).fetchone()
-            assert "material:" + doc.material_id in json.loads(refs[0])
+            assert ("material:" + doc.material_id in json.loads(refs[0])) is independent
