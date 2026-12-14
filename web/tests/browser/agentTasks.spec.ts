@@ -644,3 +644,97 @@ test('首屏队列已撤权时重读更早返回的历史', async ({page}) => {
   await expect(page.getByText('失效的旧回答')).toHaveCount(0);
   await expect(page.getByText('已撤回授权')).toBeVisible();
 });
+
+test('核对失联期间开始的草稿仍绑定最后显示的接收方修订', async ({page}) => {
+  const api = await scenario(page,[]);
+  api.recipient.cost_limit_available = true;
+  await page.goto(chat);
+  await page.getByText(/本次接收方与额度.*本地测试模型/).click();
+  const unavailable = (route:Route) => route.fulfill({status:503});
+  await page.route('**/chat-recipient',unavailable);
+  await wake(page);
+  await expect(page.getByText(/暂时无法核对接收方/)).toBeVisible();
+  await composer(page).fill('失联时开始起草');
+  await page.getByLabel('费用（微单位）上限').fill('35');
+  await page.unroute('**/chat-recipient',unavailable);
+  api.recipient = {...api.recipient,revision:'r2',recipient:'新接收方'};
+  await wake(page);
+  await expect(page.getByText(/本次接收方与额度.*新接收方/)).toBeVisible();
+  await expect(button(page,'发送')).toBeDisabled();
+  expect(api.posts).toHaveLength(0);
+  await button(page,'已核对新接收方').click();
+  await button(page,'发送').click();
+  await expect.poll(() => api.posts[0]).toMatchObject({
+    recipient_revision:'r2',prompt:'失联时开始起草',limits:{max_microunits:35},
+  });
+});
+
+test('原编号补交也必须先核对原接收方和费用，单独查询仍可用', async ({page}) => {
+  const api = await scenario(page,[]);
+  api.recipient.cost_limit_available = true;
+  await page.goto(chat);
+  await page.getByText(/本次接收方与额度/).click();
+  await composer(page).fill('保留原上限的消息');
+  await page.getByLabel('费用（微单位）上限').fill('50');
+  await button(page,'发送').click();
+  const retry = button(page,'按原编号补交');
+  await expect(retry).toBeEnabled();
+  const unavailable = (route:Route) => route.fulfill({status:503});
+  await page.route('**/chat-recipient',unavailable);
+  await wake(page);
+  await expect(page.getByText(/暂时无法核对接收方/)).toBeVisible();
+  await expect(retry).toBeDisabled();
+  await expect(button(page,'按原编号查询')).toBeEnabled();
+  await page.unroute('**/chat-recipient',unavailable);
+  const original = api.recipient;
+  api.recipient = {...original,revision:'r2',recipient:'新线路'};
+  await wake(page);
+  await expect(page.getByText(/本次接收方与额度.*新线路/)).toBeVisible();
+  await expect(retry).toBeDisabled();
+  api.recipient = {...original,cost_limit_available:false};
+  await wake(page);
+  await expect(page.getByText(/本次接收方与额度.*本地测试模型/)).toBeVisible();
+  await expect(retry).toBeDisabled();
+  expect(api.posts).toHaveLength(1);
+  api.recipient = original;
+  await wake(page);
+  await retry.click();
+  await expect.poll(() => api.posts[1]).toEqual(api.posts[0]);
+});
+
+test('返回会话后旧页面收到 409，继续写乙不能覆盖已退回的甲', async ({page}) => {
+  const api = await scenario(page,[]);
+  let release!:()=>void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/runs/activity',async route => {
+    api.posts.push(route.request().postDataJSON());
+    await gate;
+    return route.fulfill({status:409,json:{detail:'旧提交被拒绝'}});
+  });
+  await page.goto(chat);
+  await page.getByText(/本次接收方与额度/).click();
+  await page.getByLabel('模型调用上限').fill('2');
+  await composer(page).fill('先写的甲');
+  await button(page,'发送').click();
+  await expect.poll(() => api.posts.length).toBe(1);
+  await page.getByRole('link',{name:'设置',exact:true}).click();
+  await page.getByRole('link',{name:'返回原项目',exact:true}).click();
+  await composer(page).fill('回来写的乙');
+  await page.getByText(/本次接收方与额度/).click();
+  await page.getByLabel('模型调用上限').fill('4');
+  const response = page.waitForResponse('**/runs/activity');
+  release();
+  expect((await response).status()).toBe(409);
+  await expect(button(page,'编辑这条草稿')).toBeVisible();
+  await expect(button(page,'按原编号补交')).toHaveCount(0);
+  await expect(composer(page)).toHaveValue('回来写的乙');
+  await composer(page).fill('回来写的乙，接着写');
+  await page.reload();
+  await button(page,'编辑这条草稿').click();
+  await expect(composer(page)).toHaveValue('先写的甲');
+  await expect(page.getByLabel('模型调用上限')).toHaveValue('2');
+  await button(page,'编辑这条草稿').click();
+  await expect(composer(page)).toHaveValue('回来写的乙，接着写');
+  await expect(page.getByLabel('模型调用上限')).toHaveValue('4');
+  expect(api.posts).toHaveLength(1);
+});

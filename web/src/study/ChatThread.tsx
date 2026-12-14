@@ -63,6 +63,13 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     setGeneration(n => n + 1);
   }, []);
   const queue = useTaskQueue(project,session,!!readOnly,reload);
+  const refreshQueue = queue.refresh;
+  useEffect(() => drafts.subscribe(() => {
+    setComposer(drafts.load());
+    setPending(readPending());
+    reload();
+    void refreshQueue();
+  }),[drafts,readPending,reload,refreshQueue]);
 
   const reconcile = useCallback(async (sent:ChatSubmission, signal:AbortSignal) => {
     const receipt = sent.runId ? {run_id:sent.runId} : await request<{run_id:string}>(
@@ -184,15 +191,27 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     }
   }
   const {recipient,recipientVerified} = queue;
-  const taskProtocol = native !== undefined || !!recipient?.task_limits || !!draft.recipientRevision || !!limits;
-  const unverified = taskProtocol && !recipientVerified;
-  const recipientChanged = !!draft.recipientRevision && draft.recipientRevision !== recipient?.revision;
-  const missingPrice = limits?.max_microunits != null && !recipient?.cost_limit_available;
+  function requestStatus(revision:unknown, requested:ChatDraft['limits']) {
+    const taskProtocol = native !== undefined || !!recipient?.task_limits || !!revision || !!requested;
+    const unverified = taskProtocol && !recipientVerified;
+    const recipientChanged = !!revision && revision !== recipient?.revision;
+    const missingPrice = requested?.max_microunits != null && !recipient?.cost_limit_available;
+    const blocked = readOnly || !history?.can_send || !scopeReady || !capsReady || unverified || recipientChanged || missingPrice;
+    return {unverified,recipientChanged,missingPrice,blocked};
+  }
+  const {unverified,recipientChanged,missingPrice,blocked} = requestStatus(draft.recipientRevision,limits);
   const missingEdition = selected.some(id => !materials.some(m => m.id === id && m.version === editions[id]));
-  const blocked = !scopeReady || !capsReady || unverified || recipientChanged || missingPrice || missingEdition;
+  const canSend = !blocked && !missingEdition;
+  function canDispatch(sent:ChatSubmission) {
+    const {recipient_revision,limits} = sent.body;
+    const status = requestStatus(recipient_revision,limits as ChatDraft['limits']);
+    return !status.blocked && (!recipient_revision || !!recipient?.enabled);
+  }
   function updateDraft(fields:Partial<ChatDraft>) {
-    const revision = draft.recipientRevision ?? (recipientVerified ? recipient?.revision : undefined);
-    setComposer(drafts.save({...composer,current:{...draft,recipientRevision:revision,...fields}}));
+    // Bind what the user actually saw, including the last known recipient
+    // during an outage. Verification is still required at dispatch.
+    const revision = draft.recipientRevision ?? (recipient?.task_limits ? recipient.revision : undefined);
+    setComposer(drafts.replace({...draft,recipientRevision:revision,...fields}));
   }
   const active = queue.items.some(t => t.active || t.position !== null || !!t.pause_reason);
   const settled = new Set(queue.items.filter(t => ['completed','failed','partial','canceled'].includes(t.state))
@@ -206,7 +225,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   const linked = !serverScope && previous?.can_link && sameEditions && (history?.modern || previous.engine === 1);
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (readOnly || sending.current || blocked || !history?.can_send || !prompt.trim() || duplicate) return;
+    if (sending.current || !canSend || !prompt.trim() || duplicate) return;
     const effort = supportedReasoning(options, choice);
     const body: ActivityDraft = {activity: 'chat', ...(memory ? {} : {memory:false}), session_id: session, prompt: prompt.trim(), tools: ['materials'],
       ...(limits && {limits}),
@@ -215,12 +234,12 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       ...(effort === 'auto' ? {} : {reasoning_effort: effort})};
     try {
       const sent = startChatSubmission(sessionStorage, project, body);
-      setComposer(drafts.save({...composer,current:{prompt:''}}));
+      setComposer(drafts.replace({prompt:''}));
       await dispatch(sent);
     } catch (e) { setError(message(e)); }
   }
   async function dispatch(sent: ChatSubmission) {
-    if (sending.current) return;
+    if (sending.current || !canDispatch(sent)) return;
     const signal = view.current;
     sending.current = sent.id;
     setPending(readPending());
@@ -235,7 +254,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
           const restored = drafts.restore(sent);
           clearChatSubmission(sessionStorage,project,sent);
           if (!signal.aborted) setComposer(restored);
-          if (e.status === 409) { reload(); void queue.refresh(); }
+          if (!signal.aborted && e.status === 409) { reload(); void queue.refresh(); }
         }
         throw e;
       }
@@ -248,7 +267,8 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       if (!signal.aborted) setError(message(e));
     } finally {
       sending.current = undefined;
-      if (!signal.aborted) { setPending(readPending()); setBusy(false); }
+      if (signal.aborted) drafts.notify();
+      else { setPending(readPending()); setBusy(false); }
     }
   }
   return <>
@@ -271,7 +291,9 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       {typeof sent.body.prompt === 'string' && <p>{sent.body.prompt}</p>}
       {sent.body.memory === false && <small>这条消息不使用记忆。</small>}
       <button disabled={busy} onClick={() => void recover(sent)}>按原编号查询</button>
-      {!busy && !sent.runId && <button onClick={() => void dispatch(sent)}>按原编号补交</button>}
+      {!busy && !sent.runId && <button disabled={!canDispatch(sent)}
+        onClick={() => void dispatch(sent)}>按原编号补交</button>}
+      {!busy && !sent.runId && !canDispatch(sent) && <small>暂不能按原条件补交，仍可查询回执。</small>}
       {!busy && <button onClick={() => {
         clearChatSubmission(sessionStorage, project, sent); setPending(readPending());
       }}>放弃本地回执</button>}
@@ -279,8 +301,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     {!readOnly && composer.saved.map((other,index) => <aside key={index} className="task-pending">
       待核对的草稿<p className="verbatim">{other.prompt}</p>
       <button disabled={busy} onClick={() => setComposer(drafts.edit(index))}>编辑这条草稿</button>
-      <button disabled={busy} onClick={() => setComposer(drafts.save({...composer,
-        saved:composer.saved.filter((_,i) => i !== index)}))}>放弃这条草稿</button>
+      <button disabled={busy} onClick={() => setComposer(drafts.discard(index))}>放弃这条草稿</button>
     </aside>)}
     {!readOnly && history && <form onSubmit={send} className="card chat-composer">
       <label>消息<textarea id="chat-composer" value={prompt} maxLength={2000} onChange={e => {
@@ -323,7 +344,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       {previous && !linked && !(serverScope && previous.can_link) && <p>{history.modern && previous.can_link
         ? '选材已变，续聊只沿用当前授权范围内的历史。' : '上一轮的上下文无法安全续接，请在新消息中重述必要约定。'}</p>}
       {active && <small>新任务会在本会话排队。要修改当前任务，请使用上方的补充或修改按钮。</small>}
-      <button className="primary" disabled={!history.can_send || blocked || busy || duplicate || !prompt.trim()}>
+      <button className="primary" disabled={!canSend || busy || duplicate || !prompt.trim()}>
         {active ? '发送新任务' : '发送'}
       </button>
     </form>}

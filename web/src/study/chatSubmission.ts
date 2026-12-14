@@ -128,6 +128,16 @@ export function chatDrafts(storage:Storage, project:string, session:string) {
     storage.removeItem(legacy);
     return value;
   }
+  // Always preserve drafts returned by earlier requests, even if their
+  // original chat view was replaced while the request was in flight.
+  function replace(current:ChatDraft) {
+    return save({...load(),current});
+  }
+  function discard(index:number) {
+    const state = load();
+    state.saved.splice(index,1);
+    return save(state);
+  }
   function occupied(draft:ChatDraft) {
     return !!(draft.prompt || draft.limits || draft.memory !== undefined || draft.editions);
   }
@@ -150,5 +160,11 @@ export function chatDrafts(storage:Storage, project:string, session:string) {
     if (occupied(current)) saved.push(current);
     return save({current:draft,saved});
   }
-  return {load,save,restore,edit};
+  // A storage event does not fire in the window that wrote sessionStorage.
+  // Notify only the current view of this project and session, without payloads.
+  function subscribe(update:()=>void) {
+    window.addEventListener(key,update);
+    return () => window.removeEventListener(key,update);
+  }
+  return {load,replace,restore,edit,discard,subscribe,notify:() => window.dispatchEvent(new Event(key))};
 }
