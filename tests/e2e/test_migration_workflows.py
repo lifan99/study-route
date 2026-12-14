@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from migration_fixture import MigrationTutor
 from native_chat import NativeResponder, from_passage
 from PIL import Image
+from test_agent_loop import call
 from test_chat_tool_planning import counting_gateway
 
 from study_route.app import create_app
@@ -20,6 +21,13 @@ from study_route.db import connect
 TYPES = ["choice", "concept", "fill_in_blank", "short_answer", "written", "coding"]
 
 
+def answer_selected_or_search(packet):
+    if packet["passages"]:
+        return from_passage(packet)
+    assert not packet["searches"], "The uploaded exercise should match the original question"
+    return call("find", "search_materials", query=packet["prompt"])
+
+
 def open_app(directory, *, chat_scope=None):
     options = {}
     if chat_scope is not None:
@@ -27,7 +35,7 @@ def open_app(directory, *, chat_scope=None):
         options = {
             "runtime_v2": True,
             "chat_gateway": counting_gateway(
-                pid, material_ids, NativeResponder(from_passage), {"local": 0}
+                pid, material_ids, NativeResponder(answer_selected_or_search), {"local": 0}
             ),
         }
     return TestClient(
