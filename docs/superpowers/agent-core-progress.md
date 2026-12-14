@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-本地分支 `codex/agent-planning-fix` 已切换普通聊天执行入口。**尚未冻结，不能据此切换真实服务。** 工作区还有测试改动，两个验收问题待复核。所有演练只用了隔离副本、合成内容、固定模型、模拟 HTTP 和本机回环地址。未操作用户数据库，未调用付费服务，未推送、合并或部署。
+本地分支 `codex/agent-planning-fix` 已切换普通聊天执行入口。**T17 实现已完成，已暂停。修正测试后的整套验收留待项目负责人本地复跑。** 整分支终审待完整验收后另行进行。所有演练只用了隔离副本、合成内容、固定模型、模拟 HTTP 和本机回环地址。未操作用户数据库，未调用付费服务，未推送、合并或部署。
 
 | 节点 | Git 对象 |
 |---|---|
@@ -11,9 +11,11 @@
 | T16 验收后、T17 起点 | `1b341d47003ecc5f8be500399003ff3685530a04` |
 | T17 默认切换与兼容读回 | `9a5361cccfee66b98742715b3bcd4aa99ec7488a` |
 | T17 排队修复、入口与回归测试 | `36f3b45b8c4030bf62770e8adafd66d6ad92fa8c` |
-| 上述阶段代码树 | `ecd3cb999d0ba24349a0886df88033937dcd2231` |
+| T17 最后一次产品代码修改、此前启动检查的版本 | `dce9f2aeb572c85f0d6446661cff3ec629eb8d8b` |
+| 只调整测试后的候选 | `9d0485e6459ff4c885d3d58ba9d0487c64820054` |
+| 该候选代码树 | `e94be8660944fe132fba625d7e603e29d914a08f` |
 
-用 `git diff --stat 1b341d4..36f3b45` 查看已提交的 T17 变更，另用 `git status --short` 查看仍在工作区的改动。下列测试在实施中的工作树运行，包含共同维护的测试夹具。最终候选需要从完整、干净的提交单独重验。
+用 `git diff --stat 1b341d4..9d0485e` 查看 T17 的改动。下文先列阶段测试及回退证据，最后列本轮结果与完整复跑命令。
 
 ## 入口与边界
 
@@ -24,7 +26,7 @@
 - 旧解析器及协议选择开关检索无命中。`use_tool` 保留为原生调用的显示或诊断分类、历史回执，以及拒绝旧文本动作的测试样本。未保留旧模型动作发包分支。
 - T16 的 SQL 对照只覆盖相同目录执行器的两种注册方式。另有共享祖先读取、版本变化及撤权测试。跨任务继承了旧引文时，后续获准覆盖或删除可能使前一任务的历史依赖失效。此时停止外发并显示已生效事实，旧任务中的下载链接可能不可用。不可据此重做文件操作。
 
-## 隔离验收
+## 早期分组验收记录
 
 WSL Ubuntu，Python 3.12.3、SQLite 3.45.1、pytest 9.2.0、Ruff 0.17.6、Node 22.14.0、npm 10.9.2、Playwright 1.65.1 和本地 Chromium 1255。以下路径相对工作树根目录。私有演练证据保存在 `.superpowers/agent-core-evidence-2026-12-14/`，未进入 Git。表内各组有重叠，不相加。
 
@@ -45,7 +47,7 @@ WSL Ubuntu，Python 3.12.3、SQLite 3.45.1、pytest 9.2.0、Ruff 0.17.6、Node 2
 
 首个真实服务配置为官方直连 `https://api.deepseek.com/v1`、`deepseek-flash`、`native-v1` 的离线契约。`test_deepseek_reasoning_stays_in_matching_exchange` 通过模拟 HTTP 核对适用的 `reasoning_content`、工具调用 ID 与结果，对关闭思考显式断言 `thinking.type=disabled`。`test_rebuild_from_authorized_facts` 与 `test_rejected_multi_call_cannot_be_replayed` 覆盖范围改变和拒绝多调用。未对官方或托管路由做在线可用性、计费或模型质量验证。
 
-## 复跑和回退
+## 分组复跑和回退
 
 在原 WSL 工作树根目录的 Bash 里复跑。下列命令使用现有本地依赖、回环测试和临时 HOME。私有目录 `t17/` 保存上述阶段代码及变更清单、红灯记录、分组日志与隔离配置。`preview-9a5361c/` 是真实浏览器的阶段预验结果。
 
@@ -77,11 +79,61 @@ WSL Ubuntu，Python 3.12.3、SQLite 3.45.1、pytest 9.2.0、Ruff 0.17.6、Node 2
 3. 模拟停止后，旧程序只打开 `pre/` 的全新副本，暂停派发，逐条复核完成、等待、结果未知和写入已提交四种状态。恢复后零重播，两份封存摘要均未变。见 `rollback/proof.log` 与 `t17/rollback-dry.log`。复跑退出 0。
 4. 若出现重复写入、权限越界、额度绕过、成果无法核实或历史无法查看，先停接新任务并保存切换后完整数据和账本。按上述顺序核对独立恢复副本。把仅存在于新版的每个效果与产物逐项人工核对。禁止旧程序写入新版库、覆盖新产物或自动重放。真实切换需另行安排，合成快照不能作为真实数据备份。
 
-## 未完成项
+## T17 收尾与复验
 
-本阶段提交时，聊天策略、计划标注、工具写入与等待、文件、已提交结果和工具事实共 9 份测试由另一位实施者维护，尚未随阶段代码提交。以 `git status --short` 和最新提交为准。两处测试修改因自动审批的分工限制尚未完成。
+- `3febf42`、`f76c64d` 完成剩余测试的迁移。目录筛选退出后逐项核对仍获授权的条目、已撤权的条目和实际版本。浏览器分开核对已交付的本地网页快照、失效文件下载和撤销接收方权限后重开。
+- `6cffe9f` 纠正教学场景的固定模型脚本。未指定段落时先通过聊天工具检索，再根据返回的段落作答。
+- `dce9f2a` 修复历史读取。缺少或损坏工具授权记录时，协议 3、4 的回合不能借用旧版读取方式。会话、活动和回合详情隐藏对应正文、路径和引用。真实旧记录继续可读。先复现 3 项失败，修复后核心 36 项和相邻 94 项通过，独立复审通过。
+- 计划列出的五个文件已由前序任务完成。模型消息与网关分别在 `1a7846e` 和 `d89937a`，任务 API 测试在 `7d60248`，浏览器评测对照在 `1b341d4`，生成类型在 `63b580e`。T17 没有再次修改这些文件。
+- T02 另以 `test_official_reasoning_is_only_in_the_ephemeral_pair` 核对原生循环中的临时配对。与上面的网关三组用例合计 12 项通过。直连的模拟结果不能推断托管服务兼容。
 
-- `tests/test_committed_results.py::test_overwrite_retires_directory_query_but_keeps_authorized_entries` 读取固定下标时越界。见 `t17/matrix-unit-17.log`。需重新核实目录筛选条件退出后仍授权的目录项、撤权项与实际版本，保留独立授权断言。
-- `tests/e2e/general_tools.mjs:256` 预期关闭网页查询就隐藏已交付的本地混合答复。原产品及 `test_legacy_and_extended_grants`、`test_saved_mixed_sources_survive_search_route_change_but_not_recipient_revocation` 区分本地历史和再次外发。本次页面仍显示原网页来源，旧卡 409，没有新增请求。待补齐浏览器对本地快照、失效文件下载和接收方撤权后重开的分项验证。
+### 暂停前已启动的检查
 
-待上述问题解决，在同一干净提交重新运行 T16 任务矩阵、`make check`、`make check-evals`、`make e2e`、`node tests/e2e/chat_process.mjs`、`git diff --check 5981b92` 及整分支审查。受控断电和浏览器测试依赖本机 Linux 进程环境，未验证其他操作系统。
+以下各组在干净提交 `dce9f2a` 上运行，测试范围重叠。命令退出码以各自日志为准。原始记录在上述私有证据目录下。
+
+| 入口 | 结果 | 退出码 |
+|---|---|---:|
+| `test_agent_cutover` 与 `test_chat_legacy_context` | 9 项通过 | 0 |
+| T16 任务、预算、输入、回执与成果 | 238 项通过 | 0 |
+| `workflow_integration.mjs` | 资料更新、帮助归属、交错任务、只重试失败主题、教学流程均通过 | 0 |
+| 固定题子集 | 16 题通过，20 个回合均有可见答复和回执，65 次模拟模型请求 | 0 |
+| `make check-evals` | 973 项通过，含 A03、D01、F01、H02 的 Chromium 对照，离线报告交互通过 | 0 |
+| `make e2e && node tests/e2e/chat_process.mjs` | 前端单测 18 项、Playwright 104 项、附加浏览器场景与进程恢复脚本均通过 | 0 |
+| `make check` | 2,729 项通过，4 项跳过，2 项失败，另有 25 个子测试通过。停在 Python 阶段，未执行该命令的前端阶段 | 2 |
+
+`fixed-dce9f2a/receipts.json` 按题记录修订、请求数、回执、可见性和产物摘要。第 33 份讲义第 2 页和末份组会记录的引用分别与 MICA730 和 B617 一致。比对了四次创建、一次追加和一次覆盖的内容。删除用例核对前后目录只移除指定草稿。
+
+### 修复及待复跑项
+
+`make check` 的两处失败都在 `tests/test_study_fences.py`。第一处是模拟时钟缺少工作进程使用的单调计时方法。第二处是字段清单缺少 T12 新增的三个可选项。提交 `9d0485e` 只更新这个测试文件，保留实际 SQLite 锁等待和过期后不得发布的检查。另核对旧请求省略可选值、非聊天请求拒用这些选项和相对导入的模块边界。先单独复现两项失败，修改后两项通过，该文件共 18 项通过。
+
+跳过的是两项真实模型检查、本机语音引擎和扫描 OCR。相关结果来自日志与收集顺序。日志 `t17-{check,check-evals,e2e}-dce9f2a.{log,exit}` 保留原始结果。针对性结果在 `.superpowers/sdd/2026-12-14-agent-core/t17-fences-*.log`。修复后没有重新执行整套检查。该提交与 `dce9f2a` 之间没有生产代码或公共接口变化。
+
+### 本地完整复跑
+
+在本机 WSL Ubuntu 的 Bash 执行。以下使用隔离环境，保持付费模型关闭。若需要检查语音或 OCR，请先确认相应本机引擎可用。
+
+```bash
+(
+  set -eu
+  cd ~/worktrees/study-route/agent-planning-fix
+  e=.superpowers/agent-core-evidence-2026-12-14
+  . "$e/t17/offline.sh"
+  python -m pytest -q tests/test_agent_cutover.py tests/test_chat_legacy_context.py
+  python -m pytest -q tests/test_{task_queue,task_commands,task_budget,task_inputs,task_api,task_handoff,agent_loop,goal_delivery,tool_facts,committed_results}.py
+  python -m pytest -q tests/test_native_acceptance.py tests/e2e/test_migration_workflows.py
+  python -m pytest -q tests/test_study_fences.py
+  make check
+  make check-evals
+  make e2e
+  node tests/e2e/chat_process.mjs
+  node tests/e2e/workflow_integration.mjs
+  git diff --check 5981b92 HEAD
+)
+```
+
+### 适用范围
+
+- 未验证真实模型选工具、规划与纠错的成功率、真实价格、托管路由、线上部署、用户库升级或原生 Windows。Linux 通过进程启动信息和系统启动标识识别工作进程。无权读取 `/proc` 时只信任当前进程内的身份。
+- 带引文的历史展示可能重复核验依赖，最多观察到三条核验路径。文件目录执行器的查询次数对照不代表整个历史接口。若优化，需确保授权结果只在同一事务内复用。
+- 实施取舍和审查跟踪项保存在私有证据目录的 `agent-core-decisions.md`。旧版演练和独立还原见上文，线上切换仍需另行安排。
