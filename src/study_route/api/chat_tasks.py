@@ -13,9 +13,12 @@ from study_route.workflows import TaskList, TaskView
 
 
 def task_routes(open_db: Callable, runtime: TurnService) -> APIRouter:
-    r = APIRouter(prefix="/chats/{session_id}/tasks", responses={404: {"model": ApiError}})
+    r = APIRouter(responses={404: {"model": ApiError}})
+    path = "/chats/{session_id}/tasks"
 
-    @r.get("")
+    # The query form addresses legacy IDs containing "/" without matching chat history.
+    @r.get("/chat-tasks")
+    @r.get(path)
     def list_tasks(project_id: str, session_id: str, response: Response) -> TaskList:
         response.headers["Cache-Control"] = "no-store"
         with closing(open_db()) as db, db:
@@ -32,7 +35,8 @@ def task_routes(open_db: Callable, runtime: TurnService) -> APIRouter:
             )
             return TaskList(tasks=[progress.task_view(db, runtime, dict(task)) for task in rows])
 
-    @r.post("/{task_id}/commands", responses={409: {"model": ApiError}})
+    @r.post("/chat-tasks/{task_id}/commands", responses={409: {"model": ApiError}})
+    @r.post(path + "/{task_id}/commands", responses={409: {"model": ApiError}})
     def send_command(
         project_id: str, session_id: str, task_id: str, body: TaskCommand, response: Response
     ) -> TaskView:

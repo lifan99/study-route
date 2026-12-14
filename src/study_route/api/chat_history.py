@@ -54,6 +54,8 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                 raise questions.SubmissionConflict("学习目标已变化，请重新选择。")
             return learning_handoff.home(db, item)
 
+    # A legacy ID such as "team/tasks" overlaps the task list of session "team".
+    @router.get("/chat-history")
     @router.get("/chats/{session_id:path}")
     def messages(
         project_id: str,

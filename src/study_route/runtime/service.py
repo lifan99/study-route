@@ -403,9 +403,13 @@ class TurnService:
         old_options = json.loads(old_pin["selection"])[-1]
         prior_choice = old_options.get("selection", {})
         prior_choice.pop("digest", None)
+        # Library grants are sets, including when reading an older, unsorted pin.
+        prior_grants = set(prior_choice.pop("library_ids", ()))
         if (
             not set(diff["changes"]) - {"budget"}
-            and prior_choice == choice.model_dump(exclude={"digest"}, exclude_none=True)
+            and prior_grants == set(choice.library_ids)
+            and prior_choice
+            == choice.model_dump(exclude={"digest", "library_ids"}, exclude_none=True)
             and json.loads(old_pin["editions"]) == editions
         ):
             # Confirming the same settings cannot release a fresh turn or discard a wait.

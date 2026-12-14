@@ -649,3 +649,96 @@ def test_task_level_queue_priority_uses_revision_and_rechecks_other_session(tmp_
         assert current["active"] and current["pause_reason"] is None and current["pending"]
         assert command(c, url, first, "prioritize", **choice).raise_for_status().json() == result
         assert command(c, url, current, "cancel").raise_for_status().json()["state"] == "canceled"
+
+
+def test_equivalent_library_grants_keep_wait_and_original_turn(tmp_path):
+    from contextlib import closing
+
+    from test_library_revocation import setup_library
+    from test_tool_waits import ask
+
+    from study_route.db import connect
+    from study_route.source_library import catalog, selection
+
+    pid, a, _ = setup_library(tmp_path)
+    with closing(connect(tmp_path)) as db, db:
+        b = catalog.create(db, "第二个库")
+        selection.set_defaults(db, pid, [a, b])
+    url = base(pid)
+    script = NativeScript([call("ask", "ask_user", **ask()["arguments"]), answer("新范围")])
+    with chat_client(tmp_path, url, script=script) as c:
+        recipient = c.get(url + "/chat-recipient").json()["revision"]
+        body = spec(
+            "grants",
+            "先问我再继续",
+            selection={"mode": "selected", "library_ids": [a, b]},
+            recipient_revision=recipient,
+        )
+        run = submit(c, url, body)
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+
+        def resume_with(ids, key):
+            (current,) = listing(c, url)
+            paused = (
+                command(c, url, current, "pause", command_id="pause-" + key)
+                .raise_for_status()
+                .json()
+            )
+            return (
+                command(
+                    c,
+                    url,
+                    paused,
+                    "resume",
+                    command_id="resume-" + key,
+                    selection={
+                        "mode": "selected",
+                        "library_ids": ids,
+                        "digest": paused["scope_digest"],
+                    },
+                    recipient_revision=recipient,
+                )
+                .raise_for_status()
+                .json()
+            )
+
+        for ids, key in [([b, a], "order"), ([a, b, a], "duplicate")]:
+            assert resume_with(ids, key)["current_turn_id"] == run.rsplit("/", 1)[-1]
+            (same,) = listing(c, url)
+            assert same["pending"] == card and "tool-response" in same["allowed"]
+            assert len(script.requests) == 1
+
+        # Dropping an empty library still changes the grant even with identical editions.
+        changed = resume_with([a], "remove")
+        assert changed["current_turn_id"] != run.rsplit("/", 1)[-1]
+        observed(c, url + "/runs/activity/" + changed["current_turn_id"], "completed")
+        assert len(script.requests) == 2
+
+
+def test_slash_sessions_do_not_shadow_tasks_or_history(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    with chat_client(tmp_path, url, script=NativeScript([]), start_worker=False) as c:
+        ids = ["team", "team/a", "team/tasks", "team/a/tasks"]
+        for i, sid in enumerate(ids):
+            submit(c, url, spec(f"request-{i}", "目标 " + sid, session_id=sid))
+        (original,) = listing(c, url, "team")
+        assert original["goal"] == "目标 team"
+        assert c.get(url + "/chats/team/a").json()["messages"][0]["prompt"] == "目标 team/a"
+        for sid in ids[1:]:
+            params = {"session_id": sid}
+            (task,) = c.get(url + "/chat-tasks", params=params).raise_for_status().json()["tasks"]
+            history = c.get(url + "/chat-history", params=params).raise_for_status().json()
+            (message,) = history["messages"]
+            assert task["goal"] == message["prompt"] == "目标 " + sid
+            assert task["current_turn_id"] == message["id"]
+            tid = task["task_id"]
+            path = f"{url}/chat-tasks/{tid}/commands"
+            body = dict(
+                task_id=tid, kind="pause", expected_revision=task["revision"], command_id="pause"
+            )
+            assert c.post(path, params={"session_id": "team"}, json=body).status_code == 404
+            result = c.post(path, params=params, json=body).raise_for_status().json()
+            assert result["pause_reason"] == "user"
+            assert c.post(path, params=params, json=body).json() == result
+        assert listing(c, url, "team") == [original]

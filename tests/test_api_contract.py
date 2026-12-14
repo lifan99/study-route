@@ -60,7 +60,18 @@ def test_task_routes_advertise_strict_selection_and_limits(tmp_path):
     schema = create_app(data_dir=tmp_path).openapi()
     base = "/api/projects/{project_id}/chats/{session_id}/tasks"
     paths = schema["paths"]
+    project = "/api/projects/{project_id}"
+    for suffix, method in [
+        ("/chat-tasks", "get"),
+        ("/chat-tasks/{task_id}/commands", "post"),
+        ("/chat-history", "get"),
+    ]:
+        parameters = paths[project + suffix][method]["parameters"]
+        (sid,) = [p for p in parameters if p["name"] == "session_id"]
+        assert sid["in"] == "query" and sid["required"]
     for endpoint, method, result in [
+        (project + "/chat-tasks", "get", "TaskList"),
+        (project + "/chat-tasks/{task_id}/commands", "post", "TaskView"),
         (base, "get", "TaskList"),
         (base + "/{task_id}/commands", "post", "TaskView"),
     ]:
