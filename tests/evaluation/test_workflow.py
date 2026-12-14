@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from e2e.general_tools_fixture import FAILED, plan
-from evaluation.fixed_model import fixed_batch, fixed_model, simple
+from e2e.general_tools_fixture import FAILED
+from evaluation.fixed_model import fixed_batch, fixed_model, save, simple, tool
 from evaluation.test_journal import root as root
 from evaluation.test_policy import case as case
 from evaluation.test_sandbox import card, page, recipe
@@ -250,7 +250,7 @@ def test_before_answer_only_after_real_save_and_never_on_next_turn(root, case):
     batch, (key,), profile = fixed_batch(root, item)
 
     def scripted(packet):
-        return plan(packet, None) if packet["stage"] == "plan" else simple(packet)
+        return save(packet) if packet["prompt"] == FAILED else simple(packet)
 
     with (
         fixed_model(scripted) as model,
@@ -268,10 +268,10 @@ def test_before_answer_only_after_real_save_and_never_on_next_turn(root, case):
         assert file["effect_id"] == effect["effect_id"] and file["verified"]
         assert file["version"] == 1 and file["text"] == "已提交"
         (block,) = facts.product["blocked"]
-        assert block["reason"] == "before_answer" and block["step_id"] == "answer"
-        assert [s["stage"] for s in facts.sent] == ["plan", "plan"]
+        assert block["reason"] == "before_answer" and block["step_id"] == "plan.1"
+        assert [s["stage"] for s in facts.sent] == ["plan"]
         assert not facts.product["unknown"]
-        assert [p["stage"] for p in model.packets if p["prompt"] == FAILED] == ["plan", "plan"]
+        assert [p["stage"] for p in model.packets if p["prompt"] == FAILED] == ["decide"]
         assert block["call_id"] not in batch.snapshot()["calls"]
         last = chat.send("再见", "next")
         observed(app.client, url + last, "completed")
@@ -474,7 +474,6 @@ def test_deadline_applies_before_next_send_even_when_driver_is_delayed(root, cas
 
 def test_before_answer_is_not_triggered_by_a_delete_receipt(root, case):
     from test_tool_effects import choice
-    from test_workspace_writes import write
 
     item = card(
         case,
@@ -486,8 +485,8 @@ def test_before_answer_is_not_triggered_by_a_delete_receipt(root, case):
     batch, (key,), profile = fixed_batch(root, item)
 
     def remove(packet):
-        if packet["stage"] == "plan" and not packet["tool_results"]:
-            return write("delete", path="练习.md", content="")
+        if packet["stage"] == "decide" and not packet["tool_results"]:
+            return tool("write_file", operation="delete", path="练习.md", content="", citations=[])
         return simple(packet)
 
     with (
@@ -502,7 +501,7 @@ def test_before_answer_is_not_triggered_by_a_delete_receipt(root, case):
         chat.respond(run, choice(pending))
         final = observed(app.client, url, "completed")
         assert final["chat_runtime"]["effects"][0]["operation"] == "delete"
-        assert model.packets[-1]["stage"] == "answer"
+        assert model.packets[-1]["stage"] == "decide"
         assert not any(e["event"] == "sandbox:before_answer" for e in batch.read(key))
 
 
@@ -573,8 +572,9 @@ def test_missing_workflow_registration_is_blocked_at_dispatch(root, case):
     item = workflow_card(case, "solve")
     batch, (key,), _ = fixed_batch(root, item)
     with pytest.raises(ModelFailure):
-        _workflow_limit(batch, key, {}, "unknown", "turn", "solve_plan.0.1")
+        _workflow_limit(batch, key, {}, "unknown", "physical-call")
     (blocked,) = batch.read(key)
+    assert blocked["event"] == "observation:physical-call:blocked"
     assert blocked["value"]["reason"] == "authorization"
     assert not batch.snapshot()["calls"]
 

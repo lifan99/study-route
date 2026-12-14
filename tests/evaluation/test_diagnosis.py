@@ -6,13 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 from evaluation.fixed_model import fixed_batch, fixed_model, fixed_profile, simple
+from evaluation.fixed_model import tool as request_tool
 from evaluation.test_chat import evidence_case, wait
 from evaluation.test_checks import turn
 from evaluation.test_journal import root as root
 from evaluation.test_metrics import seal
 from evaluation.test_policy import case as case
 from evaluation.test_sandbox import page, recipe
-from test_chat_read_tools import request_tool
 from test_web_fetch import OFFICIAL
 
 from evals.cases import Case, Key
@@ -158,7 +158,7 @@ def test_actual_truncated_body_is_not_proof_model_received_answer(root, case):
     )
 
     def fetch(packet):
-        if packet["stage"] == "plan":
+        if packet["stage"] == "decide":
             previous = packet["tool_results"]
             if not previous:
                 return request_tool("search_web_summaries", query="FastAPI")
@@ -188,7 +188,7 @@ def run_chat(app):
 
 
 def miss(packet):
-    if packet["stage"] == "plan" and not packet["searches"]:
+    if packet["stage"] == "decide" and not packet["searches"]:
         return request_tool(SEARCH, query=MISS)
     return simple(packet)
 
@@ -423,9 +423,9 @@ def two_books(base):
 
 
 def search_first(packet):
-    if packet["stage"] == "plan" and not packet["searches"]:
+    if packet["stage"] == "decide" and not packet["searches"]:
         return request_tool(SEARCH, query=QUERY)
-    if packet["stage"] == "answer":
+    if packet["stage"] == "decide":
         return {"kind": "insufficient"}
     return simple(packet)
 
@@ -438,7 +438,7 @@ def test_answer_stage_reconstruction_keeps_original_and_adds_only_target(root, c
         with instance(j, key, item, profile, fixed_endpoint=model.endpoint) as app:
             f = run_chat(app)
             if mode == "different_cap":
-                next(c for c in f.product["calls"] if c["step"] == "answer")["max_tokens"] -= 1
+                next(c for c in f.product["calls"] if c["step"] == "plan.1")["max_tokens"] -= 1
             v = seal(j, item, key, f)
         pair = search_pair(app, item, f)
         initial = explain(item, (f,), v, {})
@@ -462,12 +462,16 @@ def test_answer_stage_reconstruction_keeps_original_and_adds_only_target(root, c
             assert result == dict(status="skipped", reason="input_fingerprint")
             assert len(model.packets) == count
             return
-        assert result["status"] == "observed" and result["stage"] == "answer"
-        assert result["before"] == next(s["fingerprint"] for s in f.sent if s["stage"] == "answer")
+        assert result["status"] == "observed" and result["stage"] == "plan"
+        assert result["before"] == next(
+            s["fingerprint"] for s in f.sent if s["step_id"] == "plan.1"
+        )
         assert result["repeated"] is (mode == "seen_wrong")
         assert result["evidence_id"] == free["evidence_id"]
-        old, new = model.packets[-2:]
-        assert new["stage"] == old["stage"] == "answer"
+        old, new = model.packets[1], model.packets[-1]
+        assert model.packets[2]["blocked"] == "incomplete"
+        assert model.requests[-1]["messages"][2:] == model.requests[1]["messages"][2:]
+        assert new["stage"] == old["stage"] == "decide"
         assert old["passages"][0]["text"] == QUOTE and len(new["passages"]) == 2
         assert new["passages"][-1]["text"] == (QUOTE if mode == "seen_wrong" else OTHER)
         assert new | dict(passages=new["passages"][:-1]) == old
@@ -497,14 +501,14 @@ def test_probe_compares_safe_outputs_not_only_action_label(root, case, mode):
 
     def reply(packet):
         if mode in ("tool", "arguments"):
-            if packet["stage"] == "plan" and packet["passages"]:
+            if packet["stage"] == "decide" and packet["passages"]:
                 return (
                     request_tool("kb_files")
                     if mode == "tool"
                     else request_tool(SEARCH, query=QUERY)
                 )
             return miss(packet)
-        if packet["stage"] == "answer":
+        if packet["stage"] == "decide":
             suffix = "原样"
             if packet["passages"] and mode != "same":
                 suffix = "<think>private" if mode == "restricted" else tail
@@ -524,7 +528,7 @@ def test_probe_compares_safe_outputs_not_only_action_label(root, case, mode):
         assert len(model.packets) == size + 1 and result["status"] == "observed"
         assert tail not in str(result) and "<think>" not in str(j.read(probe))
         details = explain(item, (f,), v, dict(supplement=result))["supplement"]
-        assert details["stage"] == ("plan" if mode in ("arguments", "tool") else "answer")
+        assert details["stage"] == "plan"
         if mode == "tool":
             assert details["action_changed"] is True
             assert (details["original_tool"], details["tool"]) == (SEARCH, "kb_files")
@@ -538,5 +542,5 @@ def test_probe_compares_safe_outputs_not_only_action_label(root, case, mode):
                 explain(item, (f,), v, dict(supplement=no_digest))["supplement"]["output_changed"]
                 is None
             )
-        wrong_stage = result | dict(stage="plan" if result["stage"] == "answer" else "answer")
+        wrong_stage = result | dict(stage="answer")
         assert "supplement" not in explain(item, (f,), v, dict(supplement=wrong_stage))

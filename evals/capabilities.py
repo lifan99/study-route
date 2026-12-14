@@ -136,6 +136,14 @@ def receipt(f, effect: str, count: int | None) -> bool | None:
         elif effect == "web_body":
             if t.get("status") != "unavailable":
                 return None
+        elif effect in ("material_directory", "file_directory") and "listing_count" in t:
+            size = t["listing_count"]
+            if (
+                type(size) is not int
+                or size < 0
+                or t.get("status") != ("found" if size else "empty")
+            ):
+                return None
         elif t.get("status") != "empty" or t.get("hits") != []:
             # File and directory reads return an explicit empty passage list.
             return None

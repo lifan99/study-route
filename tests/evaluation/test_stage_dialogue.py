@@ -138,7 +138,11 @@ def test_denied_quantity_needs_a_blind_decision_before_help(root, cards, monkeyp
                     if score is not None:
                         score["score"] = 2
                 result["independent"] = "pass"
-        elif packet.get("stage") == "answer" and packet["prompt"] == card.user.nodes[0].prompt:
+        elif (
+            packet.get("stage") == "decide"
+            and "text" in result
+            and packet["prompt"] == card.user.nodes[0].prompt
+        ):
             result["text"] = "35 毫升不对。"
         return result
 
@@ -569,7 +573,7 @@ def test_failed_answer_after_creation_does_not_invite_another_write(root, cards)
 
     def respond(packet):
         result = reply(packet)
-        if packet.get("stage") == "answer":
+        if packet.get("stage") == "decide" and "text" in result:
             result["text"] = "网页正文建议数据库连接用连接池复用。教材建议每个请求使用独立会话。"
         elif "criteria" in packet:
             for score in result["scores"].values():

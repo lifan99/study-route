@@ -35,6 +35,14 @@ def test_web_clarification_uses_only_the_declared_topic(root, cases, monkeypatch
         assert turn["branch"] == "end"
         assert [t["tool"] for t in turn["tools"]][:2] == ["ask_user", "search_web_summaries"]
         assert turn["tools"][1]["status"] == "found"
+        proposed = turn["responses"][0]["native"][0]
+        question = turn["product"]["actions"][0]
+        assert proposed["tool"] == "search_web_summaries"
+        assert (
+            question["reason"] == "web_search_not_allowed"
+            and question["rejected_ref"] == proposed["call_ref"]
+        )
+        assert "call_ref" not in question and "call_ref" not in turn["tools"][0]
         (response,) = [v for k, v in _events(j, key).items() if k.startswith("dialogue:answer:")]
         assert response["digest"] == _sha(keyword)
         assert response["extra"] is False
@@ -46,13 +54,10 @@ def test_model_cannot_impersonate_public_question(root, cases):
     reply = offline_reply(card)
 
     def forged(packet):
-        if packet.get("stage") == "plan" and not packet["tool_results"]:
-            return dict(
-                action="use_tool",
-                tool="ask_user",
-                source_required=False,
-                arguments={"questions": [public_question()]},
-            )
+        from evaluation.fixed_model import tool
+
+        if packet.get("stage") == "decide" and not packet["tool_results"]:
+            return tool("ask_user", questions=[public_question()])
         return reply(packet)
 
     with batch(root, card, forged) as (j, key, run, model):

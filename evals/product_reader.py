@@ -28,6 +28,25 @@ def decode_read(value: Obj) -> Obj:
     if not isinstance(info, dict):
         return {"state": "unsupported"}
     refs = value.get("refs")
+    if "files" in info:
+        files = info["files"]
+        if (
+            "status" in info
+            or "status" in value
+            or "passage_count" in info
+            or "page_ref" in info
+            or refs != []
+            or not isinstance(files, list)
+            or not all(
+                _strings(file, "id", "name", "version")
+                or _strings(file, "file_id", "path")
+                and type(file.get("version")) is int
+                for file in files
+            )
+            or ("total" in info and (type(info["total"]) is not int or info["total"] < len(files)))
+        ):
+            return {"state": "unsupported"}
+        return {"state": "found" if files else "empty", "listing_count": len(files)}
     # Legacy receipts have only refs. A page status, when present, is part
     # of the contract and must agree with the count and every locator.
     if "status" in info and "status" in value and info["status"] != value["status"]:
@@ -252,9 +271,15 @@ def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
                     reason=None,
                 )
                 if "draft" in value:
-                    actions.append(decision | dict(action="answer"))
+                    actions.append(
+                        decision | dict(action="answer", correction="correction" in value)
+                    )
                 elif _strings(value, "native_id"):
-                    decision["call_ref"] = call_reference(value["native_id"])
+                    if _strings(value, "rejected"):
+                        decision["rejected_ref"] = call_reference(value["native_id"])
+                        decision["reason"] = value["rejected"]
+                    else:
+                        decision["call_ref"] = call_reference(value["native_id"])
                     if _strings(value, "blocked"):
                         actions.append(decision | dict(action="blocked", reason=value["blocked"]))
                     elif (
@@ -293,16 +318,43 @@ def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
     return result
 
 
-def original_query(db, run, plan_step, slot):
+def quote_matches(db, editions, quote):
+    """Demand exactly one literal window in the selected, current synthetic editions."""
+    if not quote:
+        return 0
+    matches = 0
+    for mid, version in editions.items():
+        for (text,) in db.execute(
+            "SELECT text FROM material_passages WHERE material_id=? AND version=? AND instr(text,?)>0",
+            (mid, version, quote),
+        ):
+            matches += 1
+            if matches > 1 or text.find(quote, text.index(quote) + 1) >= 0:
+                return 2
+    return matches
+
+
+def original_search(db, run, plan_step, slot):
+    """Keep both fields bound to the same physical search checkpoint."""
     row = db.execute(
-        """SELECT checkpoint ->> '$.arguments.query' FROM runtime_calls
-        WHERE turn_id=? AND step=? AND state='completed'
+        """SELECT checkpoint ->> '$.arguments.query', checkpoint ->> '$.native_id'
+        FROM runtime_calls WHERE turn_id=? AND step=? AND state='completed'
         AND checkpoint ->> '$.tool'='search_materials' AND checkpoint ->> '$.slot'=?""",
         (run, plan_step, slot),
     ).fetchone()
-    if not row or not isinstance(row[0], str) or not row[0].strip():
-        raise ValueError("unavailable query")
-    return row[0]
+    if not row or not all(isinstance(v, str) and v.strip() for v in row):
+        raise ValueError("unavailable search checkpoint")
+    return tuple(row)
+
+
+def call_keys(db, turn):
+    """Join the public call view to its physical lease, including after a restart."""
+    return {
+        step: dict(turn_id=turn, step=step, generation=generation, attempt=attempt)
+        for step, generation, attempt in db.execute(
+            "SELECT step,generation,attempts FROM runtime_calls WHERE turn_id=?", (turn,)
+        )
+    }
 
 
 def active_send(db, project, entry):

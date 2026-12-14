@@ -31,7 +31,7 @@ def sample(root, *, wrong):
 
         def reply(packet):
             result = normal(packet)
-            if wrong and slot == key and packet.get("stage") == "answer":
+            if wrong and slot == key and packet.get("stage") == "decide" and "text" in result:
                 result["text"] = result["text"].replace("MICA730", "MICA999")
             return result
 
@@ -57,7 +57,7 @@ def _events(snap):
 
 def _answer(events, suffix):
     return next(
-        v for k, v in events.items() if k.endswith(":" + suffix) and v.get("stage") == "answer"
+        v for k, v in events.items() if k.endswith(":" + suffix) and v.get("step_id") == "plan.2"
     )
 
 
@@ -77,12 +77,12 @@ def test_primary_only_with_recorded_durations_and_real_difference(batches):
         events = _events(snap)
         raw = as_otlp(snap, journal.manifest.keys[0])
         root, *children = _spans(raw)
-        assert [s["name"] for s in children] == ["规划", "规划", "规划", "回答", "核验"]
+        assert [s["name"] for s in children] == ["规划", "规划", "回答", "核验"]
         assert all(
             s["parentSpanId"] == root["spanId"] and s["traceId"] == root["traceId"]
             for s in children
         )
-        answer = children[3]
+        answer = children[2]
         attrs = _fields(answer)
         assert "MICA730" in attrs["langfuse.observation.input"]
         assert expected in attrs["langfuse.observation.output"]
@@ -104,13 +104,14 @@ def test_missing_window_never_filled_from_expected_answer(batches):
     for phase in ("dispatch", "result"):
         _answer(events, phase)["evidence"] = []
     raw = as_otlp(snap, j.manifest.keys[0])
-    assert "未知" in _fields(_spans(raw)[4])["langfuse.observation.input"]
+    assert "未知" in _fields(_spans(raw)[3])["langfuse.observation.input"]
 
 
 @pytest.mark.parametrize(
     "kind",
     [
         "live",
+        "legacy",
         "unknown_revision",
         "unsealed",
         "revoked",
@@ -135,6 +136,9 @@ def test_reject_before_lite(batches, kind, monkeypatch, tmp_path, capsys):
         case "live":
             manifest["live"] = True
             manifest["profile"]["mode"] = "live"
+        case "legacy":
+            manifest["protocol"] = 3
+            manifest.pop("native_revision")
         case "unknown_revision":
             manifest["cards"][0]["card"] = "0" * 64
         case "unsealed":
@@ -316,7 +320,7 @@ def test_unknown_answer_is_not_forwarded_even_if_sealed(batches):
     events["grading:seal"]["facts_digest"] = events["attempt:complete"]["digest"] = _digest([fact])
     raw = as_otlp(snap, j.manifest.keys[0])
     assert b"SECRET_CANARY" not in raw
-    assert "未展示" == _fields(_spans(raw)[4])["langfuse.observation.output"]
+    assert "未展示" == _fields(_spans(raw)[3])["langfuse.observation.output"]
 
 
 @pytest.mark.parametrize("cid", ["W01", "W02"])

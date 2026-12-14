@@ -144,13 +144,12 @@ def _chat_intent(journal, key, case, data, events, request, *, body=None, spec=N
     return None if time.time() < end else "evaluation_deadline"
 
 
-def _block_call(journal, key, turn, step, reason):
-    call_id = _digest([turn, step])
+def _block_call(journal, key, call_id, reason):
     journal.put(key, f"observation:{call_id}:blocked", {"reason": reason})
     raise ModelFailure(reason)
 
 
-def _workflow_limit(journal, key, events, request, turn, step):
+def _workflow_limit(journal, key, events, request, call_id):
     # Native activities run independently of the polling client. Their own
     # teaching budget is larger; this evaluation also counts pre-restart calls.
     submit = events.get("workflow:submit")
@@ -170,7 +169,7 @@ def _workflow_limit(journal, key, events, request, turn, step):
         reason = "evaluation_model_limit"
     else:
         return
-    _block_call(journal, key, turn, step, reason)
+    _block_call(journal, key, call_id, reason)
 
 
 def _context(journal, key, case, root, data):
@@ -180,6 +179,8 @@ def _context(journal, key, case, root, data):
     if not row:
         raise ModelFailure("evaluation_ambiguous_call")
     request, step, turn, editions, raw, generation, attempt, cap, task, revision = row
+    identity = CallKey(turn, step, generation, attempt)
+    call_id = _digest(asdict(identity))
     spec = json.loads(raw)
     memory = spec.get("memory", True)
     events = _events(journal, key)
@@ -197,10 +198,10 @@ def _context(journal, key, case, root, data):
         grant = replace(grant, enabled=False)
     if case.scene.entry == "chat":
         if reason := _chat_intent(journal, key, case, data, events, request, spec=spec, turn=turn):
-            _block_call(journal, key, turn, step, reason)
+            _block_call(journal, key, call_id, reason)
         deadline = events.get("dialogue:clock", {}).get("end")
     else:
-        _workflow_limit(journal, key, events, request, turn, step)
+        _workflow_limit(journal, key, events, request, call_id)
         deadline = events["workflow:submit"]["deadline"]
     if (
         case.scene.entry == "chat"
@@ -218,7 +219,6 @@ def _context(journal, key, case, root, data):
                 if r.get("file_id") and r.get("operation") in {"create", "append", "overwrite"}
             ]
         if saved:
-            call_id = _digest([turn, step])
             journal.put(key, f"observation:{call_id}:blocked", {"reason": "before_answer"})
             journal.put(
                 key,
@@ -230,14 +230,14 @@ def _context(journal, key, case, root, data):
         key,
         key.role,
         case.scene.entry,
-        _digest([turn, step]),
+        call_id,
         refs,
         grant,
         effective=effective,
         request_id=request,
         step_id=step,
         deadline=deadline,
-        call_key=CallKey(turn, step, generation, attempt),
+        call_key=identity,
         max_tokens=cap,
         task_id=task,
         goal_revision=revision,

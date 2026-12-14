@@ -173,6 +173,14 @@ def test_resume_next_step(root, cards, monkeypatch, case_id, event, before):
         assert len(turns) == len(cards[case_id].user.nodes)
         assert all(c["attempts"] <= 1 for t in turns for c in t["product"]["calls"])
         assert _events(j, key)["attempt:intent"] == token
+        if event in ("dialogue:decision:", "dialogue:simulate:"):
+            (resume_command,) = [
+                value
+                for name, value in _events(j, key).items()
+                if name.startswith("recovery:resume:")
+            ]
+            assert set(resume_command) == {"task_id", "kind", "command_id", "expected_revision"}
+            assert resume_command["kind"] == "resume"
         assert verdicts(j.snapshot())[key].independent == "pass"
         assert len(model.packets) == len(j.snapshot()["calls"])
         if case_id == "A03":
@@ -439,7 +447,7 @@ def test_real_charge_receipt_must_match_original_request(root, monkeypatch):
             purpose="answer",
             request_id="req",
             step_id="answer",
-            alias="flash",
+            alias=j.manifest.profile.primary.model,
             stage="answer",
             refs=(),
             tools=(),
@@ -596,6 +604,7 @@ def test_revoked_card_not_replayed_after_restart(root, cards, monkeypatch, event
         repeated(j, run, model)
         (turn,) = facts(j, key)
         assert turn["product"]["revocation"] == replay and replay["status"] == 409
+        assert not any(name.startswith("recovery:resume:") for name in _events(j, key))
         assert turn["delivery"]["files_changed"] is False
         assert verdicts(j.snapshot())[key].independent == "pass"
         assert j.snapshot()["calls"] == calls
@@ -904,14 +913,14 @@ TurnService.finish = late
             ]
             (saved,) = effects.receipts(db, receipt["run_id"], local_only=True)
         assert saved["version"] == 1 and saved["operation"] == "create"
-        assert [p["stage"] for p in model.packets] == ["plan", "plan", "answer"]
+        assert [p["stage"] for p in model.packets] == ["decide", "decide"]
         repeated(j, run, model)
         (turn,) = facts(j, key)
         assert turn["run_id"] == receipt["run_id"]
         (file,) = turn["delivery"]["files"]
         assert file["verified"] and file["text"] == "今日已到"
         assert all(file[k] == saved[k] for k in ("file_id", "version", "effect_id"))
-        assert len(j.snapshot()["calls"]) == len(model.packets) == 3
+        assert len(j.snapshot()["calls"]) == len(model.packets) == 2
         assert verdicts(j.snapshot())[key].independent == "pass"
 
 

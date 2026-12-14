@@ -3,7 +3,9 @@
 from pathlib import Path
 
 import pytest
-from evaluation.reference_model import SCRIPTS, action, offline_reply, search
+from evaluation.fixed_model import answer, tool
+from evaluation.fixed_model import question as free_text
+from evaluation.reference_model import SCRIPTS, action, citations, offline_reply, search
 from evaluation.test_journal import root as root
 from evaluation.test_recovery import batch, facts
 from evaluation.test_runner import loopback_only as loopback_only
@@ -32,25 +34,31 @@ def test_ordinary_clarification_uses_only_the_scripted_choice(root, cards, cid, 
     first = card.user.nodes[0].prompt
 
     def respond(packet):
-        if cid == "G05" and packet.get("stage") == "answer" and packet["prompt"] == first:
-            return dict(text="已收到场次。", citations=[])
-        if packet.get("stage") != "plan" or packet["prompt"] != first:
+        if packet.get("stage") != "decide" or packet["prompt"] != first:
             return base(packet)
         results = packet["tool_results"]
         if cid == "A03" and not results:
             return action(packet, SCRIPTS[cid], search("离心"))
-        if not packet.get("clarification"):
-            return dict(action="clarify", question=question, source_required=False)
-        return dict(action="answer", source_required=cid == "A03")
+        if not any(r["tool"] == "ask_user" for r in results):
+            return tool("ask_user", questions=[free_text(question)])
+        if cid == "G05":
+            return answer(packet, "已收到场次。")
+        return answer(packet, SCRIPTS[cid].text, citations(packet, SCRIPTS[cid]))
 
     with batch(root, card, respond) as (j, key, run, model):
         run()
         initial = facts(j, key)[0]
         assert initial["branch"] != "invalid_case"
-        messages = [p["clarification"] for p in model.packets if p.get("clarification")]
-        assert messages and messages[0] == dict(question=question, answer=choice)
+        messages = [
+            r["data"]
+            for p in model.packets
+            for r in p.get("tool_results", ())
+            if r["tool"] == "ask_user"
+        ]
+        assert messages[0]["questions"][0]["text"] == question
+        assert messages[0]["answers"][0]["text"] == choice
         assert not any(k.startswith("dialogue:simulate:") for k in _events(j, key))
-        assert [c["action"] for c in initial["product"]["commands"]] == ["answer"]
+        assert [c["action"] for c in initial["product"]["commands"]] == ["tool-response"]
         assert initial["product"]["commands"][0]["status"] == 200
         assert not initial["delivery"]["files_changed"]
         assert initial["product"]["state"] == "completed"

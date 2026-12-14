@@ -2,27 +2,31 @@
 
 import fcntl
 import hashlib
-import json
 import os
 import sqlite3
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from threading import RLock
 
 import httpx
 
+from study_route.activities.chat_settings import NATIVE_COMPATIBILITY
 from study_route.activities.chat_turn import ChatGateway, _model_passage
 from study_route.agent.chat_model import ChatModelGateway
+from study_route.agent.native import NativeCall, NativeExchange
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.agent.vision import Vision
 from study_route.runtime.gateway import Failure
+from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 from study_route.tools.searches import chat_tool_catalog
+from study_route.tracing.calls import call_reference
 
 from . import product_reader, web_snapshot
 from .cases import Case, Key, Obj
-from .diagnosis import failure_evidence, permission_blocked
-from .evidence import Facts
+from .diagnosis import answer_pairs, failure_evidence, permission_blocked
+from .evidence import Facts, verified_observation
 from .observations import CallContext
 from .policy import allowed, grant_for
 from .profile import _digest
@@ -31,6 +35,14 @@ from .sandbox import Instance, _database, _events, _references, _restore, _valid
 from .transport import direct, guarded, offline_guarded
 
 _UNAVAILABLE = (OSError, ValueError, sqlite3.Error, Failure, KeyError, TypeError, StopIteration)
+
+
+def comparable(original_hash: str, rebuilt: bytes, matches: int) -> bool:
+    return (
+        type(matches) is int
+        and matches == 1
+        and hashlib.sha256(rebuilt).hexdigest() == original_hash
+    )
 
 
 def _gateway(app):
@@ -50,8 +62,10 @@ def _gateway(app):
         web_provider=sources.get("web"),
         web_accepting=True,
     )
-    catalog = chat_tool_catalog(gateway, gateway.web_provider, protocol=3, web_transport=transport)
-    return replace(gateway, tool_catalog=catalog, tool_protocol_version=3)
+    catalog = chat_tool_catalog(
+        gateway, gateway.web_provider, protocol=NATIVE_TOOL_PROTOCOL, web_transport=transport
+    )
+    return replace(gateway, tool_catalog=catalog, tool_protocol_version=NATIVE_TOOL_PROTOCOL)
 
 
 @contextmanager
@@ -145,20 +159,25 @@ def _original(db, f):
     slot = slots[0]
     if "hits" not in slot:
         raise _Skip("unavailable_search_receipt")
-    query = product_reader.original_query(db, f.run_id, slot["plan_step"], slot["step"])
+    query, native_id = product_reader.original_search(db, f.run_id, slot["plan_step"], slot["step"])
+    if call_reference(native_id) != slot.get("call_ref"):
+        raise _Skip("unmatched_original_query")
+    identity = product_reader.call_keys(db, f.run_id).get(slot["plan_step"])
+    if not identity:
+        raise _Skip("unmatched_original_query")
     proposals = [
         r
         for r in f.responses
         if r.get("request_id") == f.request_id
         and r.get("step_id") == slot["plan_step"]
-        and r.get("call_id") == _digest([f.run_id, slot["plan_step"]])
+        and r.get("call_id") == _digest(identity)
         and r.get("tool") == slot["tool"]
         and r.get("action") == "use_tool"
         and r.get("status") == "ok"
     ]
     if len(proposals) != 1 or proposals[0].get("arguments_digest") != _digest({"query": query}):
         raise _Skip("unmatched_original_query")
-    return query
+    return query, native_id
 
 
 def search_pair(instance: Instance, case: Case, facts: Facts) -> Obj:
@@ -176,7 +195,7 @@ def search_pair(instance: Instance, case: Case, facts: Facts) -> Obj:
                     for i, h in enumerate(hits, 1)
                 ]
 
-            query = _original(db, facts)
+            query, _ = _original(db, facts)
             standard, hits, _ = _standard(instance, target, db, gateway, editions)
             return dict(
                 status="compared",
@@ -197,105 +216,157 @@ def search_pair(instance: Instance, case: Case, facts: Facts) -> Obj:
         return dict(status="skipped", reason="unavailable_scope_or_query")
 
 
+def _passage(source):
+    # NativeHost uses Execution.passages(). This separate authorized model
+    # read also supplies a library locator which that original view omitted.
+    return _model_passage({k: v for k, v in source.items() if k != "library_location"})
+
+
 def _rebuild(app, f, db, gateway, editions):
-    """Reconstruct a simple answer when present. Never substitute a plan for it."""
+    """Recreate a single first decision or the answer after one material search."""
     case = app.case
     if f.node_id != case.user.nodes[0].node_id or case.scene.web_enabled:
         raise _Skip("unsupported_history_or_web")
-    stage, step = (
-        ("answer", "answer") if any(s["stage"] == "answer" for s in f.sent) else ("plan", "plan.0")
-    )
-    sent = [s for s in f.sent if s["step_id"] == step and s["stage"] == stage]
+    if f.tools and (len(f.tools) != 1 or f.tools[0].get("tool") != "search_materials"):
+        raise _Skip("unsupported_tool_history")
+    # An empty first search is a query comparison. With hits, compare the actual
+    # decision that consumed them, even if it still offered native tools.
+    with_search = bool(f.tools and f.tools[0].get("hits"))
+    step = "plan.0"
+    if with_search:
+        answers = [s["step_id"] for s, _ in answer_pairs(f)]
+        if len(answers) != 1:
+            raise _Skip("ambiguous_stage")
+        step = answers[0]
+    sent = [s for s in f.sent if s["step_id"] == step and s["stage"] in ("plan", "answer")]
     calls = [c for c in f.product["calls"] if c["step"] == step]
     if len(sent) != 1 or len(calls) != 1:
         raise _Skip("ambiguous_stage")
     s, call = sent[0], calls[0]
     if s["alias"] != gateway.model.model or s["role"] != "primary":
         raise _Skip("unmatched_model")
+    identity = product_reader.call_keys(db, f.run_id).get(step)
+    if not identity or s.get("call_key") != identity or s["call_id"] != _digest(identity):
+        raise _Skip("ambiguous_stage")
     specs = []
     for name in s["tools"]:
         tool = gateway.tool_catalog.get(name)
         if tool is None:
             raise _Skip("unsupported_tool")
         specs.append(tool.spec())
-    packet = dict(
+    prompt = case.user.nodes[0].prompt.strip()
+    facts = dict(
         history=[],
         memories=[],
         goal="自由学习",
         question=None,
         style="standard",
-        prompt=case.user.nodes[0].prompt.strip(),
-        clarification=None,
+        prompt=prompt,
         source_required=False,
         selected_passage=None,
-        selected_materials=sum(m.access == "selected" for m in case.scene.materials),
+        selected_materials=len(editions),
         searches=[],
-        may_clarify=True,
-        tool_protocol=3,
+        tool_protocol=NATIVE_TOOL_PROTOCOL,
         tool_results=[],
-        tools=[
-            dict(name=t.name, version=t.version, description=t.description, parameters=t.parameters)
-            for t in specs
-        ],
+        missing=[],
+        public_web=False,
+        original=prompt,
+        current=prompt,
+        revision=1,
+        items=[],
+        review_required=False,
+        verified=[],
         passages=[],
     )
-    if stage == "answer":
-        packet.pop("tools")
-        if f.tools:
-            if len(f.tools) != 1 or f.tools[0].get("tool") != "search_materials":
-                raise _Skip("unsupported_tool_history")
-            query = _original(db, f)
-            hits = gateway.search(db, app.project_id, editions, query)
-            ids = [h["passage_id"] for h in hits]
-            if ids != [h["id"] for h in f.tools[0]["hits"]]:
-                raise _Skip("changed_search_results")
-            passages = gateway.read(db, app.project_id, editions, hits, for_model=True)
-            packet.update(
-                source_required=True,
-                searches=[query],
-                tool_results=[
-                    dict(
-                        tool="search_materials",
-                        slot=f.tools[0]["step"],
-                        status="found" if hits else "empty",
-                        refs=ids,
-                        data={},
-                    )
-                ],
-                passages=[_model_passage(p) for p in passages],
-            )
-    return packet, s, call["max_tokens"]
+    pair = None
+    if with_search:
+        slot = f.tools[0]
+        query, native_id = _original(db, f)
+        hits = gateway.search(db, app.project_id, editions, query)
+        if [h["passage_id"] for h in hits] != [h["id"] for h in slot["hits"]]:
+            raise _Skip("changed_search_results")
+        passages = gateway.read(db, app.project_id, editions, hits, for_model=True)
+        # The checkpoint's identifier stays in memory and only pairs this same
+        # proposal. The original dispatch bytes must independently match below.
+        result = dict(
+            tool="search_materials",
+            slot=slot["step"],
+            kind="passages",
+            status="found",
+            complete=True,
+            refs=[],
+            data={"passage_count": len(hits)},
+        )
+        pair = (NativeCall(native_id, "search_materials", {"query": query}), result)
+        facts.update(
+            source_required=True,
+            searches=[query],
+            tool_results=[result],
+            verified=[dict(kind="passages", status="found", complete=True, data={})],
+            passages=[_passage(p) for p in passages],
+        )
+    return (
+        dict(
+            facts=facts,
+            tools=tuple(specs),
+            pair=pair,
+            reasoning_effort=f.submission.get("reasoning_effort"),
+        ),
+        s,
+        call["max_tokens"],
+    )
 
 
-@dataclass
+_FIXED_ROUTE_LOCK = RLock()
+
+
+@contextmanager
+def _route(app, model):
+    """Only a pinned loopback worker needs a temporary compatibility entry."""
+    if not app.fixed_endpoint:
+        yield
+        return
+    key = (model.route_id, model.model, model.config_revision)
+    with _FIXED_ROUTE_LOCK:
+        register = key not in NATIVE_COMPATIBILITY
+        if register:
+            NATIVE_COMPATIBILITY[key] = frozenset({"parallel_tool_calls"})
+        try:
+            yield
+        finally:
+            if register:
+                NATIVE_COMPATIBILITY.pop(key, None)
+
+
+def _decide(model, packet, cap, scope):
+    pair = packet["pair"]
+    if pair:
+        exchange = NativeExchange()
+        exchange.remember(
+            (model.route_id, model.model, model.config_revision, packet["reasoning_effort"], scope),
+            [],
+            pair[0],
+            None,
+        )
+        packet = packet | dict(exchange=exchange, scope_revision=scope, seen={pair[0].call_id})
+    return model.decide(packet, max_tokens=cap, before_send=lambda: None, on_usage=lambda _: None)
+
+
+class _Matched(Exception):
+    pass
+
+
+@dataclass(frozen=True)
 class _OnePassage(httpx.BaseTransport):
-    """Verify actual product serialization before changing just the passages array."""
+    """Dry run the real serializer, never forward or rewrite an HTTP request."""
 
-    inner: httpx.BaseTransport
     original: str
-    passage: Obj
+    matches: int
 
     def handle_request(self, request):
-        if hashlib.sha256(request.content).hexdigest() != self.original:
+        if not comparable(self.original, request.content, self.matches):
             raise ModelFailure("input_fingerprint")
-        body = json.loads(request.content)
-        user = body["messages"][-1]
-        packet = json.loads(user["content"])
-        packet["passages"].append(self.passage)
-        if len(encode_context(packet)) > MAX_CONTEXT_CHARS:
-            raise ModelFailure("input_budget")
-        user["content"] = json.dumps(packet, ensure_ascii=False)
-        updated = httpx.Request(
-            "POST",
-            request.url,
-            json=body,
-            headers={k: v for k, v in request.headers.items() if k != "content-length"},
-            extensions=request.extensions,
-        )
-        return self.inner.handle_request(updated)
-
-    def close(self):
-        self.inner.close()
+        raise _Matched
 
 
 @dataclass(frozen=True)
@@ -342,13 +413,52 @@ class ProbeSender:
             _, _, original = _standard(app, target, db, gateway, editions)
             if len(original) != 1:
                 raise _Skip("ambiguous_passage" if original else "missing_passage")
-            passage = _model_passage(original[0])
+            passage = _passage(original[0])
             if target.quote not in passage["text"]:
                 raise _Skip("truncated_target")
             packet, s, cap = _rebuild(app, f, db, gateway, editions)
-            result = rows.get("observation:" + s["call_id"] + ":result", {})
-            if result.get("fingerprint") != s["fingerprint"]:
-                return dict(status="skipped", reason="input_fingerprint")
+            charge = snap["calls"].get(s["call_id"])
+            if (
+                not charge
+                or charge.get("key") != asdict(app.key)
+                or charge["state"] != "complete"
+                or charge["conflicts"]
+            ):
+                raise _Skip("input_fingerprint")
+            observation = verified_observation(j, s["call_id"], charge, rows)
+            if (
+                not observation
+                or observation.status != "ok"
+                or observation.fingerprint != s["fingerprint"]
+                or observation.request_id != f.request_id
+                or observation.step_id != s["step_id"]
+            ):
+                raise _Skip("input_fingerprint")
+            result = observation.model_dump()
+            matches = product_reader.quote_matches(db, editions, target.quote)
+            if matches != 1:
+                raise _Skip("ambiguous_passage")
+            model = replace(
+                gateway.model,
+                api_key=os.environ[profile.primary.key_env] if j.manifest.live else "",
+            )
+            scope = _digest([f.request_id, s["call_id"], s["goal_revision"]])
+            with _route(app, model):
+                try:
+                    _decide(
+                        replace(model, transport=_OnePassage(s["fingerprint"], matches)),
+                        packet,
+                        cap,
+                        scope,
+                    )
+                except _Matched:
+                    pass
+                else:
+                    raise _Skip("input_fingerprint")
+            facts = packet["facts"]
+            added = facts | dict(passages=[*facts["passages"], passage])
+            if len(encode_context(added)) > MAX_CONTEXT_CHARS:
+                raise _Skip("input_budget")
 
             def context():
                 effective = app.effective
@@ -364,6 +474,9 @@ class ProbeSender:
                     effective=effective,
                     request_id=f.request_id,
                     step_id=s["step_id"],
+                    max_tokens=cap,
+                    goal_revision=s["goal_revision"],
+                    task_id=s.get("task_id"),
                 )
 
             transport = (
@@ -371,18 +484,13 @@ class ProbeSender:
                 if app.fixed_endpoint
                 else guarded(direct(), j, profile, case, context)
             )
-            model = replace(
-                gateway.model,
-                transport=_OnePassage(transport, s["fingerprint"], passage),
-                api_key=os.environ[profile.primary.key_env] if j.manifest.live else "",
-            )
             plan = dict(
                 call_id=cid,
                 stage=s["stage"],
                 evidence_id=evidence_id,
-                repeated=passage in packet["passages"],
+                repeated=passage in facts["passages"],
                 before=s["fingerprint"],
-                change=f"passages[{len(packet['passages'])}]",
+                change=f"passages[{len(facts['passages'])}]",
                 passage_id=passage["id"],
                 original_action=result.get("action"),
                 original_tool=result.get("tool"),
@@ -390,14 +498,8 @@ class ProbeSender:
                 original_output_digest=result.get("output_digest"),
             )
             j.put(key, "diagnosis:request", plan)
-            model.stage(
-                s["stage"],
-                packet,
-                max_tokens=cap,
-                reasoning_effort=f.submission.get("reasoning_effort"),
-                before_send=lambda: None,
-                on_usage=lambda _: None,
-            )
+            with _route(app, model):
+                _decide(replace(model, transport=transport), packet | dict(facts=added), cap, scope)
             obs = _events(j, key)["observation:" + cid + ":result"]
             if obs["status"] != "ok":
                 return dict(status="unresolved", call_id=cid)

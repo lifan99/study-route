@@ -28,7 +28,7 @@ def _id(value: str) -> str:
 
 
 class Chat:
-    def __init__(self, instance: Instance, journal: Journal, key: Key):
+    def __init__(self, instance: Instance, journal: Journal, key: Key, *, resuming: bool = False):
         if (
             instance.key != key
             or instance.journal.directory != journal.directory
@@ -36,6 +36,7 @@ class Chat:
         ):
             raise ValueError("wrong chat attempt")
         self.instance = instance
+        self.resuming = resuming
         self.journal = journal
         self.key = key
         self.url = f"/api/projects/{instance.project_id}/runs/activity"
@@ -146,6 +147,43 @@ class Chat:
     def cancel(self, run_id: str, command_id: str) -> Obj:
         return self._command(run_id, "cancel", command_id, {})
 
+    def _resume_input(self, run_id):
+        """Release a restart pause only to answer this same, still authorized wait.
+
+        The driver reconciled the original submission and commands before reopening.
+        A canceled, withdrawn or stale card must never trigger a resume.
+        """
+        app = self.instance
+        url = f"/api/projects/{app.project_id}/chats/{app.session_id}/tasks"
+        tasks = app.client.get(url).raise_for_status().json()["tasks"]
+        (task,) = [t for t in tasks if t["current_turn_id"] == run_id]
+        if task["state"] != "waiting_input" or task["scope_diff"]:
+            raise ValueError("cannot resume changed task")
+        if task["pause_reason"] is None:
+            return
+        if task["pause_reason"] != "restart" or "resume" not in task["allowed"]:
+            raise ValueError("cannot release task pause")
+        task_id = _id(task["task_id"])
+        revision = task["revision"]
+        command = dict(
+            kind="resume",
+            task_id=task_id,
+            expected_revision=revision,
+            command_id=_digest(["resume", task_id, revision]),
+        )
+        resumed = (
+            app.client.post(f"{url}/{task_id}/commands", json=command).raise_for_status().json()
+        )
+        if (
+            any(
+                task[k] != resumed[k]
+                for k in ("current_turn_id", "task_id", "goal_revision", "budget")
+            )
+            or resumed["pause_reason"]
+        ):
+            raise ValueError("changed task after resume")
+        self.journal.put(self.key, "recovery:resume:" + command["command_id"], command)
+
     def _command(self, run_id, action, command_id, payload):
         app = self.instance
         if restricted(_id(command_id), app.case, ""):
@@ -172,6 +210,8 @@ class Chat:
             or (action == "answer" and page["last_seq"] != payload["after"])
         ):
             raise ValueError("stale or unavailable chat action")
+        if self.resuming and action == "tool-response":
+            self._resume_input(run_id)
         self.journal.put(
             self.key,
             name,

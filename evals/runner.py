@@ -298,9 +298,8 @@ class _Batch:
                         j, key, endpoint=endpoint, disabled=bool(set(errors) - {"authorization"})
                     )
                 if item.scene.entry == "chat":
-                    state = dialogue._Dialogue(
-                        Chat(app, j, key), item, lambda payload: _simulate(app, payload)
-                    )
+                    chat = Chat(app, j, key, resuming=continuing and reopen)
+                    state = dialogue._Dialogue(chat, item, lambda payload: _simulate(app, payload))
                     turns = state.run(self.seal, _facts(rows), judge=judge)
                 elif judge:
                     step = steps(item)[item.user.nodes[0].node_id]

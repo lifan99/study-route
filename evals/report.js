@@ -123,7 +123,9 @@ function history() {
 function resources() {
   const panel = details(root,"运行条件、费用和工具回执");
   const m = data.conditions;
-  node(panel,"p","入口　"+m.entry+" · 引擎 "+m.engine+" · 协议 "+m.protocol);
+  node(panel,"p","入口　"+m.entry+" · "+m.summary);
+  node(panel,"p","工作树指纹　"+m.worktree,"id");
+  node(panel,"p","程序版本、工具协议和提示词都会影响结果。跨版本差异不能单独归因于模型。","muted");
   node(panel,"p","批次　"+data.batch+" · 运行日期未记录","id");
   node(panel,"p","提交　"+m.commit+" · 提示词指纹 "+m.prompt,"id");
   node(panel,"p","预算上限 "+amount(data.cap)+" · 未确认发送 "+data.unknown_sent+" 次 · 费用仅含已对账部分");
@@ -174,7 +176,8 @@ function drawCase(parent,c) {
   if (prior) node(body,"p","上批　"+series(prior),"muted");
   for (const t of a) {
     const block = node(body,"article");
-    node(block,"h3","第 "+t.ordinal+" 次 · 独立"+outcomes[t.independent]+" · "+t.reason,
+    const kind = t.ordinal === 1 ? "首试" : "重复尝试";
+    node(block,"h3","第 "+t.ordinal+" 次 · "+kind+" · 独立"+outcomes[t.independent]+" · "+t.reason,
       t.independent==="fail" ? "warn" : "");
     const score = k=>t.pending_review.includes(k) ? "待复核" : yesNo(t[k]);
     if (t.reviewed) {

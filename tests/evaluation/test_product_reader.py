@@ -6,14 +6,13 @@ from contextlib import closing
 
 import pytest
 from evaluation.fixed_model import fixed_batch, fixed_model, simple
+from evaluation.fixed_model import tool as request_tool
 from evaluation.test_chat import wait
 from evaluation.test_diagnosis import QUOTE, book, miss, run_chat, search_first
 from evaluation.test_journal import root as root
 from evaluation.test_metrics import seal
 from evaluation.test_policy import case as case
 from evaluation.test_sandbox import card
-from test_chat_read_tools import request_tool
-from test_workspace_writes import write
 
 from evals import evidence
 from evals.chat import Chat
@@ -125,12 +124,12 @@ def test_actual_search_and_answer_are_separate(root, case, reply, layer):
             assert f.tools[0]["status"] == "empty" and f.tools[0]["hits"] == []
         else:
             assert f.tools[0]["status"] == "found" and f.tools[0]["hits"][0]["page"] == 2
-            (answer,) = [s for s in f.sent if s["stage"] == "answer"]
+            (answer,) = [s for s in f.sent if s["step_id"] == "plan.1"]
             assert answer["evidence"][0]["matches"]
             hit_only = f.model_copy(
                 update={
                     "sent": tuple(
-                        s | {"evidence": []} if s["stage"] == "answer" else s for s in f.sent
+                        s | {"evidence": []} if s["step_id"] == "plan.1" else s for s in f.sent
                     )
                 }
             )
@@ -140,7 +139,7 @@ def test_actual_search_and_answer_are_separate(root, case, reply, layer):
             unknown = f.model_copy(
                 update={
                     "sent": tuple(
-                        s | {"evidence": [unlinked]} if s["stage"] == "answer" else s
+                        s | {"evidence": [unlinked]} if s["step_id"] == "plan.1" else s
                         for s in f.sent
                     )
                 }
@@ -157,7 +156,7 @@ def test_actual_search_and_answer_are_separate(root, case, reply, layer):
 
 
 def _read_page(packet):
-    if packet["stage"] == "plan":
+    if packet["stage"] == "decide":
         results = packet["tool_results"]
         if not results:
             return request_tool("kb_files")
@@ -165,7 +164,7 @@ def _read_page(packet):
             return request_tool(
                 "read_material_page", material_id=results[0]["data"]["files"][0]["id"], page=2
             )
-    return search_first(packet) if packet["stage"] == "answer" else simple(packet)
+    return {"kind": "insufficient"}
 
 
 @pytest.mark.parametrize(
@@ -192,11 +191,13 @@ def test_unsupported_receipt_preserves_failure_without_blame_or_probe(
             assert original.tools[-1]["hits"][0]["page"] == 2
         # Simulate an upgraded receipt schema on the read-only adapter boundary.
         with evidence._database(app.root) as db, closing(sqlite3.connect(":memory:")) as changed:
-            changed.execute("CREATE TABLE runtime_calls(turn_id,step,state,checkpoint)")
+            changed.execute(
+                "CREATE TABLE runtime_calls(turn_id,step,state,checkpoint,generation,attempts)"
+            )
             changed.executemany(
-                "INSERT INTO runtime_calls VALUES(?,?,?,?)",
+                "INSERT INTO runtime_calls VALUES(?,?,?,?,?,?)",
                 db.execute(
-                    "SELECT turn_id,step,state,checkpoint FROM runtime_calls WHERE turn_id=?",
+                    "SELECT turn_id,step,state,checkpoint,generation,attempts FROM runtime_calls WHERE turn_id=?",
                     (original.run_id,),
                 ),
             )
@@ -224,8 +225,10 @@ def test_failed_answer_does_not_erase_or_repeat_append(root, case):
     j, (key,), profile = fixed_batch(root, item)
 
     def append(packet):
-        if packet["stage"] == "plan" and not packet["tool_results"]:
-            return write("append", path="进度.md", content="added")
+        if packet["stage"] == "decide" and not packet["tool_results"]:
+            return request_tool(
+                "write_file", operation="append", path="进度.md", content="added", citations=[]
+            )
         return simple(packet)
 
     with (
@@ -277,7 +280,7 @@ def test_same_fingerprint_on_unrelated_dispatch_is_not_evidence(root, case, corr
         sent, responses, _, unknown = evidence._transport(
             app, f.request_id, f.run_id, f.product["calls"], events, True, [], []
         )
-        assert unknown == ["answer"] and all(r["call_id"] != cid for r in (*sent, *responses))
+        assert unknown == ["plan.0"] and all(r["call_id"] != cid for r in (*sent, *responses))
 
 
 def test_divergent_query_cannot_be_used_for_comparison(root, case):

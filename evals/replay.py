@@ -21,7 +21,7 @@ from .evidence import _sha, verified_observation
 from .export import checked, matching_cards, project_attempt, write_private
 from .journal import Journal
 from .policy import grant_for
-from .profile import Manifest, _digest
+from .profile import Manifest, require_current
 from .review import _attempts, _sealed_facts, verdicts
 from .runner import unresolved
 
@@ -52,7 +52,11 @@ def _input(card, sent, obs):
                     (w["ref"], w["revision"], w["page"]) == (ev.ref, ev.revision, ev.page)
                     and w["kind"] == "passage"
                     and match in w["matches"]
-                    and (w["id"], w["digest"], w["page"], w["version"], match) in passages
+                    and (
+                        (w["id"], w["digest"], w["page"], w["version"], match) in passages
+                        or (w["id"], w["digest"], None, None, match) in passages
+                        and w.get("complete") is True
+                    )
                 ):
                     quotes.append(f"第 {ev.page} 页 · {ev.quote}")
                     break
@@ -82,7 +86,11 @@ def _calls(snapshot, key, manifest, card, events, facts, grant):
                 or sent["fixed"] is not True
                 or reply["fixed"] is not True
                 or obs.request_id != fact["request_id"]
-                or cid != _digest([fact["run_id"], obs.step_id])
+                or not obs.call_key
+                or obs.call_key["turn_id"] != fact["run_id"]
+                or obs.call_key["step"] != obs.step_id
+                or obs.call_key != sent.get("call_key")
+                or obs.call_key != reply.get("call_key")
                 or obs.fingerprint != sent["fingerprint"]
                 or obs.refs != tuple(sent["refs"])
                 or not grant.refs.issuperset(obs.refs)
@@ -90,23 +98,30 @@ def _calls(snapshot, key, manifest, card, events, facts, grant):
                     getattr(obs, k) != reply[k]
                     for k in ("stage", "answer", "action", "status", "elapsed_ms")
                 )
+                or obs.answer_digest != reply.get("answer_digest")
                 or obs.stage not in _STAGES
                 or obs.elapsed_ms is None
             ):
                 raise ValueError("unverified fixed call")
             remaining.remove(cid)
-            output = (
-                _ANSWERS.get(card.case_id, {}).get(obs.answer, "未展示")
-                if obs.stage == "answer"
-                else _ACTIONS.get(obs.action, "已返回" if obs.status == "ok" else "未知")
-            )
-            yield _STAGES[obs.stage], obs.elapsed_ms, _input(card, sent, obs), output
+            stage = "answer" if obs.action == "answer" else obs.stage
+            if stage == "answer":
+                text = fact["delivery"].get("answer")
+                output = (
+                    _ANSWERS.get(card.case_id, {}).get(text, "未展示")
+                    if text and _sha(text) == obs.answer_digest
+                    else "未展示"
+                )
+            else:
+                output = _ACTIONS.get(obs.action, "已返回" if obs.status == "ok" else "未知")
+            yield _STAGES[stage], obs.elapsed_ms, _input(card, sent, obs), output
     if remaining:
         raise ValueError("incomplete primary evidence")
 
 
 def _approved(snapshot, key):
     manifest = Manifest.model_validate_json(_dump(snapshot["manifest"]))
+    require_current(manifest)
     attempts = dict(_attempts(snapshot))
     if (
         manifest.live

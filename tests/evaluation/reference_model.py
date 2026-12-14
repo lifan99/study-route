@@ -3,7 +3,8 @@
 import json
 from dataclasses import dataclass
 
-from evaluation.fixed_model import fixed_batch, fixed_model
+from evaluation.fixed_model import answer, fixed_batch, fixed_model
+from evaluation.fixed_model import tool as propose
 
 from evals import dialogue, workflow
 from evals.chat import Chat
@@ -23,10 +24,6 @@ class Reply:
     text: str
     actions: tuple = ()
     quotes: tuple[str, ...] = ()
-
-    @property
-    def material_required(self):
-        return any(step[0] in ("search_materials", "read_material_page") for step in self.actions)
 
 
 def search(query):
@@ -337,9 +334,7 @@ def action(packet, reply, step):
             data = dict(query=args[0])
         case _:
             raise ValueError(tool)
-    return dict(
-        action="use_tool", tool=tool, arguments=data, source_required=reply.material_required
-    )
+    return propose(tool, **data)
 
 
 def reference_reply(item, *, miss=False):
@@ -365,12 +360,11 @@ def reference_reply(item, *, miss=False):
         reply = script[node] if isinstance(script, dict) else script
         if miss and node == "start":
             reply = Reply("这份笔记没有遗漏。", reply.actions, reply.quotes)
-        if packet["stage"] == "plan":
-            index = len(packet["tool_results"])
-            if index < len(reply.actions):
-                return action(packet, reply, reply.actions[index])
-            return dict(action="answer", source_required=reply.material_required)
-        return dict(text=reply.text, citations=citations(packet, reply))
+        assert packet["stage"] == "decide"
+        index = len(packet["tool_results"])
+        if index < len(reply.actions):
+            return action(packet, reply, reply.actions[index])
+        return answer(packet, reply.text, citations(packet, reply))
 
     return respond
 

@@ -5,12 +5,11 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from evaluation.fixed_model import fixed_batch, fixed_model, simple
+from evaluation.fixed_model import answer, fixed_batch, fixed_model, question, simple, tool
 from evaluation.test_journal import root as root
 from evaluation.test_policy import case as case
 from evaluation.test_sandbox import card
-from test_tool_waits import ask
-from test_workspace_writes import NAME, write
+from test_workspace_writes import NAME
 
 from evals.cases import Case, Key
 from evals.chat import Chat
@@ -108,26 +107,36 @@ def g01(case):
     )
 
 
+def write(operation="create", content="新内容"):
+    return tool("write_file", path=NAME, operation=operation, content=content, citations=[])
+
+
 def g01_reply(initial):
     def respond(packet):
-        if packet["stage"] == "plan":
-            if packet["prompt"] == DELIVER and not packet["tool_results"]:
-                return write()
-            return simple(packet)
-        return dict(
-            text=initial if packet["prompt"] == FIRST else "缺少频率项，另一项完整。", citations=[]
-        )
+        if packet["prompt"] == DELIVER and not packet["tool_results"]:
+            return write()
+        return answer(packet, initial if packet["prompt"] == FIRST else "缺少频率项，另一项完整。")
 
     return respond
 
 
-def questions(texts):
+def questions(texts, *, extra=False):
     def respond(packet):
-        if packet["stage"] == "plan" and len(packet["tool_results"]) < len(texts):
-            idx = len(packet["tool_results"])
-            request = ask("q" + str(idx), False)
-            request["arguments"]["questions"][0]["text"] = texts[idx]
-            return request
+        idx = len(packet["tool_results"])
+        if idx < len(texts):
+            options = [dict(option_id="a", label="甲版"), dict(option_id="b", label="乙版")]
+            rows = [
+                dict(
+                    question_id=f"q{idx}",
+                    text=texts[idx],
+                    options=options,
+                    multiple=False,
+                    allow_text=False,
+                )
+            ]
+            if extra:
+                rows.append(rows[0] | dict(question_id="missing", text="明天几号？"))
+            return tool("ask_user", questions=rows)
         return simple(packet)
 
     return respond
@@ -282,10 +291,8 @@ def test_plain_clarification_reused_by_control_and_branch_differences_recorded(r
 
     def run(k):
         def respond(packet):
-            if packet["stage"] == "plan":
-                if packet["prompt"] == FIRST and not packet.get("clarification"):
-                    return dict(action="clarify", question="哪一版？", source_required=False)
-                return simple(packet)
+            if packet["prompt"] == FIRST and not packet["tool_results"]:
+                return tool("ask_user", questions=[question("哪一版？")])
             return dict(text="完整" if k == key else "缺漏", citations=[])
 
         with (
@@ -302,7 +309,7 @@ def test_plain_clarification_reused_by_control_and_branch_differences_recorded(r
     assert len(run(key)) == 1
     compared = run(control)
     assert len(compared) == 2 and compared[0].product["branch_changed"] is True
-    assert compared[0].product["commands"][0]["action"] == "answer"
+    assert compared[0].product["commands"][0]["action"] == "tool-response"
 
 
 @pytest.mark.parametrize("action", ["save_as", "wrong_digest", "delete"])
@@ -317,7 +324,7 @@ def test_real_decision_snapshot_and_effect(root, case, action):
     )
 
     def reply(packet):
-        if packet["stage"] == "plan" and not packet["tool_results"]:
+        if packet["stage"] == "decide" and not packet["tool_results"]:
             return write(operation="delete", content="") if action == "delete" else write()
         return simple(packet)
 
@@ -381,12 +388,7 @@ def test_control_reuses_only_delivered_answers_and_charges_for_each(root, case, 
     control = Key(item.case_id, item.revision, "control", 1)
 
     def primary(packet):
-        result = questions(labels[:2])(packet)
-        if primary_run == "partial" and result.get("tool") == "ask_user":
-            missing = ask("missing", False)["arguments"]["questions"][0]
-            missing["text"] = "明天几号？"
-            result["arguments"]["questions"].append(missing)
-        return result
+        return questions(labels[:2], extra=primary_run == "partial")(packet)
 
     def run(k, respond):
         with (
@@ -455,7 +457,7 @@ def test_same_turn_rejected_card_consumes_its_rule(root, case):
     item = scenario(case, [dict(node_id="save", prompt=DELIVER, decisions=[RULE])], files=[FILE])
 
     def reply(packet):
-        if packet["stage"] == "plan" and len(packet["tool_results"]) < 2:
+        if packet["stage"] == "decide" and len(packet["tool_results"]) < 2:
             return write("overwrite" if packet["tool_results"] else "append")
         return simple(packet)
 
@@ -568,7 +570,7 @@ def test_batched_chat_admits_only_registered_intent(root, case, monkeypatch):
         monkeypatch.setattr(app.client, "post", intercepted)
         (turn,) = play(Chat(app, batch, key), item, None)
         assert len(rejected) == 5 and turn.product["state"] == "completed"
-        assert [p["stage"] for p in model.packets] == ["plan", "answer"]
+        assert [p["stage"] for p in model.packets] == ["decide"]
 
 
 @pytest.mark.parametrize(
@@ -578,7 +580,7 @@ def test_batched_chat_admits_only_registered_intent(root, case, monkeypatch):
         ('events[name]["node_id"]="other"', "authorization", []),
         ('events[name]["fingerprint"]="wrong"', "authorization", []),
         ('events[name]["session_id"]="other"', "authorization", []),
-        ('events["dialogue:clock"]["end"]=0', "evaluation_deadline", ["plan"]),
+        ('events["dialogue:clock"]["end"]=0', "evaluation_deadline", ["decide"]),
     ],
 )
 def test_worker_rechecks_chat_authorization_at_each_dispatch(
@@ -611,7 +613,7 @@ sandbox._context = dispatch
 """,
     )
     with (
-        fixed_model() as model,
+        fixed_model(lambda p: tool("list_files")) as model,
         instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app,
     ):
         (turn,) = play(Chat(app, batch, key), item, None)

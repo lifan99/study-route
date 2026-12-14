@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, NonNegativeInt
 from pydantic.dataclasses import dataclass
 
 from study_route.activities import research, solve
-from study_route.activities.chat_turn import PlanIssue, _validated, parse_tool_plan
+from study_route.activities.chat_turn import _validated
 from study_route.agent.model import _parse_envelope
 from study_route.agent.native import ModelFailure, NativeCall, decode
 from study_route.runtime.gateway import Failure
@@ -93,6 +93,7 @@ class Observation(BaseModel):
     refs: tuple[Id, ...]
     tools: tuple[Id, ...]
     evidence: tuple[Window, ...]
+    listing_count: NonNegativeInt | None = None
     fingerprint: Digest
     status: Literal[
         "dispatch",
@@ -112,11 +113,28 @@ class Observation(BaseModel):
     finish_reason: Id | None = None
     action: Id | None = None
     tool: Id | None = None
-    plan_issue: PlanIssue | Literal["invalid_envelope", "invalid_json", "non_object"] | None = None
+    # Historical projections are readable without restoring the old planner.
+    plan_issue: (
+        Literal[
+            "plan_shape",
+            "plan_action",
+            "plan_tool",
+            "plan_source",
+            "plan_fields",
+            "plan_update",
+            "plan_label",
+            "plan_label_omitted",
+            "invalid_envelope",
+            "invalid_json",
+            "non_object",
+        ]
+        | None
+    ) = None
     attached_plan: bool | None = None
     arguments_digest: Digest | None = None
     output_digest: Digest | None = None
     answer: str | None = None
+    answer_digest: Digest | None = None
     usage: dict[str, NonNegativeInt] | None = None
     fixed: bool = False
     call_key: _Identity | None = None
@@ -192,6 +210,12 @@ def dispatch(
         refs=tuple(sorted(ctx.refs)),
         tools=tuple(t["name"] for t in packet.get("tools", ())),
         evidence=tuple(_windows(packet, case)),
+        listing_count=sum(
+            len(result["data"]["files"])
+            for result in packet.get("tool_results", ())
+            if result.get("tool") in ("kb_files", "list_files")
+            and isinstance(result["data"].get("files"), list)
+        ),
         fingerprint=hashlib.sha256(content).hexdigest(),
         status="dispatch",
         fixed=fixed,
@@ -300,15 +324,6 @@ def receipt(
     result = {"status": "invalid" if code == 200 else "pending" if 200 <= code < 300 else "http"}
     stage = packet.get("stage")
     native = not ask_role and case.scene.entry == "chat" and packet.get("_native")
-    planning = (
-        not native
-        and not ask_role
-        and case.scene.entry == "chat"
-        and stage == "plan"
-        and code == 200
-    )
-    if planning:
-        result["plan_issue"] = "invalid_envelope"
     try:
         body, duplicate = _parse_envelope(raw, strict=True)
         if not isinstance(body.get("usage") or {}, dict):
@@ -322,7 +337,22 @@ def receipt(
                 return result
             result.update(_native_result(packet, body))
             if result["status"] == "ok":
-                result["finish_reason"] = body["choices"][0]["finish_reason"]
+                choice = body["choices"][0]
+                result["finish_reason"] = choice["finish_reason"]
+                if result["action"] == "answer":
+                    text = choice["message"]["content"]
+                    try:
+                        draft = json.loads(text, object_pairs_hook=_object)
+                    except ValueError:
+                        draft = None
+                    if draft == {"kind": "insufficient"}:
+                        result["action"] = "insufficient"
+                    if isinstance(draft, dict) and isinstance(draft.get("text"), str):
+                        text = draft["text"]
+                    if restricted(text, case, secret):
+                        result.pop("output_digest")
+                    else:
+                        result["answer_digest"] = _digest(text)
             return result
         (choice,) = body["choices"]
         result["finish_reason"] = _name(choice.get("finish_reason"))
@@ -334,33 +364,13 @@ def receipt(
             or any(message.get(k) for k in ("tool_calls", "server_tool_calls", "refusal"))
         ):
             return result
-        if planning:
-            if not isinstance(message.get("content"), str):
-                return result
-            result["plan_issue"] = "invalid_json"
         reply = json.loads(message["content"], object_pairs_hook=_object)
         if not isinstance(reply, dict):
-            if planning:
-                result["plan_issue"] = "non_object"
             return result
         if ask_role:
             check_auxiliary(reply, ask_role, case, secret)
-        elif case.scene.entry == "chat" and stage in ("plan", "answer", "verify"):
-            if stage == "plan":
-                # Parse once without notifying the product tracer or retaining invalid text.
-                public, issue = parse_tool_plan(reply, packet)
-                result["plan_issue"] = issue
-                if public is None:
-                    return result
-                result["attached_plan"] = public.get("update_plan") is not None
-            else:
-                public = _validated(stage, reply, packet)
-            # Compare complete validated public outputs, never a truncated excerpt
-            # or provider envelope. A withheld result has no comparable digest.
-            if stage in ("plan", "answer") and not restricted(
-                "\n".join(decoded_strings(public)), case, secret
-            ):
-                result["output_digest"] = _digest(_dump(public))
+        elif case.scene.entry == "chat" and stage == "verify":
+            _validated(stage, reply, packet)
         elif case.scene.entry != "chat" and stage in WORKFLOW_SCHEMAS:
             WORKFLOW_SCHEMAS[stage].model_validate(reply)
         else:
@@ -373,12 +383,6 @@ def receipt(
             "\n".join(decoded_strings(reply["arguments"])), case, secret
         ):
             result["arguments_digest"] = _digest(_dump(reply["arguments"]))
-        if (
-            stage == "answer"
-            and isinstance(reply.get("text"), str)
-            and not restricted(reply["text"], case, secret)
-        ):
-            result["answer"] = reply["text"][:240]
     except (ValueError, AttributeError, TypeError, KeyError, RecursionError, Failure):
         if code == 200:
             result["status"] = "invalid"

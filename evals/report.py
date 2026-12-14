@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from .cases import Key, Obj, _dump
+from .diagnosis import classify
 from .export import (
     OUTCOME,
     TOOLS,
@@ -172,6 +173,7 @@ def _conditions(manifest):
             manifest["entry"],
             manifest["engine"],
             manifest["protocol"],
+            manifest.get("native_revision"),
             manifest["limits"],
         ),
     }
@@ -332,6 +334,20 @@ def _plan_notes(turns):
             yield f"第 {index} 轮 · {step}　{_PLAN_ISSUES[issue]}"
 
 
+_OBSERVED = {
+    "unrecorded": "未采集到完整事件",
+    "unknown": "证据不足，原因未知",
+    "empty": "实际查询返回空结果",
+    "not_called": "没有实际工具调用",
+    "early_stop": "程序提前结束",
+    "tool_failed": "工具执行失败",
+    "judge_invalid": "评委未给出有效判定",
+    "script_interrupted": "模拟用户脚本中断",
+    "found": "已核实目录项或检索命中",
+    "applied": "已记录变更回执，交付另验",
+}
+
+
 def _behavior(turns, entry):
     """Describe actions, never infer an internal plan or understanding from sent text."""
     replies = [r for f in turns for r in f["responses"] if r.get("status") == "ok"]
@@ -342,7 +358,10 @@ def _behavior(turns, entry):
         for r in replies
     )
     # Older receipts identify direct calls but did not record attached updates.
-    incomplete = any(r.get("stage") == "plan" and r.get("attached_plan") is None for r in replies)
+    incomplete = any(
+        r.get("stage") == "plan" and r.get("attached_plan") is None and not r.get("native")
+        for r in replies
+    )
     plan_count = (
         f"已确认提出 {plans} 次计划更新，旧记录未统计附带计划"
         if incomplete
@@ -392,10 +411,19 @@ def _behavior(turns, entry):
         help_note += "，存在不必要求助，已扣自主性"
     elapsed = entry["timing"]["task"]["median_ms"]
     duration = "未记录" if elapsed is None else f"{elapsed} 毫秒"
+    observations = [
+        _OBSERVED[
+            classify(
+                (*f["responses"], *f["tools"]), f["product"] | dict(reason=entry.get("reason"))
+            )
+        ]
+        for f in turns
+    ]
     return [
         f"自主完成　{OUTCOME[entry['independent']]} · {help_note}",
         f"任务拆解　{plan_count}，未要求明示计划时不据此扣分。",
         f"工具选择　提出 {proposals} 次 · 实际启动 {starts} 次。启动不代表已交付。",
+        "观测　" + " → ".join(observations),
         "应变　" + recovery,
         f"任务耗时　{duration} · 已知输入 / 输出 {entry['input']} / {entry['output']} Token · 用量未知 {entry['unknown_usage']} 次",
     ]
@@ -571,7 +599,7 @@ def _attempt(snapshot, key, entry, item, all_events, selected, profile, conflict
                     )
                 if key.revision == "v2":
                     step = len(turns) if entry["delivered"] else None
-                    rows.append(["行为证据", _behavior(turns, entry)])
+                rows.append(["行为证据", _behavior(turns, entry)])
                 if notes := list(_plan_notes(turns)):
                     notes.append(
                         "这里只核对规划回复的结构。工具参数、权限和执行结果请查看产品回执。"
@@ -705,7 +733,12 @@ def _view(snapshot, old):
             )
         )
     data.update(spent=str(summary["spent"]), held=str(summary["held"]))
-    conditions = {k: manifest[k] for k in ("commit", "protocol", "engine", "entry", "prompt")}
+    conditions = {
+        k: manifest[k] for k in ("commit", "protocol", "engine", "entry", "prompt", "worktree")
+    }
+    conditions["summary"] = (
+        f"引擎 {manifest['engine']} · 工具协议 {manifest['protocol']} · 模型接口 {manifest.get('native_revision') or '历史版本'}"
+    )
     return data | dict(
         batch=snapshot["batch"],
         roles=roles,

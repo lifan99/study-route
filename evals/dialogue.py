@@ -13,6 +13,7 @@ from study_route.activities import chat_web
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.runtime.contracts import ToolResponse, WaitCard, WaitQuestion
 
+from . import product_reader
 from .cases import Assertion, Case, Digest, Key, Obj, Text, _dump
 from .chat import Chat
 from .evidence import Facts, collect, inventory, verified_observation
@@ -425,7 +426,13 @@ class _Dialogue:
         # wait to the only planner receipt from this exact turn, before normalization.
         journal, key = self.chat.journal, self.chat.key
         request = _digest([self.app.session_id, node.node_id])
-        cid = _digest([run, "plan.0"])
+        from .sandbox import _database
+
+        with _database(self.app.root) as db:
+            identity = product_reader.call_keys(db, run).get("plan.0")
+        if not identity:
+            return None
+        cid = _digest(identity)
         events = _events(journal, key)
         sent = [
             name
@@ -560,6 +567,17 @@ class _Dialogue:
             reply = self.clarify(node, q, staged, scripted_answer=alias)
             return dict(after=page["last_seq"], answer=reply["text"])
         topic = self._public_terms(run, node, card)
+        if (
+            topic is None
+            and self.case.revision == "v2"
+            and self.case.scene.entry == "chat"
+            and node == self.case.user.nodes[0]
+            and self.waits == 1
+            and len(card.questions) == 1
+            and not card.questions[0].options
+            and card.questions[0].allow_text
+        ):
+            topic = _choice_alias(self.case.user, card.questions[0].text.strip())
         answers = [self.clarify(node, q, staged, scripted_answer=topic) for q in card.questions]
         return ToolResponse(
             kind="answer",

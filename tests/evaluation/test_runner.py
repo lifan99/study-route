@@ -685,8 +685,8 @@ from evals.transport import _Direct
 
 def fixed(self, request):
     packet = json.loads(json.loads(request.content)["messages"][-1]["content"])
-    payload = (dict(action="answer", source_required=False) if packet["stage"] == "plan"
-               else dict(text="你好。", citations=[]))
+    assert packet["tool_protocol"] == 4 and "stage" not in packet
+    payload = dict(text="你好。", citations=[])
     return httpx.Response(200, json=dict(
         model="flash",
         usage=dict(prompt_tokens=7, completion_tokens=3),
@@ -711,4 +711,4 @@ _Direct.handle_request = fixed
         assert not batch.snapshot()["calls"]
         (turn,) = play(chat, item, None)
         assert turn.product["state"] == "completed" and turn.delivery["answer"] == "你好。"
-        assert len(turn.sent) == 2 and batch.snapshot()["spent"] == 20
+        assert len(turn.sent) == 1 and batch.snapshot()["spent"] == 10

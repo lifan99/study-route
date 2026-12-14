@@ -160,7 +160,7 @@ def _tools(app, calls, ledger, passages):
         if action:
             tool.update(_only(action, "call_ref", "version", "goal_revision"))
         if call["state"] == "completed":
-            tool.update(_only(receipt, "effect_id"))
+            tool.update(_only(receipt, "effect_id", "listing_count"))
             if "hits" in receipt:
                 hits = [_locator(app, h, passages) for h in receipt["hits"]]
                 if None in hits:
@@ -253,6 +253,7 @@ def verified_observation(j, cid, call, events):
         obs is None
         or original is None
         or obs.call_id != cid
+        or (obs.call_key is not None and _digest(obs.call_key) != cid)
         or obs.role != call["role"]
         or obs.phase != call["phase"]
         or obs.fixed == j.manifest.live
@@ -277,6 +278,7 @@ def verified_observation(j, cid, call, events):
                 "refs",
                 "tools",
                 "evidence",
+                "listing_count",
             )
         )
     ):
@@ -291,11 +293,17 @@ def _transport(app, request, run, calls, events, visible, hits, passages):
     ledger = app.journal.snapshot()["calls"]
     sent, responses, blocked, unknown = [], [], [], []
     counts = Counter(c["step"] for c in calls)
+    with _database(app.root) as db:
+        identities = product_reader.call_keys(db, run)
     for call in calls:
         step = call["step"]
         if is_action(step):
             continue
-        cid = _digest([run, step])
+        identity = identities.get(step)
+        if not identity or identity["attempt"] != call["attempts"]:
+            unknown.append(step)
+            continue
+        cid = _digest(identity)
         prefix = f"observation:{cid}:"
         if block := events.get(prefix + "blocked"):
             blocked.append(dict(step_id=step, call_id=cid, **_only(block, "reason", "marker")))
@@ -318,11 +326,7 @@ def _transport(app, request, run, calls, events, visible, hits, passages):
         ):
             unknown.append(step)
             continue
-        if result.call_key and (
-            result.call_key["turn_id"] != run
-            or result.call_key["step"] != step
-            or result.call_key["attempt"] != call["attempts"]
-        ):
+        if result.call_key != identity:
             unknown.append(step)
             continue
         record = _only(
@@ -353,6 +357,7 @@ def _transport(app, request, run, calls, events, visible, hits, passages):
                 "action",
                 "tool",
                 "arguments_digest",
+                "answer_digest",
                 "native",
             )
             | dict(answer=result.answer if visible else None, accounting=charge["state"])
@@ -368,7 +373,7 @@ def _transport(app, request, run, calls, events, visible, hits, passages):
         sent.append(
             record
             | _only(raw, "alias", "purpose", "refs", "tools", "fingerprint")
-            | dict(evidence=windows)
+            | dict(evidence=windows, listing_count=result.listing_count if visible else None)
         )
     return tuple(sent), tuple(responses), blocked, unknown
 

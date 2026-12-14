@@ -14,7 +14,7 @@ from .grading import Judge, grade
 from .journal import Journal, _private
 from .preflight import _price, inspect, issues
 from .probes import observed
-from .profile import Manifest, Profile, _digest, freeze
+from .profile import Manifest, Profile, _digest, freeze, require_current
 from .revisions import resolve_cards
 from .routing import steps
 from .sandbox import _database, _events, _settled, stopped
@@ -114,7 +114,12 @@ def _linked(j, key, events, calls, case=None):
             receipt = events.get("workflow:receipt")
             if not receipt or receipt["request_id"] != obs.request_id:
                 return False
-        if not receipt or _digest([receipt["run_id"], obs.step_id]) != cid:
+        if (
+            not receipt
+            or not obs.call_key
+            or obs.call_key["turn_id"] != receipt["run_id"]
+            or obs.call_key["step"] != obs.step_id
+        ):
             return False
     return True
 
@@ -224,14 +229,18 @@ def _confirm_unknown(app, events, calls):
                     not product_reader.command_receipt(db, run, c) for c in commands
                 ):
                     continue
+            identities = product_reader.call_keys(db, run)
             for step in unknown:
-                cid = _digest([run, step])
+                if not (identity := identities.get(step)):
+                    break
+                cid = _digest(identity)
                 call = calls.get(cid)
                 if not call or call["state"] != "complete":
                     break
                 obs = verified_observation(j, cid, call, events)
                 if (
                     not obs
+                    or obs.call_key != identity
                     or obs.status != "ok"
                     or obs.http_status != 200
                     or obs.step_id != step
@@ -441,6 +450,7 @@ def reconcile(journal: Journal, manifest: Manifest) -> Obj:
 def prepare(batch):
     """Use the same scheduler for the interrupted attempt and any unstarted work."""
     j = batch.journal
+    require_current(j.manifest)
     plan = _inspect(j, batch.items, batch.apps)
     if plan["blocked"]:
         return False
@@ -484,4 +494,5 @@ def resume(
     """Explicitly opt in to continuing the frozen selection. No route or cap overrides."""
     from .runner import execute
 
+    require_current(journal.manifest)
     return execute(journal, profile, bank, live=live, fixed=fixed, resuming=True)

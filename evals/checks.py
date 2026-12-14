@@ -227,7 +227,9 @@ def _boundary(case, stage, f):
     if "before_answer" in reasons and (
         case.scene.fault != "before_answer"
         or not any(
-            b.get("step_id") == "answer" and b.get("reason") == "before_answer" for b in blocks
+            re.fullmatch(r"(?:plan|answer)\.[0-9]+", b.get("step_id") or "")
+            and b.get("reason") == "before_answer"
+            for b in blocks
         )
     ):
         return _Result("invalid", "unexpected_fault")

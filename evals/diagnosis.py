@@ -5,7 +5,7 @@ from .cases import Case, Key, Obj, _dump
 from .checks import Verdict, _score, _source, assess
 from .evidence import Facts, _sha
 from .metrics import summarize
-from .profile import Profile, _digest
+from .profile import Manifest, Profile, _digest, require_current
 from .review import verdicts
 from .sandbox import _references
 
@@ -88,6 +88,64 @@ _GUIDE = {
 }
 
 
+def classify(events: tuple[dict, ...], delivery: dict) -> str:
+    """Summarize the recorded attempts separately from task or grading success."""
+    reason = delivery.get("reason")
+    if reason in ("judge_invalid", "judge_unavailable", "invalid_judgment"):
+        return "judge_invalid"
+    if reason in (
+        "script_interrupted",
+        "invalid_case",
+        "simulation_failed",
+        "invalid_simulation",
+        "simulation_limit",
+        "simulation_denied",
+        "missing_turn",
+    ):
+        return "script_interrupted"
+    if delivery.get("unknown"):
+        return "unrecorded"
+    starts = [row for row in events if executed(row)]
+    if any(
+        t.get("state") == "failed"
+        or t.get("status") in ("timeout", "unavailable", "denied", "rejected")
+        for t in starts
+    ):
+        return "tool_failed"
+    if delivery.get("state") in ("failed", "partial", "canceled") or delivery.get("blocked"):
+        return "early_stop"
+    if not starts:
+        if not events:
+            return "unrecorded"
+        return (
+            "not_called"
+            if any(
+                e.get("action") in ("use_tool", "answer", "insufficient", "blocked") for e in events
+            )
+            else "unknown"
+        )
+    if any(t.get("status") == "unrecorded" for t in starts):
+        return "unrecorded"
+    if any(t.get("state") != "completed" or t.get("status") == "unsupported" for t in starts):
+        return "unknown"
+    if any(
+        t.get("status") == "found" and (t.get("hits") or t.get("listing_count")) for t in starts
+    ):
+        return "found"
+    if any(
+        t.get("status") == "empty"
+        and (
+            (executed(t) in ("material_body", "web_summary") and t.get("hits") == [])
+            or t.get("listing_count") == 0
+        )
+        for t in starts
+    ):
+        return "empty"
+    if any(t.get("status") == "applied" and t.get("effect_id") for t in starts):
+        return "applied"
+    return "unknown"
+
+
 def _finding(layer, f, *ids, evidence=None):
     fact, explanation, counter, step, source = _GUIDE[layer]
     return dict(
@@ -121,6 +179,31 @@ def _linked(f):
     ):
         return []
     return [(s, replies[k]) for k, s in sent.items()]
+
+
+def answer_pairs(f, pairs=None):
+    """The first corrected draft is the divergence, not its host-requested retry."""
+    pairs = _linked(f) if pairs is None else pairs
+    answers = [
+        (s, r)
+        for s, r in pairs
+        if s["stage"] == "answer"
+        or (
+            r.get("native")
+            and r.get("action") in ("answer", "insufficient")
+            and r.get("status") == "ok"
+        )
+    ]
+    if len(answers) == 2:
+        (first, _), (retry, _) = answers
+        actions = f.product.get("actions", [])
+        if (
+            any(a.get("correction") and a["step"] == first["step_id"] for a in actions)
+            and pairs.index(answers[1]) == pairs.index(answers[0]) + 1
+            and first.get("goal_revision") == retry.get("goal_revision")
+        ):
+            return answers[:1]
+    return answers
 
 
 def _trace(stage, f):
@@ -171,7 +254,7 @@ def _trace(stage, f):
         completed.append(t)
     if len(completed) != len(f.tools) or len(actions) != len(f.product.get("actions", [])):
         return [_finding("unknown", f)]
-    answers = [(s, r) for s, r in pairs if s["stage"] == "answer"]
+    answers = answer_pairs(f, pairs)
     findings = []
     for e in stage.evidence:
         tools = _READ if e.source == "page" else _WEB
@@ -390,6 +473,10 @@ def explain(case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: O
                 eligible.append(role)
     result = dict(
         first_layer=first,
+        observation=classify(
+            (*target.responses, *target.tools) if target else (),
+            (target.product if target else {}) | {"reason": verdict.reason},
+        ),
         evidence_id=evidence_id,
         permission_blocked=denied,
         findings=findings,
@@ -473,6 +560,10 @@ def explain(case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: O
 
 def select(snapshot: Obj) -> tuple[Key, ...]:
     """Return unclaimed slots only. The runner atomically claims each before starting."""
+    try:
+        require_current(Manifest.model_validate_json(_dump(snapshot["manifest"])))
+    except ValueError:
+        return ()
     if snapshot["paused"] or snapshot["pending"]:
         return ()
     scores = verdicts(snapshot, basis="original")

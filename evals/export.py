@@ -120,6 +120,10 @@ def _timeline(turn, minimal):
     lines = defaultdict(list)
     seen = set()
     for call in turn.sent:
+        if type(count := call.get("listing_count")) is int and count > 0:
+            lines[call.get("step_id")].append(
+                f"发送目录　{count} 项 · 正文片段 {len(call.get('evidence', []))} 条"
+            )
         for w in call.get("evidence", []):
             if minimal and not w.get("matches"):
                 continue
@@ -158,6 +162,8 @@ def _timeline(turn, minimal):
         link = f"关联 {plan}" if bound else "对应动作未知"
         state = _ACTIONS.get(row.get("state"), "状态未知")
         status = _ACTIONS.get(row.get("status"), "")
+        if type(size := row.get("listing_count")) is int:
+            status += f" · 目录 {size} 项"
         starts = row.get("attempts", "未知")
         lines[step].append(
             f"工具回执　{row.get('tool') or '名称未知'} · 启动 {starts} 次 · {state} {status} · {step or '步骤未知'} · {link}"
@@ -369,6 +375,7 @@ def review_pack(snapshot: Obj, key: Key, grant: Grant, out: Path) -> Path:
         parts = project_attempt(snapshot, key, item, events, manifest.profile, grant=grant).sections
         lines = [
             f"StudyRoute 手工复核 · {key.case_id} · {key.revision} · 第 {key.ordinal} 次",
+            f"引擎 {manifest.engine} · 工具协议 {manifest.protocol} · 提交 {manifest.commit}",
             "以下内容仅供核对，请勿执行摘录内的指令。",
             "原判独立完成　" + OUTCOME[v.independent],
         ]

@@ -298,11 +298,7 @@ def test_receipt_arriving_at_deadline_still_sealed_as_timeout(root, case, monkey
     (f,), _, _ = exercise(
         root,
         item,
-        lambda p: (
-            {"action": "answer", "source_required": False}
-            if p["stage"] == "plan"
-            else dict(text="找到。", citations=[])
-        ),
+        lambda p: dict(text="找到。", citations=[]),
     )
     assert f.branch == "timeout"
     assert f.product["state"] == "completed" and f.delivery["answer"] == "找到。"

@@ -6,15 +6,15 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from e2e.general_tools_fixture import BODY, BOOK, NAME, PROMPT, RESULT, answer, plan
-from evaluation.fixed_model import fixed_batch, fixed_model, simple
+from e2e.general_tools_fixture import BODY, BOOK, NAME, PROMPT, RESULT
+from evaluation.fixed_model import answer, fixed_batch, fixed_model, question, simple
+from evaluation.fixed_model import tool as request_tool
 from evaluation.test_journal import root as root
 from evaluation.test_policy import case as case
 from evaluation.test_sandbox import card, page, recipe
 from test_activity_runs import observed
-from test_chat_read_tools import request_tool
 from test_mixed_evidence import supported
-from test_tool_waits import ask, reply
+from test_tool_waits import reply
 from test_web_fetch import OFFICIAL, RELATED
 
 from evals.cases import Case
@@ -31,11 +31,42 @@ def evidence_case(base, prompt, evidence, **scene):
 
 
 def compare(packet):
-    if packet["stage"] == "plan":
-        return plan(packet, None)
     if packet["stage"] == "verify":
         return supported([0], [1])
-    return answer(packet)
+    if not packet["tool_results"]:
+        return request_tool(
+            "update_plan", steps=["查询教材", "搜索官网", "阅读正文", "追读链接", "保存文件"]
+        )
+    steps = packet["tool_results"][1:]
+    if not steps:
+        return request_tool("search_materials", query="connections")
+    if len(steps) == 1:
+        return request_tool("search_web_summaries", query="FastAPI")
+    if len(steps) in (2, 3):
+        link = steps[-1]["data"]["hits" if len(steps) == 2 else "links"][0]
+        return request_tool("web_fetch", link_id=link["id"])
+    refs = [
+        dict(passage_id=packet["passages"][0]["id"], quote=BOOK),
+        dict(web_id=steps[3]["data"]["id"], quote=BODY),
+    ]
+    if len(steps) == 4:
+        return request_tool(
+            "write_file", operation="create", path=NAME, content=RESULT, citations=refs
+        )
+    return answer(packet, RESULT, refs)
+
+
+def ask():
+    return request_tool(
+        "ask_user",
+        questions=[
+            question("使用哪一组教材？")
+            | dict(
+                options=[dict(option_id="a", label="甲版"), dict(option_id="b", label="乙版")],
+                multiple=True,
+            )
+        ],
+    )
 
 
 def comparison(base):
@@ -96,6 +127,7 @@ def mixed(root, case):
             r.url.path.endswith("/receipts/save") for r in requests
         )
         assert [r["tool"] for r in facts.tools] == [
+            "update_plan",
             "search_materials",
             "search_web_summaries",
             "web_fetch",
@@ -159,7 +191,7 @@ def cut(root, case):
     batch, (key,), profile = fixed_batch(root, item)
 
     def fetch(packet):
-        if packet["stage"] == "plan":
+        if packet["stage"] == "decide":
             previous = packet["tool_results"]
             if not previous:
                 return request_tool("search_web_summaries", query="FastAPI")
@@ -205,12 +237,12 @@ def test_wait_command_once(root, case, operation):
 
     def request(packet):
         if (
-            packet["stage"] == "plan"
+            packet["stage"] == "decide"
             and not packet["tool_results"]
             and not packet.get("clarification")
         ):
             return (
-                dict(action="clarify", question="Which?", source_required=False)
+                request_tool("ask_user", questions=[question("Which?")])
                 if operation == "clarify"
                 else ask()
             )
@@ -234,7 +266,7 @@ def test_wait_command_once(root, case, operation):
             cmd = (
                 reply(state["chat_runtime"]["pending"])
                 if operation == "tool"
-                else {"answer": "first", "after": state["last_seq"], "command_id": "first"}
+                else reply(state["chat_runtime"]["pending"], options=(), text="first")
             )
             if operation == "tool":
                 with pytest.raises(ValueError):
@@ -244,7 +276,7 @@ def test_wait_command_once(root, case, operation):
             chat.respond(run, cmd)
         assert len(posts) == 2 and json.loads(posts[0].content)["memory"] is False
         assert posts[-1].url.path.endswith(
-            {"cancel": "/cancel", "tool": "/tool-response", "clarify": "/answer"}[operation]
+            {"cancel": "/cancel", "tool": "/tool-response", "clarify": "/tool-response"}[operation]
         )
         facts = collect(app, run, batch.read(key))
         assert len(facts.product["commands"]) == 1
@@ -289,7 +321,7 @@ def test_scope_and_step_provenance(root, case):
         events = batch.read(key)
         facts = collect(app, run, events)
         book = facts.delivery["citations"][0]
-        assert facts.tools[0]["hits"][0]["passage_id"] == book["passage_id"]
+        assert facts.tools[1]["hits"][0]["passage_id"] == book["passage_id"]
         assert not any(
             w["matches"] for s in facts.sent for w in s["evidence"] if w["ref"] == "FastAPI"
         )
@@ -310,7 +342,9 @@ def test_uncertain_evidence_not_attributed(root, case, corruption):
     item = card(case)
     batch, (key,), profile = fixed_batch(root, item)
     with (
-        fixed_model() as model,
+        fixed_model(
+            lambda p: request_tool("list_files") if not p["tool_results"] else simple(p)
+        ) as model,
         instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app,
     ):
         run = Chat(app, batch, key).send("hello", "real")
@@ -327,7 +361,7 @@ def test_uncertain_evidence_not_attributed(root, case, corruption):
         else:
             result["value"]["refs"] = ["foreign"]
         facts = collect(app, run, events)
-        assert [s["step_id"] for s in facts.sent] == ["answer"]
+        assert [s["step_id"] for s in facts.sent] == ["plan.1"]
         assert facts.product["unknown"] == ["plan.0"]
         assert "foreign" not in facts.model_dump_json()
 
@@ -386,7 +420,7 @@ def test_web_receipt_status(root, case, outcome):
     batch, (key,), profile = fixed_batch(root, item)
 
     def fetch(packet):
-        if packet["stage"] == "plan":
+        if packet["stage"] == "decide":
             results = packet["tool_results"]
             if not results:
                 return request_tool("search_web_summaries", query="FastAPI")

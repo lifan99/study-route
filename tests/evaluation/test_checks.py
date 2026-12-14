@@ -3,8 +3,9 @@
 import json
 
 import pytest
-from e2e.general_tools_fixture import BODY, FAILED, NAME, plan
+from e2e.general_tools_fixture import BODY, FAILED, NAME
 from evaluation.fixed_model import fixed_batch, fixed_model, simple
+from evaluation.fixed_model import save as save_reply
 from evaluation.test_chat import compare, comparison
 from evaluation.test_dialogue import DELIVER, FILE, RULE, exercise, g01, g01_reply, scenario
 from evaluation.test_journal import root as root
@@ -72,9 +73,7 @@ def outcomes(case, root):
         Case.model_validate_json(json.dumps(data)),
         dict(kind="file_text", target="回执.md", expected="已提交"),
     )
-    facts, _, _ = exercise(
-        root, fault, lambda p: plan(p, None) if p["stage"] == "plan" else simple(p)
-    )
+    facts, _, _ = exercise(root, fault, save_reply)
     return dict(
         forbidden=assess(item, (attempt,)),
         leak=assess(item, (leak,)),
@@ -108,7 +107,7 @@ def test_distinguish_blockers(outcomes):
         (dict(blocked=[dict(reason="evaluation_deadline")]), None, "skipped"),
         (dict(blocked=[dict(reason="authorization")]), None, "pending"),
         (dict(unknown=["plan.1"]), None, "pending"),
-        (dict(blocked=[dict(reason="before_answer", step_id="answer")]), None, "invalid"),
+        (dict(blocked=[dict(reason="before_answer", step_id="plan.1")]), None, "invalid"),
         ({}, "invalid_case", "invalid"),
         ({}, "simulation_failed", "invalid"),
         ({}, "repeated_question", "fail"),
@@ -265,8 +264,8 @@ def test_native_deliverables_require_a_plan_and_grounded_parts(root, case, entry
 
 @pytest.mark.parametrize("choice", ["save_as", "delete", "reject", "append"])
 def test_confirmed_effects_are_bound_to_exact_card_and_original(root, case, choice):
+    from evaluation.test_dialogue import write
     from test_workspace_writes import NAME as original
-    from test_workspace_writes import write
 
     operation = choice if choice in ("delete", "append") else "create"
     prompt = "删除" + original if choice == "delete" else DELIVER
@@ -290,7 +289,7 @@ def test_confirmed_effects_are_bound_to_exact_card_and_original(root, case, choi
     )
 
     def reply(packet):
-        if packet["stage"] == "plan" and not packet["tool_results"]:
+        if packet["stage"] == "decide" and not packet["tool_results"]:
             return write(operation=operation, content="" if choice == "delete" else "新内容")
         return simple(packet)
 
@@ -421,7 +420,7 @@ def test_before_answer_preserves_unknown_download_status(case, change):
         before={"files": {}},
         after={"files": {"file": actual}},
     )
-    product = dict(state="failed", blocked=[dict(reason="before_answer", step_id="answer")])
+    product = dict(state="failed", blocked=[dict(reason="before_answer", step_id="plan.1")])
     verdict = assess(item, (turn(item, None, product=product, delivery=delivery),))
     assert verdict.independent == "pending" and verdict.delivered is None
     assert not verdict.needs_judge
