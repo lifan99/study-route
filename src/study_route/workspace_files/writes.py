@@ -117,6 +117,20 @@ def version(db, scope, area, target):
     return _version(_current(db, scope, target)[0])
 
 
+def unchanged(db, scope, expected_version: str, target_hash: str) -> bool:
+    """Check a declined change against the original object without retaining its path."""
+    fid, _, _ = expected_version.partition(":")
+    row = db.execute(
+        "SELECT * FROM workspace_files WHERE project_id=? AND file_id=?", (scope.pid, fid)
+    ).fetchone()
+    return bool(
+        row
+        and _version(row) == expected_version
+        and hashlib.sha256(row["path"].encode()).hexdigest() == target_hash
+        and version(db, scope, "file", row["path"]) == expected_version
+    )
+
+
 def _alternative(db, scope, path):
     stem, ext = path.rsplit(".", 1)
     for i in range(2, 102):

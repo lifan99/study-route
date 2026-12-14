@@ -115,7 +115,24 @@ def _effects_confirmed(goal, facts):
     """Revalidate old results separately. Only an explicit retention can use an old write."""
     revision = goal.get("revision", 1)
     receipts = goal.get("effects", ())
-    writes = [f for f in facts if f.kind == "effect"]
+    # A declined draft is not an applied effect. Match every decision once
+    # to the private, live proof for this revision, never to an assertion of success.
+    if goal.get("declined", {}) is None:
+        return False
+    declined = {"declined:" + eid: indices for eid, indices in goal.get("declined", {}).items()}
+    closed = []
+    writes = []
+    for f in facts:
+        if f.kind != "effect":
+            continue
+        if f.status == "rejected":
+            if f.complete or f.data or len(f.refs) != 1 or f.refs[0] not in declined:
+                return False
+            closed.append(declined.pop(f.refs[0]))
+        else:
+            writes.append(f)
+    if declined:
+        return False
     if any(not any(_matches(e, f) for e in receipts) for f in writes):
         return False
     verified = [e for e in receipts if any(_matches(e, f) for f in writes)]
@@ -124,8 +141,14 @@ def _effects_confirmed(goal, facts):
     # A receipt can satisfy a host constraint and its corresponding declaration,
     # never two independent constraints or two independent declarations.
     matched = []
-    for request in goal.get("required_effects", ()):
+    for index, request in enumerate(goal.get("required_effects", ())):
         candidates = [e for e in verified if e["effect_id"] in request["candidates"]]
+        if not candidates:
+            alternatives = [indices for indices in closed if index in indices]
+            if len(alternatives) != 1:
+                return False
+            closed.remove(alternatives[0])
+            continue
         if len(candidates) != 1:
             return False
         receipt = candidates[0]

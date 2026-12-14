@@ -476,7 +476,30 @@ def decide(db, tid: str, wait_id: str, command: ToolResponse, *, ports=None) -> 
         raise Conflict("操作预览已改变")
     change = _draft(row)
     if command.choice == "reject":
-        _finish(db, row, "rejected", {})
+        declined = None
+        if change.area == "file" and change.expected_version and change.goal_revision:
+            from . import task_commands
+
+            task = task_commands.current(db, tid)
+            if task and change.goal_revision == task["goal_revision"]:
+                # The draft and preview are discarded immediately. Keep no name or text.
+                declined = dict(
+                    version=change.expected_version,
+                    revision=change.goal_revision,
+                    matches=[
+                        i
+                        for i, request in enumerate(_requirements(task["goal"]))
+                        if _satisfies(request, change, change, change.goal_revision)
+                    ],
+                )
+                declined["digest"] = _decline_digest(
+                    row,
+                    wait_id,
+                    change.approval_digest(),
+                    hashlib.sha256(change.target.encode()).hexdigest(),
+                    declined,
+                )
+        _finish(db, row, "rejected", {}, declined=declined)
         return Decision("deny", change)
     writer = ports.tool_catalog.writer(row["tool"], row["version"]) if ports else None
     if not writer:
@@ -510,8 +533,10 @@ def _approval(kind, change, answer):
     return Decision("deny" if answer["choice"] == "reject" else "apply", selected)
 
 
-def _finish(db, row, status, result):
+def _finish(db, row, status, result, *, declined=None):
     data = {"status": status, "receipt": result}
+    if declined:
+        data["declined"] = declined
     changed = db.execute(
         """UPDATE runtime_calls SET state='completed',checkpoint=?
         WHERE turn_id=? AND step=? AND state='prepared'""",
@@ -656,7 +681,11 @@ def execute(execution, bound):
         scope, refs = writer.scope(db, pid, tid, ports.model.route_id)
         row, call = _reserve(db, execution, bound, writer, scope, refs, limits)
         if call and call["state"] == "completed":
-            return _result(json.loads(call["checkpoint"]))
+            checkpoint = json.loads(call["checkpoint"])
+            result = _result(checkpoint)
+            if checkpoint.get("declined") and result["status"] == "rejected":
+                result["refs"] = ("declined:" + row["effect_id"],)
+            return result
         decision = _chosen(db, row)
         change = decision.change
         if decision.kind == "deny":
@@ -774,6 +803,66 @@ def replaces_prior_output(db, tid, prompt):
         None in targets or receipt["target"] in targets
         for _, receipt in applied(db, tid, tool="write_file")
     )
+
+
+def _decline_digest(row, wait_id, approval, target_hash, proof):
+    binding = [
+        row["turn_id"],
+        row["step"],
+        row["effect_id"],
+        row["binding"],
+        row["tool"],
+        row["version"],
+        wait_id,
+        approval,
+        target_hash,
+        proof,
+    ]
+    return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+
+
+def declined_files(db, pid, tid, revision, ports) -> dict[str, list[int]] | None:
+    """Only an explicit decision for this turn and unchanged original closes its own request."""
+    rows = db.execute(
+        """SELECT e.*, c.checkpoint, w.wait_id, w.card, a.answer
+           FROM runtime_effects e JOIN runtime_calls c USING(turn_id,step)
+           LEFT JOIN runtime_waits w USING(turn_id,step)
+           LEFT JOIN runtime_answers a USING(turn_id,wait_id)
+           WHERE e.turn_id=? AND c.state='completed'
+             AND json_extract(c.checkpoint,'$.status')='rejected'""",
+        (tid,),
+    )
+    closed = {}
+    for row in rows:
+        proof = json.loads(row["checkpoint"]).get("declined") or {}
+        signature = proof.pop("digest", None)
+        answer = json.loads(row["answer"] or "{}")
+        card = json.loads(row["card"] or "{}")
+        target_hash = json.loads(row["draft"]).get("target_hash")
+        writer = ports.tool_catalog.writer(row["tool"], row["version"])
+        if (
+            row["kind"] != "discarded"
+            or not target_hash
+            or not writer
+            or not writer.unchanged
+            or not isinstance(answer, dict)
+            or not isinstance(card, dict)
+            or card.get("kind") != "decision"
+            or card.get("wait_id") != row["wait_id"]
+            or answer.get("kind") != "decision"
+            or answer.get("choice") != "reject"
+            or proof.get("revision") != revision
+            or signature
+            != _decline_digest(
+                row, row["wait_id"], answer.get("approval_digest"), target_hash, proof
+            )
+        ):
+            return None
+        scope, _ = writer.scope(db, pid, tid, ports.model.route_id)
+        if not _read(db, writer.unchanged, scope, proof["version"], target_hash):
+            return None
+        closed[row["effect_id"]] = proof["matches"]
+    return closed
 
 
 def obligations(db, task_id, revision, prompt):

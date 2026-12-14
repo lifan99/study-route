@@ -100,6 +100,8 @@ def _execute(gateway, operation, bound, execution):
 
 def _write_fact(bound, result):
     receipt = result.receipt or {}
+    if bound.receipt_only and result.status == "rejected" and not receipt:
+        return ToolFact("effect", "rejected", result.refs, {}, False)
     args = bound.arguments
     # effects.propose turns a create collision into a confirmed overwrite.
     # Only the applied receipt can attest to that transition, never the request.
@@ -190,6 +192,7 @@ def definitions(gateway, *, native=False):
                 writes.version,
                 writes.apply,
                 stage=writes.prepare,
+                unchanged=writes.unchanged if native else None,
                 matches_receipt=_same_intent if native else _repeated_save_as,
                 after_commit=lambda open_db, _ports, _pid, receipt: writes.after_commit(
                     open_db, receipt["effect_id"]

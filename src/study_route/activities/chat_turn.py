@@ -1822,7 +1822,7 @@ class NativeHost:
 
     def finish(self, window, draft, step):
         try:
-            return _finish(
+            outcome = _finish(
                 self.execution,
                 window.packet,
                 output_cap=self.frozen["stage_output_cap"],
@@ -1832,6 +1832,8 @@ class NativeHost:
                 parent=step,
                 goal=window.snapshot,
             )
+            # Recheck declined originals inside the final publication transaction.
+            return replace(outcome, declined=window.snapshot.get("declined") or None)
         except Failure as exc:
             if exc.reason == "uncited_answer":
                 return _gap(_UNSUPPORTED)

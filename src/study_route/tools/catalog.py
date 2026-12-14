@@ -262,6 +262,8 @@ class WriteTool:
     stage: Callable | None = None
     after_commit: Callable | None = None
     matches_receipt: Callable[[dict, dict, dict], bool] | None = None
+    # Optional, local-only check after the user declined a proposed revision.
+    unchanged: Callable | None = None
 
 
 @dataclass(frozen=True)
@@ -298,7 +300,12 @@ class ToolDefinition:
                 raise ToolConfigurationError("写入服务只能绑定到写入工具")
             writer = self.execute
             callbacks = (writer.scope, writer.draft, writer.version, writer.apply)
-            for optional in (writer.stage, writer.after_commit, writer.matches_receipt):
+            for optional in (
+                writer.stage,
+                writer.after_commit,
+                writer.matches_receipt,
+                writer.unchanged,
+            ):
                 if optional is not None:
                     callbacks += (optional,)
         if self.project is not None:

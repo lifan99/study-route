@@ -91,6 +91,7 @@ class Outcome:
     wait: dict | None = None
     wait_step: str | None = None
     continuation: tuple[str, str] | None = None
+    declined: dict[str, list[int]] | None = None
 
 
 @dataclass(frozen=True)
@@ -437,7 +438,8 @@ class Execution:
             ):
                 return goal
             verified_editions(db, self.capability, self.pid, tid, pinned, action="send")
-        return goal | {"original_allowed": True}
+        declined = effects.declined_files(db, self.pid, self.tid, goal["revision"], self.ports)
+        return goal | {"original_allowed": True, "declined": declined}
 
     def update_plan(self, revision: int, update: dict) -> int:
         with self.write() as db:
@@ -959,6 +961,8 @@ class Execution:
                 passages = self._passages(
                     db, for_model=True, checked_scope=self._scope(db, action="publish")
                 )
+                if result.declined and self.review_goal(db).get("declined") != result.declined:
+                    raise Failure("scope_changed")
                 if self.capability.workflow is None:
                     sent = ledger.call(db, self.tid, "answer")
                     allowed = {"sent", "completed"} if self._task else {"sent"}

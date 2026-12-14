@@ -472,3 +472,105 @@ def test_rereading_same_file_from_zero_can_supersede_an_incomplete_preview():
     assert assess(goal, (first, full), done("甲.md")).state == "complete"
     for other in (file_fact("甲.md", "a", version=2), file_fact("甲.md", "b"), first):
         assert assess(goal, (first, other), done("甲.md")).state != "complete"
+
+
+@pytest.mark.parametrize(
+    "case", ["unchanged", "changed", "other_obligation", "other_target", "stale_after_review"]
+)
+def test_rejected_card_closes_only_its_unchanged_operation(tmp_path, case, monkeypatch):
+    from chat_activity_client import chat_client
+    from test_activity_runs import observed, submit
+    from test_agent_loop import answer, call, facts, output
+    from test_chat_web_sources import spec
+    from test_workspace_files import base, item
+
+    from study_route.db import connect
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "笔记.md", "原件")
+    prompt = {
+        "other_obligation": "保存为笔记.md，再保存为计划.md",
+        "other_target": "保存为计划.md",
+    }.get(case, "保存为笔记.md")
+    if case == "stale_after_review":
+        from study_route.runtime import effects
+
+        publish = gateway.Execution.publish
+
+        def invalidate(self, db, projection, row, result):
+            if result.reply:
+                assert effects.declined_files(db, self.pid, self.tid, 2, self.ports) is None
+                db.execute(
+                    """UPDATE runtime_answers SET answer=json_set(answer,'$.approval_digest','stale')
+                       WHERE turn_id=?""",
+                    (self.tid,),
+                )
+            return publish(self, db, projection, row, result)
+
+        monkeypatch.setattr(gateway.Execution, "publish", invalidate)
+    message = "已取消保存，原件未变。"
+    script = NativeScript(
+        [
+            call("proposal", "write_file", path="笔记.md", operation="create", content="不应写入"),
+            answer(dict(text=message, citations=[], review=done(prompt))),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("decline", prompt))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["operation"] == "overwrite"
+        if case == "changed":
+            seed(tmp_path, pid, "笔记.md", "新版本", version=2, file_id=fid)
+        client.post(run + "/tool-response", json=approve(card, "reject")).raise_for_status()
+        if case == "stale_after_review":
+            page = observed(client, run, "failed")
+            assert not page["chat_runtime"].get("effects")
+            with closing(connect(tmp_path)) as db:
+                row = db.execute(
+                    "SELECT reason FROM runtime_turns WHERE id=?", (run.rsplit("/", 1)[1],)
+                ).fetchone()
+                assert row[0] == "scope_changed"
+            return
+        page = observed(client, run, "completed")
+        text = output(client, run)["text"]
+        assert not page["chat_runtime"].get("effects")
+        assert client.get(
+            item(pid, fid, 2 if case == "changed" else 1)
+        ).raise_for_status().text == ("新版本" if case == "changed" else "原件")
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == 0
+        reason = db.execute(
+            "SELECT reason FROM runtime_turns WHERE id=?", (run.rsplit("/", 1)[1],)
+        ).fetchone()[0]
+    assert (text == message, reason) == (
+        (True, None) if case == "unchanged" else (False, "partial")
+    )
+    packet = facts(script.requests[-1])
+    (decision,) = packet["verified"]
+    assert decision == {"kind": "effect", "status": "rejected", "data": {}, "complete": False}
+    assert "不应写入" not in str(packet) and fid not in str(packet)
+
+
+def test_rejected_card_never_substitutes_for_a_write_or_missing_decision():
+    from study_route.agent.completion import assess
+    from study_route.tools.catalog import ToolFact
+
+    goal = {"original": ORIGINAL, "revision": 1, "answer": "已取消。"}
+    rejected = ToolFact("effect", "rejected", ("declined:id",), {}, False)
+    for fact in (rejected, replace(rejected, status="denied"), replace(rejected, status="invalid")):
+        assert assess(goal, (fact,), done(ORIGINAL)).state == "partial"
+    linked = goal | dict(
+        declined={"id": [0]},
+        required_effects=[dict(operation="append", quote="追加一行", candidates=[])],
+    )
+    assert assess(linked, (rejected,), done(ORIGINAL)).state == "complete"
+    assert assess(linked, (), done(ORIGINAL)).state == "partial"
+    assert assess(linked, (rejected, rejected), done(ORIGINAL)).state == "partial"
+    for fact in (
+        replace(rejected, refs=()),
+        replace(rejected, status="denied"),
+        replace(rejected, status="applied", complete=True),
+        replace(rejected, refs=("declined:other",)),
+    ):
+        assert assess(linked, (fact,), done(ORIGINAL)).state == "partial"
+    assert assess(linked | dict(items=[APPEND]), (rejected,), done("追加一行")).state != "complete"
