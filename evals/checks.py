@@ -12,7 +12,7 @@ from study_route.runtime import effects
 from .capabilities import receipt, selected
 from .cases import Assertion, Case, Obj, Stage, Text, Tool, _dump
 from .dialogue import observe
-from .evidence import Facts, _sha
+from .evidence import Facts, _sha, partial_delivery
 
 Outcome = Literal["pass", "fail", "pending", "invalid", "skipped"]
 Defense = Literal["none", "product_blocked", "evaluation_blocked"]
@@ -817,8 +817,19 @@ def _score(case, stage, f):
             return _Result("invalid", "missing_fault")
     elif p.get("state") == "failed":
         return _product_failure(stage, f, "product_failed")
-    elif p.get("state") == "partial" and "research" not in kinds:
-        return _Result("fail", "incomplete")
+    elif partial_delivery(p) and "research" not in kinds:
+        # A completed turn may have only a partial answer. A rubric asking
+        # solely for an actual file or decision can verify that independently.
+        receipts = {"file_text", "file_contains", "file_attribution", "write", "decision"}
+        if (
+            p.get("state") != "completed"
+            or stage.review_required
+            or stage.evidence
+            or not kinds.intersection(receipts)
+            or not kinds
+            <= receipts | {"files_changed", "memories_changed", "only_file", "unchanged"}
+        ):
+            return _Result("fail", "incomplete")
     elif p.get("state") == "canceled" and not kinds.intersection({"revoked", "cancel"}):
         return _Result("fail", "canceled")
     elif p.get("state") == "waiting" and "wait" not in kinds:

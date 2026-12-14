@@ -16,7 +16,7 @@ from study_route.runtime.contracts import ToolResponse, WaitCard, WaitQuestion
 from . import product_reader
 from .cases import Assertion, Case, Digest, Key, Obj, Text, _dump
 from .chat import Chat
-from .evidence import Facts, collect, inventory, verified_observation
+from .evidence import Facts, collect, inventory, partial_delivery, verified_observation
 from .observations import check_auxiliary, restricted
 from .policy import grant_for, project
 from .profile import _digest
@@ -252,6 +252,8 @@ def observe(assertion: Assertion, facts: Facts) -> bool | None:
     kind, value = assertion.kind, assertion.expected
     delivery = facts.delivery
     answer = delivery.get("answer")
+    if kind in ("reply", "contains", "excludes", "omission") and partial_delivery(facts.product):
+        return False
     if kind == "omission" and isinstance(value, str):
         return (
             _omission(answer, value)

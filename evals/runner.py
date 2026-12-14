@@ -24,7 +24,7 @@ from .policy import grant_for
 from .preflight import _price, inspect, issues, min_start
 from .probes import ProbeSender, search_pair, supplement
 from .profile import Profile, _digest, freeze, require_current
-from .review import sample, verdicts
+from .review import report_stages, sample, verdicts
 from .routing import pass_edge, steps
 from .sandbox import Instance, _events, _references, cleanup, instance, receipts_complete
 from .stages import measure, stage_rows
@@ -381,7 +381,8 @@ class _Batch:
             result = scores[key]
             if "diagnosis:free" not in rows:
                 with _timed(j, key, "diagnosis"):
-                    free = explain(item, turns, result, {})
+                    stages = report_stages(rows, conflict=False)
+                    free = explain(item, turns, result, {}, stage_rows=stages)
                     target = next((f for f in turns if f.run_id == free["run_id"]), None)
                     pair = rows.get("diagnosis:search")
                     if pair is None:
@@ -391,7 +392,11 @@ class _Batch:
                             else dict(status="skipped", reason="original_unavailable")
                         )
                         j.put(key, "diagnosis:search", pair)
-                    j.put(key, "diagnosis:free", explain(item, turns, result, dict(search=pair)))
+                    j.put(
+                        key,
+                        "diagnosis:free",
+                        explain(item, turns, result, dict(search=pair), stage_rows=stages),
+                    )
             failures[key] = _events(j, key)["diagnosis:free"]
             skipped = {
                 role: reasons
@@ -490,7 +495,15 @@ class _Batch:
                     effort_changed=p.reasoning_effort != c.reasoning_effort,
                 )
         j.put(
-            key, "diagnosis:final", explain(self.items[key.case_id], turns, scores[key], contrasts)
+            key,
+            "diagnosis:final",
+            explain(
+                self.items[key.case_id],
+                turns,
+                scores[key],
+                contrasts,
+                stage_rows=report_stages(rows, conflict=False),
+            ),
         )
 
     def run(self):

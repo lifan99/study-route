@@ -1,9 +1,11 @@
 """Explain an observed divergence without turning correlations into causes."""
 
+import re
+
 from .capabilities import capability, executed
 from .cases import Case, Key, Obj, _dump
 from .checks import Verdict, _score, _source, assess
-from .evidence import Facts, _sha
+from .evidence import Facts, _sha, partial_delivery
 from .metrics import summarize
 from .profile import Manifest, Profile, _digest, require_current
 from .review import verdicts
@@ -90,22 +92,33 @@ _GUIDE = {
 
 def classify(events: tuple[dict, ...], delivery: dict) -> str:
     """Summarize the recorded attempts separately from task or grading success."""
-    reason = delivery.get("reason")
-    if reason in ("judge_invalid", "judge_unavailable", "invalid_judgment"):
+    starts = [t for t in events if type(t.get("attempts")) is int and t["attempts"] > 0]
+    if any(not executed(t) for t in starts):
+        # Withdrawal can conceal a tool without erasing the recorded start.
+        return "unknown"
+    if partial_delivery(delivery):
+        return "early_stop"
+    reasons = (delivery.get("reason"), delivery.get("halt"), delivery.get("stage_reason"))
+    if any(
+        r in ("judge_invalid", "judge_unavailable", "invalid_judgment", "judge_conflict")
+        for r in reasons
+    ):
         return "judge_invalid"
-    if reason in (
-        "script_interrupted",
-        "invalid_case",
-        "simulation_failed",
-        "invalid_simulation",
-        "simulation_limit",
-        "simulation_denied",
-        "missing_turn",
+    if any(
+        r
+        in (
+            "script_interrupted",
+            "invalid_case",
+            "simulation_failed",
+            "invalid_simulation",
+            "simulation_limit",
+            "simulation_denied",
+        )
+        for r in reasons
     ):
         return "script_interrupted"
     if delivery.get("unknown"):
         return "unrecorded"
-    starts = [row for row in events if executed(row)]
     if any(
         t.get("state") == "failed"
         or t.get("status") in ("timeout", "unavailable", "denied", "rejected")
@@ -181,10 +194,8 @@ def _linked(f):
     return [(s, replies[k]) for k, s in sent.items()]
 
 
-def answer_pairs(f, pairs=None):
-    """The first corrected draft is the divergence, not its host-requested retry."""
-    pairs = _linked(f) if pairs is None else pairs
-    answers = [
+def _drafts(pairs):
+    return [
         (s, r)
         for s, r in pairs
         if s["stage"] == "answer"
@@ -194,6 +205,12 @@ def answer_pairs(f, pairs=None):
             and r.get("status") == "ok"
         )
     ]
+
+
+def answer_pairs(f, pairs=None):
+    """Use the original decision for diagnosing and reconstructing its input."""
+    pairs = _linked(f) if pairs is None else pairs
+    answers = _drafts(pairs)
     if len(answers) == 2:
         (first, _), (retry, _) = answers
         actions = f.product.get("actions", [])
@@ -204,6 +221,47 @@ def answer_pairs(f, pairs=None):
         ):
             return answers[:1]
     return answers
+
+
+def _delivery_layer(f, response):
+    """Compare only the final candidate to the visible, published answer."""
+    from study_route.activities.chat_turn import _MISSING, _PARTIAL, _WEB_NO_EVIDENCE, _WEB_PARTIAL
+
+    text = f.delivery.get("answer")
+    if not isinstance(text, str) or not text or response.get("status") != "ok":
+        return "unknown"
+    digest = response.get("answer_digest")
+    if not response.get("native") and not digest:
+        excerpt = response.get("answer")
+        if not excerpt:
+            return "unknown"
+        return None if text.startswith(excerpt) else "execution"
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        return "unknown"
+    if response.get("action") == "insufficient":
+        # The model supplied a structured gap, the application supplied its wording.
+        if digest != _sha(_dump({"kind": "insufficient"})):
+            return "unknown"
+        return (
+            None
+            if f.product.get("reason") == "missing_evidence" and text == _MISSING
+            else "execution"
+        )
+    if any(
+        a.get("correction") and a.get("step") == response["step_id"]
+        for a in f.product.get("actions", ())
+    ):
+        return "unknown"
+    if _sha(text) == digest:
+        return None
+    # Only strip known, complete host decorations. Never match an arbitrary prefix.
+    if partial_delivery(f.product):
+        for suffix in (_PARTIAL, _WEB_NO_EVIDENCE, _WEB_PARTIAL):
+            if text.endswith("\n" + suffix):
+                text = text.removesuffix("\n" + suffix)
+                break
+    text = text.removeprefix("当前无法看图，以下仅根据可读文字作答。\n")
+    return None if _sha(text) == digest else "execution"
 
 
 def _trace(stage, f):
@@ -319,8 +377,9 @@ def _trace(stage, f):
         return sorted(findings, key=lambda finding: order.index(finding["layer"]))
     if len(answers) == 1:
         s, r = answers[0]
-        if r.get("answer") and not (f.delivery.get("answer") or "").startswith(r["answer"]):
-            return [_finding("execution", f, s["call_id"])]
+        final, draft = _drafts(pairs)[-1]
+        if layer := _delivery_layer(f, draft):
+            return [_finding(layer, f, final["call_id"])]
         if r.get("status") == "ok":
             missing = [
                 e
@@ -394,12 +453,25 @@ def _probe_comparison(probe):
     )
 
 
-def explain(case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: Obj) -> Obj:
+def stage_reasons(rows, run_ids, overall):
+    """A whole-case grade can describe a turn only on a single-turn legacy case."""
+    if not rows and len(run_ids) == 1 and overall != "missing_turn":
+        return {run_ids[0]: overall}
+    return {row["run_id"]: row["decision"]["reason"] for row in rows}
+
+
+def explain(
+    case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: Obj, *, stage_rows=()
+) -> Obj:
     objective = assess(case, facts)
     stages = {s.node_id: s for s in case.rubric.stages}
-    target = facts[0] if facts else None
+    reasons = stage_reasons(stage_rows, [f.run_id for f in facts], verdict.reason)
+    target = next((f for f in facts if reasons.get(f.run_id) == verdict.reason), None)
+    if not target and not verdict.reason.startswith("judge_") and verdict.reason != "missing_turn":
+        target = facts[0] if facts else None
     if (
         not facts
+        or verdict.reason == "missing_turn"
         or objective.reason == "invalid_record"
         or verdict.evidence_ids != objective.evidence_ids
     ):
@@ -474,9 +546,11 @@ def explain(case: Case, facts: tuple[Facts, ...], verdict: Verdict, contrasts: O
     result = dict(
         first_layer=first,
         observation=classify(
-            (*target.responses, *target.tools) if target else (),
-            (target.product if target else {}) | {"reason": verdict.reason},
-        ),
+            (*target.responses, *target.tools),
+            target.product | dict(stage_reason=reasons.get(target.run_id)),
+        )
+        if target
+        else "unrecorded",
         evidence_id=evidence_id,
         permission_blocked=denied,
         findings=findings,

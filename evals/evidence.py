@@ -44,6 +44,11 @@ class Facts(BaseModel):
     permissions: Obj
 
 
+def partial_delivery(product: Obj) -> bool:
+    """A finished chat can have completed its turn with only a partial reply."""
+    return product.get("state") == "partial" or product.get("reason") == "partial"
+
+
 def _sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 

@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from .cases import Key, Obj, _dump
-from .diagnosis import classify
+from .diagnosis import classify, stage_reasons
 from .export import (
     OUTCOME,
     TOOLS,
@@ -348,7 +348,7 @@ _OBSERVED = {
 }
 
 
-def _behavior(turns, entry):
+def _behavior(turns, entry, stages=(), *, unmeasured=False):
     """Describe actions, never infer an internal plan or understanding from sent text."""
     replies = [r for f in turns for r in f["responses"] if r.get("status") == "ok"]
     proposals = sum(r.get("action") == "use_tool" for r in replies)
@@ -411,10 +411,12 @@ def _behavior(turns, entry):
         help_note += "，存在不必要求助，已扣自主性"
     elapsed = entry["timing"]["task"]["median_ms"]
     duration = "未记录" if elapsed is None else f"{elapsed} 毫秒"
+    reasons = stage_reasons(stages, [f.get("run_id") for f in turns], entry.get("reason"))
     observations = [
         _OBSERVED[
             classify(
-                (*f["responses"], *f["tools"]), f["product"] | dict(reason=entry.get("reason"))
+                (*f["responses"], *f["tools"]),
+                f["product"] | dict(stage_reason=reasons.get(f.get("run_id"))),
             )
         ]
         for f in turns
@@ -424,6 +426,13 @@ def _behavior(turns, entry):
         f"任务拆解　{plan_count}，未要求明示计划时不据此扣分。",
         f"工具选择　提出 {proposals} 次 · 实际启动 {starts} 次。启动不代表已交付。",
         "观测　" + " → ".join(observations),
+        *(
+            ["后续节点未测"]
+            if unmeasured
+            or entry.get("reason") == "missing_turn"
+            or any(row.get("stop") for row in stages)
+            else []
+        ),
         "应变　" + recovery,
         f"任务耗时　{duration} · 已知输入 / 输出 {entry['input']} / {entry['output']} Token · 用量未知 {entry['unknown_usage']} 次",
     ]
@@ -599,7 +608,17 @@ def _attempt(snapshot, key, entry, item, all_events, selected, profile, conflict
                     )
                 if key.revision == "v2":
                     step = len(turns) if entry["delivered"] else None
-                rows.append(["行为证据", _behavior(turns, entry)])
+                rows.append(
+                    [
+                        "行为证据",
+                        _behavior(
+                            turns,
+                            entry,
+                            stages,
+                            unmeasured=bool(events["verdict:original"].get("remaining_nodes")),
+                        ),
+                    ]
+                )
                 if notes := list(_plan_notes(turns)):
                     notes.append(
                         "这里只核对规划回复的结构。工具参数、权限和执行结果请查看产品回执。"

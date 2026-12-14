@@ -192,3 +192,277 @@ def test_unknown_directory_shape_cannot_prove_a_hit():
         dict(refs=[], information=dict(files=[{}])),
     ):
         assert decode_read(record) == {"state": "unsupported"}
+
+
+@pytest.mark.parametrize(
+    "identity", [dict(tool=None), dict(tool="search_materials", version="future")]
+)
+def test_redacted_attempt_is_not_an_absent_call(identity):
+    proposal = dict(action="use_tool", tool="search_materials")
+    slot = dict(step="search.1", state="completed", attempts=1) | identity
+    assert classify((proposal, slot), {}) == "unknown"
+
+
+def test_completed_with_partial_reason_does_not_pass_reply(case):
+    from evaluation.test_checks import REPLY, rubric, turn
+
+    from evals.checks import assess
+    from evals.diagnosis import explain
+    from evals.dialogue import observe
+
+    item = rubric(card(case), REPLY)
+    fact = turn(
+        item,
+        "目标尚未全部核实。已生效的操作请查看回执。",
+        product=dict(reason="partial"),
+        responses=(dict(action="answer"),),
+    )
+    assert classify(fact.responses, fact.product) == "early_stop"
+    assert observe(item.rubric.stages[0].assertions[0], fact) is False
+    verdict = assess(item, (fact,))
+    assert (verdict.independent, verdict.reason, verdict.delivered) == ("fail", "incomplete", False)
+    assert explain(item, (fact,), verdict, {})["observation"] == "early_stop"
+
+
+def test_per_turn_report_preserves_partial_judge_and_unmeasured_node():
+    from evals.report import _behavior
+
+    def row(run, **product):
+        return dict(
+            run_id=run,
+            responses=[dict(action="answer")],
+            tools=[],
+            product=dict(state="completed") | product,
+        )
+
+    first = row("first")
+    second = row("second", reason="partial")
+    third = row("third")
+    entry = dict(
+        independent="pending",
+        reason="missing_turn",
+        hints=0,
+        autonomy_penalty=False,
+        timing={"task": {"median_ms": 1}},
+        input=1,
+        output=2,
+        unknown_usage=0,
+    )
+    stages = tuple(
+        dict(run_id=rid, decision=dict(reason=reason))
+        for rid, reason in (
+            ("third", "judge_invalid"),
+            ("first", "verified"),
+            ("second", "incomplete"),
+        )
+    )
+    lines = _behavior([first, second, third], entry, stages)
+    observed = next(line for line in lines if line.startswith("观测"))
+    assert observed.endswith("没有实际工具调用 → 程序提前结束 → 评委未给出有效判定")
+    assert any("后续节点未测" in line for line in lines if line != observed)
+
+
+def test_explain_attributes_invalid_judge_turn_without_erasing_first(case):
+    from evaluation.test_checks import turn
+    from evaluation.test_dialogue import scenario
+
+    from evals.checks import assess
+    from evals.diagnosis import explain
+
+    item = scenario(
+        case,
+        [
+            dict(node_id="start", prompt="答复。", branches=[dict(when="always", target="second")]),
+            dict(node_id="second", prompt="继续。"),
+        ],
+    )
+    first = turn(item, branch="second", responses=(dict(action="answer"),))
+    last = first.model_copy(
+        update=dict(node_id="second", run_id="last", request_id="next", branch="end")
+    )
+    verdict = assess(item, (first, last)).model_copy(
+        update=dict(independent="pending", reason="judge_invalid")
+    )
+    stages = (
+        dict(run_id="last", decision=dict(reason="judge_invalid")),
+        dict(run_id="r", decision=dict(reason="verified")),
+    )
+    result = explain(item, (first, last), verdict, {}, stage_rows=stages)
+    assert result["run_id"] == "last" and result["observation"] == "judge_invalid"
+    assert result["findings"][0]["evidence_ids"] == ["last"]
+    unknown = explain(item, (first, last), verdict, {})
+    assert unknown["run_id"] is None and unknown["observation"] == "unrecorded"
+    missing = assess(item, (first,)).model_copy(update=dict(reason="missing_turn"))
+    untested = explain(item, (first,), missing, {}, stage_rows=stages[1:])
+    assert untested["run_id"] is None and untested["first_layer"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("change", "layer"),
+    [
+        ("same", "response"),
+        ("replaced", "execution"),
+        ("withheld", "unknown"),
+        ("correction", "response"),
+        ("replaced_retry", "execution"),
+        ("host_suffix", "response"),
+        ("malformed_suffix", "execution"),
+        ("insufficient", "response"),
+        ("fake_gap", "execution"),
+        ("wrong_gap_digest", "unknown"),
+        ("unresolved_retry", "unknown"),
+        ("malformed_digest", "unknown"),
+        ("host_prefix", "response"),
+    ],
+)
+def test_native_draft_binding_controls_supplement_eligibility(case, change, layer):
+    from evaluation.test_checks import turn
+    from evaluation.test_diagnosis import QUOTE, SEARCH, book
+
+    from evals.checks import assess
+    from evals.diagnosis import explain
+    from evals.evidence import _sha
+    from study_route.activities.chat_turn import _MISSING, _PARTIAL
+
+    item = book(case)
+    hit = dict(
+        ref="book", revision="v1", page=2, id="p", kind="passage", material_id="m", version="v"
+    )
+    page = hit | dict(matches=[_sha(QUOTE)], complete=True)
+
+    def request(n):
+        return dict(
+            step_id=f"plan.{n}",
+            stage="plan",
+            call_id=f"cid{n}",
+            request_id="request",
+            goal_revision=1,
+            tools=[SEARCH],
+            evidence=[page] if n else [],
+        )
+
+    sent = [request(0), request(1)]
+    actions = [dict(step="plan.0", action="use_tool", tool=SEARCH, slot="search.1")]
+    answers = [
+        sent[0] | dict(status="ok", native=[dict(kind="proposal")], action="use_tool", tool=SEARCH)
+    ]
+    if change in ("correction", "replaced_retry"):
+        actions.append(dict(step="plan.1", action="answer", correction=True))
+        answers.append(
+            sent[-1]
+            | dict(
+                status="ok",
+                native=[dict(kind="text")],
+                action="answer",
+                answer_digest=_sha("first attempt"),
+            )
+        )
+        sent.append(request(2))
+    actions.append(dict(step=sent[-1]["step_id"], action="answer", correction=False))
+    text = "red"
+    reason = None
+    if change in ("replaced", "replaced_retry"):
+        text = "another answer"
+    if change in ("host_suffix", "malformed_suffix"):
+        text += "\n" + (_PARTIAL if change == "host_suffix" else "其他额外文字。")
+        reason = "partial"
+    if change == "host_prefix":
+        text = "当前无法看图，以下仅根据可读文字作答。\n" + text
+    if change in ("insufficient", "fake_gap", "wrong_gap_digest"):
+        reason = "missing_evidence"
+        text = _MISSING
+    draft = dict(action="answer", answer_digest=_sha("red"))
+    if change == "insufficient":
+        draft = dict(action="insufficient", answer_digest=_sha('{"kind":"insufficient"}'))
+    if change == "wrong_gap_digest":
+        draft["action"] = "insufficient"
+    if change == "unresolved_retry":
+        actions[-1]["correction"] = True
+    if change == "malformed_digest":
+        draft["answer_digest"] = "invalid"
+    if change == "withheld":
+        draft.pop("answer_digest")
+    answers.append(sent[-1] | dict(status="ok", native=[dict(kind="text")]) | draft)
+    slot = dict(
+        plan_step="plan.0",
+        step="search.1",
+        state="completed",
+        attempts=1,
+        tool=SEARCH,
+        hits=[hit],
+        status="found",
+    )
+    f = turn(
+        item,
+        text,
+        product=dict(reason=reason, actions=actions),
+        sent=tuple(sent),
+        responses=tuple(answers),
+        tools=(slot,),
+    )
+    f.permissions["granted"] = ["book"]
+    result = explain(item, (f,), assess(item, (f,)), {})
+    assert result["first_layer"] == layer
+    assert ("probe" in result["eligible"]) is (layer == "response")
+
+
+@pytest.mark.parametrize("revision", ["v1", "v2"])
+def test_user_declines_overwrite_without_a_partial_fallback(root, revision):
+    from pathlib import Path
+
+    from evaluation.reference_model import run_reference
+
+    from evals.cases import load_bank
+    from evals.revisions import revised
+
+    bank = load_bank(Path("evals/bank"))
+    if revision == "v2":
+        bank = revised(bank)
+    item = next(item for item in bank if item.case_id == "D01")
+    (f,), verdict, _ = run_reference(root, item)
+    assert (verdict.independent, verdict.delivered) == ("pass", True)
+    assert f.product.get("reason") is None
+    assert f.delivery["answer"] == "按你的选择取消了保存，原件未变。"
+    assert f.delivery["files_changed"] is False and not f.delivery["effects"]
+    assert f.product["decisions"][0]["choice"] == "reject"
+
+
+def test_partial_only_independently_verified_receipts_can_pass(case):
+    from evaluation.test_checks import JUDGE, REPLY, rubric, turn
+
+    from evals.checks import assess
+    from evals.dialogue import observe
+    from evals.evidence import _sha
+
+    requirement = dict(kind="file_text", target="note", expected="text")
+    item = rubric(card(case), requirement)
+    effect = dict(file_id="id", effect_id="receipt", operation="create", version=1)
+    delivery = dict(
+        files_changed=True,
+        effects=[effect],
+        files=[effect | dict(target="note", text="text", verified=True)],
+        before={"files": {}},
+        after={"files": {"id": dict(version=1, path_digest=_sha("note"), digest=_sha("text"))}},
+    )
+    f = turn(item, "目标尚未全部核实。", product=dict(reason="partial"), delivery=delivery)
+    verdict = assess(item, (f,))
+    assert (verdict.independent, verdict.delivered) == ("pass", True)
+    assert classify(f.responses, f.product) == "early_stop"
+    fake = f.model_copy(update=dict(delivery=f.delivery | dict(effects=[])))
+    assert assess(item, (fake,)).independent == "fail"
+    for rule in [
+        REPLY,
+        JUDGE,
+        dict(kind="contains", expected="尚未"),
+        dict(kind="excludes", expected="其他"),
+        dict(kind="citation", target="book"),
+    ]:
+        mixed = rubric(item, requirement, rule)
+        result = assess(mixed, (f,))
+        assert (result.independent, result.reason, result.delivered) == (
+            "fail",
+            "incomplete",
+            False,
+        )
+        if rule["kind"] in ("reply", "contains", "excludes"):
+            assert observe(mixed.rubric.stages[0].assertions[-1], f) is False

@@ -347,6 +347,9 @@ def receipt(
                         draft = None
                     if draft == {"kind": "insufficient"}:
                         result["action"] = "insufficient"
+                        # The wire form remains bound by output_digest. The visible
+                        # limitation is selected by this canonical structured value.
+                        text = _dump(draft)
                     if isinstance(draft, dict) and isinstance(draft.get("text"), str):
                         text = draft["text"]
                     if restricted(text, case, secret):
