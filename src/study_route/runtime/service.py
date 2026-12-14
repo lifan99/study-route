@@ -39,7 +39,6 @@ from .native import (
     Ownership,
     Publication,
 )
-from .tool_budget import NATIVE_TOOL_PROTOCOL
 
 
 @dataclass(frozen=True)
@@ -83,9 +82,7 @@ class TurnService:
         self.chat_accepting = accepting
         self.lease_seconds = lease_seconds
         chat = self.capabilities.get("chat")
-        self._task_chat = isinstance(chat, gateway.GatewayCapability) and (
-            getattr(chat.ports, "tool_protocol_version", None) == NATIVE_TOOL_PROTOCOL
-        )
+        self._task_chat = isinstance(chat, gateway.GatewayCapability) and chat.task_chat
         self._instance = uuid4().hex
         self._renew_at = 0.0
 

@@ -62,10 +62,8 @@ def _gateway(app):
         web_provider=sources.get("web"),
         web_accepting=True,
     )
-    catalog = chat_tool_catalog(
-        gateway, gateway.web_provider, protocol=NATIVE_TOOL_PROTOCOL, web_transport=transport
-    )
-    return replace(gateway, tool_catalog=catalog, tool_protocol_version=NATIVE_TOOL_PROTOCOL)
+    catalog = chat_tool_catalog(gateway, gateway.web_provider, web_transport=transport)
+    return replace(gateway, tool_catalog=catalog)
 
 
 @contextmanager

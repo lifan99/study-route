@@ -345,6 +345,10 @@ def freeze(
     epoch = organizer.memory_epoch(db, pid)
     seed = {}
     required = req.source_required or spec.source is not None
+    # Deferred history is bound on first claim. An explicit parent's established
+    # obligation already constrains web admission, even with memory switched off.
+    if defer_history and parent and spec.parent_run_id:
+        required = required or requires_source(db, parent["id"], json.loads(parent["output"]))
     if spec.source:
         if editions != {spec.source.material_id: spec.source.version}:
             raise Conflict("选段只能绑定到本轮唯一的资料版本")

@@ -14,7 +14,7 @@ from test_workspace_files import base
 from study_route.db import connect
 
 
-def call(cid, name, **args):
+def call(cid, name, /, **args):
     return choice(proposal(call_id=cid, name=name, arguments=json.dumps(args, ensure_ascii=False)))
 
 

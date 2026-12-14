@@ -2,6 +2,9 @@
 
 import pytest
 from fastapi.testclient import TestClient
+from native_chat import NativeScript
+from test_agent_loop import answer
+from test_chat_tool_planning import scripted_model
 from test_chat_web_sources import ROW, spec
 from test_chat_web_v2 import set_enabled
 from test_runtime_kernel import BASE, observed, project, urls
@@ -11,19 +14,13 @@ from study_route.activities.chat_turn import ChatGateway
 from study_route.app import create_app
 
 
-class LocalPlanner:
-    enabled = True
-    route_id = "local-chat-lineage"
-
+class LocalPlanner(NativeScript):
     def __init__(self):
-        self.calls = 0
+        super().__init__([answer("合成蓝栏")])
 
-    def stage(self, stage, packet, *, before_send, **kwargs):
-        before_send()
-        self.calls += 1
-        if stage == "plan":
-            return {"action": "answer", "source_required": packet["source_required"]}
-        return {"text": "合成蓝栏", "citations": []}
+    @property
+    def calls(self):
+        return len(self.requests)
 
 
 @pytest.fixture
@@ -38,7 +35,7 @@ def routes(tmp_path):
         pid = project(c)
         doc = upload(c, pid, "合成潮汐台铭文为丁香。")
     gate = ChatGateway(
-        model=planner,
+        model=scripted_model(planner),
         allowed_projects=frozenset({pid}),
         model_materials={pid: frozenset({doc["id"]})},
     )

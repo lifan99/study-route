@@ -42,7 +42,6 @@ def activity_routes(
     from study_route.api.chat_history import history_routes
     from study_route.api.chat_tasks import task_routes
     from study_route.runtime.gateway import GatewayCapability
-    from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 
     chat = runtime.capabilities.get("chat")
     gateway = (
@@ -68,10 +67,10 @@ def activity_routes(
             store.get_project(db, project_id)
         efforts = reasoning_efforts(project_id)
         native = {}
-        if gateway and gateway.tool_protocol_version == NATIVE_TOOL_PROTOCOL and gateway.model:
+        if gateway and gateway.model:
             model = gateway.model
             native["native_tools"] = supports_native(
-                model.route_id, model.model, model.config_revision
+                model.route_id, getattr(model, "model", ""), getattr(model, "config_revision", "")
             )
         return [
             {

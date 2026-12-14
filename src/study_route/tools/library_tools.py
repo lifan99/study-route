@@ -1,6 +1,5 @@
 """Registered library operations; the execution host supplies the verified edition set."""
 
-from functools import partial
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -24,12 +23,6 @@ class FilePage(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     offset: int = Field(default=0, ge=0)
     name: str = Field(default="", max_length=100)
-
-
-def directory_data(bound, data):
-    if bound.tool == DIRECTORY_TOOL:
-        return data | {"offset": bound.arguments["offset"], "name": bound.arguments["name"]}
-    return data
 
 
 def is_directory(item):
@@ -168,7 +161,7 @@ class Page(BaseModel):
     view: Literal["text", "image"] = "text"
 
 
-def read_page(bound, execution, *, native=False):
+def read_page(bound, execution):
     def read(db, pid, editions, passage_id):
         if passage_id:
             return {"refs": [], "information": {"status": "unavailable"}}
@@ -188,8 +181,6 @@ def read_page(bound, execution, *, native=False):
 
     result = execution.read_tool(bound.slot, read)
     info = result["information"]
-    if not native:
-        return ToolResult("read", information=info)
     locator = info.get("page_ref", {})
     if any(
         any(ref[k] != locator.get(k) for k in ("material_id", "version", "page"))
@@ -201,7 +192,7 @@ def read_page(bound, execution, *, native=False):
     )
 
 
-def definitions(gateway, *, native=False):
+def definitions(gateway):
     def visible_materials(view: TurnView) -> bool:
         return view.may_search_local
 
@@ -218,7 +209,7 @@ def definitions(gateway, *, native=False):
         )
         # local() returns the cumulative evidence. Only the current slot tells
         # whether *this* search found anything, including after a restart.
-        rows = execution.checkpoint(bound.slot) if native else ()
+        rows = execution.checkpoint(bound.slot)
         return ToolResult(
             "local",
             search_query=bound.arguments["query"],
@@ -250,7 +241,7 @@ def definitions(gateway, *, native=False):
             ),
             normalize=lambda args, ctx: args.model_dump(),
             restore=lambda args, ctx: args,
-            execute=partial(read_page, native=native),
+            execute=read_page,
             project=page_fact,
             produces_evidence=True,
         ),

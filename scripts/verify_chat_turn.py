@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
+from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -76,24 +77,27 @@ class Suite(Strict):
 
 
 def fixed_body(packet: dict, action: str) -> dict:
-    stage = packet["stage"]
-    if stage == "plan":
-        required = bool(packet["source_required"] or action.startswith("search:"))
-        if action.startswith("search:"):
+    if packet.get("stage") != "verify":
+        if action.startswith("search:") or action == "clarify":
+            if action == "clarify":
+                name = "ask_user"
+                arguments = {
+                    "questions": [{"question_id": "detail", "text": "请指明要核对的合成项目？"}]
+                }
+            else:
+                name = "search_materials"
+                arguments = {"query": action.split(":", 1)[1]}
             return {
-                "action": "use_tool",
-                "tool": "search_materials",
-                "arguments": {"query": action.split(":", 1)[1]},
-                "source_required": True,
+                "tool_calls": [
+                    {
+                        "type": "function",
+                        "id": uuid4().hex,
+                        "function": {"name": name, "arguments": json.dumps(arguments)},
+                    }
+                ]
             }
-        if action == "clarify":
-            return {
-                "action": "clarify",
-                "source_required": required,
-                "question": "请指明要核对的合成项目？",
-            }
-        return {"action": action, "source_required": required}
-    if stage == "answer":
+        if action == "insufficient":
+            return {"kind": "insufficient"}
         passages = packet["passages"]
         if not passages:
             return {"text": "离线固定回答。", "citations": []}
@@ -103,8 +107,6 @@ def fixed_body(packet: dict, action: str) -> dict:
             "text": "\n".join(quote for _, quote in excerpts),
             "citations": [{"passage_id": pid, "quote": quote} for pid, quote in excerpts],
         }
-    if stage != "verify":
-        raise ValueError("unknown stage")
     return {
         "answers_question": True,
         "checks": [
@@ -120,10 +122,17 @@ def fixed_body(packet: dict, action: str) -> dict:
 
 
 def fixed_response(body: dict) -> httpx.Response:
+    tool = "tool_calls" in body
+    message = body if tool else {"content": json.dumps(body)}
     return httpx.Response(
         200,
         json={
-            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(body)}}],
+            "choices": [
+                {
+                    "finish_reason": "tool_calls" if tool else "stop",
+                    "message": {"role": "assistant", **message},
+                }
+            ],
             "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
         },
     )
@@ -181,6 +190,22 @@ def previous_quotes_allowed(packet: dict, *, memory: bool) -> bool:
     )
 
 
+def paired_messages(messages):
+    """Each assistant proposal is paired exactly once before another decision."""
+    if [m.get("role") for m in messages[:2]] != ["system", "user"] or len(messages) % 2:
+        return False
+    seen = set()
+    for assistant, result in zip(messages[2::2], messages[3::2], strict=True):
+        calls = assistant.get("tool_calls", [])
+        if assistant.get("role") != "assistant" or result.get("role") != "tool" or len(calls) != 1:
+            return False
+        key = calls[0].get("id")
+        if not isinstance(key, str) or not key or key in seen or key != result.get("tool_call_id"):
+            return False
+        seen.add(key)
+    return True
+
+
 class AuditTransport(httpx.BaseTransport):
     """Observe outgoing synthetic packets only. The product decodes the original response stream."""
 
@@ -210,14 +235,16 @@ class AuditTransport(httpx.BaseTransport):
             or request.method != "POST"
             or not 0 < body["max_tokens"] <= CHAT_STAGE_OUTPUT_TOKENS
             or len(self.records) >= 8
-            or [m["role"] for m in body["messages"]] != ["system", "user"]
+            or not paired_messages(body.get("messages", []))
         ):
             self.denials += 1
             raise httpx.RequestError("unapproved chat dispatch")
-        packet = json.loads(body["messages"][-1]["content"])
+        packet = json.loads(body["messages"][1]["content"])
+        stage = packet.get("stage", "decide")
         passages = packet.get("passages", [])
         if (
-            packet["stage"] not in {"plan", "answer", "verify"}
+            stage not in {"decide", "verify"}
+            or packet.get("tool_protocol") != 4
             or packet["prompt"] != case.prompt
             or any(
                 not p["text"] or p["text"] not in self.originals.get(p["id"], "") for p in passages
@@ -231,7 +258,7 @@ class AuditTransport(httpx.BaseTransport):
         self.budget.charge(len(request.content), body["max_tokens"])
         self.records.append(
             {
-                "stage": packet["stage"],
+                "stage": stage,
                 "passage_ids": [p["id"] for p in passages],
                 "previous_quote_ids": [
                     {"passage_id": q["passage_id"], "quote_sha256": digest(q["quote"])}
@@ -246,7 +273,7 @@ class AuditTransport(httpx.BaseTransport):
         if self.inner is not None:
             return self.inner.handle_request(request)
         action = "answer"
-        if packet["stage"] == "plan":
+        if stage == "decide":
             action = case.offline_plan[min(self.plan_index, len(case.offline_plan) - 1)]
             self.plan_index += 1
         return fixed_response(fixed_body(packet, action))
@@ -405,22 +432,31 @@ def run_suite(root, data, wire, model, key, report, show):
             view = terminal(api, url, timeout=540 if wire.live else 30)
             asked = view["phase"] == "waiting_input"
             if asked:
-                row["question_sha256"] = digest(view["question"])
+                run = path + "/runs/activity/" + tid
+                card = api.get(run).raise_for_status().json()["chat_runtime"]["pending"]
+                (question,) = card["questions"]
+                row["question_sha256"] = digest(question["text"])
                 if show:
                     print(
                         json.dumps(
-                            {"id": case.id, "question": view["question"]}, ensure_ascii=False
+                            {"id": case.id, "question": question["text"]}, ensure_ascii=False
                         )
                     )
                 if case.reply:
                     api.post(
-                        url + "/commands",
+                        run + "/tool-response",
                         json={
-                            "action": "answer",
+                            "kind": "answer",
                             "command_id": case.id + "-reply",
-                            "expected_revision": view["revision"],
-                            "wait_id": view["wait_id"],
-                            "answer": case.reply,
+                            "expected_revision": card["expected_revision"],
+                            "wait_id": card["wait_id"],
+                            "answers": [
+                                {
+                                    "question_id": question["question_id"],
+                                    "option_ids": [],
+                                    "text": case.reply,
+                                }
+                            ],
                         },
                     ).raise_for_status()
                     view = terminal(api, url, timeout=540 if wire.live else 30)
@@ -441,7 +477,7 @@ def run_suite(root, data, wire, model, key, report, show):
                     )
                 )
             steps = journal["calls"]
-            plans = [d for d in wire.records if d["stage"] == "plan"]
+            plans = [d for d in wire.records if d["stage"] == "decide"]
             history = bool(plans and plans[0]["history_items"])
             memory = bool(plans and plans[0]["memory_items"])
             checks = {
@@ -453,12 +489,11 @@ def run_suite(root, data, wire, model, key, report, show):
                 == case.searches,
                 # The runner installs the default chat policy and opens a fresh turn per case.
                 "stage_output_caps": all(
-                    d["output_cap"] == (4000 if d["stage"] == "plan" else CHAT_STAGE_OUTPUT_TOKENS)
+                    d["output_cap"]
+                    == (4000 if d["stage"] == "decide" else CHAT_STAGE_OUTPUT_TOKENS)
                     for d in wire.records
                 ),
-                "calls_reconciled": sum(
-                    c["attempts"] for c in steps if not c["step"].startswith("search")
-                )
+                "calls_reconciled": sum(c["attempts"] for c in steps if c["max_tokens"] > 0)
                 == len(wire.records),
                 "citations": {r["material_id"] for r in refs}
                 == {docs[n]["id"] for n in case.citations}

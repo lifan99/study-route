@@ -22,7 +22,6 @@ from test_tool_waits import reply
 from test_workspace_files import base, item, seed
 
 from study_route.db import connect
-from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 from study_route.workspace_files import writes
 
 
@@ -69,7 +68,7 @@ def test_delivery_from_activity(tmp_path: Path) -> None:
     )
     gate = counting_gateway(pid, [], script, {"local": 0})
     body = spec("delivery", prompt)
-    with loopback(tmp_path, gate, protocol=NATIVE_TOOL_PROTOCOL) as client:
+    with loopback(tmp_path, gate) as client:
         run = submit(client, url, body)
         preview = observed(client, run, "waiting")["chat_runtime"]["pending"]
         assert preview["preview"]["operation"] == "append"
@@ -89,7 +88,7 @@ def test_delivery_from_activity(tmp_path: Path) -> None:
         assert len(script.requests) == 5
 
     offline.rename(original)
-    with loopback(tmp_path, gate, protocol=NATIVE_TOOL_PROTOCOL) as client:
+    with loopback(tmp_path, gate) as client:
         (paused,) = listing(client, url)
         assert paused["pause_reason"] == "restart"
         assert paused["revision"] > task["revision"] and len(script.requests) == 5
@@ -313,9 +312,7 @@ def test_extension_is_local(tmp_path, monkeypatch):
 
     monkeypatch.setattr(app, "connect", traced)
     monkeypatch.setattr(library_tools, "file_catalog", measure)
-    directory = next(
-        t for t in library_tools.definitions(None, native=True) if t.name == "kb_files"
-    )
+    directory = next(t for t in library_tools.definitions(None) if t.name == "kb_files")
     probe = replace(directory, name="inspect_titles")
     counts = []
     structures = []
@@ -326,7 +323,7 @@ def test_extension_is_local(tmp_path, monkeypatch):
         starts = []
         script = NativeScript([call("dir", tool.name), answer("目录已核对。")])
         gate = counting_gateway(pid, [], script, {"local": 0})
-        with loopback(root, gate, extra=extra, protocol=NATIVE_TOOL_PROTOCOL) as client:
+        with loopback(root, gate, extra=extra) as client:
             run = submit(client, base(pid), spec("directory", "查阅获准目录"))
             observed(client, run, "completed")
         assert len(script.requests) == 2
@@ -472,11 +469,11 @@ def test_new_file_cannot_enter_frozen_scope_after_restart(tmp_path):
         ]
     )
     gate = counting_gateway(pid, [], script, {"local": 0})
-    with loopback(tmp_path, gate, protocol=NATIVE_TOOL_PROTOCOL) as client:
+    with loopback(tmp_path, gate) as client:
         run = submit(client, url, spec("freeze", "等我补充后再读第三份"))
         pending = observed(client, run, "waiting")["chat_runtime"]["pending"]
     seed(tmp_path, pid, "第三份.md", "FROZEN-SECRET", file_id=fid)
-    with loopback(tmp_path, gate, protocol=NATIVE_TOOL_PROTOCOL) as client:
+    with loopback(tmp_path, gate) as client:
         (paused,) = listing(client, url)
         command(client, url, paused, "resume").raise_for_status()
         client.post(

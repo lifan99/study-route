@@ -13,7 +13,7 @@ from study_route.agent.chat_model import ChatModelGateway
 from study_route.agent.native import ModelFailure, NativeCall, NativeExchange
 from study_route.tools.searches import chat_tool_catalog
 
-CATALOG = chat_tool_catalog(None, None, protocol=4)
+CATALOG = chat_tool_catalog(None, None)
 SEARCH = CATALOG.get("search_materials").spec()
 CALL = NativeCall("raw-id-private", SEARCH.name, {"query": "inside-argument"})
 RESULT = {"tool": SEARCH.name, "slot": "search.0", "status": "found", "refs": [], "data": {}}

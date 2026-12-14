@@ -13,7 +13,7 @@ from study_route.tracing.calls import CallKey, TraceSink, bind_call, confirm_att
 from . import effects, interactions, ledger, store, task_budget, task_commands, tasks
 from .contracts import Conflict, Publication, Publisher, StepInput, Submission, WaitCard
 from .ledger import Limits
-from .tool_budget import GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL, stage_cap
+from .tool_budget import stage_cap
 
 StageAuthorization = Callable[[sqlite3.Connection], bool]
 STAGE_SCOPE_CHANGED = "stage_scope_changed"
@@ -23,11 +23,7 @@ def verified_editions(db, cap, pid, tid, pinned, *, action="read"):
     editions = json.loads(pinned["editions"])
     kwargs = (
         {"action": action}
-        if getattr(cap.ports, "tool_protocol_version", None) == GENERAL_TOOL_PROTOCOL
-        or (
-            getattr(cap.ports, "tool_protocol_version", None) == NATIVE_TOOL_PROTOCOL
-            and cap.guard == getattr(cap.ports, "guard", None)
-        )
+        if cap.task_chat and cap.guard == getattr(cap.ports, "guard", None)
         else {}
     )
     verified = cap.guard(db, pid, tid, **kwargs) if cap.guard else None
@@ -44,6 +40,40 @@ class Failure(ValueError):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+def validate_native_slots(history, actions):
+    """Every physical tool action must belong to exactly one durable decision."""
+    bindings = set()
+    next_step = {}
+    physical = {
+        (tid, step) for tid, step in actions if ledger.is_action(step) and step != "search.seed"
+    }
+    for index, row in enumerate(history):
+        tid = row["turn_id"]
+        number = next_step.get(tid, 0)
+        if row["step"] not in (f"plan.{number}", f"answer.{number}"):
+            raise Failure("model_output_invalid")
+        next_step[tid] = number + 1
+        if row["state"] != "completed" or not row["checkpoint"]:
+            continue
+        slot = json.loads(row["checkpoint"]).get("slot")
+        if slot is None:
+            continue
+        key = row["turn_id"], slot
+        if not isinstance(slot, str) or not ledger.is_action(slot) or key in bindings:
+            raise Failure("model_output_invalid")
+        # A worker may have stopped between the last decision and its action.
+        # A later decision in that same turn proves the action already ran.
+        if (
+            index + 1 < len(history)
+            and history[index + 1]["turn_id"] == tid
+            and key not in physical
+        ):
+            raise Failure("model_output_invalid")
+        bindings.add(key)
+    if physical - bindings:
+        raise Failure("model_output_invalid")
 
 
 class Ports(Protocol):
@@ -123,13 +153,14 @@ class GatewayCapability:
     quote: task_budget.Quote | None = None
     external_microunits: int | None = None
 
+    @property
+    def task_chat(self) -> bool:
+        """Only ordinary chat is assembled with a task tool catalog."""
+        return getattr(self.ports, "tool_catalog", None) is not None
+
     def __post_init__(self):
         if self.external_steps is None:
-            general = getattr(self.ports, "tool_protocol_version", None) in (
-                GENERAL_TOOL_PROTOCOL,
-                NATIVE_TOOL_PROTOCOL,
-            )
-            count = self.ports.limits.max_external if general else 1
+            count = self.ports.limits.max_external if self.task_chat else 1
             object.__setattr__(
                 self, "external_steps", frozenset(f"external.{i + 1}" for i in range(count))
             )
@@ -148,9 +179,7 @@ class Execution:
         trace_sink: TraceSink | None = None,
     ):
         self.trace_sink = trace_sink
-        self._task = (
-            getattr(capability.ports, "tool_protocol_version", None) == NATIVE_TOOL_PROTOCOL
-        )
+        self._task = capability.task_chat
         self.open_db, self.write = open_db, write
         self.capability, self.ports = capability, capability.ports
         self.pid, self.tid, self.generation = pid, tid, generation
@@ -246,7 +275,7 @@ class Execution:
             ).fetchone()
         ):
             raise Failure("external_result_unknown")
-        return [
+        history = [
             dict(row)
             for row in db.execute(
                 """SELECT p.turn_id,p.step,p.state,p.checkpoint,c.state AS action_state,
@@ -261,6 +290,14 @@ class Execution:
                 (tasks.authorized_start(db, task), task_id),
             )
         ]
+
+        actions = db.execute(
+            """SELECT c.turn_id,c.step FROM runtime_calls c
+               JOIN agent_task_turns t USING(turn_id) WHERE t.task_id=?""",
+            (task_id,),
+        )
+        validate_native_slots(history, actions)
+        return history
 
     def prior_goal(self, revision):
         """Re-open an old binding under its own user text, never as a new instruction."""
@@ -310,27 +347,6 @@ class Execution:
             }
             return next((progress for progress in receipts if progress[1] not in used), None)
 
-    def plan_checkpoints(self) -> list[dict]:
-        """Return completed plan receipts in their original order for a binding audit."""
-        with closing(self.open_db()) as db:
-            db.execute("BEGIN")
-            self._owned(db)
-            rows = db.execute(
-                """SELECT step,checkpoint FROM runtime_calls WHERE turn_id=? AND step GLOB 'plan.*'
-                   AND state='completed' AND checkpoint IS NOT NULL ORDER BY rowid""",
-                (self.tid,),
-            ).fetchall()
-            if any(row["step"] != f"plan.{i}" for i, row in enumerate(rows)):
-                raise Failure("model_output_invalid")
-            return [json.loads(row["checkpoint"]) for row in rows]
-
-    def local_slots(self) -> list[dict]:
-        """Enumerate every non-seed tool slot in dispatch order."""
-        with closing(self.open_db()) as db:
-            db.execute("BEGIN")
-            self._owned(db)
-            return ledger.action_slots(db, self.tid)
-
     def check_action_budget(self, db: sqlite3.Connection, limits: Limits, step: str) -> None:
         """Check new tool starts inside the same transaction that records the debit."""
         if self._task:
@@ -343,15 +359,6 @@ class Execution:
             }
             if not task_budget.reserve(db, self.tid, step, previous + 1, units):
                 raise Failure("budget_exhausted")
-            return
-        # Other activities (e.g. research retries) own their own authorized slots.
-        if getattr(self.ports, "tool_protocol_version", None) != GENERAL_TOOL_PROTOCOL:
-            return
-        external, actions = ledger.action_counts(db, self.tid)
-        if actions >= limits.max_actions or (
-            step.startswith("external.") and external >= limits.max_external
-        ):
-            raise Failure("budget_exhausted")
 
     def local(
         self,
@@ -559,11 +566,8 @@ class Execution:
             return result
 
     def mutate(self, bound) -> dict:
-        if self._task:
-            if not self._native_guard():
-                raise Failure("scope_changed")
-        elif getattr(self.ports, "tool_protocol_version", None) != GENERAL_TOOL_PROTOCOL:
-            raise Failure("model_output_invalid")
+        if not self._native_guard():
+            raise Failure("scope_changed")
         try:
             return effects.execute(self, bound)
         except Conflict:
@@ -721,12 +725,6 @@ class Execution:
         if self._task:
             limits = task_budget.effective(db, self.tid, limits)
             cap = stage_cap(limits, starts, reserved, task_budget.stage(step), verify=verify)
-        elif getattr(self.ports, "tool_protocol_version", None) == GENERAL_TOOL_PROTOCOL:
-            # The planner may reserve an additional verification stage. Even a direct
-            # dispatch must leave room for the answer and respect the decision cap.
-            stage = step.partition(".")[0]
-            if stage in ("plan", "vision"):
-                cap = stage_cap(limits, starts, reserved, stage, verify=stage == "vision")
         if stage_limit is not None:
             cap = min(cap, stage_limit)
         if cap <= 0 or starts >= limits.max_model_calls:

@@ -4,7 +4,7 @@ from typing import Annotated
 
 from pydantic import Field, model_validator
 
-from study_route.runtime.contracts import Questions, WireModel
+from study_route.runtime.contracts import Questions, WaitQuestion, WireModel
 
 from .catalog import ToolDefinition, ToolFact, ToolInputInvalid, ToolRejected, ToolResult, fields
 
@@ -175,7 +175,17 @@ def _plan_fact(bound, result):
     return ToolFact("plan", result.status, (), data, data.get("steps") == bound.arguments["steps"])
 
 
-def definitions(*, native=False):
+def _normalize_interaction(args, context):
+    if isinstance(args, Questions) and context.view.neutral_question:
+        # No help receipt exists for a question. Neither its options nor its
+        # identifiers may carry model-authored teaching across this boundary.
+        args = Questions(
+            questions=[WaitQuestion(question_id="clarify", text=context.view.neutral_question)]
+        )
+    return args.model_dump(exclude_none=True)
+
+
+def definitions():
     def tool(name, description, schema, execute, project):
         return ToolDefinition(
             name=name,
@@ -184,7 +194,7 @@ def definitions(*, native=False):
             parameters=schema,
             channel="interaction",
             visible=lambda _: True,
-            normalize=lambda args, _: args.model_dump(exclude_none=True),
+            normalize=_normalize_interaction,
             restore=lambda args, _: args,
             execute=execute,
             project=project,
@@ -200,29 +210,21 @@ def definitions(*, native=False):
         ),
         tool(
             "update_plan",
-            "仅调整显示步骤，不改变必要成果或授权。details 可指定每步 id、前置 parent 和预期成果 expected。"
-            if native
-            else "调整本轮临时步骤。优先在已有动作上附加同结构的 update_plan，不为报告进度单独调用。",
-            NativePlan if native else PlanUpdate,
+            "仅调整显示步骤，不改变必要成果或授权。details 可指定每步 id、前置 parent 和预期成果 expected。",
+            NativePlan,
             _plan,
             _plan_fact,
         ),
-        *(
-            (
-                ToolDefinition(
-                    name="declare_goal",
-                    version="1.0.0",
-                    description="仅复合任务登记必要成果。quote 逐字取自当前目标，kind 为 answer、effect、directory 或所需事实类型。check 填验收要求，effect 填实际操作 create、append、overwrite 或 delete，directory 填完整筛选词或 * 表示无筛选。读完整文件用 file_slice，每份文件单列一项，quote 和 check 都只填同一个完整相对路径。其他来源填精确引用标识，段落用 passage: 加段落编号。不得移除已有项，不能据此批准操作。",
-                    parameters=Declaration,
-                    channel="interaction",
-                    visible=lambda view: view.compound,
-                    normalize=_normalize_goal,
-                    restore=lambda args, _: args,
-                    execute=_declare,
-                    project=_goal_fact,
-                ),
-            )
-            if native
-            else ()
+        ToolDefinition(
+            name="declare_goal",
+            version="1.0.0",
+            description="仅复合任务登记必要成果。quote 逐字取自当前目标，kind 为 answer、effect、directory 或所需事实类型。check 填验收要求，effect 填实际操作 create、append、overwrite 或 delete，directory 填完整筛选词或 * 表示无筛选。读完整文件用 file_slice，每份文件单列一项，quote 和 check 都只填同一个完整相对路径。其他来源填精确引用标识，段落用 passage: 加段落编号。不得移除已有项，不能据此批准操作。",
+            parameters=Declaration,
+            channel="interaction",
+            visible=lambda view: view.compound,
+            normalize=_normalize_goal,
+            restore=lambda args, _: args,
+            execute=_declare,
+            project=_goal_fact,
         ),
     )

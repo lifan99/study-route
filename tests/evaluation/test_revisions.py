@@ -150,10 +150,9 @@ def test_published_revisions_and_tampering(bank):
 
 def test_catalog_coverage():
     from evals.capabilities import capability
-    from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL
     from study_route.tools.searches import chat_tool_catalog
 
-    for t in chat_tool_catalog(None, None, protocol=GENERAL_TOOL_PROTOCOL).definitions:
+    for t in chat_tool_catalog(None, None).definitions:
         assert capability(t.name, t.version)
         assert capability(t.name, "9.9.9") is None
     assert capability("unregistered", "1.0.0") is None

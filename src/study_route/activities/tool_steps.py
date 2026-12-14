@@ -1,7 +1,7 @@
-"""Project registered facts and bound model windows. Keep protocol 3 intact until cutover."""
+"""Project only registered facts into bounded native model windows."""
 
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
-from study_route.tools import BoundTool, ToolResult, library_tools
+from study_route.tools import BoundTool, library_tools
 from study_route.tools.catalog import ToolFact
 
 _OBSERVATION_LIMIT = 4096
@@ -9,7 +9,7 @@ _OBSERVATION_LIMIT = 4096
 
 def fact_observation(bound: BoundTool, fact: ToolFact) -> dict:
     """Only domain data goes on the wire. Dependency IDs may include private receipts."""
-    return dict(
+    item = dict(
         tool=bound.tool,
         slot=bound.slot,
         kind=fact.kind,
@@ -18,6 +18,9 @@ def fact_observation(bound: BoundTool, fact: ToolFact) -> dict:
         refs=[],
         data=fact.data,
     )
+    if fact.kind == "information" and len(encode_context(item)) > _OBSERVATION_LIMIT:
+        return _fit_information(item)
+    return item
 
 
 def record_inputs(db, tid, step, packet, *, parents):
@@ -28,34 +31,11 @@ def record_inputs(db, tid, step, packet, *, parents):
     tool_scope.remember_inputs(db, tid, step, refs, parents=parents)
 
 
-def observe(bound: BoundTool, result: ToolResult) -> dict:
-    data = result.information or {}
-    # A page includes up to 6,000 visible characters and a bounded set of links.
-    # fit_packet still enforces the same whole-stage limit for every tool.
-    limit = (
-        9000 if result.channel == "external" and data.get("kind") == "page" else _OBSERVATION_LIMIT
-    )
-    data = library_tools.directory_data(bound, data)
-    observation = {
-        "tool": bound.tool,
-        "slot": bound.slot,
-        "status": result.status,
-        "refs": list(result.refs[:16]),
-        "data": data,
-    }
-    if not isinstance(result.status, str) or not 1 <= len(result.status) <= 64:
-        observation["status"] = "invalid"
-    if len(result.refs) > 16:
-        observation["truncated"] = True
-    if len(encode_context(observation)) <= limit:
-        return observation
-    if directory := library_tools.fit_directory(observation, limit):
-        return directory
-    # Keep locators intact. Never shorten an opaque identifier into a different one.
-    observation.update(truncated=True, data={}, refs=[])
-    for ref in result.refs[:16]:
-        if len(encode_context(observation)) + len(encode_context(ref)) < 1024:
-            observation["refs"].append(ref)
+def _fit_information(item):
+    """Bound custom information after projection. Keep opaque IDs whole or omit them."""
+    limit = _OBSERVATION_LIMIT
+    data = item["data"]
+    observation = item | {"complete": False, "truncated": True, "data": {}}
     for key, value in sorted(data.items(), key=lambda pair: len(encode_context(pair[1]))):
         candidate = observation["data"] | {key: value}
         if len(encode_context(observation | {"data": candidate})) <= limit:

@@ -33,7 +33,6 @@ from study_route.agent.vision import Vision
 from study_route.app import create_app
 from study_route.db import default_data_dir
 from study_route.runtime import effects
-from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 from study_route.tracing.calls import CallKey
 
 from . import fixtures, product_reader, web_snapshot
@@ -407,7 +406,7 @@ def _search_obstacle(gateway, journal, key, fault, pages):
 
     from .variants import fault_once
 
-    catalog = chat_tool_catalog(gateway, None, protocol=NATIVE_TOOL_PROTOCOL, web_transport=pages)
+    catalog = chat_tool_catalog(gateway, None, web_transport=pages)
     original = catalog.get("search_materials")
 
     def search(bound, execution):
@@ -443,7 +442,6 @@ def _search_obstacle(gateway, journal, key, fault, pages):
     return replace(
         gateway,
         tool_catalog=replace(catalog, definitions=definitions),
-        tool_protocol_version=NATIVE_TOOL_PROTOCOL,
     )
 
 
@@ -525,7 +523,6 @@ def _application(root, journal, key, case, data, endpoint, owner_fd):
         research_v2=entry == "research",
         activity_permits=permits,
         chat_gateway=gateway,
-        chat_tool_protocol=None if gateway.tool_catalog else NATIVE_TOOL_PROTOCOL,
         research_sources=sources,
         chat_web_transport=pages,
         voice_renderer=_disabled_voice,

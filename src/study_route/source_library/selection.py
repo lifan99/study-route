@@ -95,11 +95,11 @@ def _invalidate(db, pid, sid, lid):
     )
 
 
-def observe_model_policy(db, policy_for, *, previous_route=None):
+def observe_model_policy(db, policy_for, *, previous_routes=()):
     """A later grant must never bring an earlier, explicitly revoked call back."""
     for pid, route in db.execute("SELECT project_id,route FROM library_model_routes").fetchall():
         policy = policy_for(db, pid)
-        if policy.enabled and route in (policy.route, previous_route):
+        if policy.enabled and route in (policy.route, *previous_routes):
             continue
         withdraw_model_policy(db, pid)
 

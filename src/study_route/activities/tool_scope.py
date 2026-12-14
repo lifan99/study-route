@@ -317,10 +317,10 @@ def active_refs(db, tid: str, refs: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def dependencies(db, tid: str) -> tuple[str, ...]:
-    """Never let an uncited source disappear when a result is saved or republished."""
+    """Collect the complete dependency set for checked(); this is not a grant."""
     from . import task_inputs
 
-    task_inputs.require_current(db, tid)
+    task_inputs.require_current(db, tid, checking_union=True)
     return recorded_refs(db, tid)
 
 
@@ -443,7 +443,8 @@ def packet_refs(db, tid, packet):
             raise Failure("scope_changed")
         for previous, pair in zip(previous_ids, packet["history"], strict=True):
             refs.add("history:" + previous)
-            prior_refs = dependencies(db, previous)
+            task_inputs.require_current(db, previous)
+            prior_refs = recorded_refs(db, previous)
             if task and (
                 pair.get("reply") or any(c.get("question") for c in pair.get("clarifications", ()))
             ):
@@ -490,6 +491,10 @@ def checked(
     if scope.demo and action not in {"read", "history"}:
         raise Failure("egress_denied")
     pid, tid = scope.pid, scope.tid
+    if action == "history" and viewer is None:
+        # Public projection always reopens the complete input graph, even if
+        # no citation survived. Origin checks keep their exact frozen subset.
+        refs = tuple(sorted(set(refs).union(dependencies(db, tid))))
     purpose = {"commit": "publish", "external": "send", "history": "resume"}.get(action, action)
     # A derived file carries exact memory versions. Do not let a later,
     # unrelated workspace edit revoke a file that never used that preference.
@@ -526,6 +531,11 @@ def checked(
         check_origin(db, viewer or scope, origin, historical, trail)
     for origin, inherited in task_inputs.inherited_inputs(db, tid, refs):
         check_origin(db, viewer or scope, origin, inherited, trail)
+    if viewer is None and tasks.is_task_turn(db, tid):
+        # This is the complete window union for the current turn. An origin or
+        # recovery node with its own viewer is validated by the narrower caller.
+        chat_context.check_task_editions(db, ctx, refs)
+        chat_web.check_inputs(db, tid, refs)
     memory.check_refs(db, viewer or scope, refs)
     file_store.check_refs(db, viewer or scope, refs, trail)
     web = ctx.get("web")
@@ -554,6 +564,10 @@ def require(db, scope: ToolScope, action: str, refs: tuple[str, ...]):
         raise Failure("scope_changed")
     # External requests carry only separately authorized public data. For any
     # derived result, omitted references cannot narrow the server-recorded union.
+    if action == "external":
+        # An external request carries no private refs. Recheck the complete
+        # original union separately before authorizing that restricted packet.
+        checked(db, scope, "send", seen)
     ctx, verified = checked(db, scope, action, refs if action == "external" else seen)
     return ctx, verified, seen
 

@@ -73,7 +73,6 @@ from study_route.materials import library, ocr
 from study_route.runtime import bridge, contracts, gateway, worker
 from study_route.runtime import store as runtime_store
 from study_route.runtime.service import TurnService
-from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL
 from study_route.source_library import catalog as library_catalog
 from study_route.source_library import folders, management
 from study_route.source_library import selection as library_selection
@@ -147,7 +146,6 @@ def create_app(
     activity_permits=None,
     turn_gateway: TurnGateway | None = None,
     chat_gateway: "ChatGateway | None" = None,
-    chat_tool_protocol: int | None = None,
     chat_quote: "Quote | None" = None,
     chat_web_transport: "PublicTransport | None" = None,
     chat_tool_definitions: tuple[ToolDefinition, ...] = (),
@@ -221,8 +219,6 @@ def create_app(
     from study_route.activities.chat_turn import ChatGateway, workflow
     from study_route.agent.chat_model import ChatModelGateway
 
-    if chat_gateway is None and chat_tool_protocol is not None:
-        raise ValueError("工具规划协议必须与聊天网关一起装配")
     chat_accepting = runtime_v2 or chat_gateway is None or chat_gateway.open_admission
     if chat_gateway is None:
         chat_gateway = ChatGateway(model=ChatModelGateway(), open_admission=True)
@@ -238,29 +234,25 @@ def create_app(
         shared_demo=demo,
     )
     if chat_gateway.tool_catalog is None:
-        protocol = GENERAL_TOOL_PROTOCOL if chat_tool_protocol is None else chat_tool_protocol
         catalog = chat_tool_catalog(
             chat_gateway,
             web_provider,
             tuple(chat_tool_definitions),
-            protocol=protocol,
             web_transport=chat_web_transport,
         )
-        chat_gateway = replace(chat_gateway, tool_protocol_version=protocol, tool_catalog=catalog)
-    elif chat_tool_definitions or chat_tool_protocol is not None:
-        raise ValueError("工具规划协议已经装配，不能二次派生")
-    general = chat_gateway.tool_protocol_version in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL)
+        chat_gateway = replace(chat_gateway, tool_catalog=catalog)
+    elif chat_tool_definitions:
+        raise ValueError("工具目录已经装配，不能二次派生")
     if chat_accepting:
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            if general:
-                tool_scope.observe(db, chat_gateway)
+            tool_scope.observe(db, chat_gateway)
             library_selection.observe_model_policy(
                 db,
                 chat_gateway.library_policy,
-                previous_route=chat_gateway.legacy_library_route if general else None,
+                previous_routes=chat_gateway.history_routes,
             )
-    if general and chat_accepting:
+    if chat_accepting:
         tool_scope.discard_revoked_waits(open_db, chat_gateway)
     chat = gateway.GatewayCapability(
         chat_gateway,
@@ -298,9 +290,7 @@ def create_app(
         capabilities["study"] = study
     runtime = TurnService(
         open_db,
-        ActivityProjection(
-            web_route=chat_gateway.web_route, chat_gateway=chat_gateway if general else None
-        ),
+        ActivityProjection(web_route=chat_gateway.web_route, chat_gateway=chat_gateway),
         capabilities,
         accepting=runtime_v2,
         activity_admissions=frozenset(activity_admissions - (jobs.TOOLS.keys() - enabled)),
@@ -375,7 +365,6 @@ def create_app(
             open_db,
             configured=web_provider is not None,
             available=web_provider is not None and can_browse,
-            general=general,
             fetch=can_browse and chat_gateway.web_fetch_available,
         )
     )
@@ -404,8 +393,7 @@ def create_app(
                 return JSONResponse({"detail": "此请求来自其他网页"}, status_code=403)
         response = await call_next(request)
         if (
-            general
-            and chat_accepting
+            chat_accepting
             and request.method in {"PUT", "PATCH", "DELETE"}
             and 200 <= response.status_code < 300
         ):
@@ -558,7 +546,7 @@ def create_app(
     def create_project(body: ProjectRequest):
         with closing(open_db()) as db, db:
             project = service.create_project(db, body.title, body.goal)
-            if general and chat_accepting:
+            if chat_accepting:
                 tool_scope.bind_project(db, project["id"], chat_gateway)
             return project
 
@@ -993,7 +981,6 @@ def main() -> None:
         create_app(
             runtime_v2=bool(projects or args.chat_model_all_projects),
             chat_gateway=chat_gateway,
-            chat_tool_protocol=GENERAL_TOOL_PROTOCOL,
             study_v2=args.study_v2,
             trace_console=args.trace_console,
             solve_v2=args.solve_v2,

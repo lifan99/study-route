@@ -62,12 +62,10 @@ def test_exactly_one_visual_recipient_and_safe_resume(tmp_path, mode):
     def plan(packet, script):
         if len(packet["tool_results"]) < (2 if mode == "repeat" else 1):
             return {
-                "action": "use_tool",
                 "tool": "read_material_page",
                 "arguments": {"material_id": doc.material_id, "page": 2, "view": "image"},
-                "source_required": False,
             }
-        return {"action": "answer", "source_required": False}
+        return None
 
     script = (
         ModelScript(plan)
@@ -133,9 +131,11 @@ def test_exactly_one_visual_recipient_and_safe_resume(tmp_path, mode):
             ).raise_for_status()
         base = f"/api/projects/{pid}"
         tid = submit(c, base, "figure", prompt="read chart")
-        phase = {"revoke": "failed", "unknown": "reconciliation_required", "budget": "failed"}.get(
-            mode, "completed"
-        )
+        phase = {
+            "revoke": "interrupted",
+            "unknown": "reconciliation_required",
+            "budget": "failed",
+        }.get(mode, "completed")
         if mode == "cancel":
             try:
                 assert started.wait(8)
@@ -178,6 +178,17 @@ def test_exactly_one_visual_recipient_and_safe_resume(tmp_path, mode):
             assert "fake-key" not in saved and "data:image/" not in saved
             if images:
                 assert images[0][1] not in saved
+                records = db.execute(
+                    """SELECT i.refs,t.parents FROM chat_model_inputs i
+                    JOIN agent_task_inputs t USING(turn_id,step)
+                    WHERE i.turn_id=? AND i.step GLOB 'vision.*'""",
+                    (tid,),
+                ).fetchall()
+                assert len(records) == 1
+                refs, parents = records[0]
+                assert f"edition:{doc.material_id}:{doc.version}" in json.loads(refs)
+                assert any(r.startswith("slot:read.") for r in json.loads(refs))
+                assert [json.loads(p) for p in json.loads(parents)] == [[tid, "plan.0"]]
                 assert ledger.spent(db, tid)[1] == len(script.packets) + 1
         if mode in ("revoke", "unknown", "cancel"):
             assert "blue figure" not in str(script.packets) and "blue figure" not in saved

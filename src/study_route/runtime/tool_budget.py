@@ -2,7 +2,6 @@
 
 from .ledger import Limits
 
-GENERAL_TOOL_PROTOCOL = 3
 NATIVE_TOOL_PROTOCOL = 4
 CHAT_LIMITS = Limits(8000, 48000, 8, 2)
 

@@ -1,9 +1,4 @@
-"""Offline acceptance for the opt-in ordinary-chat tool-planning route.
-
-Every server here is disposable loopback HTTP with the real turn worker. Model
-transports return the formal OpenAI-compatible envelope with a JSON content string.
-No live model, search provider or user database is used.
-"""
+"""Offline ordinary chat acceptance using the native Chat Completions protocol."""
 
 import json
 import multiprocessing
@@ -16,16 +11,18 @@ from pathlib import Path
 from threading import Event, Thread
 from time import monotonic, sleep
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
+from native_chat import NativeResponder
 from pydantic import BaseModel, ConfigDict, Field
 from test_runtime_kernel import BASE, observed, project
 from test_turn_gateway_http import upload
 
-from study_route.activities.chat_turn import ChatGateway, _audit_tool_slots
+from study_route.activities.chat_turn import ChatGateway
 from study_route.agent.chat_model import ChatModelGateway
 from study_route.agent.runtime import OpenAICompatibleModel
 from study_route.app import create_app
@@ -44,7 +41,7 @@ from study_route.tools import (
 )
 
 OFFLINE = "http://127.0.0.1/v1"
-TEST_PROTOCOL = 9001
+TEST_PROTOCOL = 4
 CTX = multiprocessing.get_context("spawn")
 NOTE = "月标规程规定，积水时不得启动纸轮。"
 PROMPT = "请说明指定规程里纸轮的启动条件。"
@@ -59,53 +56,41 @@ HIT = {
 }
 
 
-class ModelScript:
-    """A formal envelope transport. Counts every physical model request."""
+class ModelScript(NativeResponder):
+    """Supply one provider choice per physical decision, including the final reply."""
 
     def __init__(self, plan, *, answer=None, verify=None, raw_plan: str | None = None):
         self._plan = plan
-        self._answer = answer
-        self._verify = verify
+        self._answer = answer or _answer_body
         self.raw_plan = raw_plan
-        self.packets: list[dict] = []
-        self.stages: list[str] = []
-        self.systems: list[str] = []
+        self.systems = []
+        super().__init__(self.respond_to_window, verify=verify or _verify_body)
 
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content)
-        messages = payload["messages"]
-        assert [message["role"] for message in messages] == ["system", "user"]
-        packet = json.loads(messages[-1]["content"])
-        self.systems.append(messages[0]["content"])
-        self.packets.append(packet)
-        self.stages.append(packet["stage"])
-        if packet["stage"] == "plan":
-            body = self.raw_plan if self.raw_plan is not None else self._plan(packet, self)
-            content = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
-        elif packet["stage"] == "answer":
-            body = (self._answer or _answer_body)(packet)
-            content = json.dumps(body, ensure_ascii=False)
-        elif packet["stage"] == "verify":
-            body = (self._verify or _verify_body)(packet)
-            content = json.dumps(body, ensure_ascii=False)
-        else:
-            raise AssertionError(packet["stage"])
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{"finish_reason": "stop", "message": {"content": content}}],
-                "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
-            },
-        )
+    def __call__(self, request):
+        self.systems.append(json.loads(request.content)["messages"][0]["content"])
+        return super().__call__(request)
+
+    def respond_to_window(self, packet):
+        from test_agent_loop import answer, call
+
+        if self.raw_plan is not None:
+            return answer(self.raw_plan)
+        result = self._plan(packet, self)
+        if result is None:
+            return self._answer(packet)
+        if "tool" in result:
+            assert set(result) == {"tool", "arguments"}
+            return call(uuid4().hex, result["tool"], **result["arguments"])
+        return result
 
     @property
-    def plan_calls(self) -> int:
-        return self.stages.count("plan")
+    def plan_calls(self):
+        return self.stages.count("decide")
 
 
 def _answer_body(packet: dict) -> dict:
-    if packet.get("web_evidence"):
-        hit = packet["web_evidence"][0]
+    if hits := [h for result in packet["tool_results"] for h in result["data"].get("hits", [])]:
+        hit = hits[0]
         return {
             "text": hit["text"],
             "citations": [{"web_id": hit["id"], "quote": hit["text"]}],
@@ -142,16 +127,11 @@ def setup(root: Path, text: str | None = NOTE):
 
 
 def local_answer(packet: dict) -> dict:
-    return {
-        "action": "use_tool",
-        "tool": "search_materials",
-        "arguments": {"query": "月标"},
-        "source_required": False,
-    }
+    return {"tool": "search_materials", "arguments": {"query": "月标"}}
 
 
-def answer_plan(packet: dict, _script) -> dict:
-    return {"action": "answer", "source_required": bool(packet["searches"])}
+def answer_plan(packet: dict, _script) -> None:
+    return None
 
 
 def scripted_model(script) -> ChatModelGateway:
@@ -184,7 +164,6 @@ def loopback(
     *,
     web=None,
     extra: tuple[ToolDefinition, ...] = (),
-    protocol: int | None = TEST_PROTOCOL,
     lease: float = 15,
 ):
     app = create_app(
@@ -194,7 +173,6 @@ def loopback(
         chat_gateway=gate,
         enabled_activities={"chat"},
         research_sources={"web": web} if web is not None else {},
-        chat_tool_protocol=protocol,
         chat_tool_definitions=extra,
         runtime_lease_seconds=lease,
     )
@@ -266,38 +244,40 @@ def test_tool_route_is_namespaced_and_reassembly_does_not_derive_twice():
         transport=httpx.MockTransport(lambda _: None),
     )
     old = ChatGateway(model=model)
-    new = ChatGateway(model=model, tool_protocol_version=TEST_PROTOCOL, tool_catalog=ToolCatalog())
+    new = ChatGateway(model=model, tool_catalog=ToolCatalog())
     assert old.route_id == model.route_id
     assert new.route_id.startswith("toolplan-") and new.route_id != model.route_id
     assert replace(new, web_accepting=True).route_id == new.route_id
     with pytest.raises(ToolConfigurationError):
-        ChatGateway(model=None, tool_protocol_version=TEST_PROTOCOL, tool_catalog=ToolCatalog())
+        ChatGateway(model=None, tool_catalog=ToolCatalog())
 
 
 def test_direct_answer_and_required_gap_never_touch_tools(tmp_path):
     pid, _, _ = setup(tmp_path, None)
     counts = {"local": 0}
-    script = ModelScript(lambda packet, _s: {"action": "answer", "source_required": False})
+    script = ModelScript(lambda packet, _s: None)
     with loopback(tmp_path, counting_gateway(pid, [], script, counts)) as client:
         _, url = submit(client, pid, prompt="为什么会有影子？")
         view = observed(client, url, "completed")
         assert view["text"] == "离线固定回答。" and view["sources"] == []
-        assert script.packets[0]["tools"] == []
-        assert script.stages == ["plan", "answer"]
+        assert not {"search_web_summaries", "search_materials"} & {
+            t["name"] for t in script.packets[0]["tools"]
+        }
+        assert script.stages == ["decide"]
         assert counts["local"] == 0
     counts = {"local": 0}
-    script = ModelScript(lambda packet, _s: {"action": "answer", "source_required": True})
+    script = ModelScript(lambda packet, _s: None)
     with loopback(tmp_path, counting_gateway(pid, [], script, counts)) as client:
         _, url = submit(client, pid, key="required", source_required=True)
         view = observed(client, url, "completed")
         assert view["reason"] == "missing_evidence" and view["sources"] == []
-        assert script.stages == ["plan"] and counts["local"] == 0
+        assert script.stages == ["decide"] and counts["local"] == 0
 
 
 def test_cross_project_admission_denied_before_any_transport(tmp_path):
     pid, doc, foreign = setup(tmp_path)
     counts = {"local": 0}
-    script = ModelScript(lambda packet, _s: {"action": "answer", "source_required": False})
+    script = ModelScript(lambda packet, _s: None)
     with loopback(tmp_path, counting_gateway(pid, [doc["id"]], script, counts)) as client:
         response = client.post(
             f"/api/v2/projects/{foreign}/turns",
@@ -315,85 +295,60 @@ def test_cross_project_admission_denied_before_any_transport(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("body", "raw", "phase", "reason"),
+    ("body", "raw", "phase", "reason", "decisions"),
     [
         (
-            {
-                "action": "use_tool",
-                "tool": "no_such_tool",
-                "arguments": {"query": "月标"},
-                "source_required": False,
-            },
-            None,
-            "completed",
-            "missing_evidence",
-        ),
-        (
-            {
-                "action": "use_tool",
-                "tool": "search_web_summaries",
-                "arguments": {"query": "SQLite 最新稳定版"},
-                "source_required": False,
-            },
-            None,
-            "completed",
-            "web_search_not_allowed",
-        ),
-        (
-            {
-                "action": "use_tool",
-                "tool": "search_materials",
-                "arguments": {"query": "月标"},
-                "source_required": False,
-                "slot": "search.9",
-            },
+            {"tool": "no_such_tool", "arguments": {"query": "月标"}},
             None,
             "failed",
             "model_output_invalid",
+            1,
         ),
         (
-            {
-                "action": "use_tool",
-                "tool": "search_materials",
-                "arguments": {"query": "月标"},
-                "source_required": False,
-                "question": "还问吗？",
-            },
+            {"tool": "search_web_summaries", "arguments": {"query": "SQLite 最新稳定版"}},
             None,
             "failed",
             "model_output_invalid",
+            1,
         ),
-        (
-            {
-                "action": "use_tool",
-                "tool": "search_materials",
-                "arguments": {"query": 7},
-                "source_required": False,
-            },
-            None,
-            "failed",
-            "model_output_invalid",
-        ),
-        (
-            {
-                "action": "use_tool",
-                "tool": "search_materials",
-                "arguments": {"query": "x" * 241},
-                "source_required": False,
-            },
-            None,
-            "failed",
-            "model_output_invalid",
-        ),
+        *[
+            (
+                None,
+                json.dumps(
+                    {
+                        "action": "use_tool",
+                        "tool": "search_materials",
+                        "arguments": {"query": "月标"},
+                        "source_required": False,
+                        **data,
+                    }
+                ),
+                "completed",
+                None,
+                1,
+            )
+            for data in ({"slot": "search.9"}, {"question": "还问吗？"})
+        ],
+        *[
+            (
+                {"tool": "search_materials", "arguments": {"query": q}},
+                None,
+                "completed",
+                "partial",
+                2,
+            )
+            for q in (7, "x" * 241)
+        ],
         (
             None,
             '{"action":"answer","source_required":false,"action":"answer"}',
-            "failed",
-            "model_output_invalid",
+            "completed",
+            None,
+            1,
         ),
     ],
 )
-def test_invalid_or_hidden_plans_never_execute_tools(tmp_path, body, raw, phase, reason):
+def test_invalid_or_hidden_plans_never_execute_tools(tmp_path, body, raw, phase, reason, decisions):
     pid, doc, _ = setup(tmp_path)
     counts = {"local": 0}
     sent = []
@@ -403,9 +358,7 @@ def test_invalid_or_hidden_plans_never_execute_tools(tmp_path, body, raw, phase,
         return [HIT]
 
     if raw is not None:
-        script = ModelScript(
-            lambda packet, _s: {"action": "answer", "source_required": False}, raw_plan=raw
-        )
+        script = ModelScript(lambda packet, _s: None, raw_plan=raw)
     else:
         script = ModelScript(lambda packet, _s: body)
     with loopback(
@@ -414,7 +367,9 @@ def test_invalid_or_hidden_plans_never_execute_tools(tmp_path, body, raw, phase,
         _, url = submit(client, pid, doc)
         view = observed(client, url, phase)
         assert view["reason"] == reason and view["sources"] == []
-        assert script.plan_calls == 1
+        assert script.plan_calls == decisions
+        if raw:
+            assert view["text"] == raw
         assert counts["local"] == 0 and sent == []
         journal = calls(client, url)
         assert journal["evidence"] == []
@@ -424,11 +379,11 @@ def test_invalid_or_hidden_plans_never_execute_tools(tmp_path, body, raw, phase,
 @pytest.mark.parametrize(
     ("sequence", "expected", "model_calls"),
     [
-        (["answer"], 0, 2),
-        (["search:月标", "answer"], 1, 4),
-        (["search:月标", "search:月标", "answer"], 2, 5),
-        (["search:月标", "search:量子绒舟", "answer"], 2, 5),
-        (["search:月标", "search:纸轮", "answer"], 2, 5),
+        (["answer"], 0, 1),
+        (["search:月标", "answer"], 1, 3),
+        (["search:月标", "search:月标", "answer"], 1, 4),
+        (["search:月标", "search:量子绒舟", "answer"], 2, 4),
+        (["search:月标", "search:纸轮", "answer"], 2, 4),
     ],
 )
 def test_local_tool_search_matrix(tmp_path, sequence, expected, model_calls):
@@ -439,13 +394,8 @@ def test_local_tool_search_matrix(tmp_path, sequence, expected, model_calls):
     def decide(packet, _script):
         action = plan.pop(0)
         if action.startswith("search:"):
-            return {
-                "action": "use_tool",
-                "tool": "search_materials",
-                "arguments": {"query": action.split(":", 1)[1]},
-                "source_required": False,
-            }
-        return {"action": "answer", "source_required": bool(packet["searches"])}
+            return {"tool": "search_materials", "arguments": {"query": action.split(":", 1)[1]}}
+        return None
 
     script = ModelScript(decide)
     with loopback(tmp_path, counting_gateway(pid, [doc["id"]], script, counts)) as client:
@@ -466,7 +416,7 @@ def test_local_tool_search_matrix(tmp_path, sequence, expected, model_calls):
             for row in journal["calls"]
             if not row["step"].startswith("search")
         )
-        assert script.packets[0]["tools"][0]["name"] == "search_materials"
+        assert "search_materials" in {tool["name"] for tool in script.packets[0]["tools"]}
         if expected:
             assert view["text"] == NOTE
             (ref,) = view["sources"]
@@ -492,7 +442,7 @@ def test_local_tool_search_matrix(tmp_path, sequence, expected, model_calls):
 def test_selected_seed_does_not_start_a_search(tmp_path):
     pid, doc, _ = setup(tmp_path)
     counts = {"local": 0}
-    script = ModelScript(lambda packet, _s: {"action": "answer", "source_required": True})
+    script = ModelScript(lambda packet, _s: None)
     with loopback(tmp_path, counting_gateway(pid, [doc["id"]], script, counts)) as client:
         units = (
             client.get(
@@ -525,44 +475,31 @@ def test_selected_seed_does_not_start_a_search(tmp_path):
 def test_clarify_then_local_search_keeps_resolved_question_and_source(tmp_path):
     pid, doc, _ = setup(tmp_path)
     counts = {"local": 0}
-    resolved = "按指定规程，纸轮能否在积水时启动？"
+    from chat_activity_client import answer_wait, clarification
+
+    resolved = "只核对积水时是否允许启动。"
 
     def decide(packet, _script):
-        if packet.get("clarification") is None:
+        if not clarification(packet):
             return {
-                "action": "clarify",
-                "source_required": True,
-                "question": "请指明要核对哪一版合成规程？",
+                "tool": "ask_user",
+                "arguments": {
+                    "questions": [{"question_id": "detail", "text": "请指明要核对哪一版合成规程？"}]
+                },
             }
-        if not packet["searches"]:
-            return {
-                "action": "use_tool",
-                "tool": "search_materials",
-                "arguments": {"query": "月标"},
-                "source_required": True,
-                "resolved_question": resolved,
-            }
-        return {"action": "answer", "source_required": True}
+        assert clarification(packet) == resolved
+        return None if packet["searches"] else local_answer(packet)
 
     script = ModelScript(decide)
     with loopback(tmp_path, counting_gateway(pid, [doc["id"]], script, counts)) as client:
-        _, url = submit(client, pid, doc)
-        wait = observed(client, url, "waiting_input")
-        client.post(
-            url + "/commands",
-            json={
-                "action": "answer",
-                "command_id": "clarified",
-                "expected_revision": wait["revision"],
-                "wait_id": wait["wait_id"],
-                "answer": "只核对积水时是否允许启动。",
-            },
-        ).raise_for_status()
+        tid, url = submit(client, pid, doc)
+        observed(client, url, "waiting_input")
+        answer_wait(client, f"/api/projects/{pid}/runs/activity/{tid}", resolved).raise_for_status()
         view = observed(client, url, "completed")
         assert view["sources"][0]["quote"] == NOTE
         assert counts["local"] == 1
         assert script.plan_calls == 3
-        assert script.packets[-1]["resolved_question"] == resolved
+        assert clarification(script.packets[-1]) == resolved
         journal = calls(client, url)
         (search,) = [row for row in journal["calls"] if row["step"] == "search.1"]
         assert (search["state"], search["attempts"]) == ("completed", 1)
@@ -588,12 +525,11 @@ def test_web_tool_uses_exact_phrase_and_bounds_summaries(tmp_path):
         return rows
 
     script = ModelScript(
-        lambda packet, _s: {
-            "action": "use_tool",
-            "tool": "search_web_summaries",
-            "arguments": {"query": WEB_QUERY},
-            "source_required": False,
-        }
+        lambda packet, _s: (
+            None
+            if packet["tool_results"]
+            else {"tool": "search_web_summaries", "arguments": {"query": WEB_QUERY}}
+        )
     )
     with loopback(tmp_path, counting_gateway(pid, [], script, {"local": 0}), web=lookup) as client:
         set_web(client, True)
@@ -610,9 +546,10 @@ def test_web_tool_uses_exact_phrase_and_bounds_summaries(tmp_path):
             1,
             {},
         )
-        assert set(script.packets[0]["tools"][0]) == {
+        assert set(
+            next(t for t in script.packets[0]["tools"] if t["name"] == "search_web_summaries")
+        ) == {
             "name",
-            "version",
             "description",
             "parameters",
         }
@@ -626,20 +563,7 @@ def test_web_tool_uses_exact_phrase_and_bounds_summaries(tmp_path):
         assert sent == [WEB_QUERY]
 
 
-def prompt_tool_examples(system: str) -> dict[str, dict]:
-    """Read the two use_tool examples from the exact system prompt the model received."""
-    examples = {}
-    for line in system.splitlines():
-        for label, key in (
-            ("本地资料工具：", "local"),
-            ("公开网页摘要工具：", "web"),
-        ):
-            if line.startswith(label):
-                examples[key] = json.loads(line[len(label) :])
-    return examples
-
-
-def test_web_plan_built_from_the_published_example_reaches_the_provider(tmp_path):
+def test_web_call_built_from_the_published_schema_reaches_the_provider(tmp_path):
     pid, _, _ = setup(tmp_path, None)
     sent = []
 
@@ -648,17 +572,12 @@ def test_web_plan_built_from_the_published_example_reaches_the_provider(tmp_path
         return [HIT]
 
     def plan(packet, script):
-        system = script.systems[-1]
-        assert "source_required 表示「本轮必须依赖已授权的本地资料」" in system
-        assert "公开网页检索不是本地资料义务" in system
-        examples = prompt_tool_examples(system)
-        assert examples["local"]["source_required"] is True
-        assert examples["web"]["source_required"] is False
-        web = next(tool for tool in packet["tools"] if "网页" in tool["description"])
-        body = dict(examples["web"])
-        body["tool"] = web["name"]
-        body["arguments"] = {"query": WEB_QUERY}
-        return body
+        if packet["tool_results"]:
+            return None
+        web = next(tool for tool in packet["tools"] if tool["name"] == "search_web_summaries")
+        assert web["parameters"]["required"] == ["query"] and not packet["source_required"]
+        assert "网页" in web["description"]
+        return {"tool": web["name"], "arguments": {"query": WEB_QUERY}}
 
     script = ModelScript(plan)
     with loopback(tmp_path, counting_gateway(pid, [], script, {"local": 0}), web=lookup) as client:
@@ -668,7 +587,7 @@ def test_web_plan_built_from_the_published_example_reaches_the_provider(tmp_path
         assert sent == [WEB_QUERY]
         (source,) = view["external_sources"]
         assert source["quote"] == QUOTE and source["url"] == HIT["url"]
-        assert prompt_tool_examples(script.systems[0])["web"]["source_required"] is False
+        assert "use_tool" not in script.systems[0]
         assert "search_web_summaries" in {tool["name"] for tool in script.packets[0]["tools"]}
         journal = calls(client, url)
         (external,) = [row for row in journal["calls"] if row["step"] == "external.1"]
@@ -684,12 +603,7 @@ def test_false_web_plan_cannot_override_an_existing_local_obligation(tmp_path):
         return [HIT]
 
     def plan(packet, script):
-        examples = prompt_tool_examples(script.systems[-1])
-        assert examples["web"]["source_required"] is False
-        body = dict(examples["web"])
-        body["tool"] = "search_web_summaries"
-        body["arguments"] = {"query": WEB_QUERY}
-        return body
+        return {"tool": "search_web_summaries", "arguments": {"query": WEB_QUERY}}
 
     script = ModelScript(plan)
     with loopback(
@@ -697,13 +611,13 @@ def test_false_web_plan_cannot_override_an_existing_local_obligation(tmp_path):
     ) as client:
         set_web(client, True)
         _, url = submit(client, pid, doc, source_required=True)
-        view = observed(client, url, "completed")
-        assert view["reason"] == "web_search_not_allowed"
+        view = observed(client, url, "failed")
+        assert view["reason"] == "model_output_invalid"
         assert view["external_sources"] == []
         assert sent == []
-        assert script.stages == ["plan"]
+        assert script.stages == ["decide"]
         assert "search_web_summaries" not in {tool["name"] for tool in script.packets[0]["tools"]}
-        assert "一旦本轮已有本地资料义务" in script.systems[0]
+        assert script.packets[0]["source_required"] is True
         assert not any(row["step"] == "external.1" for row in calls(client, url)["calls"])
 
 
@@ -718,12 +632,7 @@ def test_web_tool_denials_never_touch_the_provider(tmp_path, mode):
 
     query = {"rewrite": "SQLite rewritten", "whole": WEB_PROMPT}.get(mode, WEB_QUERY)
     script = ModelScript(
-        lambda packet, _s: {
-            "action": "use_tool",
-            "tool": "search_web_summaries",
-            "arguments": {"query": query},
-            "source_required": False,
-        }
+        lambda packet, _s: {"tool": "search_web_summaries", "arguments": {"query": query}}
     )
     mids = [doc["id"]] if doc else []
     with loopback(
@@ -738,8 +647,9 @@ def test_web_tool_denials_never_touch_the_provider(tmp_path, mode):
         if mode == "required":
             edits["source_required"] = True
         _, url = submit(client, pid, prompt=WEB_PROMPT, **edits)
-        view = observed(client, url, "completed")
-        assert view["reason"] == "web_search_not_allowed"
+        hidden = mode in {"private", "required", "disabled"}
+        view = observed(client, url, "failed" if hidden else "completed")
+        assert view["reason"] == ("model_output_invalid" if hidden else "partial")
         assert view["external_sources"] == []
         assert sent == []
         assert not any(row["step"] == "external.1" for row in calls(client, url)["calls"])
@@ -773,12 +683,11 @@ def test_web_provider_empty_known_failure_and_unknown_are_distinct(tmp_path, sta
         raise httpx.ReadTimeout("synthetic timeout", request=request)
 
     script = ModelScript(
-        lambda packet, _s: {
-            "action": "use_tool",
-            "tool": "search_web_summaries",
-            "arguments": {"query": WEB_QUERY},
-            "source_required": False,
-        }
+        lambda packet, _s: (
+            None
+            if packet["tool_results"]
+            else {"tool": "search_web_summaries", "arguments": {"query": WEB_QUERY}}
+        )
     )
     with loopback(tmp_path, counting_gateway(pid, [], script, {"local": 0}), web=lookup) as client:
         set_web(client, True)
@@ -786,7 +695,7 @@ def test_web_provider_empty_known_failure_and_unknown_are_distinct(tmp_path, sta
         view = observed(client, url, phase)
         assert view["reason"] == reason and view["external_sources"] == []
         assert sent == [WEB_QUERY]
-        assert script.plan_calls == 1
+        assert script.plan_calls == (1 if status == "timeout" else 2)
         if status == "timeout":
             assert "retry" not in view["allowed_actions"]
             _, again = submit(client, pid, prompt=WEB_PROMPT)
@@ -810,12 +719,11 @@ def test_web_consent_revoked_after_provider_received_is_not_published(tmp_path):
         return [HIT]
 
     script = ModelScript(
-        lambda packet, _s: {
-            "action": "use_tool",
-            "tool": "search_web_summaries",
-            "arguments": {"query": WEB_QUERY},
-            "source_required": False,
-        }
+        lambda packet, _s: (
+            None
+            if packet["tool_results"]
+            else {"tool": "search_web_summaries", "arguments": {"query": WEB_QUERY}}
+        )
     )
     with loopback(tmp_path, counting_gateway(pid, [], script, {"local": 0}), web=lookup) as client:
         set_web(client, True)
@@ -823,8 +731,8 @@ def test_web_consent_revoked_after_provider_received_is_not_published(tmp_path):
         assert started.wait(8)
         set_web(client, False)
         release.set()
-        view = observed(client, url, "completed")
-        assert view["reason"] == "web_search_revoked" and view["external_sources"] == []
+        view = observed(client, url, "interrupted")
+        assert view["reason"] is None and view["external_sources"] == []
         assert sent == [WEB_QUERY]
         assert submit(client, pid, prompt=WEB_PROMPT)[0] == tid
         journal = calls(client, url)
@@ -845,12 +753,11 @@ def test_web_cancel_after_provider_received_is_not_reissued(tmp_path):
         return [HIT]
 
     script = ModelScript(
-        lambda packet, _s: {
-            "action": "use_tool",
-            "tool": "search_web_summaries",
-            "arguments": {"query": WEB_QUERY},
-            "source_required": False,
-        }
+        lambda packet, _s: (
+            None
+            if packet["tool_results"]
+            else {"tool": "search_web_summaries", "arguments": {"query": WEB_QUERY}}
+        )
     )
     with loopback(tmp_path, counting_gateway(pid, [], script, {"local": 0}), web=lookup) as client:
         set_web(client, True)
@@ -883,12 +790,7 @@ def test_web_off_then_on_during_plan_never_sends(tmp_path):
     def decide(packet, _script):
         started.set()
         assert release.wait(10)
-        return {
-            "action": "use_tool",
-            "tool": "search_web_summaries",
-            "arguments": {"query": WEB_QUERY},
-            "source_required": False,
-        }
+        return {"tool": "search_web_summaries", "arguments": {"query": WEB_QUERY}}
 
     with loopback(
         tmp_path, counting_gateway(pid, [], ModelScript(decide), {"local": 0}), web=sent.append
@@ -899,8 +801,8 @@ def test_web_off_then_on_during_plan_never_sends(tmp_path):
         set_web(client, False)
         set_web(client, True)
         release.set()
-        view = observed(client, url, "completed")
-        assert view["reason"] == "web_search_revoked"
+        view = observed(client, url, "interrupted")
+        assert view["reason"] is None
         assert view["external_sources"] == [] and sent == []
 
 
@@ -917,12 +819,11 @@ def test_web_provider_route_change_keeps_queued_request_unsent(tmp_path):
         return [HIT]
 
     script = ModelScript(
-        lambda packet, _s: {
-            "action": "use_tool",
-            "tool": "search_web_summaries",
-            "arguments": {"query": WEB_QUERY},
-            "source_required": False,
-        }
+        lambda packet, _s: (
+            None
+            if packet["tool_results"]
+            else {"tool": "search_web_summaries", "arguments": {"query": WEB_QUERY}}
+        )
     )
     gate = counting_gateway(pid, [], script, {"local": 0})
     first_app = create_app(
@@ -932,7 +833,6 @@ def test_web_provider_route_change_keeps_queued_request_unsent(tmp_path):
         chat_gateway=gate,
         enabled_activities={"chat"},
         research_sources={"web": original_lookup},
-        chat_tool_protocol=TEST_PROTOCOL,
     )
     first = TestClient(first_app, base_url=BASE)
     set_web(first, True)
@@ -943,19 +843,20 @@ def test_web_provider_route_change_keeps_queued_request_unsent(tmp_path):
         pid,
         [],
         ModelScript(
-            lambda p, _s: {
-                "action": "use_tool",
-                "tool": "search_web_summaries",
-                "arguments": {"query": WEB_QUERY},
-                "source_required": False,
-            }
+            lambda p, _s: {"tool": "search_web_summaries", "arguments": {"query": WEB_QUERY}}
         ),
         {"local": 0},
     )
     with loopback(tmp_path, replacement, web=replacement_lookup) as client:
-        view = observed(client, url, "completed")
-        assert view["reason"] == "web_search_not_allowed"
-        assert view["external_sources"] == []
+        from test_task_api import command, listing
+
+        base = f"/api/projects/{pid}"
+        (task,) = listing(client, base, "synthetic")
+        assert task["pause_reason"] == "restart"
+        assert original_sent == replacement_sent == []
+        command(client, base, task, "resume", sid="synthetic").raise_for_status()
+        view = observed(client, url, "failed")
+        assert view["reason"] == "model_output_invalid" and view["external_sources"] == []
         assert original_sent == [] and replacement_sent == []
 
 
@@ -1006,11 +907,15 @@ def fixture_tool(state: dict) -> ToolDefinition:
                 ref = ref | {"material_id": "foreign"}
             return {"refs": [ref]}
 
-        execution.read_tool(bound.slot, start)
-        return ToolResult("read")
+        result = execution.read_tool(bound.slot, start)
+        return ToolResult("read", refs=tuple(r["passage_id"] for r in result["refs"]))
+
+    from study_route.tools.library_tools import search_fact
 
     return ToolDefinition(
         name="fixture_locator",
+        project=search_fact,
+        produces_evidence=True,
         version="1.0.0",
         description="测试专用受限选段定位，不访问网络。",
         parameters=OrdinalArguments,
@@ -1031,13 +936,8 @@ def test_third_tool_is_a_real_registered_implementation(tmp_path):
     def decide(packet, _script):
         action = plan.pop(0)
         if action == "tool":
-            return {
-                "action": "use_tool",
-                "tool": "fixture_locator",
-                "arguments": {"ordinal": 1},
-                "source_required": False,
-            }
-        return {"action": "answer", "source_required": True}
+            return {"tool": "fixture_locator", "arguments": {"ordinal": 1}}
+        return None
 
     script = ModelScript(decide)
     sent = []
@@ -1058,18 +958,11 @@ def test_third_tool_is_a_real_registered_implementation(tmp_path):
         assert "fixture_locator" not in Path("src/study_route/activities/chat_turn.py").read_text()
         assert "fixture_locator" not in Path("src/study_route/agent/chat_model.py").read_text()
     # A fresh submission after removing the registration only guesses the name.
-    bare = ModelScript(
-        lambda packet, _s: {
-            "action": "use_tool",
-            "tool": "fixture_locator",
-            "arguments": {"ordinal": 1},
-            "source_required": False,
-        }
-    )
+    bare = ModelScript(lambda packet, _s: {"tool": "fixture_locator", "arguments": {"ordinal": 1}})
     with loopback(tmp_path, counting_gateway(pid, [doc["id"]], bare, counts)) as client:
         _, url = submit(client, pid, doc, key="unregistered")
-        view = observed(client, url, "completed")
-        assert view["reason"] == "missing_evidence" and view["sources"] == []
+        view = observed(client, url, "failed")
+        assert view["reason"] == "model_output_invalid" and view["sources"] == []
         assert state["calls"] == 1 and counts["local"] == 0
         journal = calls(client, url)
         assert not any(
@@ -1088,13 +981,8 @@ def test_third_tool_uses_bound_ordinal_to_select_each_paragraph(tmp_path):
     def plan_with(ordinal):
         def plan(packet, _script):
             if packet["passages"]:
-                return {"action": "answer", "source_required": True}
-            return {
-                "action": "use_tool",
-                "tool": "fixture_locator",
-                "arguments": {"ordinal": ordinal},
-                "source_required": False,
-            }
+                return None
+            return {"tool": "fixture_locator", "arguments": {"ordinal": ordinal}}
 
         return plan
 
@@ -1133,12 +1021,7 @@ def test_third_tool_forged_or_foreign_evidence_is_blocked_before_ledger(tmp_path
     counts = {"local": 0}
     state = {"calls": 0, "mode": mode}
     script = ModelScript(
-        lambda packet, _s: {
-            "action": "use_tool",
-            "tool": "fixture_locator",
-            "arguments": {"ordinal": 1},
-            "source_required": False,
-        }
+        lambda packet, _s: {"tool": "fixture_locator", "arguments": {"ordinal": 1}}
     )
     with loopback(
         tmp_path,
@@ -1164,20 +1047,10 @@ def test_search_and_read_use_distinct_slots(tmp_path):
     def decide(packet, _script):
         action = plan.pop(0)
         if action == "production":
-            return {
-                "action": "use_tool",
-                "tool": "search_materials",
-                "arguments": {"query": "月标"},
-                "source_required": False,
-            }
+            return {"tool": "search_materials", "arguments": {"query": "月标"}}
         if action == "fixture":
-            return {
-                "action": "use_tool",
-                "tool": "fixture_locator",
-                "arguments": {"ordinal": 1},
-                "source_required": False,
-            }
-        return {"action": "answer", "source_required": True}
+            return {"tool": "fixture_locator", "arguments": {"ordinal": 1}}
+        return None
 
     script = ModelScript(decide)
     with loopback(
@@ -1215,14 +1088,9 @@ def test_local_retry_after_failure_respects_remaining_physical_budget(
     monkeypatch.setattr(ChatGateway, "search", fails_once)
     script = ModelScript(
         lambda packet, _s: (
-            {"action": "answer", "source_required": True}
+            None
             if packet["searches"]
-            else {
-                "action": "use_tool",
-                "tool": "search_materials",
-                "arguments": {"query": "朱二"},
-                "source_required": False,
-            }
+            else {"tool": "search_materials", "arguments": {"query": "朱二"}}
         )
     )
     gate = counting_gateway(pid, [doc["id"]], script, counts)
@@ -1291,54 +1159,30 @@ def test_plan_cannot_borrow_another_binding_or_an_orphan_slot():
             context,
         )
 
-    class Orphan:
-        def plan_checkpoints(self):
-            return []
+    from study_route.runtime.gateway import validate_native_slots
 
-        def local_slots(self):
-            return [{"step": "search.1", "state": "completed", "attempts": 1}]
-
-    with pytest.raises(Failure):
-        _audit_tool_slots(Orphan(), catalog, 1, "")
+    with pytest.raises(Failure, match="model_output_invalid"):
+        validate_native_slots([], [("turn", "search.1")])
 
 
 def _chat_child(root, pid, mids, sock, scenario, local_count, plan_count):
-    def respond(request):
-        packet = json.loads(json.loads(request.content)["messages"][-1]["content"])
-        if packet["stage"] == "plan":
-            with plan_count.get_lock():
-                plan_count.value += 1
-            if not packet["searches"]:
-                body = {
-                    "action": "use_tool",
-                    "tool": "search_materials",
-                    "arguments": {"query": "月标"},
-                    "source_required": False,
-                }
-            elif packet.get("clarification") is None:
-                body = {
-                    "action": "clarify",
-                    "source_required": True,
-                    "question": "请指明要核对哪一版合成规程？",
-                }
-            else:
-                body = {"action": "answer", "source_required": True}
-        elif packet["stage"] == "answer":
-            body = _answer_body(packet)
-        else:
-            body = _verify_body(packet)
-        return httpx.Response(
-            200,
-            json={
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {"content": json.dumps(body, ensure_ascii=False)},
-                    }
-                ],
-                "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
-            },
-        )
+    from chat_activity_client import clarification
+
+    def decide(packet, script):
+        with plan_count.get_lock():
+            plan_count.value += 1
+        if not packet["searches"]:
+            return local_answer(packet)
+        if not clarification(packet):
+            return {
+                "tool": "ask_user",
+                "arguments": {
+                    "questions": [{"question_id": "detail", "text": "请指明要核对哪一版合成规程？"}]
+                },
+            }
+        return None
+
+    respond = ModelScript(decide)
 
     class Counting(ChatGateway):
         def search(self, db, project_id, editions, prompt):
@@ -1363,7 +1207,6 @@ def _chat_child(root, pid, mids, sock, scenario, local_count, plan_count):
         chat_gateway=gate,
         enabled_activities={"chat"},
         research_sources={},
-        chat_tool_protocol=TEST_PROTOCOL,
     )
     uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error", ws="none")).run(
         sockets=[sock]
@@ -1409,7 +1252,10 @@ def test_two_process_wait_resumes_without_rerunning_search(tmp_path, change):
         tid, url = submit(first, pid, doc)
         wait = observed(first, url, "waiting_input")
         assert local.value == 1 and plans.value == 2
-        assert wait["question"]
+        assert wait["wait_id"]
+        card = first.get(f"/api/projects/{pid}/runs/activity/{tid}").json()["chat_runtime"][
+            "pending"
+        ]
         journal = calls(first, url)
         (search,) = [row for row in journal["calls"] if row["step"] == "search.1"]
         assert (search["state"], search["attempts"]) == ("completed", 1)
@@ -1424,25 +1270,23 @@ def test_two_process_wait_resumes_without_rerunning_search(tmp_path, change):
             assert newer["id"] == doc["id"] and newer["version"] != doc["version"]
     mids = [] if change == "revoked" else [doc["id"]]
     with chat_process(tmp_path, pid, mids, scenario="resume") as (second, _, local2, plans2):
-        second.post(
-            url + "/commands",
-            json={
-                "action": "answer",
-                "command_id": "reply",
-                "expected_revision": wait["revision"],
-                "wait_id": wait["wait_id"],
-                "answer": "只核对积水时是否允许启动。",
-            },
-        ).raise_for_status()
+        from chat_activity_client import answer_wait, continue_after_restart
+
+        base = f"/api/projects/{pid}"
+        run = f"{base}/runs/activity/{tid}"
+        assert plans2.value == 0
         if change == "same":
+            continue_after_restart(second, base, session="synthetic", run=run)
+            response = answer_wait(second, run, "只核对积水时是否允许启动。", card=card)
+            response.raise_for_status()
             view = observed(second, url, "completed")
             assert view["sources"][0]["quote"] == NOTE
             assert local2.value == 0 and plans2.value == 1
         else:
-            view = observed(second, url, "failed")
-            assert view["reason"] == (
-                "scope_changed" if change == "new_edition" else "egress_denied"
+            assert (
+                answer_wait(second, run, "只核对积水时是否允许启动。", card=card).status_code == 409
             )
+            assert not observed(second, url, "waiting_input")["sources"]
             assert local2.value == 0 and plans2.value == 0
         journal = calls(second, url)
         (search,) = [row for row in journal["calls"] if row["step"] == "search.1"]
@@ -1450,14 +1294,9 @@ def test_two_process_wait_resumes_without_rerunning_search(tmp_path, change):
 
 
 def _duplicate_plan(packet, _script):
-    if len(packet["searches"]) == 2:
-        return {"action": "answer", "source_required": True}
-    return {
-        "action": "use_tool",
-        "tool": "search_materials",
-        "arguments": {"query": "月标"},
-        "source_required": False,
-    }
+    if packet.get("blocked") == "duplicate_read":
+        return None
+    return {"tool": "search_materials", "arguments": {"query": "月标"}}
 
 
 def _duplicate_child(root, pid, mids, sock, pause, entered, release, lease, stages, local_count):
@@ -1467,32 +1306,20 @@ def _duplicate_child(root, pid, mids, sock, pause, entered, release, lease, stag
                 local_count.value += 1
             return super().search(db, project_id, editions, prompt)
 
-    def respond(request):
-        packet = json.loads(json.loads(request.content)["messages"][-1]["content"])
-        if packet["stage"] == "plan":
-            with stages.get_lock():
-                stages[0] += 1
-            body = _duplicate_plan(packet, None)
-        elif packet["stage"] == "answer":
-            with stages.get_lock():
+    def decide(packet, script):
+        result = _duplicate_plan(packet, script)
+        with stages.get_lock():
+            stages[0] += 1
+            if result is None:
                 stages[1] += 1
-            body = _answer_body(packet)
-        else:
-            with stages.get_lock():
-                stages[2] += 1
-            body = _verify_body(packet)
-        return httpx.Response(
-            200,
-            json={
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {"content": json.dumps(body, ensure_ascii=False)},
-                    }
-                ],
-                "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
-            },
-        )
+        return result
+
+    def verify(packet):
+        with stages.get_lock():
+            stages[2] += 1
+        return _verify_body(packet)
+
+    respond = ModelScript(decide, verify=verify)
 
     gate = Counting(
         model=ChatModelGateway(
@@ -1505,9 +1332,7 @@ def _duplicate_child(root, pid, mids, sock, pause, entered, release, lease, stag
         model_materials={pid: frozenset(mids)},
     )
     if pause:
-        # Hold at the answer path after plan.2 is checkpointed but before the answer
-        # stage starts. The parent kills this process here, so no answer dispatch is
-        # ever recorded.
+        # Stop after the final draft is durable but before verification starts.
         from study_route.activities import chat_turn as chat_turn_module
 
         original = chat_turn_module._finish
@@ -1518,7 +1343,7 @@ def _duplicate_child(root, pid, mids, sock, pause, entered, release, lease, stag
                 armed["value"] = False
                 entered.set()
                 release.wait(30)
-                # Die at the fault point: plan.2 is durable, no answer was dispatched.
+                # Die at the fault point: plan.2 is durable, verification has not started.
                 os._exit(17)
             return original(*args, **kwargs)
 
@@ -1530,7 +1355,6 @@ def _duplicate_child(root, pid, mids, sock, pause, entered, release, lease, stag
         chat_gateway=gate,
         enabled_activities={"chat"},
         research_sources={},
-        chat_tool_protocol=TEST_PROTOCOL,
         runtime_lease_seconds=lease,
     )
     uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error", ws="none")).run(
@@ -1592,15 +1416,13 @@ def test_repeated_plan_after_process_restart_uses_the_same_answer_path(tmp_path)
         _, control_url = submit(client, pid, doc, key="control", session_id="control")
         control_view = observed(client, control_url, "completed")
         control_calls = calls(client, control_url)
-        assert control_counts["local"] == 2
+        assert control_counts["local"] == 1
         assert [row["step"] for row in control_calls["calls"]] == [
             "plan.0",
             "search.1",
             "plan.1",
-            "search.2",
             "plan.2",
-            "answer",
-            "verify",
+            "verify.plan.2",
         ]
 
     with duplicate_process(tmp_path, pid, [doc["id"]], pause=True) as (
@@ -1613,7 +1435,7 @@ def test_repeated_plan_after_process_restart_uses_the_same_answer_path(tmp_path)
     ):
         tid, url = submit(first, pid, doc, key="interrupted", session_id="interrupted")
         assert entered.wait(10)
-        # The fault point is after plan.2 committed and before any answer dispatch.
+        # The fault point is after plan.2 committed and before any verification dispatch.
         with closing(connect(tmp_path)) as db:
             assert (
                 db.execute("SELECT phase FROM runtime_turns WHERE id=?", (tid,)).fetchone()[0]
@@ -1634,7 +1456,7 @@ def test_repeated_plan_after_process_restart_uses_the_same_answer_path(tmp_path)
             1,
         )
         assert "answer" not in by_step and by_step["plan.2"]["state"] == "completed"
-        assert stages[0] == 3 and local_count.value == 2
+        assert tuple(stages) == (3, 1, 0) and local_count.value == 1
         release.set()
         proc.join(10)
         assert proc.exitcode == 17
@@ -1657,19 +1479,21 @@ def test_repeated_plan_after_process_restart_uses_the_same_answer_path(tmp_path)
             tid,
             url,
         )
+        from chat_activity_client import continue_after_restart
+
+        assert tuple(resumed_stages) == (0, 0, 0)
+        continue_after_restart(second, f"/api/projects/{pid}", session="interrupted", run=url)
         view = observed(second, url, "completed")
         assert resumed_stages[0] == 0
-        assert (resumed_stages[1], resumed_stages[2]) == (1, 1)
+        assert (resumed_stages[1], resumed_stages[2]) == (0, 1)
         assert resumed_local.value == 0
         journal = calls(second, url)
         assert [row["step"] for row in journal["calls"]] == [
             "plan.0",
             "search.1",
             "plan.1",
-            "search.2",
             "plan.2",
-            "answer",
-            "verify",
+            "verify.plan.2",
         ]
         assert all(row["attempts"] == 1 for row in journal["calls"])
         assert view["sources"] == control_view["sources"]
@@ -1688,36 +1512,25 @@ def test_repeated_plan_after_process_restart_uses_the_same_answer_path(tmp_path)
 def _drill_child(root, pid, mids, sock, accepting, block_prompt, started, release, counters):
     """Serve the current protocol and optionally pause the first plan after dispatch."""
 
-    def respond(request):
-        packet = json.loads(json.loads(request.content)["messages"][-1]["content"])
-        if packet["stage"] == "plan":
-            with counters.get_lock():
-                counters[0] += 1
-            if block_prompt and packet["prompt"] == block_prompt and not packet["searches"]:
-                started.set()
-                assert release.wait(30)
-            assert packet["tool_protocol"] == 3
-            body = local_answer(packet) if not packet["searches"] else answer_plan(packet, None)
-        elif packet["stage"] == "answer":
-            with counters.get_lock():
-                counters[1] += 1
-            body = _answer_body(packet)
-        else:
-            with counters.get_lock():
-                counters[2] += 1
-            body = _verify_body(packet)
-        return httpx.Response(
-            200,
-            json={
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {"content": json.dumps(body, ensure_ascii=False)},
-                    }
-                ],
-                "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
-            },
-        )
+    def decide(packet, script):
+        with counters.get_lock():
+            counters[0] += 1
+        if block_prompt and packet["prompt"] == block_prompt and not packet["searches"]:
+            started.set()
+            assert release.wait(30)
+        assert packet["tool_protocol"] == 4
+        if not packet["searches"]:
+            return local_answer(packet)
+        with counters.get_lock():
+            counters[1] += 1
+        return None
+
+    def verify(packet):
+        with counters.get_lock():
+            counters[2] += 1
+        return _verify_body(packet)
+
+    respond = ModelScript(decide, verify=verify)
 
     class Counting(ChatGateway):
         def search(self, db, project_id, editions, prompt):
@@ -1833,8 +1646,7 @@ def test_current_workers_share_one_inflight_chat_and_its_receipt(tmp_path):
                 ("plan.0", 1),
                 ("search.1", 1),
                 ("plan.1", 1),
-                ("answer", 1),
-                ("verify", 1),
+                ("verify.plan.1", 1),
             ]
             assert peer.post(path, json=body).raise_for_status().json()["run_id"] == tid
             assert calls(peer, url) == journal
@@ -1879,12 +1691,7 @@ def test_local_all_empty_results_stay_a_known_gap(tmp_path):
     pid, doc, _ = setup(tmp_path)
     counts = {"local": 0}
     script = ModelScript(
-        lambda packet, _s: {
-            "action": "use_tool",
-            "tool": "search_materials",
-            "arguments": {"query": "不存在的合成词"},
-            "source_required": False,
-        }
+        lambda packet, _s: {"tool": "search_materials", "arguments": {"query": "不存在的合成词"}}
     )
     with loopback(tmp_path, counting_gateway(pid, [doc["id"]], script, counts)) as client:
         _, url = submit(client, pid, doc)
@@ -1893,7 +1700,7 @@ def test_local_all_empty_results_stay_a_known_gap(tmp_path):
         journal = calls(client, url)
         (search,) = [row for row in journal["calls"] if row["step"] == "search.1"]
         assert (search["state"], search["attempts"]) == ("completed", 1)
-        assert journal["evidence"] == [] and counts["local"] == 2
+        assert journal["evidence"] == [] and counts["local"] == 1
 
 
 @pytest.mark.parametrize("mode", ["bad_id", "bad_quote", "link"])
@@ -1906,7 +1713,7 @@ def test_web_wrong_identity_quote_or_model_link_never_publishes(tmp_path, mode):
         return [HIT]
 
     def answer(packet):
-        hit = packet["web_evidence"][0]
+        hit = packet["tool_results"][0]["data"]["hits"][0]
         if mode == "bad_id":
             return {
                 "text": QUOTE,
@@ -1923,12 +1730,11 @@ def test_web_wrong_identity_quote_or_model_link_never_publishes(tmp_path, mode):
         }
 
     script = ModelScript(
-        lambda packet, _s: {
-            "action": "use_tool",
-            "tool": "search_web_summaries",
-            "arguments": {"query": WEB_QUERY},
-            "source_required": False,
-        },
+        lambda packet, _s: (
+            None
+            if packet["tool_results"]
+            else {"tool": "search_web_summaries", "arguments": {"query": WEB_QUERY}}
+        ),
         answer=answer,
     )
     with loopback(tmp_path, counting_gateway(pid, [], script, {"local": 0}), web=lookup) as client:
@@ -1954,12 +1760,11 @@ def test_web_lost_lease_after_provider_received_keeps_one_send(tmp_path):
         return [HIT]
 
     script = ModelScript(
-        lambda packet, _s: {
-            "action": "use_tool",
-            "tool": "search_web_summaries",
-            "arguments": {"query": WEB_QUERY},
-            "source_required": False,
-        }
+        lambda packet, _s: (
+            None
+            if packet["tool_results"]
+            else {"tool": "search_web_summaries", "arguments": {"query": WEB_QUERY}}
+        )
     )
     with loopback(tmp_path, counting_gateway(pid, [], script, {"local": 0}), web=lookup) as client:
         set_web(client, True)
@@ -1985,23 +1790,19 @@ def test_saved_plan_cannot_borrow_an_occupied_local_slot(tmp_path):
 
     def decide(packet, _script):
         if not packet["searches"]:
-            return {
-                "action": "use_tool",
-                "tool": "search_materials",
-                "arguments": {"query": "月标"},
-                "source_required": False,
-            }
+            return {"tool": "search_materials", "arguments": {"query": "月标"}}
         return {
-            "action": "clarify",
-            "source_required": True,
-            "question": "请指明要核对哪一版合成规程？",
+            "tool": "ask_user",
+            "arguments": {
+                "questions": [{"question_id": "detail", "text": "请指明要核对哪一版合成规程？"}]
+            },
         }
 
     with loopback(
         tmp_path, counting_gateway(pid, [doc["id"]], ModelScript(decide), counts)
     ) as client:
         tid, url = submit(client, pid, doc)
-        wait = observed(client, url, "waiting_input")
+        observed(client, url, "waiting_input")
         assert counts["local"] == 1
     borrowed = {
         "action": "use_tool",
@@ -2024,19 +1825,16 @@ def test_saved_plan_cannot_borrow_an_occupied_local_slot(tmp_path):
         counting_gateway(
             pid,
             [doc["id"]],
-            ModelScript(lambda packet, _s: {"action": "answer", "source_required": True}),
+            ModelScript(lambda packet, _s: None),
             counts,
         ),
     ) as client:
-        client.post(
-            url + "/commands",
-            json={
-                "action": "answer",
-                "command_id": "reply",
-                "expected_revision": wait["revision"],
-                "wait_id": wait["wait_id"],
-                "answer": "只核对积水时是否允许启动。",
-            },
+        from chat_activity_client import answer_wait, continue_after_restart
+
+        base = f"/api/projects/{pid}"
+        continue_after_restart(client, base, session="synthetic", run=url)
+        answer_wait(
+            client, f"{base}/runs/activity/{tid}", "只核对积水时是否允许启动。"
         ).raise_for_status()
         view = observed(client, url, "failed")
         assert view["reason"] == "model_output_invalid" and view["sources"] == []
@@ -2071,9 +1869,7 @@ def test_old_chat_commands_refuse_before_writing(
     pid = prior_chat_database["project_id"]
     tid = prior_chat_database["turns"][key]["turn_id"]
     script = ModelScript(answer_plan)
-    with loopback(
-        tmp_path, counting_gateway(pid, [], script, {"local": 0}), protocol=None
-    ) as client:
+    with loopback(tmp_path, counting_gateway(pid, [], script, {"local": 0})) as client:
         url = f"/api/v2/projects/{pid}/turns/{tid}"
         progress = f"/api/projects/{pid}/runs/activity/{tid}"
         turn = client.get(url).raise_for_status().json()
@@ -2156,10 +1952,10 @@ def test_prior_capability_keeps_frozen_checkpoints_while_current_work_finishes(
             }
 
     before = stored()
-    with loopback(tmp_path, gate, protocol=None) as client:
+    with loopback(tmp_path, gate) as client:
         tid, url = submit(client, pid, key="current-only", prompt="本次新聊天")
         assert observed(client, url, "completed")["text"] == "离线固定回答。"
-        assert tid not in ids and script.stages == ["plan", "answer"]
+        assert tid not in ids and script.stages == ["decide"]
         assert all(packet["prompt"] == "本次新聊天" for packet in script.packets)
         for key, phase in (
             ("local-queued", "queued"),
@@ -2205,7 +2001,7 @@ def test_unknown_model_receipt_is_not_resent_under_a_new_decoder(tmp_path):
         journal = calls(client, url)
         (plan,) = [row for row in journal["calls"] if row["step"] == "plan.0"]
         assert (plan["state"], plan["attempts"]) == ("unknown", 1)
-    second_script = ModelScript(lambda packet, _s: {"action": "answer", "source_required": False})
+    second_script = ModelScript(lambda packet, _s: None)
     second = ChatGateway(
         model=ChatModelGateway(
             enabled=True,

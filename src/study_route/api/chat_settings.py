@@ -32,9 +32,7 @@ class ChatWebSettings(BaseModel):
     web_fetch_available: bool
 
 
-def chat_settings_routes(
-    open_db, *, configured: bool, available: bool, general: bool, fetch: bool
-) -> APIRouter:
+def chat_settings_routes(open_db, *, configured: bool, available: bool, fetch: bool) -> APIRouter:
     router = APIRouter(prefix="/api/chat-settings")
 
     def view(grant: chat_settings.WebGrant) -> ChatWebSettings:
@@ -69,12 +67,7 @@ def chat_settings_routes(
             )
             if current.mode == mode:
                 return view(current)
-            if (
-                mode == "summary"
-                and not available
-                or mode == "public"
-                and not (general and (available or fetch))
-            ):
+            if mode == "summary" and not available or mode == "public" and not (available or fetch):
                 raise Denied("当前工作区未开放此项联网权限")
             db.execute(
                 "UPDATE chat_web_settings SET enabled=?, public=?, revision=revision+1 WHERE singleton=1",
@@ -127,19 +120,14 @@ class RecipientStatus(RecipientChoice):
 
 def recipient_routes(open_db, gateway, *, priced=False):
     from study_route.activities import tool_scope
-    from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL
 
     router = APIRouter(prefix="/api/projects/{project_id}/chat-recipient")
 
     def view(status):
-        if gateway.tool_protocol_version == NATIVE_TOOL_PROTOCOL:
-            return status | dict(task_limits=asdict(gateway.limits), cost_limit_available=priced)
-        return status
+        return status | dict(task_limits=asdict(gateway.limits), cost_limit_available=priced)
 
     @router.get("", response_model=RecipientStatus, response_model_exclude_unset=True)
     def get_recipient(project_id: str):
-        if gateway.tool_protocol_version not in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL):
-            raise Denied("当前协议未开放接收方设置")
         with closing(open_db()) as db:
             return view(tool_scope.status(db, project_id, gateway))
 
@@ -150,8 +138,6 @@ def recipient_routes(open_db, gateway, *, priced=False):
         responses={409: {"model": ApiError}},
     )
     def set_recipient(project_id: str, body: RecipientChoice):
-        if gateway.tool_protocol_version not in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL):
-            raise Denied("当前协议未开放接收方设置")
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             return view(tool_scope.confirm(db, project_id, gateway, body.enabled, body.revision))

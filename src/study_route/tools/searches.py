@@ -5,7 +5,6 @@ from functools import partial
 from pydantic import BaseModel, ConfigDict, Field
 
 from study_route.activities import chat_web, learning_handoff
-from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL
 from study_route.tools import (
     ToolCatalog,
     ToolDefinition,
@@ -32,7 +31,6 @@ def chat_tool_catalog(
     web_provider,
     extra: tuple[ToolDefinition, ...] = (),
     *,
-    protocol: int = 2,
     web_transport=None,
 ) -> ToolCatalog:
     """Compose the fixed production definitions with trusted domain readers."""
@@ -90,9 +88,8 @@ def chat_tool_catalog(
             information={"hits": [chat_web.model_hit(hit) for hit in hits]},
         )
 
-    general = protocol in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL)
     definitions = (
-        *library_tools.definitions(gateway, native=protocol == NATIVE_TOOL_PROTOCOL),
+        *library_tools.definitions(gateway),
         ToolDefinition(
             name=SEARCH_WEB_SUMMARIES[0],
             version=SEARCH_WEB_SUMMARIES[1],
@@ -106,23 +103,11 @@ def chat_tool_catalog(
             project=web_tools.summary_fact,
             produces_evidence=True,
         ),
-        *(
-            interaction_tools.definitions(native=protocol == NATIVE_TOOL_PROTOCOL)
-            if general
-            else ()
-        ),
-        *(
-            file_tools.definitions(gateway, native=protocol == NATIVE_TOOL_PROTOCOL)
-            if general
-            else ()
-        ),
-        *(
-            (interaction_tools.learning_definition(learning_handoff.dispatch),)
-            if protocol == NATIVE_TOOL_PROTOCOL
-            else ()
-        ),
-        *(memory_tools.definitions(gateway) if general else ()),
-        *(web_tools.definitions(transport=web_transport) if general else ()),
+        *interaction_tools.definitions(),
+        *file_tools.definitions(gateway),
+        interaction_tools.learning_definition(learning_handoff.dispatch),
+        *memory_tools.definitions(gateway),
+        *web_tools.definitions(transport=web_transport),
         *extra,
     )
     return ToolCatalog(definitions)

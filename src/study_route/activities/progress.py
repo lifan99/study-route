@@ -257,11 +257,9 @@ def _queue_position(db, task):
     ).fetchone()[0]
 
 
-def _controls(db, task, changes, enabled):
+def _controls(db, task, changes):
     from study_route.runtime import task_commands
 
-    if not enabled:
-        return []
     allowed = ["explain"]
     if task["state"] in task_commands.TERMINAL or task["pending"] == "cancel":
         return allowed
@@ -343,7 +341,6 @@ def _task_details(db, runtime, task, turn, view):
 def task_view(db, runtime, task, *, acknowledgement=False):
     """Project the live turn separately from its immutable submission and user commands."""
     from study_route.runtime import task_budget, task_commands
-    from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
     from study_route.workflows import PUBLIC_REASONS, TaskView
 
     from . import tool_scope
@@ -353,7 +350,6 @@ def task_view(db, runtime, task, *, acknowledgement=False):
     cap = runtime.capabilities.get("chat")
     ports = cap.ports
     diff = task_commands.differences(db, task, ports)
-    enabled = ports.tool_protocol_version == NATIVE_TOOL_PROTOCOL
     recipient = tool_scope.status(db, pid, ports)
     state = task["state"]
     reason = turn["reason"] if turn["reason"] in PUBLIC_REASONS else None
@@ -378,7 +374,7 @@ def task_view(db, runtime, task, *, acknowledgement=False):
         scope_diff=diff["changes"],
         scope_digest=diff["digest"],
         recipient_revision=recipient["revision"],
-        allowed=_controls(db, task, diff["changes"], enabled),
+        allowed=_controls(db, task, diff["changes"]),
     )
     if not acknowledgement:
         view.progress = [

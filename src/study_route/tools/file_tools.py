@@ -68,6 +68,15 @@ def _repeated_save_as(proposed: dict, original: dict, receipt: dict) -> bool:
 
 def _same_intent(proposed, original, receipt):
     """Changing the model's proposed wording does not renew a user's write instruction."""
+    if (
+        receipt.get("area") != "file"
+        or not isinstance(receipt.get("target"), str)
+        or not receipt["target"]
+        or type(receipt.get("version")) is not int
+        or receipt["version"] < 1
+        or receipt.get("operation") not in (original.get("operation"), "overwrite")
+    ):
+        return False
     return _repeated_save_as(proposed, original, receipt) or (
         proposed["operation"] == original["operation"]
         and proposed["path"] in {original["path"], receipt["target"]}
@@ -159,7 +168,7 @@ def _list_fact(bound, result):
     return ToolFact("file_list", "ok" if files else "empty", refs, data, not data["next_cursor"])
 
 
-def definitions(gateway, *, native=False):
+def definitions(gateway):
     def tool(name, description, params, operation):
         return ToolDefinition(
             name=name,
@@ -192,8 +201,8 @@ def definitions(gateway, *, native=False):
                 writes.version,
                 writes.apply,
                 stage=writes.prepare,
-                unchanged=writes.unchanged if native else None,
-                matches_receipt=_same_intent if native else _repeated_save_as,
+                unchanged=writes.unchanged,
+                matches_receipt=_same_intent,
                 after_commit=lambda open_db, _ports, _pid, receipt: writes.after_commit(
                     open_db, receipt["effect_id"]
                 ),

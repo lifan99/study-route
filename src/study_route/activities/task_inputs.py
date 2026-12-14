@@ -94,7 +94,7 @@ def _current(db, tid, refs, *, projection):
     chat_web.check_inputs(db, tid, refs)
 
 
-def _scan(db, task_id, changed, *, live=False, projection=False):
+def _scan(db, task_id, changed, *, live=False, projection=False, checking=None):
     redo, reused = set(), set()
     gap_turn = None
     last = None
@@ -119,7 +119,9 @@ def _scan(db, task_id, changed, *, live=False, projection=False):
         ):
             redo.add(node)
             continue
-        if live:
+        # When the caller is validating the whole current turn, check its
+        # complete input union once. Never delegate another turn's grants.
+        if live and tid != checking:
             try:
                 _current(db, tid, inputs, projection=projection)
             except Failure as exc:
@@ -224,10 +226,12 @@ def recover(db: sqlite3.Connection, task_id: str) -> Recovery:
     return Recovery(*_scan(db, task_id, set(), live=True), applied, pending, revisions)
 
 
-def require_current(db, tid):
+def require_current(db, tid, *, checking_union=False):
     """No stale answer, summary or derived history may leave the original turn."""
     task = db.execute("SELECT task_id FROM agent_task_turns WHERE turn_id=?", (tid,)).fetchone()
     if task:
-        redo, _, _ = _scan(db, task[0], set(), live=True, projection=True)
+        redo, _, _ = _scan(
+            db, task[0], set(), live=True, projection=True, checking=tid if checking_union else None
+        )
         if any(json.loads(node)[0] == tid for node in redo):
             raise Failure("scope_changed")

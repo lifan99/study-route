@@ -69,6 +69,7 @@ class TurnView:
     has_prior_web: bool = False
     compound: bool = False
     may_resume_learning: bool = False
+    neutral_question: str | None = None
 
     def __post_init__(self):
         for value in (

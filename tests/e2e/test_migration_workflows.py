@@ -16,7 +16,6 @@ from test_chat_tool_planning import counting_gateway
 from study_route.app import create_app
 from study_route.backup import export_backup, restore_backup
 from study_route.db import connect
-from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 
 TYPES = ["choice", "concept", "fill_in_blank", "short_answer", "written", "coding"]
 
@@ -27,7 +26,6 @@ def open_app(directory, *, chat_scope=None):
         pid, material_ids = chat_scope
         options = {
             "runtime_v2": True,
-            "chat_tool_protocol": NATIVE_TOOL_PROTOCOL,
             "chat_gateway": counting_gateway(
                 pid, material_ids, NativeResponder(from_passage), {"local": 0}
             ),

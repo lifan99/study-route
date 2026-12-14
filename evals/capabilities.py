@@ -1,12 +1,11 @@
 """Known product contracts. Neither a proposal nor an unknown name grants a capability."""
 
 from study_route.agent.chat_model import ChatModelGateway, supports_native
-from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 from study_route.tools.searches import chat_tool_catalog
 
 # Evidence required even from a synthetic route. Names alone do not grant access.
 NATIVE_CHECKS = ("round_trip", "direct_answer", "rejection", "usage", "cancellation")
-NATIVE_CATALOG = chat_tool_catalog(None, None, protocol=NATIVE_TOOL_PROTOCOL)
+NATIVE_CATALOG = chat_tool_catalog(None, None)
 NATIVE_SPECS = {d.name: d.spec() for d in NATIVE_CATALOG.definitions}
 
 

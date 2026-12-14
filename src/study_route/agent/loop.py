@@ -129,6 +129,15 @@ class _Run:
                     plan["correction"] = dict(
                         reason=reason, missing=list(decision.missing or self.missing)
                     )
+            # A conclusion points into this exact revision. Keep the reference,
+            # not a second copy of the user's preference in a call checkpoint.
+            if review := draft.get("review"):
+                current = window.snapshot["current"]
+                for item in review["items"]:
+                    quote = item["quote"]
+                    start = current.find(quote)
+                    if start >= 0:
+                        item["quote"] = [start, start + len(quote)]
             return plan | {"draft": draft}
         call = NativeCall(**proposal["call"])
         self.last_call = call
@@ -150,6 +159,10 @@ class _Run:
             if bound is None:
                 return plan | {"blocked": exc.reason}
             plan["rejected"] = exc.reason
+        if bound.tool == "ask_user" and context.view.neutral_question:
+            # Discard the original provider proposal as well as its raw options.
+            self.last_call = None
+            self.exchange.take(None, None)
         if (
             bound.tool in self.plans
             and interaction_tools.plan_content(bound.arguments) in self.plans[bound.tool]
@@ -185,6 +198,17 @@ class _Run:
             self.seen.add(cid)
         if "draft" in plan:
             draft = plan["draft"]
+            if review := draft.get("review"):
+                current = window.snapshot["current"]
+                for item in review["items"]:
+                    if isinstance(span := item["quote"], list):
+                        if (
+                            len(span) != 2
+                            or not all(type(i) is int for i in span)
+                            or not 0 <= span[0] < span[1] <= len(current)
+                        ):
+                            raise Failure("model_output_invalid")
+                        item["quote"] = current[span[0] : span[1]]
             decision = self._assess(window, draft)
             if decision.state == "continue" and self._progress("incomplete", decision.missing):
                 self.missing = decision.missing or self.missing
@@ -217,7 +241,7 @@ class _Run:
         return self._act(bound, task_inputs.key(self.ex.tid, step))
 
     def _act(self, bound, node, *, historical=None, revision=None):
-        result = historical or self.host.execute(bound, self.prompt)
+        result = historical or self.host.execute(bound, self.prompt, node)
         fact = self.catalog.fact(bound, result)
         if result.wait is not None:
             if bound.channel not in {"write", "interaction"}:

@@ -82,7 +82,7 @@ def identity(db, config):
     return "main" if target == "main" else ""
 
 
-def describe(execution, page_ref, slot, prompt):
+def describe(execution, page_ref, slot, prompt, *, record):
     """A resumed read can reuse its interpretation, never the underlying image request."""
     config = execution.ports.vision
     with closing(execution.open_db()) as db:
@@ -92,6 +92,8 @@ def describe(execution, page_ref, slot, prompt):
     if frozen.editions.get(page_ref["material_id"]) != page_ref["version"]:
         raise Failure("scope_changed")
     model = execution.ports.model if frozen.vision == "main" else config.auxiliary
+
+    step = f"vision.{slot}"
 
     def authorized(db):
         return bool(model and identity(db, config) == frozen.vision)
@@ -109,7 +111,7 @@ def describe(execution, page_ref, slot, prompt):
                 image=png,
                 name="vision_page",
                 max_tokens=max_tokens,
-                before_send=before_send,
+                before_send=lambda: before_send(record=lambda db: record(db, step)),
                 on_usage=on_usage,
             )
         except ModelFailure as exc:
@@ -123,10 +125,10 @@ def describe(execution, page_ref, slot, prompt):
             raise Failure("model_output_invalid")
         return {"page_ref": page_ref, "interpretation": text.strip()}
 
-    return execution.model(f"vision.{slot}", invoke, authorized=authorized, max_tokens=1024)
+    return execution.model(step, invoke, authorized=authorized, max_tokens=1024)
 
 
-def observation(execution, info, bound, prompt):
+def observation(execution, info, bound, prompt, *, record):
     ref = info.get("page_ref")
     if not isinstance(ref, dict) or ref.get("view") != "image":
         return info
@@ -139,7 +141,7 @@ def observation(execution, info, bound, prompt):
         raise Failure("scope_changed")
     # Multiple planner steps may request the same page within this turn.
     key = hashlib.sha256(json.dumps(ref, sort_keys=True).encode()).hexdigest()
-    return info | describe(execution, ref, key, prompt)
+    return info | describe(execution, ref, key, prompt, record=record)
 
 
 def sources(db, tid):
