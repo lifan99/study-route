@@ -3,7 +3,8 @@
 import hashlib
 import json
 import re
-from typing import Literal
+from dataclasses import asdict
+from typing import Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, NonNegativeInt
 from pydantic.dataclasses import dataclass
@@ -11,8 +12,12 @@ from pydantic.dataclasses import dataclass
 from study_route.activities import research, solve
 from study_route.activities.chat_turn import PlanIssue, _validated, parse_tool_plan
 from study_route.agent.model import _parse_envelope
+from study_route.agent.native import ModelFailure, NativeCall, decode
 from study_route.runtime.gateway import Failure
+from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
+from study_route.tracing.calls import CallKey, call_reference
 
+from .capabilities import NATIVE_SPECS
 from .cases import Case, Digest, Id, Key, Obj, Text, _dump, _object
 from .policy import Grant
 
@@ -40,6 +45,10 @@ class CallContext:
     request_id: Text | None = None
     step_id: Text | None = None
     deadline: float | None = None
+    call_key: CallKey | None = None
+    task_id: Id | None = None
+    goal_revision: NonNegativeInt | None = None
+    max_tokens: NonNegativeInt | None = None
 
 
 class Window(BaseModel):
@@ -56,6 +65,19 @@ class Window(BaseModel):
     excerpt: str
     # Digests of complete rubric quotes present *in this window*, never a title match.
     matches: tuple[Digest, ...]
+
+
+class _Identity(TypedDict):
+    turn_id: Id
+    step: Id
+    generation: NonNegativeInt
+    attempt: NonNegativeInt
+
+
+class _NativeEvent(TypedDict):
+    kind: Literal["proposal", "rejected", "text"]
+    tool: NotRequired[Id]
+    call_ref: NotRequired[Digest]
 
 
 class Observation(BaseModel):
@@ -97,6 +119,10 @@ class Observation(BaseModel):
     answer: str | None = None
     usage: dict[str, NonNegativeInt] | None = None
     fixed: bool = False
+    call_key: _Identity | None = None
+    task_id: Id | None = None
+    goal_revision: NonNegativeInt | None = None
+    native: tuple[_NativeEvent, ...] = ()
 
 
 def _digest(text: str) -> str:
@@ -117,7 +143,7 @@ def _windows(packet: Obj, case: Case):
             end=start + len(text),
             truncated=truncated,
             digest=_digest(text),
-            excerpt=text[:80],
+            excerpt="" if packet.get("tool_protocol") == NATIVE_TOOL_PROTOCOL else text[:80],
             matches=tuple(
                 sorted(
                     {
@@ -136,7 +162,11 @@ def _windows(packet: Obj, case: Case):
         yield window("summary", item)
     for result in packet.get("tool_results", ()):
         data = result["data"]
-        truncated = result.get("truncated", False) or data.get("next_offset") is not None
+        truncated = (
+            result.get("truncated", False)
+            or result.get("complete") is False
+            or data.get("next_offset") is not None
+        )
         if data.get("kind") in ("page", "file") and "text" in data:
             yield window(data["kind"], data, truncated)
         for hit in data.get("hits", ()):
@@ -149,6 +179,9 @@ def dispatch(
 ) -> Observation:
     return Observation(
         call_id=ctx.call_id,
+        call_key=asdict(ctx.call_key) if ctx.call_key else None,
+        task_id=ctx.task_id,
+        goal_revision=ctx.goal_revision,
         request_id=ctx.request_id,
         step_id=ctx.step_id,
         role=ctx.role,
@@ -218,13 +251,62 @@ def check_auxiliary(reply: object, role: str, case: Case, secret: str) -> None:
         raise ValueError("unexpected response field")
 
 
+def native_events(packet: dict, reply: dict) -> tuple[dict, ...]:
+    """Only decoded names and fingerprints leave this function, never a tool start."""
+    choices = reply.get("choices")
+    rejected = {"kind": "rejected"}
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        return (rejected,)
+    choice = choices[0]
+    try:
+        visible = tuple(NATIVE_SPECS[t["name"]] for t in packet.get("tools", ()))
+        proposal = decode(choice, visible, frozenset(packet.get("_seen", ())))
+    except (KeyError, TypeError, ModelFailure):
+        message = choice.get("message")
+        if isinstance(message, dict) and message.get("tool_calls"):
+            return ({"kind": "proposal"}, rejected)
+        return (rejected,)
+    if isinstance(proposal, NativeCall):
+        return (
+            dict(
+                kind="proposal",
+                tool=proposal.name,
+                call_ref=call_reference(proposal.call_id),
+                arguments_digest=_digest(_dump(proposal.arguments)),
+                output_digest=_digest(_dump([proposal.name, proposal.arguments])),
+            ),
+        )
+    return (dict(kind="text", output_digest=_digest(proposal.text)),)
+
+
+def _native_result(packet, body):
+    events = native_events(packet, body)
+    if events[-1]["kind"] == "rejected":
+        return dict(status="invalid", native=events)
+    # Store digests in the existing comparison columns, outside the timeline.
+    (event,) = events
+    result = dict(status="ok", native=events, output_digest=event.pop("output_digest"))
+    if event["kind"] == "proposal":
+        return result | dict(
+            action="use_tool", tool=event["tool"], arguments_digest=event.pop("arguments_digest")
+        )
+    return result | dict(action="answer")
+
+
 def receipt(
     raw: bytearray, packet: Obj, case: Case, code: int, secret: str, ask_role: str | None
 ) -> Obj:
     """Keep independent usage even when a duplicate key invalidates the reply."""
-    result = {"status": "invalid" if code == 200 else "pending"}
+    result = {"status": "invalid" if code == 200 else "pending" if 200 <= code < 300 else "http"}
     stage = packet.get("stage")
-    planning = not ask_role and case.scene.entry == "chat" and stage == "plan" and code == 200
+    native = not ask_role and case.scene.entry == "chat" and packet.get("_native")
+    planning = (
+        not native
+        and not ask_role
+        and case.scene.entry == "chat"
+        and stage == "plan"
+        and code == 200
+    )
     if planning:
         result["plan_issue"] = "invalid_envelope"
     try:
@@ -235,6 +317,13 @@ def receipt(
         model = body.get("model")
         if isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9_./:-]{1,128}", model):
             result["model"] = model
+        if native:
+            if duplicate or code != 200:
+                return result
+            result.update(_native_result(packet, body))
+            if result["status"] == "ok":
+                result["finish_reason"] = body["choices"][0]["finish_reason"]
+            return result
         (choice,) = body["choices"]
         result["finish_reason"] = _name(choice.get("finish_reason"))
         message = choice["message"]
@@ -291,7 +380,8 @@ def receipt(
         ):
             result["answer"] = reply["text"][:240]
     except (ValueError, AttributeError, TypeError, KeyError, RecursionError, Failure):
-        result["status"] = "invalid" if code == 200 else "pending"
+        if code == 200:
+            result["status"] = "invalid"
     finally:
         # A provider can echo a credential, forbidden marker or a private path even
         # in an otherwise legitimate field. Never turn arbitrary JSON into logs.

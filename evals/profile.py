@@ -9,10 +9,11 @@ from urllib.parse import urlsplit
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from study_route.agent.chat_model import ChatModelGateway
 from study_route.agent.model import ModelUnavailable, check_endpoint, provider_reasoning_efforts
 from study_route.runtime.contracts import ReasoningEffort
 from study_route.runtime.ledger import Limits
-from study_route.runtime.tool_budget import CHAT_LIMITS, GENERAL_TOOL_PROTOCOL
+from study_route.runtime.tool_budget import CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
 
 from .cases import Case, Digest, Id, Key, Permission, _dump, _object
 
@@ -165,6 +166,7 @@ class _Batch(_Frozen):
     profile: Profile
     prompt: Digest
     protocol: int
+    native_revision: Id | None = Field(default=None, exclude_if=lambda v: v is None)
     engine: int
     entry: str
     limits: Limits
@@ -213,6 +215,16 @@ def _worktree() -> str:
     return digest.hexdigest()
 
 
+def require_current(manifest: Manifest) -> None:
+    """Older manifests remain verifiable for read-only reports and exports."""
+    if (
+        manifest.protocol != NATIVE_TOOL_PROTOCOL
+        or manifest.engine != 2
+        or manifest.native_revision != ChatModelGateway.config_revision
+    ):
+        raise ValueError("unsupported evaluation protocol")
+
+
 def freeze(profile: Profile, bank: tuple[Case, ...], keys: tuple[Key, ...], live: bool) -> Manifest:
     if live != (profile.mode == "live"):
         raise ValueError("profile mode mismatch")
@@ -242,9 +254,17 @@ def freeze(profile: Profile, bank: tuple[Case, ...], keys: tuple[Key, ...], live
     agent = _ROOT / "src/study_route/agent"
     prompts = {
         name: hashlib.sha256(_worktree_file(agent / name).read_bytes()).hexdigest()
-        for name in ("chat_model.py", "prompt.py", "turn_gateway.py")
+        for name in (
+            "chat_model.py",
+            "prompt.py",
+            "turn_gateway.py",
+            "native.py",
+            "loop.py",
+            "completion.py",
+        )
     }
     manifest = _Batch(
+        native_revision=ChatModelGateway.config_revision,
         live=live,
         commit=_git("rev-parse", "HEAD").decode().strip(),
         worktree=_worktree(),
@@ -252,7 +272,7 @@ def freeze(profile: Profile, bank: tuple[Case, ...], keys: tuple[Key, ...], live
         cards=tuple(cards),
         keys=keys,
         prompt=_digest(prompts),
-        protocol=GENERAL_TOOL_PROTOCOL,
+        protocol=NATIVE_TOOL_PROTOCOL,
         engine=2,
         entry="POST /api/projects/{project_id}/runs/activity",
         limits=CHAT_LIMITS,

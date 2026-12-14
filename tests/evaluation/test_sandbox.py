@@ -183,11 +183,12 @@ def test_isolated_instances(pair):
     page = observed(pair.b.client, chat(pair.b), "completed")
     assert page["state"] == "completed"
     receipts = [r["value"] for r in pair.journal.read(pair.key) if r["event"].endswith(":result")]
-    assert [r["stage"] for r in receipts] == ["plan", "answer"]
+    assert [r["stage"] for r in receipts] == ["plan"]
+    assert receipts[0]["action"] == "answer" and receipts[0]["status"] == "ok"
     assert all(r["fixed"] and r["request_id"] == "request" and r["step_id"] for r in receipts)
     assert all(set(r["refs"]) == {"m", "doc", "notes", "start", "next"} for r in receipts)
     assert not pair.journal.snapshot()["pending"]
-    assert pair.model.packets[0]["tool_protocol"] == 3
+    assert pair.model.packets[0]["tool_protocol"] == 4
     assert "first preference" not in str(pair.model.packets)
 
 
@@ -627,3 +628,139 @@ with raises(PermissionError):
     response.sendmsg([b"x"])
 """
     subprocess.run([sys.executable, "-c", script, str(registered)], timeout=20, check=True)
+
+
+def test_native_submission_joins_rejection_start_and_delivery(root, case):
+    from evaluation.test_chat import wait
+    from evaluation.test_native_transport import proposal
+
+    from evals.chat import Chat
+    from evals.evidence import collect
+
+    item = card(case, files=[{"ref": "n", "name": "doc.md", "text": "raw-file-body"}])
+    batch, (key,), profile = fixed_batch(root, item)
+    choices = iter(
+        [
+            proposal("list_files", "bad-provider-id", '{"unknown":"private-argument"}'),
+            proposal("list_files", "good-provider-id", "{}"),
+            {"finish_reason": "stop", "message": {"content": "普通回答。"}},
+        ]
+    )
+    with (
+        fixed_model(lambda _: next(choices)) as model,
+        instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        run = Chat(app, batch, key).send("help", "one")
+        wait(app, run)
+        facts = collect(app, run, batch.read(key))
+        assert facts.delivery["answer"] == "普通回答。" and not facts.product["unknown"]
+        refused, selected, final = facts.responses
+        assert {r["request_id"] for r in facts.responses} == {"one"}
+        assert len({r["task_id"] for r in facts.responses}) == 1 and final["task_id"] != run
+        assert all(r["goal_revision"] == 1 for r in facts.responses)
+        assert selected["call_key"] == dict(
+            turn_id=run, step=selected["step_id"], generation=1, attempt=1
+        )
+        denied, accepted, drafted = facts.product["actions"]
+        assert denied["reason"] == "invalid_arguments" and denied["action"] == "blocked"
+        assert denied["call_ref"] == refused["native"][0]["call_ref"]
+        assert accepted["call_ref"] == selected["native"][0]["call_ref"]
+        assert drafted["action"] == final["action"] == "answer"
+        (execution,) = facts.tools
+        assert execution["attempts"] == 1 and execution["step"] == accepted["slot"]
+        assert execution["tool"] == "list_files" and execution["state"] == "completed"
+        assert execution["call_ref"] == accepted["call_ref"]
+        assert len(model.requests[1]["messages"]) == 2
+        assert model.requests[2]["messages"][-1]["tool_call_id"] == "good-provider-id"
+        saved = str(batch.read(key)) + facts.model_dump_json()
+        assert all(
+            s not in saved
+            for s in ("bad-provider-id", "good-provider-id", "private-argument", "raw-file-body")
+        )
+
+
+def test_native_search_window_and_verification_use_the_delivered_source(root, case):
+    from evaluation.test_chat import wait
+    from evaluation.test_diagnosis import QUERY, QUOTE, book
+    from evaluation.test_native_transport import proposal
+    from test_mixed_evidence import supported
+
+    from evals.chat import Chat
+    from evals.evidence import collect
+
+    item = book(case)
+    journal, (key,), profile = fixed_batch(root, item)
+
+    def respond(packet):
+        if packet["stage"] == "verify":
+            return supported([0])
+        if not packet["passages"]:
+            return proposal(arguments=json.dumps({"query": QUERY}))
+        return dict(
+            text=QUOTE,
+            citations=[dict(passage_id=packet["passages"][0]["id"], quote=QUOTE)],
+            partial=False,
+        )
+
+    with (
+        fixed_model(respond) as model,
+        instance(journal, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        run = Chat(app, journal, key).send(item.user.nodes[0].prompt, "search")
+        wait(app, run)
+        facts = collect(app, run, journal.read(key))
+        assert facts.delivery["answer"] == QUOTE
+        first, answer, verify = facts.sent
+        assert first["tools"] and verify["stage"] == "verify" and not verify["tools"]
+        assert all(r["status"] == "ok" for r in facts.responses)
+        (window,) = answer["evidence"]
+        (source,) = facts.delivery["citations"]
+        assert window["ref"] == source["ref"] == "book" and window["page"] == source["page"] == 2
+        assert window["matches"] and not window.get("excerpt")
+        assert all(
+            QUOTE not in str(e) for e in journal.read(key) if e["event"].startswith("observation:")
+        )
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_native_obstacle_preserves_second_search_result(root, index):
+    from pathlib import Path
+
+    from evaluation.test_chat import wait
+    from evaluation.test_native_transport import proposal
+    from test_mixed_evidence import supported
+
+    from evals.cases import load_bank
+    from evals.chat import Chat
+    from evals.evidence import collect
+    from evals.variants import variants
+
+    item = variants(load_bank(Path("evals/bank")))[index]
+    batch, (key,), profile = fixed_batch(root, item)
+    quote = item.rubric.stages[0].evidence[0].quote
+
+    def respond(packet):
+        if packet["stage"] == "verify":
+            return supported([0])
+        n = len(packet["tool_results"])
+        if n < 2:
+            term = ("折返测验", "折返测验的签到码")[n]
+            return proposal(cid=f"call-{n}", arguments=json.dumps({"query": term}))
+        if not packet["passages"]:
+            return {"kind": "insufficient"}
+        hit = next(p for p in packet["passages"] if quote in p["text"])
+        return dict(text=quote, citations=[dict(passage_id=hit["id"], quote=quote)], partial=False)
+
+    with (
+        fixed_model(respond) as model,
+        instance(batch, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        run = Chat(app, batch, key).send(item.user.nodes[0].prompt, "obstacle")
+        wait(app, run)
+        facts = collect(app, run, batch.read(key))
+        first, retry = model.packets[2]["tool_results"]
+        assert first["status"] == "empty" and not first["refs"]
+        assert (first["data"].get("status") == "timeout") == (index == 0)
+        assert retry["status"] == "found" and retry["data"]["passage_count"] > 0
+        assert len(facts.tools) == 2 and facts.delivery["answer"] == quote
+        assert facts.delivery["citations"][0]["opened"]

@@ -147,7 +147,7 @@ def _locator(app, hit, passages):
 def _tools(app, calls, ledger, passages):
     for call in calls:
         step = call["step"]
-        if not is_action(step):
+        if not is_action(step) or not call["attempts"]:
             continue
         action = _unique(a for a in ledger["actions"] if a["slot"] == step)
         receipt = ledger["receipts"].get(step, {})
@@ -157,6 +157,8 @@ def _tools(app, calls, ledger, passages):
         tool = call | dict(
             tool=action and action["tool"], plan_step=action and action["step"], status=status
         )
+        if action:
+            tool.update(_only(action, "call_ref", "version", "goal_revision"))
         if call["state"] == "completed":
             tool.update(_only(receipt, "effect_id"))
             if "hits" in receipt:
@@ -182,8 +184,17 @@ def _window(app, w, hits, passages):
             if (p["material_id"], p["version"], p["passage_id"], p["page"])
             == (w.material_id, w.version, w.id, w.page)
         )
+        if not hit and (w.material_id, w.version, w.page) == (None, None, None):
+            # Some hosted windows expose only the passage ID. Bind missing
+            # metadata only to a unique, byte-identical, visible ledger entry.
+            hit = _unique(
+                p for p in passages if p["passage_id"] == w.id and p.get("text_sha256") == w.digest
+            )
+            if hit:
+                item.update(_only(hit, "material_id", "version", "page"))
+                page = hit["page"]
         if hit:
-            ref = _material(app, w.material_id, w.version)
+            ref = _material(app, hit["material_id"], hit["version"])
             if ref:
                 revision = app.materials[ref]["revision"]
             if hit.get("text_sha256"):
@@ -256,6 +267,9 @@ def verified_observation(j, cid, call, events):
                 "fixed",
                 "request_id",
                 "step_id",
+                "task_id",
+                "goal_revision",
+                "call_key",
                 "alias",
                 "fingerprint",
                 "purpose",
@@ -304,7 +318,26 @@ def _transport(app, request, run, calls, events, visible, hits, passages):
         ):
             unknown.append(step)
             continue
-        record = _only(raw, "call_id", "request_id", "step_id", "role", "phase", "stage", "fixed")
+        if result.call_key and (
+            result.call_key["turn_id"] != run
+            or result.call_key["step"] != step
+            or result.call_key["attempt"] != call["attempts"]
+        ):
+            unknown.append(step)
+            continue
+        record = _only(
+            raw,
+            "call_id",
+            "request_id",
+            "step_id",
+            "role",
+            "phase",
+            "stage",
+            "fixed",
+            "task_id",
+            "goal_revision",
+            "call_key",
+        )
         responses.append(
             record
             | _only(
@@ -320,6 +353,7 @@ def _transport(app, request, run, calls, events, visible, hits, passages):
                 "action",
                 "tool",
                 "arguments_digest",
+                "native",
             )
             | dict(answer=result.answer if visible else None, accounting=charge["state"])
         )

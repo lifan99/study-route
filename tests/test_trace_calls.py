@@ -307,3 +307,40 @@ def test_untraced_execution_does_not_inherit_an_outer_call(capture):
         inner = capture("disabled")
     assert len(inner.requests) == 1
     assert outer.events == inner.events == []
+
+
+def test_trace_cannot_leak_nested_values():
+    from native_chat import NativeScript
+    from test_native_gateway import ANSWER, ask, follow, route, task
+    from test_native_protocol import choice, proposal
+
+    from study_route.tracing.calls import confirm_attempt
+    from study_route.tracing.redact import project_call
+
+    key, private_body, raw_args, reasoning = (
+        "secret-key-fixture",
+        "private-body",
+        "raw-args",
+        "thought-fixture",
+    )
+    call = proposal()
+    call["id"] = "provider-id-only"
+    call["function"]["arguments"] = json.dumps({"field": [{"input": raw_args, "key": key}]})
+    script = NativeScript([choice(call, reasoning_content=reasoning), ANSWER])
+    gateway = route(script, True)
+    sink = Capture("detail")
+    packet = task(facts={"prompt": private_body, "revision": 7, "tool_protocol": 4})
+    for number in range(2):
+        identity = CallKey("t", f"plan.{number}", 3, 1)
+        with bind_call(identity, sink):
+            reply = ask(gateway, packet, fence=partial(confirm_attempt, identity))
+        if number == 0:
+            packet = follow(packet, reply, {"text": private_body})
+    projections = [project_call(data, detail=True) for _, _, data in sink.events]
+    exported = repr([sink.events, projections])
+    assert not any(x in exported for x in (key, private_body, raw_args, reasoning))
+    assert "provider-id-only" not in exported
+    assert projections[1]["tools"] == ["kb_files"] and projections[1]["goal_revision"] == 7
+    assert projections[2]["action"] == "use_tool" and projections[2]["tool"] == "kb_files"
+    assert projections[4]["pairs"] == [projections[2]["call_ref"]]
+    assert projections[5]["action"] == "answer"

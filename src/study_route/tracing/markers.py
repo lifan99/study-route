@@ -19,7 +19,7 @@ from study_route.db import default_data_dir
 from study_route.runtime import effects, ledger
 from study_route.runtime.gateway import GatewayCapability
 from study_route.runtime.service import TurnService
-from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL
+from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL
 from study_route.tools.searches import chat_tool_catalog
 from study_route.workspace_files import store as files
 
@@ -148,6 +148,13 @@ def _reader(store, ticket):
         if not row or _digest(list(row)) != ticket["scope"]:
             raise ValueError("本机授权已失效")
         project, session = row
+        protocol = (
+            NATIVE_TOOL_PROTOCOL
+            if db.execute(
+                "SELECT 1 FROM agent_task_turns WHERE turn_id=?", (ticket["turn"],)
+            ).fetchone()
+            else GENERAL_TOOL_PROTOCOL
+        )
     gateway = ChatGateway(
         allowed_projects=frozenset({project}),
         model=_Recipient(ticket["route"]),
@@ -155,8 +162,8 @@ def _reader(store, ticket):
     )
     gateway = replace(
         gateway,
-        tool_protocol_version=GENERAL_TOOL_PROTOCOL,
-        tool_catalog=chat_tool_catalog(gateway, None, protocol=GENERAL_TOOL_PROTOCOL),
+        tool_protocol_version=protocol,
+        tool_catalog=chat_tool_catalog(gateway, None, protocol=protocol),
     )
     chat = GatewayCapability(gateway, version=2)
     runtime = TurnService(

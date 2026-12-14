@@ -3,12 +3,14 @@
 import json
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from typing import ClassVar
 
 from study_route.activities.chat_settings import NATIVE_COMPATIBILITY
 from study_route.runtime.contracts import ReasoningEffort
 from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL
+from study_route.tools import ToolSpec
 
 from .model import (
     ModelUnavailable,
@@ -180,6 +182,20 @@ _WEB_INSTRUCTIONS = {
 }
 
 
+@dataclass(frozen=True, repr=False)
+class NativeDispatch:
+    """Trusted inputs for a synchronous transport check. Never persist this scope."""
+
+    route: tuple[str, str, str]
+    visible: tuple[ToolSpec, ...]
+    seen: frozenset[str]
+    messages: list[dict]
+    max_tokens: int
+
+
+native_dispatch: ContextVar[NativeDispatch | None] = ContextVar("native_dispatch", default=None)
+
+
 def supports_native(route_id: str, model: str, config_revision: str) -> bool:
     """Look up offline compatibility without probing the provider."""
     return (route_id, model, config_revision) in NATIVE_COMPATIBILITY
@@ -270,6 +286,7 @@ class ChatModelGateway(ModelGateway):
         }
         thinking = "reasoning_content" in features and effort != "off"
         thoughts = []
+        dispatch = native_dispatch.set(NativeDispatch(key, visible, seen, messages, max_tokens))
         guard = before_model_call.set(before_send)
         receipt = model_usage.set(on_usage)
         try:
@@ -291,6 +308,7 @@ class ChatModelGateway(ModelGateway):
         except ModelUnavailable as exc:
             raise ModelFailure(exc.reason) from None
         finally:
+            native_dispatch.reset(dispatch)
             model_usage.reset(receipt)
             before_model_call.reset(guard)
         if isinstance(reply, NativeCall):

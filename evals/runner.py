@@ -23,7 +23,7 @@ from .observations import CallContext
 from .policy import grant_for
 from .preflight import _price, inspect, issues, min_start
 from .probes import ProbeSender, search_pair, supplement
-from .profile import Profile, _digest, freeze
+from .profile import Profile, _digest, freeze, require_current
 from .review import sample, verdicts
 from .routing import pass_edge, steps
 from .sandbox import Instance, _events, _references, cleanup, instance, receipts_complete
@@ -581,6 +581,7 @@ def _execute(
     """Run only after explicit live opt-in or via a test-supplied loopback factory."""
     j = journal
     keys = j.manifest.keys
+    require_current(j.manifest)
     if (
         (profile.mode == "live") != live
         or (fixed is None) != live

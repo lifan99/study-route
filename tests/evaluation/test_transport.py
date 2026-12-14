@@ -11,6 +11,7 @@ from evaluation.test_journal import root as root
 from evaluation.test_policy import case as case
 from evaluation.test_policy import offline_profile
 
+from evals.capabilities import NATIVE_CHECKS, NATIVE_SPECS
 from evals.cases import Key
 from evals.journal import Journal
 from evals.observations import CallContext, Observation
@@ -18,21 +19,18 @@ from evals.policy import grant_for
 from evals.profile import Route, freeze
 from evals.transport import ask, direct, guarded, offline_guarded
 from study_route.activities import research, solve
+from study_route.activities.chat_settings import NATIVE_COMPATIBILITY
 from study_route.agent.chat_model import ChatModelGateway
 from study_route.agent.turn_gateway import ModelFailure
 
 URL = "http://127.0.0.1:8133/v1"
 KEY = Key("A01", "v1", "primary", 1)
 PLAN = {
-    "action": "use_tool",
-    "source_required": True,
-    "tool": "search_materials",
-    "arguments": {"query": "water"},
+    "call": {"call_id": "test-private", "name": "search_materials", "arguments": {"query": "water"}}
 }
 PACKET = {
     "prompt": "help",
-    "tool_protocol": 3,
-    "tools": [{"name": "search_materials"}],
+    "tool_protocol": 4,
     "passages": [{"id": "p1", "text": "enough", "material_id": "m", "version": 3, "page": 42}],
     "tool_results": [
         {
@@ -49,14 +47,24 @@ PACKET = {
 }
 
 
-def envelope(content=None, **changes):
+def envelope(content=None, *, broken=False, **changes):
+    native = content is None
+    call = {
+        "id": "test-private",
+        "type": "function",
+        "function": {
+            "name": "search_materials",
+            "arguments": "{" if broken else '{"query":"water"}',
+        },
+    }
     return {
         "model": "flash-123",
         "choices": [
             {
-                "finish_reason": "stop",
+                "finish_reason": "tool_calls" if native else "stop",
                 "message": {
-                    "content": json.dumps(PLAN) if content is None else content,
+                    "content": content,
+                    **({"tool_calls": [call]} if native else {}),
                     "reasoning_content": "SECRET_REASONING",
                 },
             }
@@ -66,11 +74,18 @@ def envelope(content=None, **changes):
 
 
 @pytest.fixture
-def setup(case, root):
+def setup(case, root, monkeypatch):
+    gateway = ChatModelGateway(base_url=URL, model="flash")
+    monkeypatch.setitem(
+        NATIVE_COMPATIBILITY,
+        (gateway.route_id, gateway.model, gateway.config_revision),
+        frozenset({"parallel_tool_calls"}),
+    )
     route = Route.model_validate_json(
         json.dumps(
             {
                 "channel": "fixed",
+                "capabilities": list(NATIVE_CHECKS),
                 "model": "flash",
                 "endpoint": URL,
                 "bounds": {"source": "fixed", "input": 10000, "output": 2000},
@@ -99,9 +114,11 @@ def setup(case, root):
 
     def make(role="primary", cap=100000, mode="offline", change=None, workflow=None):
         selected = route.model_copy(update=change or {})
-        profile = offline_profile(primary=selected, simulator=selected).model_copy(
-            update={"mode": mode}
-        )
+        profile = offline_profile(
+            primary=selected,
+            simulator=selected,
+            judge=selected.model_copy(update={"model": "judge", "reasoning_effort": None}),
+        ).model_copy(update={"mode": mode})
         selected_card = card
         key = KEY
         if workflow:
@@ -123,7 +140,7 @@ def setup(case, root):
         journal = Journal.create(
             root, freeze(profile, (selected_card,), (key,), mode == "live"), cap
         )
-        purpose = "answer" if role == "primary" else "simulate"
+        purpose = {"primary": "answer", "simulator": "simulate", "judge": "grade"}[role]
         ctx = CallContext(
             key,
             role,
@@ -149,8 +166,11 @@ def stage(
     gateway = ChatModelGateway(
         enabled=True, base_url=base, model=model, api_key="FAKE_KEY", transport=transport
     )
-    return gateway.stage(
-        "plan", packet, max_tokens=max_tokens, before_send=before, on_usage=lambda counts: None
+    return gateway.decide(
+        {"facts": packet, "tools": (NATIVE_SPECS["search_materials"],), "requires_tools": False},
+        max_tokens=max_tokens,
+        before_send=before,
+        on_usage=lambda counts: None,
     )
 
 
@@ -170,7 +190,7 @@ def wire(setup):
 
     def reply(request):
         bodies.append(request.content)
-        return httpx.Response(200, json=envelope("{" if len(bodies) == 3 else None))
+        return httpx.Response(200, json=envelope(broken=len(bodies) == 3))
 
     plain = stage(httpx.MockTransport(reply))
     transport = wrap(env, reply)
@@ -184,7 +204,7 @@ def wire(setup):
     assert first.evidence[0].page == 42 and first.evidence[0].end == 6
     assert first.evidence[1].start == 20 and first.evidence[1].end == 28
     assert first.evidence[1].truncated and first.step_id is None
-    assert first.tool == "search_materials" and first.finish_reason == "stop"
+    assert first.tool == "search_materials" and first.finish_reason == "tool_calls"
     assert bad.status == "invalid"
     snap = env.journal.snapshot()
     return SimpleNamespace(
@@ -408,7 +428,7 @@ def test_workflow_schema_uses_same_boundary(setup):
     assert env.journal.snapshot()["spent"] == 23
 
 
-def test_fixed_model_real_gateway_and_request_identity(setup):
+def test_fixed_model_real_gateway_and_request_identity(setup, monkeypatch):
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from threading import Thread
 
@@ -436,9 +456,15 @@ def test_fixed_model_real_gateway_and_request_identity(setup):
         model = ChatModelGateway(
             enabled=True, base_url=endpoint, model="flash", transport=transport
         )
+        monkeypatch.setitem(
+            NATIVE_COMPATIBILITY, (model.route_id, model.model, model.config_revision), frozenset()
+        )
         assert (
-            model.stage(
-                "plan", PACKET, max_tokens=100, before_send=lambda: None, on_usage=lambda _: None
+            model.decide(
+                {"facts": PACKET, "tools": (NATIVE_SPECS["search_materials"],)},
+                max_tokens=100,
+                before_send=lambda: None,
+                on_usage=lambda _: None,
             )
             == PLAN
         )
@@ -488,10 +514,9 @@ def test_answer_with_echoed_key_gets_no_excerpt_even_if_cut(setup):
         api_key="FAKE_KEY",
         transport=wrap(env, lambda _: httpx.Response(200, json=envelope(json.dumps(answer)))),
     )
-    assert (
-        model.stage("answer", {}, max_tokens=200, before_send=lambda: None, on_usage=lambda _: None)
-        == answer
-    )
+    assert model.decide(
+        {"facts": PACKET}, max_tokens=200, before_send=lambda: None, on_usage=lambda _: None
+    ) == {"text": json.dumps(answer)}
     (event,) = observations(env)
     assert event.answer is None
 
@@ -588,19 +613,23 @@ def test_unverified_stage_keeps_cost_separate_from_validation(setup):
         model="flash",
         transport=wrap(env, lambda _: httpx.Response(200, json=envelope())),
     )
-    assert (
+    with pytest.raises(ModelFailure, match="evaluation_input"):
         model.request_json(
             "answer",
-            {},
+            {"stage": "plan", "tool_protocol": 3},
             name="unknown",
             max_tokens=100,
             before_send=lambda: None,
             on_usage=lambda _: None,
         )
-        == PLAN
+    assert not observations(env) and env.journal.snapshot()["spent"] == 0
+    # Historical unverified replies still have independent billing evidence.
+    from evals.observations import receipt
+
+    event = receipt(
+        bytearray(json.dumps(envelope('{"old":true}')).encode()), {}, env.card, 200, "", None
     )
-    (event,) = observations(env)
-    assert event.status == "unknown" and env.journal.snapshot()["spent"] == 23
+    assert event["status"] == "unknown" and event["usage"]["completion_tokens"] == 2
 
 
 def test_auxiliary_escaped_marker_blocks_delivery_and_bills_failed_once(setup):

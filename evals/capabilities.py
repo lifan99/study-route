@@ -1,12 +1,35 @@
 """Known product contracts. Neither a proposal nor an unknown name grants a capability."""
 
-from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL
+from study_route.agent.chat_model import ChatModelGateway, supports_native
+from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 from study_route.tools.searches import chat_tool_catalog
+
+# Evidence required even from a synthetic route. Names alone do not grant access.
+NATIVE_CHECKS = ("round_trip", "direct_answer", "rejection", "usage", "cancellation")
+NATIVE_CATALOG = chat_tool_catalog(None, None, protocol=NATIVE_TOOL_PROTOCOL)
+NATIVE_SPECS = {d.name: d.spec() for d in NATIVE_CATALOG.definitions}
+
+
+def native_issues(route, *, fixed: bool) -> list[str]:
+    missing = [name for name in NATIVE_CHECKS if name not in route.capabilities]
+    if fixed:
+        # The actual loopback endpoint is validated by offline_guarded and
+        # pinned to one worker. This marker is never a live recipient.
+        if route.channel != "fixed" or route.endpoint != "https://fixed.invalid/v1":
+            missing.append("fixed_route")
+    elif route.endpoint and route.model:
+        gateway = ChatModelGateway(base_url=route.endpoint, model=route.model)
+        if not supports_native(gateway.route_id, gateway.model, gateway.config_revision):
+            missing.append("native_route")
+    return missing
+
 
 # Only reviewed versions and channels qualify. Older Facts omit the tool version
 # (protocol 3 shipped just 1.0.0), so never default to a future catalog version.
 _INITIAL = "1.0.0"
 _CONTRACTS = {
+    "declare_goal": ("goal", "interaction"),
+    "resume_learning": ("learning", "interaction"),
     "ask_user": ("clarification", "interaction"),
     "update_plan": ("planning", "interaction"),
     "search_materials": ("material_body", "local"),
@@ -25,7 +48,7 @@ _CONTRACTS = {
 # ledger prefixes: only "search" records local material searches.
 _REGISTRY = {
     (d.name, d.version): (_CONTRACTS[d.name][0], "search" if d.channel == "local" else d.channel)
-    for d in chat_tool_catalog(None, None, protocol=GENERAL_TOOL_PROTOCOL).definitions
+    for d in NATIVE_CATALOG.definitions
     if d.version == _INITIAL and d.name in _CONTRACTS and d.channel == _CONTRACTS[d.name][1]
 }
 TOOLS = frozenset(name for name, _ in _REGISTRY)

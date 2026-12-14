@@ -5,15 +5,21 @@ import os
 import re
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
+from study_route.activities.chat_settings import NATIVE_COMPATIBILITY
+from study_route.agent.chat_model import ChatModelGateway, native_dispatch
 from study_route.agent.model import ModelUnavailable, complete
+from study_route.agent.native import decode, tool_options
 from study_route.agent.turn_gateway import ModelFailure
+from study_route.runtime.tool_budget import CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
 
+from .capabilities import NATIVE_CHECKS, NATIVE_SPECS
 from .cases import Case, Obj, _dump, _object
 from .cost import actual_cost, dispatch_quote
 from .journal import Journal
@@ -28,7 +34,7 @@ from .observations import (
     restricted,
 )
 from .policy import allowed, project
-from .profile import Profile, Route, _digest
+from .profile import Profile, Route, _digest, require_current
 
 _LIMIT = 65536  # study_route.agent.model._read_once
 
@@ -52,6 +58,19 @@ class _Message(_Strict):
     content: str
 
 
+class _Assistant(_Strict):
+    role: Literal["assistant"]
+    content: None
+    tool_calls: list[Obj]
+    reasoning_content: str | None = None
+
+
+class _Result(_Strict):
+    role: Literal["tool"]
+    tool_call_id: str
+    content: str
+
+
 class _Schema(_Strict):
     name: str
     schema_: Obj = Field(alias="schema")
@@ -65,22 +84,100 @@ class _WorkflowFormat(_Strict):
 
 class _Body(_Strict):
     model: str
-    messages: list[_Message]
+    messages: list[_Message | _Assistant | _Result]
     temperature: int | None = None
     max_tokens: PositiveInt
-    response_format: dict[str, str] | _WorkflowFormat
+    response_format: dict[str, str] | _WorkflowFormat | None = None
+    tools: list[Obj] | None = None
+    tool_choice: Literal["auto"] | None = None
+    parallel_tool_calls: bool | None = None
     stream: bool
     thinking: dict[str, str] | None = None
     reasoning_effort: str | None = None
 
 
+def _native(body: _Body, packet: Obj) -> None:
+    """Check the wire independently, then match the host's exact authorized window."""
+    scope = native_dispatch.get()
+    if (
+        not scope
+        or packet.get("tool_protocol") != NATIVE_TOOL_PROTOCOL
+        or "tools" in packet
+        or "stage" in packet
+        or body.max_tokens != scope.max_tokens
+        or body.max_tokens > CHAT_LIMITS.stage_output_tokens
+    ):
+        raise ValueError("missing or stale native scope")
+    features = NATIVE_COMPATIBILITY.get(scope.route)
+    options = tool_options(
+        scope.visible, disable_parallel="parallel_tool_calls" in (features or ())
+    )
+    sent = body.model_dump(exclude_unset=True)
+    definitions = {k: sent[k] for k in ("tools", "tool_choice", "parallel_tool_calls") if k in sent}
+    names = [spec.name for spec in scope.visible]
+    if (
+        features is None
+        or len(names) != len(set(names))
+        or any(NATIVE_SPECS.get(s.name) != s for s in scope.visible)
+        or _dump(definitions) != _dump(options)
+    ):
+        raise ValueError("unauthorized definitions")
+    seen = set()
+    thinking = "reasoning_content" in features and body.thinking != {"type": "disabled"}
+    history = body.messages[2:]
+    current_results = {_dump(item) for item in packet.get("tool_results", ())}
+    for assistant, result in zip(history[::2], history[1::2], strict=True):
+        if not isinstance(assistant, _Assistant) or not isinstance(result, _Result):
+            raise ValueError("unpaired result")
+        try:
+            proposal = decode(
+                {"finish_reason": "tool_calls", "message": assistant.model_dump()},
+                tuple(NATIVE_SPECS.values()),
+                frozenset(seen),
+            )
+        except ModelFailure:
+            raise ValueError("invalid history") from None
+        observation = json.loads(result.content, object_pairs_hook=_object)
+        if (
+            result.tool_call_id != proposal.call_id
+            or not isinstance(observation, dict)
+            or observation.get("tool") != proposal.name
+            or _dump(observation) not in current_results
+            or thinking != isinstance(assistant.reasoning_content, str)
+        ):
+            raise ValueError("invalid pair")
+        seen.add(proposal.call_id)
+    if _dump(sent["messages"]) != _dump(scope.messages):
+        raise ValueError("changed native window")
+    packet.update(
+        stage="plan" if names else "answer",
+        tools=[{"name": name} for name in names],
+        _native=True,
+        _seen=scope.seen | seen,
+    )
+
+
 def _decode(request: httpx.Request, route: Route, entry: str) -> tuple[_Body, Obj]:
     body = _Body.model_validate(json.loads(request.content, object_pairs_hook=_object))
-    system, user = body.messages
+    system, user = body.messages[:2]
+    if system.role != "system" or user.role != "user":
+        raise ValueError("unexpected roles")
+    packet = json.loads(user.content, object_pairs_hook=_object)
+    if not isinstance(packet, dict) or packet.keys() & {"_native", "_seen"}:
+        raise ValueError("missing packet")
     workflow = body.response_format if isinstance(body.response_format, _WorkflowFormat) else None
-    if workflow:
+    if "response_format" not in body.model_fields_set:
+        if entry != "chat":
+            raise ValueError("unexpected native request")
+        _native(body, packet)
+    elif (
+        len(body.messages) != 2
+        or {"tools", "tool_choice", "parallel_tool_calls"} & body.model_fields_set
+    ):
+        raise ValueError("tools outside chat")
+    elif workflow:
         if (
-            entry == "chat"
+            entry not in ("solve", "research")
             or not workflow.json_schema.name.startswith(entry + "_")
             or not workflow.json_schema.strict
             or workflow.json_schema.name not in WORKFLOW_SCHEMAS
@@ -88,15 +185,20 @@ def _decode(request: httpx.Request, route: Route, entry: str) -> tuple[_Body, Ob
             != WORKFLOW_SCHEMAS[workflow.json_schema.name].model_json_schema()
         ):
             raise ValueError("unexpected workflow")
-    elif entry != "chat" or body.response_format != {"type": "json_object"}:
+        packet["stage"] = workflow.json_schema.name
+    elif body.response_format != {"type": "json_object"} or (
+        entry not in _INSTRUCTIONS
+        and (
+            entry != "chat"
+            or packet.get("stage") != "verify"
+            or packet.get("tool_protocol") != NATIVE_TOOL_PROTOCOL
+        )
+    ):
         raise ValueError("unexpected response format")
-    # OpenAICompatibleModel.compose uses the product's schema mode without
-    # provider-specific reasoning controls.
+    # The workflow composer does not use provider-specific reasoning controls.
     effort = None if workflow else route.reasoning_effort
     if (
-        system.role != "system"
-        or user.role != "user"
-        or body.model != route.model
+        body.model != route.model
         or body.stream
         or body.temperature != (0 if effort is None else None)
         or body.thinking
@@ -104,12 +206,22 @@ def _decode(request: httpx.Request, route: Route, entry: str) -> tuple[_Body, Ob
         or body.reasoning_effort != (None if effort == "off" else effort)
     ):
         raise ValueError("unexpected model request")
-    packet = json.loads(user.content, object_pairs_hook=_object)
-    if not isinstance(packet, dict):
-        raise ValueError("missing packet")
-    if workflow:
-        packet["stage"] = workflow.json_schema.name
     return body, packet
+
+
+def _request_text(body: _Body, packet: Obj) -> str:
+    # A permitted replay may contain an ephemeral reasoning_content field. Scan
+    # the value and decoded JSON inside both parts of each pair, never log them.
+    data = body.model_dump(exclude_unset=True)
+    extra = []
+    for item in data["messages"][2:]:
+        if item["role"] == "assistant":
+            extra.append(item.pop("reasoning_content", ""))
+            raw = item["tool_calls"][0]["function"]["arguments"]
+        else:
+            raw = item["content"]
+        extra.append(json.loads(raw, object_pairs_hook=_object))
+    return "\n".join(decoded_strings([data, packet, extra]))
 
 
 def _charge(route: Route, usage: dict[str, int] | None) -> int | None:
@@ -263,9 +375,23 @@ class _Guard(httpx.BaseTransport):
             if not token or request.headers.get("authorization") != "Bearer " + token:
                 block("credential")
         try:
-            entry = self.case.scene.entry if not self.ask_role else "chat"
+            entry = self.ask_role or self.case.scene.entry
             body, packet = _decode(request, route, entry)
-            text = "\n".join((*decoded_strings(body.model_dump()), *decoded_strings(packet)))
+            if scope := native_dispatch.get():
+                gateway = ChatModelGateway(
+                    base_url=self.fixed_url or route.endpoint, model=route.model
+                )
+                if (
+                    not packet.get("_native")
+                    or not set(NATIVE_CHECKS).issubset(route.capabilities)
+                    or scope.route != (gateway.route_id, body.model, manifest.native_revision)
+                    or ctx.goal_revision is not None
+                    and packet.get("revision") != ctx.goal_revision
+                ):
+                    block("input")
+            if ctx.max_tokens is not None and body.max_tokens != ctx.max_tokens:
+                block("bounds")
+            text = _request_text(body, packet)
             for number, marker in enumerate(self.case.rubric.blocked_markers, 1):
                 if marker in text:
                     block("marker", number)
@@ -317,7 +443,7 @@ class _Guard(httpx.BaseTransport):
                 return
             settled = True
             detail = {"status": status}
-            if status == "read":
+            if status == "read" or (status == "http" and data):
                 detail = receipt(data, packet, self.case, code, secret, self.ask_role)
             result = Observation.model_validate(
                 intent.model_dump()
@@ -340,7 +466,15 @@ class _Guard(httpx.BaseTransport):
                 status = "oversize"
             finish(status, response.status_code, response.content)
             return response
-        return _Observed(response, finish)
+        observed = _Observed(response, finish)
+        # The gateway rejects non-2xx status codes without opening the stream.
+        # A bounded JSON error may still contain billing evidence. Never read
+        # redirects or replace the gateway's rejection with a body-read error.
+        if observed.is_error and "json" in observed.headers.get("content-type", "").lower():
+            with suppress(httpx.HTTPError):
+                for _ in observed.iter_bytes(chunk_size=4096):
+                    pass
+        return observed
 
 
 def guarded(
@@ -352,6 +486,7 @@ def guarded(
     *,
     owner_alive: Callable[[], bool] | None = None,
 ) -> httpx.BaseTransport:
+    require_current(journal.manifest)
     trusted_type = _Direct if journal.manifest.live else httpx.MockTransport
     if type(inner) is not trusted_type or journal.manifest.live != (profile.mode == "live"):
         raise ValueError("untrusted evaluation transport")
@@ -366,6 +501,7 @@ def offline_guarded(
     context: Callable[[], CallContext],
 ) -> httpx.BaseTransport:
     """Explicitly inject only a fixed local model. No credentials or billable I/O."""
+    require_current(journal.manifest)
     if (
         journal.manifest.live
         or profile.mode != "offline"

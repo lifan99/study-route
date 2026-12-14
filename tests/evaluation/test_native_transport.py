@@ -1,0 +1,320 @@
+"""Guard the provider wire below the product gateway, without external requests."""
+
+import json
+
+import httpx
+import pytest
+from evaluation.test_journal import root as root
+from evaluation.test_policy import case as case
+from evaluation.test_transport import KEY, URL, envelope, observations, wrap
+from evaluation.test_transport import setup as setup
+
+from study_route.agent.chat_model import ChatModelGateway
+from study_route.agent.native import ModelFailure, NativeCall, NativeExchange
+from study_route.tools.searches import chat_tool_catalog
+
+CATALOG = chat_tool_catalog(None, None, protocol=4)
+SEARCH = CATALOG.get("search_materials").spec()
+CALL = NativeCall("raw-id-private", SEARCH.name, {"query": "inside-argument"})
+RESULT = {"tool": SEARCH.name, "slot": "search.0", "status": "found", "refs": [], "data": {}}
+FACTS = {"prompt": "help", "tool_protocol": 4, "revision": 1, "tool_results": [RESULT]}
+
+
+def proposal(name=SEARCH.name, cid="raw-id-new", arguments='{"query":"new private input"}'):
+    return {
+        "finish_reason": "tool_calls",
+        "message": {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": cid, "type": "function", "function": {"name": name, "arguments": arguments}}
+            ],
+        },
+    }
+
+
+def native(env, reply, *, change=None, tools=(SEARCH,), status=200, facts=FACTS):
+    def alter(request):
+        if change:
+            body = json.loads(request.content)
+            change(body)
+            request = httpx.Request("POST", request.url, headers=request.headers, json=body)
+        return guard.handle_request(request)
+
+    guard = wrap(env, lambda request: httpx.Response(status, json=envelope(choices=[reply])))
+    gateway = ChatModelGateway(
+        enabled=True,
+        base_url=URL,
+        model="flash",
+        api_key="FAKE_KEY",
+        transport=httpx.MockTransport(alter),
+    )
+    key = gateway.route_id, gateway.model, gateway.config_revision
+    exchange = NativeExchange()
+    exchange.remember((*key, None, "scope"), [], CALL, None)
+    return gateway.decide(
+        dict(
+            facts=facts,
+            tools=tools,
+            seen={CALL.call_id},
+            scope_revision="scope",
+            exchange=exchange,
+            pair=(CALL, RESULT),
+        ),
+        max_tokens=256,
+        before_send=lambda: None,
+        on_usage=lambda counts: None,
+    )
+
+
+def test_native_pair_validation_before_send(setup):
+    valid = setup()
+    result = native(valid, proposal())
+    assert result["call"]["name"] == SEARCH.name
+    valid_sends = len(observations(valid))
+    invalid_sends = 0
+    for change in (
+        lambda b: b["messages"][-1].update(tool_call_id="wrong"),
+        lambda b: b["messages"].pop(-2),
+        lambda b: b["messages"].pop(),
+        lambda b: b["messages"].extend(b["messages"][-2:]),
+        lambda b: b["messages"].reverse(),
+        lambda b: b["tools"][0]["function"].update(description="changed"),
+        lambda b: b.update(max_tokens=257),
+        lambda b: b["messages"][1].update(content=json.dumps(FACTS | {"revision": 2})),
+        lambda b: b["messages"][-1].update(content=json.dumps(RESULT | {"status": "changed"})),
+        lambda b: b.update(parallel_tool_calls=True),
+    ):
+        bad = setup()
+        with pytest.raises(ModelFailure, match="evaluation_input"):
+            native(bad, proposal(), change=change)
+        invalid_sends += len(bad.journal.snapshot()["calls"])
+    assert (valid_sends, invalid_sends) == (1, 0)
+    denied = setup()
+    with pytest.raises(ModelFailure, match="model_output_invalid"):
+        native(denied, proposal("write_file"))
+    (record,) = observations(denied)
+    proposals = sum(e["kind"] == "proposal" for e in record.native)
+    executions = sum(e["kind"] == "execution" for e in record.native)
+    usage_charged = denied.journal.snapshot()["spent"] == 23
+    assert proposals == 1 and executions == 0 and usage_charged
+    assert record.status == "invalid" and record.native[-1]["kind"] == "rejected"
+    assert "write_file" not in str(denied.journal.read(KEY))
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "multiple", "broken", "http"])
+def test_native_invalid_response_bills_once(setup, fault):
+    env = setup()
+    bad = proposal()
+    calls = bad["message"]["tool_calls"]
+    if fault == "duplicate":
+        calls[0]["id"] = CALL.call_id
+    if fault == "multiple":
+        calls.append(proposal()["message"]["tool_calls"][0])
+    if fault == "broken":
+        calls[0]["function"]["arguments"] = '{"private":"raw-secret",'
+    with pytest.raises(ModelFailure):
+        native(env, bad, status=400 if fault == "http" else 200)
+    (obs,) = observations(env)
+    assert obs.status not in {"ok", "unknown"}
+    assert env.journal.snapshot()["spent"] == 23
+    assert env.journal.snapshot()["calls"]["call-1"]["state"] == "failed"
+    assert "raw-secret" not in str(env.journal.read(KEY))
+
+
+def test_native_no_tools_closing_text_cannot_be_a_proposal(setup):
+    env = setup()
+    prose = '{"action":"use_tool","tool":"write_file","arguments":{"query":"raw"}}'
+    assert native(env, {"finish_reason": "stop", "message": {"content": prose}}, tools=()) == {
+        "text": prose
+    }
+    (obs,) = observations(env)
+    assert obs.status == "ok" and obs.action == "answer" and obs.tools == ()
+    assert not obs.tool and not obs.answer and obs.output_digest
+    assert not any(e["kind"] == "proposal" for e in obs.native)
+    assert "write_file" not in str(env.journal.read(KEY))
+
+
+def test_trace_cannot_leak_nested_values(setup):
+    env = setup()
+    key, private_body, raw_args, reasoning = (
+        "FAKE_KEY",
+        "inside-argument",
+        "raw-nested",
+        "mind-private",
+    )
+    reply = proposal(arguments='{"query":"test","extra":{"key":"FAKE_KEY","items":["raw-nested"]}}')
+    reply["message"]["reasoning_content"] = reasoning
+    native(env, reply)
+    (obs,) = observations(env)
+    assert obs.tools == ("search_materials",) and obs.action == "use_tool"
+    assert obs.arguments_digest and obs.output_digest
+    assert obs.native[-1]["kind"] == "proposal" and len(obs.native[-1]["call_ref"]) == 64
+    exported = json.dumps(env.journal.read(KEY))
+    assert not any(x in exported for x in (key, private_body, raw_args, reasoning))
+    assert not any(x in exported for x in (CALL.call_id, "raw-id-new", 'arguments"'))
+
+
+def test_fixed_preflight_pins_all_native_checks_and_rejects_old_batches(case, root):
+    from evaluation.fixed_model import fixed_profile
+
+    from evals.journal import Journal
+    from evals.preflight import issues
+    from evals.profile import Manifest, _digest, freeze
+    from evals.runner import execute
+    from evals.transport import offline_guarded
+
+    p = fixed_profile(case)
+    assert not issues(case, p, "primary", fixed=True)
+    for capability in ("round_trip", "direct_answer", "rejection", "usage", "cancellation"):
+        changed = p.primary.model_copy(
+            update={"capabilities": tuple(c for c in p.primary.capabilities if c != capability)}
+        )
+        assert capability in issues(
+            case, p.model_copy(update={"primary": changed}), "primary", fixed=True
+        )
+    original = freeze(p, (case,), (KEY,), False)
+    assert original.protocol == 4
+    old = original.model_dump(mode="json", exclude={"fingerprint", "native_revision"}) | {
+        "protocol": 3
+    }
+    old_manifest = Manifest.model_validate_json(json.dumps(old | {"fingerprint": _digest(old)}))
+    journal = Journal.create(root, old_manifest, 0)
+    assert Journal.open(root, journal.batch).manifest.protocol == 3
+    with pytest.raises(ValueError):
+        execute(
+            journal,
+            p,
+            (case,),
+            fixed=lambda *_: pytest.fail("legacy batch dispatched"),
+            resuming=True,
+        )
+    with pytest.raises(ValueError):
+        offline_guarded(URL, journal, p, case, lambda: None)
+
+
+@pytest.mark.parametrize(
+    "role,payload,result",
+    [
+        ("judge", {"criteria": "grade", "answer": "output"}, {"score": 1}),
+        ("simulator", {"question": "yes?", "facts": "fact"}, {"answer": "yes"}),
+    ],
+)
+def test_judge_and_simulator_keep_their_own_schema(setup, role, payload, result):
+    from evals.transport import ask
+
+    env = setup(role)
+    bodies = []
+
+    def serve(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=envelope(json.dumps(result)))
+
+    assert ask(wrap(env, serve), env.profile, role, payload) == result
+    (body,) = bodies
+    assert len(body["messages"]) == 2 and json.loads(body["messages"][1]["content"]) == payload
+    assert "tools" not in body and body["response_format"] == {"type": "json_object"}
+    assert not observations(env)[0].native
+
+
+def test_failed_http_stream_keeps_independent_usage(setup):
+    from evaluation.test_transport import Chunks, stage
+
+    env = setup()
+    raw = {"error": {"message": "untrusted body"}, "usage": envelope()["usage"]}
+    stream = Chunks(json.dumps(raw).encode())
+    transport = wrap(
+        env,
+        lambda _: httpx.Response(400, stream=stream, headers={"content-type": "application/json"}),
+    )
+    with pytest.raises(ModelFailure, match="model_request_rejected"):
+        stage(transport)
+    assert stream.closed == 1 and stream.reads == 1
+    assert env.journal.snapshot()["spent"] == 23 and not env.journal.snapshot()["pending"]
+    assert "untrusted body" not in str(env.journal.read(KEY))
+
+
+@pytest.mark.parametrize("effort", ["off", "high"])
+def test_reasoning_only_on_matching_authorized_pair(setup, effort):
+    from dataclasses import replace
+
+    url = "https://api.deepseek.com/v1"
+    env = setup(change=dict(endpoint=url, model="deepseek-flash", reasoning_effort=effort))
+    sent = []
+
+    def handler(request):
+        sent.append(json.loads(request.content))
+        chosen = proposal(cid=f"raw-{len(sent)}")
+        chosen["message"]["reasoning_content"] = "private-thought"
+        return httpx.Response(200, json=envelope(choices=[chosen]))
+
+    model = ChatModelGateway(
+        enabled=True,
+        base_url=url,
+        model="deepseek-flash",
+        api_key="FAKE_KEY",
+        transport=wrap(env, handler),
+    )
+    task = dict(
+        facts=FACTS,
+        tools=(SEARCH,),
+        exchange=NativeExchange(),
+        reasoning_effort=effort,
+        scope_revision="first",
+    )
+    for n in range(3):
+        env.ctx = replace(env.ctx, call_id=f"charge-{n}")
+        reply = model.decide(task, max_tokens=80, before_send=lambda: None, on_usage=lambda x: None)
+        task["pair"] = (NativeCall(**reply["call"]), RESULT)
+        if n == 1:
+            task["scope_revision"] = "changed"
+    assert [len(r["messages"]) for r in sent] == [2, 4, 2]
+    previous, result = sent[1]["messages"][2:]
+    assert result["tool_call_id"] == previous["tool_calls"][0]["id"] == "raw-1"
+    if effort == "off":
+        assert all(r["thinking"] == {"type": "disabled"} for r in sent)
+        assert "reasoning_content" not in previous
+    else:
+        assert previous["reasoning_content"] == "private-thought"
+    assert "private-thought" not in str(env.journal.read(KEY))
+    assert "raw-1" not in str(env.journal.read(KEY))
+
+
+def test_projection_rejects_detailed_native_envelope_even_without_summary():
+    from study_route.tracing.redact import project_call
+
+    data = dict(
+        request={
+            "tools": [{"type": "function"}],
+            "messages": [
+                {"role": "system", "content": "rules"},
+                {
+                    "role": "user",
+                    "content": json.dumps({"tool_protocol": 4, "prompt": "private-request"}),
+                },
+            ],
+        },
+        response={
+            "tool_calls": [{"id": "private-id"}],
+            "text": "private-response",
+            "arguments": {"unsafe": "private-args"},
+        },
+    )
+    assert "private" not in str(project_call(data, detail=True))
+
+
+def test_empty_reply_does_not_escape_accounting(setup):
+    from evaluation.test_transport import stage
+
+    env = setup()
+    with pytest.raises(ModelFailure, match="model_output_invalid"):
+        stage(wrap(env, lambda _: httpx.Response(200, content=b"")))
+    assert observations(env)[0].status == "invalid"
+    assert env.journal.snapshot()["pending"] == ["call-1"]
+
+
+def test_edited_or_unbacked_history_is_never_forwarded(setup):
+    env = setup()
+    with pytest.raises(ModelFailure, match="evaluation_input"):
+        native(env, proposal(), facts=FACTS | {"tool_results": []})
+    assert not env.journal.snapshot()["calls"]

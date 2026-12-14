@@ -7,8 +7,9 @@ from pathlib import Path
 
 from study_route.activities.durable import Inputs
 from study_route.agent.model import endpoint_identity
-from study_route.runtime.tool_budget import CHAT_LIMITS, GENERAL_TOOL_PROTOCOL
+from study_route.runtime.tool_budget import CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
 
+from .capabilities import native_issues
 from .cases import RESILIENCE, Case, Key, Obj, load_bank, regression_id
 from .cost import differential_rates, dispatch_quote
 from .journal import _money
@@ -41,6 +42,8 @@ def issues(item: Case, profile: Profile, role: str, *, fixed: bool) -> list[str]
         out.append("route")
     if not allowed(item, profile, role, _PURPOSE[role], _references(item)):
         out.append("authorization")
+    if role in ("primary", "control", "probe") and item.scene.entry == "chat":
+        out.extend(native_issues(route, fixed=fixed))
     if fixed:
         return out
     workflow = item.scene.entry != "chat" and role in ("primary", "control")
@@ -109,7 +112,11 @@ def inspect(
         if any(published.get(c.case_id) != c for c in bank):
             raise ValueError("unpublished or changed live card")
     manifest = freeze(profile, bank, keys, profile.mode == "live")
-    if any(k.role != "primary" for k in keys) or GENERAL_TOOL_PROTOCOL != 3 or manifest.engine != 2:
+    if (
+        any(k.role != "primary" for k in keys)
+        or manifest.protocol != NATIVE_TOOL_PROTOCOL
+        or manifest.engine != 2
+    ):
         raise ValueError("unsupported protocol or schedule")
     counts = Counter(k.case_id for k in keys)
     roles = {

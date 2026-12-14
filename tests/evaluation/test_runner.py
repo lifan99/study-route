@@ -17,6 +17,7 @@ from evaluation.test_diagnosis import book, miss
 from evaluation.test_journal import root as root
 from evaluation.test_policy import case as case
 
+from evals.capabilities import NATIVE_CHECKS
 from evals.cases import CASE_IDS, Key, load_bank
 from evals.journal import Journal
 from evals.metrics import summarize
@@ -70,7 +71,7 @@ def test_preflight_without_secrets(cli):
     assert info["roles"]["primary"]["blocked"]["A01"]
     assert info["cost_micro_cny"] == [0, None]
     assert info["turns"] > 50 and info["requests"]["primary"] == 8 * info["turns"]
-    assert info["protocol"] == 3 and info["engine"] == 2
+    assert info["protocol"] == 4 and info["engine"] == 2
 
 
 @pytest.mark.parametrize(
@@ -100,12 +101,12 @@ def test_filter_and_full_workflow_limits(cli):
     assert info["requests"]["primary"] == 40
 
 
-def configured(item, endpoint="http://127.0.0.1:1/v1"):
+def configured(item, endpoint="http://127.0.0.1/v1"):
     route = dict(
         channel="test",
-        model="flash",
+        model="fixed-chat",
         endpoint=endpoint,
-        capabilities=["json_object"],
+        capabilities=["json_object", *NATIVE_CHECKS],
         key_env="ONLY_FOR_TEST",
         price=dict(
             version="v1",

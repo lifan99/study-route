@@ -6,6 +6,8 @@ import json
 import re
 import unicodedata
 
+from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
+
 _LABEL = re.compile(r"[\w.:-]{1,256}", re.ASCII)
 # Compare structured field names independently of their values. Unify camel
 # case and separator variants, including provider-specific prefixes.
@@ -94,7 +96,11 @@ def _numbers(data, names):
 
 
 def _summary(data):
-    out = _numbers(data, ("elapsed_ms",))
+    out = _numbers(data, ("elapsed_ms", "goal_revision"))
+    if "call_ref" in data and re.fullmatch("[0-9a-f]{64}", data["call_ref"]):
+        out["call_ref"] = data["call_ref"]
+    if "pairs" in data:
+        out["pairs"] = [ref for ref in data["pairs"] if re.fullmatch("[0-9a-f]{64}", ref)]
     if "usage" in data:
         out["usage"] = _numbers(
             data["usage"], ("prompt_tokens", "completion_tokens", "total_tokens")
@@ -187,6 +193,16 @@ def project_call(data: dict, *, detail: bool) -> dict:
     """Drop all fields on malformed input. Callers must independently prove access."""
     try:
         out = _summary(data)
+        if (
+            "pairs" in data
+            or "call_ref" in data
+            or "tools" in data.get("request", {})
+            or "tool_calls" in data.get("response", {})
+            or detail
+            and "request" in data
+            and packet_for(data).get("tool_protocol") == NATIVE_TOOL_PROTOCOL
+        ):
+            return out
         if detail and "request" in data:
             out["request"] = clean_detail(_request(data))
         if detail and "response" in data:

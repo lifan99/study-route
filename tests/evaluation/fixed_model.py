@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from types import SimpleNamespace
 
+from evals.capabilities import NATIVE_CHECKS
 from evals.cases import Case, Key
 from evals.journal import Journal
 from evals.profile import Authorization, Profile, Route, freeze
@@ -13,7 +14,12 @@ from evals.profile import Authorization, Profile, Route, freeze
 
 def fixed_profile(*cases: Case) -> Profile:
     def route(model):
-        return Route(channel="fixed", endpoint="https://fixed.invalid/v1", model=model)
+        return Route(
+            channel="fixed",
+            endpoint="https://fixed.invalid/v1",
+            model=model,
+            capabilities=NATIVE_CHECKS,
+        )
 
     profile = Profile(
         mode="offline",
@@ -53,6 +59,7 @@ def simple(packet):
 @contextmanager
 def fixed_model(reply=simple):
     """reply(packet) returns product JSON or a raw content string; never use with real data."""
+    requests = []
     packets = []
     errors = []
 
@@ -66,17 +73,27 @@ def fixed_model(reply=simple):
                 return
             try:
                 request = json.loads(self.rfile.read(int(self.headers["content-length"])))
-                packet = json.loads(request["messages"][-1]["content"])
-                schema = request["response_format"].get("json_schema")
+                requests.append(request)
+                packet = json.loads(request["messages"][1]["content"])
+                schema = request.get("response_format", {}).get("json_schema")
+                native = "response_format" not in request
                 if schema:
                     packet["stage"] = schema["name"]
+                elif native:
+                    packet["stage"] = "decide"
+                    packet["tools"] = [tool["function"] for tool in request.get("tools", ())]
                 packets.append(packet)
                 result = reply(packet)
                 content = result if isinstance(result, str) else json.dumps(result)
+                choice = (
+                    result
+                    if native and isinstance(result, dict) and "finish_reason" in result
+                    else {"finish_reason": "stop", "message": {"content": content}}
+                )
                 raw = json.dumps(
                     {
                         "model": request["model"],
-                        "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+                        "choices": [choice],
                         "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
                     }
                 ).encode()
@@ -95,7 +112,9 @@ def fixed_model(reply=simple):
         thread.start()
         try:
             yield SimpleNamespace(
-                endpoint=f"http://127.0.0.1:{server.server_port}/v1", packets=packets
+                endpoint=f"http://127.0.0.1:{server.server_port}/v1",
+                packets=packets,
+                requests=requests,
             )
         finally:
             server.shutdown()

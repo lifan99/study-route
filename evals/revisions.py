@@ -14,7 +14,7 @@ from .cases import (
     load_bank,
     regression_id,
 )
-from .profile import CardVersion, Manifest, _digest
+from .profile import CardVersion, Manifest, _digest, require_current
 
 _BANK = Path(__file__).with_name("bank")
 _DELTA = "49a9a2deb8fdc4f0730d07f4c9378e35800f342f1fe2121435ff1f3099a8eb73"
@@ -111,6 +111,7 @@ def matching(manifest: Manifest) -> dict[str, Case]:
 
 def resolve_cards(manifest: Manifest) -> tuple[Case, ...]:
     """Resume requires the entire original set with one consistent revision."""
+    require_current(manifest)
     cards = matching(manifest)
     if (
         len(cards) != len(manifest.cards)

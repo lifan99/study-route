@@ -4,7 +4,10 @@ import json
 import sqlite3
 
 from study_route.runtime.contracts import ToolResponse
+from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
+from study_route.tracing.calls import call_reference
 
+from .capabilities import NATIVE_SPECS
 from .cases import Obj, _object
 from .profile import _digest
 
@@ -114,7 +117,7 @@ def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
     result["state"] = "unrecorded"
     rows = db.execute(
         """SELECT step, state, checkpoint FROM runtime_calls WHERE turn_id=?
-           AND (step GLOB 'plan.*' OR step GLOB 'search.*' OR step='search'
+           AND (step GLOB 'plan.*' OR step GLOB 'answer.*' OR step GLOB 'interaction.*' OR step GLOB 'search.*' OR step='search'
            OR step GLOB 'read.*' OR step GLOB 'external.*' OR step GLOB 'write.*')
            ORDER BY rowid""",
         (turn,),
@@ -123,15 +126,43 @@ def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
         result["state"] = "recorded"
         channel = step.partition(".")[0]
         if state != "completed" or raw is None:
-            if channel != "plan":
+            if channel not in ("plan", "answer"):
                 receipts[step] = {"state": "unrecorded"}
             continue
         try:
             value = json.loads(raw, object_pairs_hook=_object)
         except (TypeError, ValueError):
             value = None
-        if channel == "plan":
-            if _strings(value, "action"):
+        if channel in ("plan", "answer"):
+            if isinstance(value, dict) and value.get("tool_protocol") == NATIVE_TOOL_PROTOCOL:
+                decision = dict(
+                    step=step,
+                    protocol=NATIVE_TOOL_PROTOCOL,
+                    goal_revision=value.get("goal_revision"),
+                    slot=None,
+                    tool=None,
+                    reason=None,
+                )
+                if "draft" in value:
+                    actions.append(decision | dict(action="answer"))
+                elif _strings(value, "native_id"):
+                    decision["call_ref"] = call_reference(value["native_id"])
+                    if _strings(value, "blocked"):
+                        actions.append(decision | dict(action="blocked", reason=value["blocked"]))
+                    elif (
+                        _strings(value, "slot", "tool", "tool_version")
+                        and value["tool"] in NATIVE_SPECS
+                    ):
+                        actions.append(
+                            decision
+                            | dict(
+                                action="use_tool",
+                                slot=value["slot"],
+                                tool=value["tool"],
+                                version=value["tool_version"],
+                            )
+                        )
+            elif _strings(value, "action"):
                 actions.append(
                     dict(
                         step=step,
@@ -162,8 +193,10 @@ def original_query(db, run, plan_step, slot):
 def active_send(db, project, entry):
     rows = db.execute(
         """SELECT r.request_id,c.step,c.turn_id,
-                r.editions, r.spec
+                r.editions, r.spec, c.generation,c.attempts,c.max_tokens,t.id,t.goal_revision
             FROM runtime_calls c JOIN activity_runs r ON r.id=c.turn_id
+            LEFT JOIN agent_task_turns s ON c.turn_id=s.turn_id
+            LEFT JOIN agent_tasks t ON t.id=s.task_id
             WHERE c.state='sent' AND r.project_id=? AND r.engine_version=2
                 AND r.activity=?""",
         (project, entry),

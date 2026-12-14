@@ -283,7 +283,7 @@ def send_once[T](
         except Exception:
             received("unknown", {})
             raise
-        received("response", result[1], result[0] if isinstance(result[0], str) else None)
+        received("response", result[1], result[0])
         return result
 
 

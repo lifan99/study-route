@@ -9,6 +9,10 @@ from hashlib import sha256
 from time import perf_counter_ns
 from typing import Protocol
 
+from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
+
+from .redact import project_call
+
 
 @dataclass(frozen=True)
 class CallKey:
@@ -30,6 +34,7 @@ class _Call:
     sink: TraceSink
     detail: bool = False
     claimed: bool = False
+    native: bool = False
     started: int = 0
     response: dict | None = None
 
@@ -89,23 +94,38 @@ def _window(passage: dict) -> dict:
     }
 
 
-def _request(body: bytes, detail: bool) -> dict:
+def call_reference(call_id: str) -> str:
+    """Opaque provider IDs never leave the model boundary in clear text."""
+    return sha256(call_id.encode()).hexdigest()
+
+
+def _request(body: bytes, call: _Call) -> dict:
     # Decode the serialized body, not a mutable caller packet or an HTTP request.
     payload = json.loads(body)
-    system, user = payload["messages"]
+    system, user, *history = payload["messages"]
     if system["role"] != "system" or user["role"] != "user":
         return {}
     content = user["content"]
     packet = json.loads(content if isinstance(content, str) else content[0]["text"])
+    call.native = (
+        "response_format" not in payload or packet.get("tool_protocol") == NATIVE_TOOL_PROTOCOL
+    )
     data = {
-        "tools": [tool["name"] for tool in packet.get("tools", [])],
+        "tools": [t["function"]["name"] for t in payload.get("tools", [])]
+        if call.native
+        else [tool["name"] for tool in packet.get("tools", [])],
         "tool_results": [
             _select(item, ("tool", "slot", "status", "refs", "truncated"))
             for item in packet.get("tool_results", [])
         ],
         "passages": [_window(p) for p in packet.get("passages", [])],
     }
-    if detail:
+    if call.native:
+        data["pairs"] = [call_reference(m["tool_call_id"]) for m in history if m["role"] == "tool"]
+        data["goal_revision"] = packet.get("revision")
+        # Even a detailed sink may only see the categorical projection.
+        return project_call(data, detail=False)
+    if call.detail:
         request = _select(
             payload,
             (
@@ -132,7 +152,7 @@ def attempted(body: bytes) -> None:
         return
     data = {}
     with suppress(Exception):
-        data = _request(body, call.detail)
+        data = _request(body, call)
     observe("attempted", data)
     call.started = perf_counter_ns()
 
@@ -144,8 +164,8 @@ def omit_plan_update() -> None:
         call.response.get("response", {}).pop("update_plan", None)
 
 
-def received(state: str, usage: dict[str, int], content: str | None = None) -> None:
-    """Only public JSON content is eligible. Never accept a provider envelope."""
+def received(state: str, usage: dict[str, int], content: object = None) -> None:
+    """Only decoded outputs are eligible. Never accept a provider envelope."""
     call = _current.get()
     if not call or not call.started:
         return
@@ -154,6 +174,16 @@ def received(state: str, usage: dict[str, int], content: str | None = None) -> N
         observe(state, data)
         return
     call.response = data
+    if call.native:
+        from study_route.agent.native import NativeCall, NativeText
+
+        if isinstance(content, NativeCall):
+            data.update(
+                action="use_tool", tool=content.name, call_ref=call_reference(content.call_id)
+            )
+        elif isinstance(content, NativeText):
+            data["action"] = "answer"
+        return
     with suppress(Exception):
         reply = json.loads(content)
         if isinstance(reply, dict):

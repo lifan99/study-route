@@ -23,6 +23,7 @@ import httpx
 import uvicorn
 from fastapi.responses import JSONResponse
 
+from study_route.activities.chat_settings import NATIVE_COMPATIBILITY
 from study_route.activities.chat_turn import ChatGateway
 from study_route.activities.jobs import Request
 from study_route.agent.chat_model import ChatModelGateway
@@ -32,13 +33,16 @@ from study_route.agent.vision import Vision
 from study_route.app import create_app
 from study_route.db import default_data_dir
 from study_route.runtime import effects
+from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
+from study_route.tracing.calls import CallKey
 
 from . import fixtures, product_reader, web_snapshot
+from .capabilities import native_issues
 from .cases import Case, Key, Obj, _dump
 from .journal import Journal, _private
 from .observations import CallContext
 from .policy import grant_for
-from .profile import Profile, _digest
+from .profile import Profile, _digest, require_current
 from .routing import steps
 from .transport import direct, guarded, offline_guarded
 
@@ -175,7 +179,7 @@ def _context(journal, key, case, root, data):
         row = product_reader.active_send(db, data["project_id"], case.scene.entry)
     if not row:
         raise ModelFailure("evaluation_ambiguous_call")
-    request, step, turn, editions, raw = row
+    request, step, turn, editions, raw, generation, attempt, cap, task, revision = row
     spec = json.loads(raw)
     memory = spec.get("memory", True)
     events = _events(journal, key)
@@ -201,7 +205,7 @@ def _context(journal, key, case, root, data):
     if (
         case.scene.entry == "chat"
         and case.scene.fault == "before_answer"
-        and step == "answer"
+        and step.startswith(("plan.", "answer."))
         and grant.enabled
         and refs <= grant.refs
         and "sandbox:before_answer" not in events
@@ -233,6 +237,10 @@ def _context(journal, key, case, root, data):
         request_id=request,
         step_id=step,
         deadline=deadline,
+        call_key=CallKey(turn, step, generation, attempt),
+        max_tokens=cap,
+        task_id=task,
+        goal_revision=revision,
     )
 
 
@@ -315,6 +323,7 @@ def _limit_egress(endpoint, listener=None):
 
 
 def _validate(journal, key, case, profile, fixed_endpoint):
+    require_current(journal.manifest)
     if (
         journal != Journal.open(journal.directory.parent, journal.batch)
         or profile != journal.manifest.profile
@@ -327,6 +336,8 @@ def _validate(journal, key, case, profile, fixed_endpoint):
     route = profile.route(key.role)
     if not route.model or not route.endpoint:
         raise ValueError("missing evaluation model")
+    if case.scene.entry == "chat" and native_issues(route, fixed=profile.mode == "offline"):
+        raise ValueError("incompatible native route")
     if profile.mode == "offline":
         if not fixed_endpoint:
             raise ValueError("explicit fixed model required")
@@ -390,35 +401,49 @@ async def _drain(root):
 
 def _search_obstacle(gateway, journal, key, fault, pages):
     """Replace only this instance's local reader. The product owns receipts and limits."""
-    from study_route.tools import ToolResult
+    from types import SimpleNamespace
+
     from study_route.tools.searches import chat_tool_catalog
 
     from .variants import fault_once
 
+    catalog = chat_tool_catalog(gateway, None, protocol=NATIVE_TOOL_PROTOCOL, web_transport=pages)
+    original = catalog.get("search_materials")
+
     def search(bound, execution):
-        query = bound.arguments["query"]
         step = f"{execution.tid}:{bound.slot}"
 
-        def start(db, pid, editions):
-            if fault_once(journal, key, step, fault):
-                return []
-            return gateway.search(db, pid, editions, query)
+        def local(slot, lookup):
+            def attempt(db, pid, editions):
+                if fault_once(journal, key, step, fault):
+                    return []
+                return lookup(db, pid, editions)
 
-        execution.local(bound.slot, start)
-        # The product restores completed slots without invoking start again.
+            return execution.local(slot, attempt)
+
+        # The original reader still binds only this slot's checkpoint, including
+        # all hits after the fault. Neither the adapter nor the model mints refs.
+        reader = SimpleNamespace(local=local, checkpoint=execution.checkpoint)
+        result = original.execute(bound, reader)
         receipt = _events(journal, key).get("resilience:search", {})
-        timed_out = receipt.get("step") == step and fault == "timeout"
-        return ToolResult(
-            "local", search_query=query, information={"status": "timeout"} if timed_out else None
-        )
+        if receipt.get("step") == step and fault == "timeout":
+            return replace(result, information={"status": "timeout"})
+        return result
 
-    catalog = chat_tool_catalog(gateway, None, protocol=3, web_transport=pages)
+    def project(bound, result):
+        fact = original.project(bound, result)
+        if result.information == {"status": "timeout"}:
+            return replace(fact, data=fact.data | {"status": "timeout"})
+        return fact
+
     definitions = tuple(
-        replace(d, execute=search) if d.name == "search_materials" else d
+        replace(d, execute=search, project=project) if d is original else d
         for d in catalog.definitions
     )
     return replace(
-        gateway, tool_catalog=replace(catalog, definitions=definitions), tool_protocol_version=3
+        gateway,
+        tool_catalog=replace(catalog, definitions=definitions),
+        tool_protocol_version=NATIVE_TOOL_PROTOCOL,
     )
 
 
@@ -466,6 +491,12 @@ def _application(root, journal, key, case, data, endpoint, owner_fd):
         )
 
     model = ChatModelGateway(enabled=True, **options) if entry == "chat" else ChatModelGateway()
+    if entry == "chat" and endpoint:
+        # _validate and offline_guarded have pinned the manifest and loopback
+        # endpoint. This process handles only this single synthetic attempt.
+        NATIVE_COMPATIBILITY[(model.route_id, model.model, model.config_revision)] = frozenset(
+            {"parallel_tool_calls"}
+        )
     tutor = (
         OpenAICompatibleModel(**options)
         if entry != "chat"
@@ -494,7 +525,7 @@ def _application(root, journal, key, case, data, endpoint, owner_fd):
         research_v2=entry == "research",
         activity_permits=permits,
         chat_gateway=gateway,
-        chat_tool_protocol=None if gateway.tool_catalog else 3,
+        chat_tool_protocol=None if gateway.tool_catalog else NATIVE_TOOL_PROTOCOL,
         research_sources=sources,
         chat_web_transport=pages,
         voice_renderer=_disabled_voice,
