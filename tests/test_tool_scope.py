@@ -205,6 +205,103 @@ def test_unmarked_web_derivative_cannot_omit_revoked_dependency(tmp_path):
                 tool_scope.require(db, pinned, "commit", ())
 
 
+@pytest.mark.parametrize("protocol", [3, 4])
+def test_missing_scope_cannot_expose_private_file_history(tmp_path, protocol):
+    from chat_activity_client import chat_client
+    from test_workspace_files import base, file_script, seed
+
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    fid = seed(tmp_path, pid)
+    script = file_script(fid)
+    with chat_client(tmp_path, url, script=script) as c:
+        tid = submit(c, url, "read", session_id="s")
+        answer = finish(c, url, tid)
+        assert answer["text"] and not answer["sources"]
+        (ref,) = answer["file_sources"]
+        assert ref["file_id"] == fid and ref["path"] == "课堂/资料.md"
+        history = url + "/chats/s"
+        assert c.get(history).raise_for_status().json()["messages"][0]["file_sources"] == [ref]
+        sent = len(script.requests)
+        if protocol == 3:
+            mark_historical(tmp_path, pid, counting_gateway(pid, [], script, {}), 3, tid)
+            assert finish(c, url, tid)["file_sources"] == [ref]
+        with closing(connect(tmp_path)) as db, db:
+            db.execute(
+                "UPDATE runtime_chat_context SET context=json_remove(context,'$.tool_scope') WHERE turn_id=?",
+                (tid,),
+            )
+        recipient = url + "/chat-recipient"
+        grant = c.get(recipient).raise_for_status().json()
+        assert grant["enabled"]
+        c.put(recipient, json={"enabled": False, "revision": grant["revision"]}).raise_for_status()
+        snap = finish(c, url, tid)
+        saved = c.get(history).raise_for_status().json()["messages"][0]
+        detail = c.get(url + "/activities/" + tid).raise_for_status().json()
+        for response in (snap, saved, detail):
+            assert all(
+                secret not in str(response)
+                for secret in (answer["text"], fid, ref["path"], ref["quote"])
+            )
+        assert snap["text"] is None and not snap["file_sources"]
+        assert saved["text"] is None and not saved["file_sources"] and saved["notice"]
+        assert len(script.requests) == sent
+
+
+def test_malformed_or_downgraded_task_scope_is_unavailable(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    base = f"/api/projects/{pid}"
+    script = ModelScript(answer_plan)
+    gate = counting_gateway(pid, [], script, {})
+    with loopback(tmp_path, gate) as api:
+        tid = submit(api, base, "private", session_id="s")
+        initial = finish(api, base, tid)
+        assert initial["text"] and not initial["sources"]
+        with closing(connect(tmp_path)) as db:
+            scope = json.loads(
+                db.execute(
+                    "SELECT context FROM runtime_chat_context WHERE turn_id=?", (tid,)
+                ).fetchone()[0]
+            )["tool_scope"]
+        for bad in (
+            {},
+            [],
+            123,
+            "bad",
+            None,
+            scope | {"files": {"through": 42}},
+            scope | {"private": "yes"},
+        ):
+            with closing(connect(tmp_path)) as db, db:
+                db.execute(
+                    "UPDATE runtime_chat_context SET context=json_set(context,'$.tool_scope',json(?)) WHERE turn_id=?",
+                    (json.dumps(bad), tid),
+                )
+            assert finish(api, base, tid)["text"] is None
+            assert (
+                api.get(base + "/chats/s").raise_for_status().json()["messages"][0]["text"] is None
+            )
+        with closing(connect(tmp_path)) as db, db:
+            db.execute(
+                "UPDATE runtime_chat_context SET context=json_remove(context,'$.tool_scope') WHERE turn_id=?",
+                (tid,),
+            )
+            db.execute(
+                "UPDATE runtime_gateway_scopes SET route_id=? WHERE turn_id=?",
+                (gate.legacy_library_route, tid),
+            )
+            # A task cannot become a pre-grant turn by changing both route
+            # and receipt, even if its scope has also been stripped.
+            assert (
+                db.execute(
+                    "UPDATE runtime_calls SET checkpoint=json_set(checkpoint,'$.tool_protocol',2) WHERE turn_id=? AND step='plan.0'",
+                    (tid,),
+                ).rowcount
+                == 1
+            )
+        assert finish(api, base, tid)["text"] is None
+
+
 def mark_historical(root, pid, gate, protocol, *tids):
     """Model the persisted route and pin of an earlier release in an offline DB."""
     from study_route.activities.chat_turn import tool_execution_route
@@ -220,6 +317,13 @@ def mark_historical(root, pid, gate, protocol, *tids):
             # There were no agent tasks or input nodes on either older release.
             db.execute("DELETE FROM agent_task_inputs WHERE turn_id=?", (tid,))
             db.execute("DELETE FROM agent_task_turns WHERE turn_id=?", (tid,))
+            # The previous worker stamped each normalized plan with its own
+            # tool protocol. A native receipt must not stand in for that proof.
+            db.execute(
+                """UPDATE runtime_calls SET checkpoint=json_set(checkpoint,'$.tool_protocol',?)
+                        WHERE turn_id=? AND step GLOB 'plan.*' AND checkpoint IS NOT NULL""",
+                (protocol, tid),
+            )
             if protocol == 2:
                 ctx.pop("tool_scope")
             else:

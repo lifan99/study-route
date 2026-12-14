@@ -188,18 +188,38 @@ class ChatGateway(TurnGateway):
         verified, _ = self.checked_sources(db, pid, tid, check_memory=check_memory, action=action)
         return verified
 
+    def _pre_scope_history(self, db, pid, tid):
+        """Only positively identified pre-grant records can use the local legacy reader."""
+        row = db.execute(
+            """SELECT t.capability_version,g.route_id,
+                      CASE WHEN json_valid(c.checkpoint)
+                           THEN json_extract(c.checkpoint,'$.tool_protocol') END
+                 FROM runtime_turns t JOIN runtime_gateway_scopes g ON g.turn_id=t.id
+                 LEFT JOIN runtime_calls c ON c.turn_id=t.id AND c.step='plan.0' AND c.state='completed'
+                WHERE t.id=? AND t.project_id=? AND t.capability='chat'
+                  AND NOT EXISTS(SELECT 1 FROM agent_task_turns WHERE turn_id=t.id)""",
+            (tid, pid),
+        ).fetchone()
+        if not row:
+            return False
+        version, route, protocol = row
+        if not isinstance(route, str) or not route:
+            return False
+        if version == 1:
+            return not route.startswith(TOOL_PLAN_ROUTE_PREFIX) and protocol is None
+        if version != 2 or route in (self.route_id, self.history_routes[1]):
+            return False
+        # V2 also allowed local source-free history after operator configuration
+        # changed. Its old model route is opaque, so require the first receipt.
+        return (route == self.legacy_library_route and protocol is None) or (
+            route.startswith(TOOL_PLAN_ROUTE_PREFIX) and protocol == 2
+        )
+
     def checked_sources(self, db, pid, tid, *, check_memory=True, action="read"):
         """Return editions and the persisted authority used to verify this turn."""
         pinned = None
         policy = self.library_policy(db, pid)
-        legacy_view = (
-            action == "history"
-            and not db.execute(
-                "SELECT 1 FROM runtime_chat_context WHERE turn_id=? AND json_type(context,'$.tool_scope')='object'",
-                (tid,),
-            ).fetchone()
-        )
-        if not legacy_view:
+        if action != "history" or not self._pre_scope_history(db, pid, tid):
             pinned = tool_scope.pin(db, pid, tid, self.model.route_id)
             if pinned.demo != self.shared_demo:
                 raise Failure("scope_changed")
@@ -234,7 +254,7 @@ class ChatGateway(TurnGateway):
             ctx, verified = chat_context.checked_context(
                 db, pid, tid, check_memory=check_memory, policy=policy
             )
-            if ctx.get("tool_scope"):
+            if "tool_scope" in ctx:
                 raise Failure("scope_changed")
         if (
             ctx.get("attachments") or ctx.get("external_conversation")

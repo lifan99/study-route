@@ -5,6 +5,8 @@ import json
 from contextlib import closing
 from dataclasses import asdict, dataclass
 
+from pydantic import TypeAdapter, ValidationError
+
 from study_route.agent.model import endpoint_identity
 from study_route.runtime import effects, ledger, tasks
 from study_route.runtime.contracts import Conflict, Denied
@@ -203,12 +205,15 @@ class ToolScope:
     revision: str
     private: bool
     demo: bool
-    files: dict | None = None
+    files: dict[str, int] | None = None
     private_inputs: str | None = None
     memories: dict[str, int] | None = None
 
     def check_origin(self, db, tid, refs, trail):
         check_origin(db, self, tid, refs, trail)
+
+
+_STORED_SCOPE = TypeAdapter(ToolScope)
 
 
 def _private_grant(db, pid):
@@ -245,35 +250,35 @@ def freeze(db, pid, tid, gateway, *, memories=False):
     )
 
 
-def pin(db, pid: str, tid: str, recipient: str) -> ToolScope:
+def stored_scope(db, tid) -> ToolScope:
+    """Fail closed for a damaged or misplaced grant, including during local history reads."""
     row = db.execute(
-        """SELECT json_extract(c.context,'$.tool_scope'),g.route_id
-        FROM runtime_chat_context c JOIN runtime_turns t ON t.id=c.turn_id
-        JOIN runtime_gateway_scopes g ON g.turn_id=t.id
-        WHERE c.turn_id=? AND t.project_id=?""",
-        (tid, pid),
-    ).fetchone()
-    if not row or not row[0]:
-        raise Failure("scope_changed")
-    frozen = ToolScope(**json.loads(row[0]))
-    if (pid, tid, _digest(recipient), row[1]) != (
-        frozen.pid,
-        frozen.tid,
-        frozen.recipient,
-        frozen.route,
-    ):
-        raise Failure("scope_changed")
-    return frozen
-
-
-def stored_scope(db, tid):
-    row = db.execute(
-        "SELECT json_extract(context,'$.tool_scope') FROM runtime_chat_context WHERE turn_id=?",
+        """SELECT t.project_id, g.route_id,
+                  CASE WHEN json_valid(c.context)
+                       THEN json_quote(json_extract(c.context, '$.tool_scope')) END
+             FROM runtime_chat_context c JOIN runtime_turns t ON t.id=c.turn_id
+             JOIN runtime_gateway_scopes g ON g.turn_id=t.id
+            WHERE c.turn_id=?""",
         (tid,),
     ).fetchone()
-    if not row or not row[0]:
+    if not row or not row[2]:
         raise Failure("scope_changed")
-    return ToolScope(**json.loads(row[0]))
+    try:
+        scope = _STORED_SCOPE.validate_json(row[2], strict=True)
+    except ValidationError:
+        raise Failure("scope_changed") from None
+    if (scope.pid, scope.tid, scope.route) != (row[0], tid, row[1]):
+        raise Failure("scope_changed")
+    if scope.files is not None and not {"through", "revision"} <= scope.files.keys():
+        raise Failure("scope_changed")
+    return scope
+
+
+def pin(db, pid: str, tid: str, recipient: str) -> ToolScope:
+    frozen = stored_scope(db, tid)
+    if (pid, _digest(recipient)) != (frozen.pid, frozen.recipient):
+        raise Failure("scope_changed")
+    return frozen
 
 
 def _retired_versions(db, tid: str):
@@ -356,18 +361,10 @@ def remember_inputs(
 
 def check_origin(db, scope, tid, refs, trail):
     """Revalidate the frozen private inputs of a locally retained file version."""
-    row = db.execute(
-        """SELECT json_extract(c.context,'$.tool_scope') FROM runtime_chat_context c
-           JOIN runtime_turns t ON t.id=c.turn_id WHERE c.turn_id=? AND t.project_id=?""",
-        (tid, scope.pid),
-    ).fetchone()
-    if not row or not row[0]:
-        raise Failure("scope_changed")
-    owner = ToolScope(**json.loads(row[0]))
+    owner = stored_scope(db, tid)
     if (
         not owner.private
         or owner.pid != scope.pid
-        or owner.tid != tid
         or owner.recipient != scope.recipient
         or owner.route != scope.route
     ):
