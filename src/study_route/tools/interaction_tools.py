@@ -6,7 +6,7 @@ from pydantic import Field, model_validator
 
 from study_route.runtime.contracts import Questions, WireModel
 
-from .catalog import ToolDefinition, ToolFact, ToolInputInvalid, ToolResult, fields
+from .catalog import ToolDefinition, ToolFact, ToolInputInvalid, ToolRejected, ToolResult, fields
 
 Label = Annotated[
     str, Field(min_length=1, max_length=80, pattern=r"^[\p{L}\p{N} ，、。？！：）（【】《》()·-]+$")
@@ -120,6 +120,20 @@ def _goal_fact(bound, result):
     return ToolFact(
         "goal", result.status, (), data, data.get("count") == len(bound.arguments["items"])
     )
+
+
+def clarification(catalog, context, question):
+    """Bind a trusted adapter's question under the ordinary visibility and slot limits."""
+    definition = catalog.get("ask_user")
+    if not definition or not question:
+        return None
+    try:
+        bound = catalog.bind(definition, {"questions": [question]}, context)
+    except (ToolInputInvalid, ToolRejected):
+        return None
+    if any(p.tool == bound.tool and p.arguments == bound.arguments for p in context.prior):
+        return None
+    return bound
 
 
 def _ask(bound, execution):

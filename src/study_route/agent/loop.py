@@ -132,12 +132,20 @@ class _Run:
         definition = self.catalog.get(call.name)
         if definition is None:
             raise Failure("model_output_invalid")
+        context = window.host.bind_context()
         try:
-            bound = self.catalog.bind(definition, call.arguments, window.host.bind_context())
+            bound = self.catalog.bind(definition, call.arguments, context)
         except ToolInputInvalid:
             return plan | {"blocked": "invalid_arguments"}
         except ToolRejected as exc:
-            return plan | {"blocked": exc.reason}
+            # The adapter may ask a question. Its answer is never a result for
+            # the provider's rejected proposal, even when the host has a receipt.
+            self.last_call = None
+            self.exchange.take(None, None)
+            bound = interaction_tools.clarification(self.catalog, context, exc.question)
+            if bound is None:
+                return plan | {"blocked": exc.reason}
+            plan["rejected"] = exc.reason
         if (
             bound.tool in self.plans
             and interaction_tools.plan_content(bound.arguments) in self.plans[bound.tool]

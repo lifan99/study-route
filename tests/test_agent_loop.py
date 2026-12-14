@@ -1276,3 +1276,55 @@ def test_rewording_a_plan_cannot_replace_real_progress(tmp_path):
         assert "update_plan" not in offered(request) and "list_files" in offered(request)
     assert facts(script.requests[3])["tool_results"][-1]["status"] == "empty"
     assert "update_plan" in offered(script.requests[4])
+
+
+def test_rejected_search_asks_once_and_only_uses_the_confirmed_terms(tmp_path):
+    from test_public_search import mode
+    from test_tool_waits import reply
+
+    pid, _, _ = setup(tmp_path, None)
+    requests = []
+    script = NativeScript(
+        [
+            call("no", "search_web_summaries", query="PrivateMarker"),
+            call("yes", "search_web_summaries", query="FastAPI"),
+            call("again", "search_web_summaries", query="PrivateMarker"),
+        ]
+    )
+    with chat_client(
+        tmp_path, base(pid), script=script, web=lambda q: requests.append(q) or []
+    ) as client:
+        mode(client, "public")
+        run = submit(client, base(pid), spec("public", "请公开搜索官方网站。", web_requested=True))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert not requests and "PrivateMarker" not in str(card)
+        assert card["questions"][0]["question_id"] == "public_terms"
+        client.post(
+            run + "/tool-response", json=reply(card, "public_terms", (), "FastAPI")
+        ).raise_for_status()
+        observed(client, run, "completed")
+    assert requests == ["FastAPI"]
+    first, after, again = script.requests
+    assert [m["role"] for m in after["messages"]] == ["system", "user"]
+    assert "PrivateMarker" not in str(after)
+    assert facts(after)["tool_results"][0]["tool"] == "ask_user"
+    assert again["messages"][-1]["tool_call_id"] == "yes"
+    with closing(connect(tmp_path)) as db:
+        row = db.execute("SELECT checkpoint FROM runtime_calls WHERE step='plan.0'").fetchone()
+        assert json.loads(row[0])["rejected"] == "web_search_not_allowed"
+        assert "PrivateMarker" not in row[0]
+        assert db.execute("SELECT count(*) FROM runtime_waits").fetchone()[0] == 1
+
+
+def test_hidden_search_cannot_start_a_clarification(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    requests = []
+    script = NativeScript([call("no", "search_web_summaries", query="PrivateMarker")])
+    with chat_client(
+        tmp_path, base(pid), script=script, web=lambda q: requests.append(q) or []
+    ) as client:
+        run = submit(client, base(pid), spec("private", "请解释当前问题。"))
+        observed(client, run, "failed")
+    assert not requests and len(script.requests) == 1
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("SELECT count(*) FROM runtime_waits").fetchone()[0] == 0
