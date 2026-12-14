@@ -6,11 +6,13 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, current_thread
+from time import monotonic
 from types import SimpleNamespace
 
 import pytest
 from e2e.study_provider import provider
+from pydantic import ValidationError
 from test_agent import envelope, output
 from test_app import project
 from test_study_engine import client
@@ -141,13 +143,17 @@ def test_expired_after_waiting_for_sql_lock(tmp_path, monkeypatch):
     from study_route import app
 
     moment = [1.0]
-    clock = SimpleNamespace(time=lambda: moment[0])
+    # Advance the publication lease without changing the worker's renewal clock.
+    clock = SimpleNamespace(time=lambda: moment[0], monotonic=monotonic)
     monkeypatch.setattr(store, "time", clock)
     monkeypatch.setattr(kernel, "time", clock)
     ready, release, trying, finished = Event(), Event(), Event(), Event()
     original_finish = kernel.TurnService.finish
+    publisher = None
 
     def gated(service, claim, result):
+        nonlocal publisher
+        publisher = current_thread()
         ready.set()
         assert release.wait(8)
         try:
@@ -165,9 +171,8 @@ def test_expired_after_waiting_for_sql_lock(tmp_path, monkeypatch):
 
     def connection(root):
         db = connect(root)
-        db.set_trace_callback(
-            lambda sql: trying.set() if release.is_set() and sql == "BEGIN IMMEDIATE" else None
-        )
+        if current_thread() is publisher and release.is_set():
+            db.set_trace_callback(lambda sql: trying.set() if sql == "BEGIN IMMEDIATE" else None)
         return db
 
     monkeypatch.setattr(app, "connect", connection)
@@ -183,6 +188,11 @@ def test_expired_after_waiting_for_sql_lock(tmp_path, monkeypatch):
                 lock.execute("BEGIN IMMEDIATE")
                 release.set()
                 assert trying.wait(4)
+                assert not finished.is_set()
+                lease = lock.execute(
+                    "SELECT lease_until FROM runtime_turns WHERE id=? AND phase='running'", (rid,)
+                ).fetchone()[0]
+                assert moment[0] < lease < 12.0
                 moment[0] = 12.0
         finally:
             release.set()
@@ -220,6 +230,11 @@ def test_native_queue_stays_owned_while_paused_or_missing(tmp_path):
 
 def test_generic_request_and_runtime_import_boundary():
     # The generic wire contract stays independent of the formal-study request.
+    task_options = {
+        "limits": {"max_model_calls": 1},
+        "selection": {"mode": "none"},
+        "recipient_revision": "r1",
+    }
     assert set(Submission.model_fields) == {
         "capability",
         "submission_id",
@@ -238,7 +253,16 @@ def test_generic_request_and_runtime_import_boundary():
         "attachment_ids",
         "materials_requested",
         "import_id",
+        *task_options,
     }
+    body = {"capability": "acceptance", "submission_id": "generic", "prompt": "x"}
+    plain = Submission(**body).model_dump(mode="json")
+    assert task_options.keys().isdisjoint(plain)
+    assert Submission(**body, **dict.fromkeys(task_options)).model_dump(mode="json") == plain
+    for name, value in task_options.items():
+        with pytest.raises(ValidationError, match="只有聊天任务"):
+            Submission(**body, **{name: value})
+
     forbidden = (
         "fastapi",
         "study_route.turns",
@@ -254,7 +278,7 @@ def test_generic_request_and_runtime_import_boundary():
             elif isinstance(node, ast.ImportFrom):
                 base = node.module or ""
                 if node.level >= 2:
-                    base = "zhibu." + base
+                    base = "study_route." + base
                 modules = [base, *[base.rstrip(".") + "." + alias.name for alias in node.names]]
             else:
                 continue
