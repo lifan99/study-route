@@ -96,3 +96,59 @@ export function taskCommands(project: string, session: string) {
     forget(id: string) { save(list().filter(c => c.command_id !== id)); },
   };
 }
+
+export type ChatDraft = {
+  prompt:string;
+  memory?:boolean;
+  recipientRevision?:string;
+  limits?:NonNullable<TaskCommand['limits']>;
+  editions?:Record<string,string>;
+};
+
+type Drafts = {current:ChatDraft; saved:ChatDraft[]};
+
+// A late admission error must not discard the next draft typed in the meantime.
+// These are editable, tab-local drafts, never requests to replay on reconnect.
+export function chatDrafts(storage:Storage, project:string, session:string) {
+  const suffix = JSON.stringify([project,session]);
+  const key = 'zhibu.chat.composer.' + suffix;
+  const legacy = 'zhibu.chat.draft.' + suffix;
+  function load():Drafts {
+    const raw = storage.getItem(key);
+    if (raw) {
+      try {
+        const state:Drafts = JSON.parse(raw);
+        if (typeof state?.current?.prompt === 'string' && Array.isArray(state.saved)) return state;
+      } catch { /* A previous browser entry may not be readable. */ }
+    }
+    return {current:{prompt:storage.getItem(legacy) || ''}, saved:[]};
+  }
+  function save(value:Drafts) {
+    storage.setItem(key,JSON.stringify(value));
+    storage.removeItem(legacy);
+    return value;
+  }
+  function occupied(draft:ChatDraft) {
+    return !!(draft.prompt || draft.limits || draft.memory !== undefined || draft.editions);
+  }
+  function restore(sent:ChatSubmission) {
+    const state = load();
+    const body = sent.body;
+    const draft:ChatDraft = {
+      prompt:String(body.prompt ?? ''), memory:body.memory !== false,
+      recipientRevision:body.recipient_revision as string | undefined,
+      limits:body.limits as ChatDraft['limits'],
+      editions:body.editions as ChatDraft['editions'],
+    };
+    return save(occupied(state.current)
+      ? {...state,saved:[...state.saved,draft]}
+      : {...state,current:draft});
+  }
+  function edit(index:number) {
+    const {current,saved} = load();
+    const [draft] = saved.splice(index,1);
+    if (occupied(current)) saved.push(current);
+    return save({current:draft,saved});
+  }
+  return {load,save,restore,edit};
+}

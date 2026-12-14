@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 import type { components } from '../../src/api/generated';
 import { progressPage } from './runPage';
 
@@ -475,4 +475,172 @@ test('待确认消息保留各自记忆选择，下一份草稿独立设定', as
   expect(api.posts[1].memory).toBeUndefined();
   await page.locator('.task-pending').filter({hasText:'不需要记忆'}).getByRole('button',{name:'按原编号补交'}).click();
   await expect.poll(() => api.posts[2]).toEqual(api.posts[0]);
+});
+
+const wake = (page: Page) => page.evaluate(() => window.dispatchEvent(new Event('focus')));
+const composer = (page:Page) => page.getByRole('textbox',{name:'消息',exact:true});
+
+test('接收方核对失败和变化时保留费用草稿，确认新接收方才发送', async ({page}) => {
+  const api = await scenario(page,[]);
+  api.recipient.cost_limit_available = true;
+  await page.goto(chat);
+  await page.getByText(/本次接收方与额度/).click();
+  const amount = page.getByLabel('费用（微单位）上限');
+  await amount.fill('1200');
+  await composer(page).fill('只查一篇');
+  await expect(button(page,'发送')).toBeEnabled();
+  const unavailable = (route:Route) => route.fulfill({status:503});
+  await page.route('**/chat-recipient',unavailable);
+  await wake(page);
+  await expect(button(page,'发送')).toBeDisabled();
+  await expect(amount).toHaveValue('1200');
+  await page.reload();
+  await expect(composer(page)).toHaveValue('只查一篇');
+  await expect(button(page,'发送')).toBeDisabled();
+  await page.unroute('**/chat-recipient',unavailable);
+  api.recipient = {...api.recipient,recipient:'新线路',revision:'r2',cost_limit_available:false};
+  await wake(page);
+  await page.getByText(/本次接收方与额度/).click();
+  await expect(amount).toHaveValue('1200');
+  await expect(button(page,'发送')).toBeDisabled();
+  api.recipient.cost_limit_available = true;
+  await wake(page);
+  await button(page,'已核对新接收方').click();
+  await expect(button(page,'发送')).toBeEnabled();
+  expect(api.posts).toHaveLength(0);
+  await button(page,'发送').click();
+  await expect.poll(() => api.posts[0]).toMatchObject({recipient_revision:'r2',limits:{max_microunits:1200},prompt:'只查一篇'});
+});
+
+test('初次核对失败的当前协议不能省略接收方，旧接口仍可普通聊天', async ({page}) => {
+  const api = await scenario(page,[]);
+  await page.route('**/chat-recipient',route => route.fulfill({status:503}));
+  await page.goto(chat);
+  await composer(page).fill('仅普通聊天');
+  await expect(button(page,'发送')).toBeDisabled();
+  await expect(page.getByText(/暂时无法核对接收方/)).toBeVisible();
+  await page.route('**/capabilities',route => route.fulfill({json:[{name:'chat',enabled:true,tools:[]}]}));
+  await page.route('**/chats/s/tasks',route => route.fulfill({status:404}));
+  await page.reload();
+  await button(page,'发送').click();
+  await expect.poll(() => api.posts.length).toBe(1);
+  expect(api.posts[0]).not.toHaveProperty('recipient_revision');
+});
+
+test('撤权时材料读取失败仍立即遮住旧来源，历史失败后同一范围也会重试', async ({page}) => {
+  const api = await scenario(page);
+  api.history = [{...saved('first'),task_id:'a',text:'私有的旧答复',
+    file_sources:[{file_id:'f',path:'私有文件.md',version:1,offset:0,quote:'旧引文',citation_index:0}]}];
+  await page.goto(chat);
+  await expect(page.getByText('私有的旧答复')).toBeVisible();
+  await expect(page.getByText(/私有文件.md/)).toBeVisible();
+  let release!:()=>void;
+  const gate = new Promise<void>(resolve => {release = resolve;});
+  let started = false;
+  api.tasks = [{...proposal,goal:null,pending:null,allowed:['cancel'],scope_diff:['files'],scope_digest:'b'.repeat(64)}];
+  api.history = [{...saved('first'),task_id:'a',text:'',notice:'当前无权查看旧来源'}];
+  await page.route('**/materials',route => route.fulfill({status:503}));
+  await page.route('**/chats/s',async route => {
+    started = true; await gate;
+    return route.fulfill({status:503});
+  },{times:1});
+  await wake(page);
+  await expect.poll(() => started).toBe(true);
+  await expect(page.getByText(/私有的旧答复|私有文件.md|旧引文/)).toHaveCount(0);
+  await expect(page.locator('a[href*="/workspace-files/f"]')).toHaveCount(0);
+  release();
+  await expect(page.getByText('当前无权查看旧来源')).toBeVisible();
+  await expect(page.getByText(/私有的旧答复|私有文件.md|旧引文/)).toHaveCount(0);
+});
+
+test('延迟 409 时保留前后两份草稿，切换编辑不能自动补交或放宽额度', async ({page}) => {
+  const api = await scenario(page,[]);
+  let release!:()=>void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/runs/activity',async route => {
+    api.posts.push(route.request().postDataJSON());
+    await gate;
+    return route.fulfill({status:409,json:{detail:'接收方已改变'}});
+  });
+  await page.goto(chat);
+  await page.getByText(/本次接收方与额度/).click();
+  await page.getByLabel('模型调用上限').fill('2');
+  await composer(page).fill('问题甲');
+  await button(page,'发送').click();
+  await expect.poll(() => api.posts.length).toBe(1);
+  await composer(page).fill('问题乙');
+  await page.getByLabel('模型调用上限').fill('5');
+  release();
+  await expect(button(page,'编辑这条草稿')).toBeVisible();
+  await expect(composer(page)).toHaveValue('问题乙');
+  await page.reload();
+  await button(page,'编辑这条草稿').click();
+  await expect(composer(page)).toHaveValue('问题甲');
+  await expect(page.getByLabel('模型调用上限')).toHaveValue('2');
+  await button(page,'编辑这条草稿').click();
+  await expect(composer(page)).toHaveValue('问题乙');
+  await expect(page.getByLabel('模型调用上限')).toHaveValue('5');
+  await expect(button(page,'按原编号补交')).toHaveCount(0);
+  expect(api.posts).toHaveLength(1);
+});
+
+for (const conflict of [false,true]) {
+  test('队列中断时收起操作，重连恢复原修订和文字 · ' + (conflict ? '409 后' : '编辑中'), async ({page}) => {
+    const api = await scenario(page);
+    api.history = [];
+    await page.goto(chat);
+    await button(page,conflict ? '补充要求' : '修改目标').click();
+    const input = page.getByRole('textbox',{name:conflict ? '补充内容' : '完整目标'});
+    await input.fill('尚未送达的文字');
+    const unavailable = (route:Route) => route.fulfill({status:503});
+    await page.route('**/chats/s/tasks',unavailable);
+    if (conflict) {
+      api.reply = () => 409;
+      await button(page,'提交补充').click();
+    } else await wake(page);
+    await expect(button(page,'刷新任务')).toBeVisible();
+    await expect(input).toHaveCount(0);
+    await expect(button(page,'确认覆盖这一版')).toHaveCount(0);
+    await expect(page.getByText(/复习清单.md|更新本周进度/)).toHaveCount(0);
+    api.tasks = [{...proposal,...paused,revision:7,goal:'新目标'}];
+    await page.unroute('**/chats/s/tasks',unavailable);
+    await button(page,'刷新任务').click();
+    await expect(input).toHaveValue('尚未送达的文字');
+    await expect(button(page,conflict ? '提交补充' : '提交新目标')).toBeDisabled();
+    await expect(button(page,'已核对最新目标')).toBeVisible();
+    expect(api.commands).toHaveLength(conflict ? 1 : 0);
+    expect(api.writes).toEqual([]);
+  });
+}
+
+test('继续任务遇接收方失联也保留费用上限', async ({page}) => {
+  const api = await scenario(page,[{...proposal,...paused}]);
+  api.recipient.cost_limit_available = true;
+  await page.goto(chat);
+  await button(page,'调整额度').click();
+  const amount = page.locator('.task-options').getByLabel('费用（微单位）上限');
+  await amount.fill('125');
+  const unavailable = (route:Route) => route.fulfill({status:503});
+  await page.route('**/chat-recipient',unavailable);
+  await wake(page);
+  await expect(button(page,'按此额度继续')).toBeDisabled();
+  await expect(amount).toHaveValue('125');
+  await page.unroute('**/chat-recipient',unavailable);
+  await wake(page);
+  await button(page,'按此额度继续').click();
+  await expect.poll(() => api.commands[0]).toMatchObject({kind:'resume',task_id:'a',limits:{max_microunits:125}});
+});
+
+test('首屏队列已撤权时重读更早返回的历史', async ({page}) => {
+  const api = await scenario(page,[{...proposal,...paused,scope_diff:['files'],goal:null}]);
+  api.history = [{...saved('first'),task_id:'a',text:'失效的旧回答'}];
+  let release!:()=>void;
+  const gate = new Promise<void>(resolve => {release = resolve;});
+  await page.route('**/chats/s/tasks',async route => {await gate; return route.fallback();});
+  await page.goto(chat);
+  await expect(page.getByText('失效的旧回答')).toBeVisible();
+  api.history = [{...saved('first'),task_id:'a',text:'',notice:'已撤回授权'}];
+  release();
+  await expect(page.getByText('失效的旧回答')).toHaveCount(0);
+  await expect(page.getByText('已撤回授权')).toBeVisible();
 });

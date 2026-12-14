@@ -11,7 +11,7 @@ type Step = components['schemas']['ProgressStep'];
 export type TaskPanelProps = {
   items:TaskView[];
   onCommand:(cmd:TaskCommand)=>Promise<void>;
-  project:string; session:string; recipient?:ChatRecipientStatus;
+  project:string; session:string; recipient?:ChatRecipientStatus; unverified?:boolean;
   refresh:()=>Promise<void>; pending:TaskCommand[]; forget:(id:string)=>void;
 };
 
@@ -42,7 +42,7 @@ function Results({task,project,session}: {task:TaskView; project:string; session
   });
 }
 
-function TaskRow({task, owner, project, session, onCommand, refresh, recipient, pending, forget}:
+function TaskRow({task, owner, project, session, onCommand, refresh, recipient, pending, forget, unverified}:
   Omit<TaskPanelProps,'items'> & {task:TaskView; owner?:TaskView}) {
   const base = projectUrl(project);
   const run = task.current_turn_id;
@@ -50,16 +50,20 @@ function TaskRow({task, owner, project, session, onCommand, refresh, recipient, 
   const [edit,setEdit] = useState<{kind:'add'|'replace'; revision:number}>();
   const [text,setText] = useState('');
   const [options,setOptions] = useState<'authorize'|'limits'>();
+  const [limits,setLimits] = useState<NonNullable<TaskCommand['limits']>>();
   const [problem,setProblem] = useState('');
   const [busy,setBusy] = useState(false);
   const sending = useRef(false);
-  const {page,error,reconnect} = useRunProgress(base,'activity',task.active ? run : null);
+  const {page,error,reconnect} = useRunProgress(base,'activity',task.active && !unverified ? run : null);
   const runtime = page?.chat_runtime;
   const stale = !!page && !page.has_more && (page.current_turn_id !== run || page.task_id !== task.task_id
     || page.reason === 'continued' || (task.state === 'waiting_input' && page.state !== 'waiting'));
   useEffect(() => {
     if (stale) void refresh();
   },[stale,refresh]);
+  // This row is keyed by task inside the keyed session. Keep its draft and
+  // original revision mounted, but expose no stale fields or controls.
+  if (unverified) return null;
   const card = task.pending;
   const verified = card && !error && !stale && task.active && !task.pause_reason && !task.scope_diff.length
     && allowed('tool-response') && task.state === 'waiting_input' && page && !page.has_more
@@ -84,7 +88,7 @@ function TaskRow({task, owner, project, session, onCommand, refresh, recipient, 
     try {
       await onCommand(cmd);
       if (cmd.kind === 'amend') { setEdit(undefined); setText(''); }
-      if (cmd.kind === 'resume') setOptions(undefined);
+      if (cmd.kind === 'resume') { setOptions(undefined); setLimits(undefined); }
     } catch (e) { setProblem(message(e)); }
     finally { sending.current = false; setBusy(false); }
   }
@@ -142,7 +146,7 @@ function TaskRow({task, owner, project, session, onCommand, refresh, recipient, 
         <button onClick={() => send('prioritize',{other_task_id:task.task_id},owner)}>先做这项</button>}
       {allowed('pause') && <button onClick={() => send('pause')}>暂停</button>}
       {allowed('resume') && <>
-        {!needsConsent && <button onClick={() => send('resume')}>继续任务</button>}
+        {!needsConsent && !limits && <button onClick={() => send('resume')}>继续任务</button>}
         <button onClick={() => setOptions(options === 'authorize' ? undefined : 'authorize')}>核对本任务授权</button>
         {!needsConsent && <button onClick={() => setOptions(options === 'limits' ? undefined : 'limits')}>调整额度</button>}
       </>}
@@ -165,7 +169,7 @@ function TaskRow({task, owner, project, session, onCommand, refresh, recipient, 
     </form>}
     {allowed('resume') && options && <TaskOptions key={task.scope_digest + viewOptions} project={project}
       session={session} task={task} recipient={recipient} authorize={viewOptions === 'authorize'}
-      busy={busy} submit={input => send('resume',input)} />}
+      busy={busy} limits={limits} onLimits={setLimits} submit={input => send('resume',input)} />}
   </article>;
 }
 

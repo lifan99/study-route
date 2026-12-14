@@ -55,9 +55,11 @@ export function useRunProgress(project: string, kind: RunKind, id: string | null
 
 // The queue owns the task revision and the current turn. Event cursors stay
 // local to one turn. In particular, a stale history page cannot approve a card.
-export function useTaskQueue(project:string, session:string, readOnly:boolean, onChanged:()=>void) {
+export function useTaskQueue(project:string, session:string, readOnly:boolean, onChanged:(invalidate?:boolean)=>void) {
   const [items,setItems] = useState<TaskView[]>([]);
   const [recipient,setRecipient] = useState<ChatRecipientStatus>();
+  const [recipientVerified,setRecipientVerified] = useState(false);
+  const failed = useRef(false);
   const [error,setError] = useState('');
   const journal = useMemo(() => taskCommands(project,session), [project,session]);
   const [pending,setPending] = useState(journal.list);
@@ -80,18 +82,35 @@ export function useTaskQueue(project:string, session:string, readOnly:boolean, o
       setItems(tasks);
       setError('');
       // Scope withdrawal may not emit a turn event or increment the revision.
-      if (prior && (prior.length !== tasks.length || tasks.some(t => {
+      const invalidate = failed.current || (prior && prior.length > tasks.length) || tasks.some(t => {
         const old = index.get(t.task_id);
-        return old?.current_turn_id !== t.current_turn_id || old?.state !== t.state
-          || old?.scope_digest !== t.scope_digest || JSON.stringify(old?.results) !== JSON.stringify(t.results);
+        // The first queue response may already supersede the first history read.
+        if (!old) return t.scope_diff.some(k => k !== 'budget') || t.results.some(r => r.visible === false);
+        return old.scope_digest !== t.scope_digest || JSON.stringify(old.results) !== JSON.stringify(t.results);
+      });
+      if (invalidate) {
+        setRecipientVerified(false);
+        onChanged(true);
+      } else if (prior && (prior.length !== tasks.length || tasks.some(t => {
+        const old = index.get(t.task_id);
+        return old?.current_turn_id !== t.current_turn_id || old?.state !== t.state;
       }))) onChanged();
+      failed.current = false;
       const status = await request<ChatRecipientStatus>(projectUrl(project) + '/chat-recipient',
         {signal,cache:'no-store'}).catch(() => undefined);
-      if (current()) setRecipient(status);
+      if (current()) {
+        // Keep the last display and the form. A failed lookup cannot authorize a send.
+        if (status) setRecipient(status);
+        setRecipientVerified(!!status?.revision && !!status.task_limits);
+      }
     } catch (e) {
       if (!current()) return;
       // Existing read-only histories may predate session tasks.
-      if (last.current || !(e instanceof ApiError && e.status === 404)) setError(message(e));
+      if (last.current || !(e instanceof ApiError && e.status === 404)) {
+        setError(message(e));
+        setRecipientVerified(false);
+        failed.current = true;
+      }
     }
   },[project,session,onChanged]);
 
@@ -153,6 +172,6 @@ export function useTaskQueue(project:string, session:string, readOnly:boolean, o
       const result = replies[t.task_id];
       return result?.explanation && result.revision === t.revision ? {...t,explanation:result.explanation} : t;
     }),
-    refresh,send,pending,forget,error,recipient,
+    refresh,send,pending,forget,error,recipient,recipientVerified,
   };
 }

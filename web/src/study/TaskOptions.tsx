@@ -13,23 +13,21 @@ function amounts(value: unknown): Limits {
   return value && typeof value === 'object' ? value as Limits : {};
 }
 
-export function readLimits(form: HTMLFormElement): Limits | undefined {
-  const data = new FormData(form);
-  const result: Limits = {};
-  for (const field of limitKeys) {
-    const value = data.get(field);
-    if (value) result[field] = Number(value);
-  }
-  return Object.keys(result).length ? result : undefined;
-}
-
-export function LimitInputs({current, priced}: {current:Limits; priced?:boolean | null}) {
+export function LimitInputs({current, priced, draft, onChange}: {
+  current:Limits; priced?:boolean | null; draft?:Limits; onChange:(limits:Limits | undefined)=>void;
+}) {
   return <>
     <div className="task-limits">
-      {limitKeys.filter(k => k !== 'max_microunits' || priced).map(k => <label key={k}>
+      {limitKeys.filter(k => k !== 'max_microunits' || priced || draft?.max_microunits != null).map(k => <label key={k}>
         {labels[k]}上限
         <input name={k} type="number" min={k.endsWith('tokens') ? 1 : 0} max={maxima[k] ?? 65536}
-          step={1} placeholder={String(current[k] ?? '未设置')} />
+          step={1} placeholder={String(current[k] ?? '未设置')}
+          value={draft?.[k] ?? ''} onChange={event => {
+            const next = {...draft};
+            if (event.target.value) next[k] = Number(event.target.value);
+            else delete next[k];
+            onChange(Object.keys(next).length ? next : undefined);
+          }} />
       </label>)}
     </div>
     <small>留空沿用当前上限。调整只对这项任务生效，已用额度仍会计入。
@@ -82,7 +80,8 @@ function useCurrentLibraries(project:string, session:string, enabled:boolean) {
   return libraries;
 }
 
-export function TaskOptions({project,session,task,recipient,authorize,busy,submit}: {
+export function TaskOptions({project,session,task,recipient,authorize,busy,limits,onLimits,submit}: {
+  limits?:Limits; onLimits:(limits:Limits | undefined)=>void;
   project:string; session:string; task:TaskView; recipient?:ChatRecipientStatus; authorize:boolean; busy:boolean;
   submit:(options:Partial<TaskCommand>)=>void;
 }) {
@@ -90,12 +89,13 @@ export function TaskOptions({project,session,task,recipient,authorize,busy,submi
   const [mode,setMode] = useState<LibrarySelection['mode'] | ''>('');
   const [selected,setSelected] = useState<string[]>([]);
   const approved = !!recipient?.enabled && !!recipient.recipient && recipient.revision === task.recipient_revision;
-  const ready = !authorize || (approved && mode && (mode !== 'selected' || selected.length > 0));
+  const ready = recipient?.revision === task.recipient_revision
+    && (limits?.max_microunits == null || recipient.cost_limit_available)
+    && (!authorize || (approved && mode && (mode !== 'selected' || selected.length > 0)));
   function apply(e:FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!ready || busy) return;
     const data = new FormData(e.currentTarget);
-    const limits = readLimits(e.currentTarget);
     submit({
       ...(limits && {limits}),
       ...(authorize && mode && {
@@ -127,7 +127,7 @@ export function TaskOptions({project,session,task,recipient,authorize,busy,submi
       <label className="settings-checkbox"><input type="checkbox" name="web" />允许本任务按工作区设置查询网页</label>
     </>}
     <LimitInputs current={{...current,max_microunits:typeof task.budget.max_microunits === 'number' ? task.budget.max_microunits : null}}
-      priced={recipient?.cost_limit_available} />
+      priced={recipient?.cost_limit_available} draft={limits} onChange={onLimits} />
     <button className="primary" disabled={busy || !ready}>{authorize ? '确认授权并继续' : '按此额度继续'}</button>
   </form>;
 }
