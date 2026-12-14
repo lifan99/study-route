@@ -93,3 +93,33 @@ export function post<T>(url: string, body: unknown): Promise<T> {
 export function message(error: unknown): string {
   return error instanceof Error ? error.message : '操作未完成，请重试。';
 }
+
+export type TaskView = Schemas['TaskView'];
+export type TaskList = Schemas['TaskList'];
+export type TaskCommand = Schemas['TaskCommand'];
+export type ChatRecipientStatus = Schemas['RecipientStatus'];
+
+// FastAPI decodes path separators before matching a route. Keep legacy session
+// IDs such as team/tasks in the query for history, listing and commands alike.
+function chatUrl(pid: string, sid: string, tasks: boolean, suffix: string, query: Record<string,string>) {
+  const params = new URLSearchParams();
+  const slash = sid.includes('/');
+  if (slash) params.set('session_id',sid);
+  for (const [key,value] of Object.entries(query)) params.set(key,value);
+  const path = slash ? (tasks ? '/chat-tasks' : '/chat-history')
+    : '/chats/' + encodeURIComponent(sid) + (tasks ? '/tasks' : '');
+  return projectUrl(pid) + path + suffix + (params.size ? '?' + params : '');
+}
+
+export function chatHistoryUrl(pid: string, sid: string, query: Record<string,string> = {}) {
+  return chatUrl(pid,sid,false,'',query);
+}
+
+export function listTasks(pid: string, sid: string, signal?: AbortSignal): Promise<TaskList> {
+  return request<TaskList>(chatUrl(pid,sid,true,'',{}), {signal, cache:'no-store'});
+}
+
+export function commandTask(pid: string, sid: string, cmd: TaskCommand): Promise<TaskView> {
+  const suffix = '/' + encodeURIComponent(cmd.task_id) + '/commands';
+  return post<TaskView>(chatUrl(pid,sid,true,suffix,{}), cmd);
+}

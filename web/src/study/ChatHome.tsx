@@ -65,7 +65,10 @@ export function ChatHome({project, session, anchor, onPosition, readOnly}: {
     <nav className="actions chat-navigation" aria-label="聊天导航">
         <a className="primary" href={studyLink(project.id, 'learn', {...here, topic})}>去学习</a>
         <label>学习主题（可选）<input maxLength={120} value={topic} onChange={e => setTopicDraft({session, text: e.target.value})} /></label>
-        <a href={projectLink(project.id, 'activities')}>学习活动与作品</a></nav>
+        <a href={projectLink(project.id, 'activities')}>学习活动与作品</a>
+        {!readOnly && session && <button className="quiet"
+          onClick={() => document.getElementById('chat-composer')?.focus()}>写消息</button>}
+    </nav>
     <div className="actions">
       <label>聊天会话 <select value={'chat:' + session} onChange={e => {
         const value = e.target.value;

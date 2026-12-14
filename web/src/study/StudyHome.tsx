@@ -96,9 +96,9 @@ export function StudyHome({project, modelStatus, origin, path, handoff}: {projec
       const [fresh, docs] = await Promise.all([request<Home>(url), request<Material[]>(base + '/materials')]);
       const next = fresh.next;
       if (!next?.card || !fresh.path_id || fresh.path_id !== home.path_id ||
-        next.card.question_id !== shown.card?.question_id || next.session_id !== shown.session_id ||
+        next.objective_id !== shown.objective_id || next.card.question_id !== shown.card?.question_id || next.session_id !== shown.session_id ||
         next.reason !== shown.reason || next.parent_id !== shown.parent_id || next.paper_id !== shown.paper_id) {
-        setHome(fresh);
+        setHome(handoff ? null : fresh);
         throw new Error('路径或原题已变化，请重新选择。');
       }
       if (next.session_id) {
@@ -117,7 +117,7 @@ export function StudyHome({project, modelStatus, origin, path, handoff}: {projec
       let parent: string | null = null;
       if (next.paper_id) {
         paper = await request<Paper>(base + '/quizzes/' + encodeURIComponent(next.paper_id));
-        if (!paper.questions.some(q => q.question_id === next.card!.question_id)) throw new Error('找不到原题');
+        if (!paper.questions.some(q => q.question_id === next.card!.question_id && q.objective_id === next.objective_id)) throw new Error('找不到原题');
       } else {
         const snap = await request<Snapshot>(base + '?objective_id=' + encodeURIComponent(next.objective_id));
         if (snap.question?.question_id !== next.card.question_id || snap.in_reply_to !== next.parent_id) throw new Error('原题已更新，请重新选择。');

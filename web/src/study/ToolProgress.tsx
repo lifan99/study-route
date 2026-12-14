@@ -24,15 +24,16 @@ const stepLabels: Record<Schemas['ProgressStep']['status'], string> = {
 const areas = {file:'工作区文件', workspace_memory:'工作区记忆', personal_memory:'个人记忆'};
 const operations = {create:'新建', append:'追加', overwrite:'覆盖', delete:'删除'};
 
-function Plan({plan, stopped}: {plan: Schemas['PlanProgress']; stopped: boolean}) {
+export function Plan({plan, stopped, suspended}: {plan: Schemas['PlanProgress']; stopped: boolean; suspended?: boolean}) {
   const done = plan.steps.filter(step => step.status === 'completed').length;
   return <details className="tool-plan" open>
-    <summary>本轮计划 <span aria-live="polite">已完成 {done}/{plan.steps.length} 项</span></summary>
+    <summary>{suspended === undefined ? '本轮计划' : '任务计划'} <span aria-live="polite">已完成 {done}/{plan.steps.length} 项</span></summary>
     {plan.reason && <p>调整原因 · {plan.reason}</p>}
     <ol>
       {plan.steps.map(({status, text}, index) => <li key={index} data-state={status}
-        aria-current={status === 'running' ? 'step' : undefined}>
-        <span>{stopped && status === 'pending' ? '未完成' : stepLabels[status]}</span>
+        aria-current={!suspended && status === 'running' ? 'step' : undefined}>
+        <span>{suspended && status === 'running' ? '上次进度'
+          : stopped && status === 'pending' ? '未完成' : stepLabels[status]}</span>
         {text}
       </li>)}
     </ol>
@@ -105,14 +106,16 @@ function Decision({preview, submit}: {preview: Preview; submit: (body: Reply, ev
 
 // Runtime receipts deliberately retain fewer fields than file management responses.
 type Receipt = Pick<Schemas['FileReceipt'], 'effect_id' | 'version'> & {
-  area: Preview['area']; operation: Preview['operation']; target?: string;
-} & ({area:'file'; file_id:string} | {area:'personal_memory' | 'workspace_memory'; memory_id:string; duplicate:boolean; can_undo?:boolean});
+  area: Preview['area']; operation: Preview['operation']; target?: string; needs_revision?: boolean;
+  visible?: boolean; can_open?: boolean;
+} & ({area:'file'; file_id?:string} | {area:'personal_memory' | 'workspace_memory'; memory_id:string; duplicate:boolean; can_undo?:boolean});
 
 function isReceipt(data: Record<string, unknown>): data is Receipt {
   const id = data.area === 'file' ? data.file_id : data.memory_id;
+  const hidden = data.area === 'file' && data.can_open === false && data.applied === true;
   return typeof data.area === 'string' && Object.hasOwn(areas, data.area)
     && typeof data.operation === 'string' && Object.hasOwn(operations, data.operation)
-    && typeof data.effect_id === 'string' && !!data.effect_id && typeof id === 'string' && !!id
+    && typeof data.effect_id === 'string' && !!data.effect_id && (hidden || (typeof id === 'string' && !!id))
     && typeof data.version === 'number' && Number.isSafeInteger(data.version) && data.version > 0
     && (data.target === undefined || typeof data.target === 'string')
     && (data.area === 'file' || typeof data.duplicate === 'boolean');
@@ -123,11 +126,15 @@ function Applied({base, receipt, undo, result, disabled}: {
 }) {
   const {area, operation, version, effect_id} = receipt;
   if (area === 'file') {
-    const url = workspaceFileUrl(base, receipt.file_id, version);
-    const title = receipt.target || areas.file;
+    const url = receipt.file_id && receipt.can_open !== false && receipt.visible !== false && operation !== 'delete'
+      ? workspaceFileUrl(base, receipt.file_id, version) : null;
+    const hidden = receipt.visible === false || (receipt.can_open === false && receipt.visible !== true);
+    const title = hidden ? areas.file : receipt.target || areas.file;
     return <div className="tool-receipt">
-      <Icon name="file" /><span>{operation === 'create' ? '已保存' : '已' + operations[operation]} · {title} · 版本 {version}</span>
-      {operation !== 'delete' && <>
+      <Icon name="file" /><span>{hidden ? '文件操作已生效，当前不可打开'
+        : (operation === 'create' ? '已保存' : '已' + operations[operation]) + ' · ' + title} · 版本 {version}
+        {receipt.needs_revision && ' · 来源有变，需要修订'}</span>
+      {url && <>
         <SourceLink title={title} href={url}>打开</SourceLink>
         <a href={url + '?download=true'} download><Icon name="download" size={14} /> 下载</a>
       </>}

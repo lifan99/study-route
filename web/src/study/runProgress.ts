@@ -1,4 +1,4 @@
-import { post } from '../api/client.ts';
+import { post, type TaskView } from '../api/client.ts';
 import type { components } from '../api/generated';
 
 export type RunPage = components['schemas']['RunPage'];
@@ -14,6 +14,7 @@ export const runStates: Record<RunState, string> = {
 };
 
 export const runReasons: Record<string, string> = {
+  waiting_model:'当前模型仅支持普通聊天。请更换支持工具调用的模型。', model_output_invalid:'模型答复未通过核验',
   budget_exhausted: '已达到本次运行的执行上限', model_unavailable: '模型暂时不可用',
   invalid_output: '生成内容未通过核对', source_gap: '报告有来源缺口', chapter_gap: '教材有未完成章节',
   unverified_evidence: '回答的引句或结论未通过原文核对',
@@ -26,6 +27,25 @@ export const runReasons: Record<string, string> = {
   worker_lost: '执行者租约已到期',
   execution_failed: '处理未能完成', confirm_proposal: '请确认成书提案', confirm_outline: '请确认目录',
 };
+
+export function runLabel(state:RunState,reason?:string | null) {
+  if (reason === 'continued') return '已转入下一回合';
+  if (reason === 'partial') return runStates.partial;
+  return runStates[state];
+}
+
+export function taskState(task:TaskView) {
+  if (task.pause_reason) {
+    if (task.state === 'running') return '正在暂停';
+    if (task.pause_reason === 'restart') return '等待继续';
+    if (task.pause_reason === 'preempted') return '插队暂停';
+    if (task.pause_reason === 'authorization') return '等待核对授权';
+    return '已暂停';
+  }
+  if (task.state === 'reconciliation_required') return '结果待核对';
+  if (task.state === 'waiting_input') return task.pending?.kind === 'decision' ? '等待确认' : '等待回应';
+  return runLabel(task.state as RunState,task.reason) || '待核对';
+}
 
 export function runUrl(project: string, kind: RunKind, id: string) {
   return project + '/runs/' + kind + '/' + encodeURIComponent(id);

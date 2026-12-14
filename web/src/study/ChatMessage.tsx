@@ -7,10 +7,11 @@ import { ChatFileSources, ChatWebSources, type ChatFileSource, type ChatWebSourc
 import { Sources } from './Feedback';
 import { RunStatus } from './RunStatus';
 import { ToolProgress } from './ToolProgress';
-import { runStates, runUrl, type ChatRuntimeStatus, type RunState } from './runProgress';
+import { runLabel, runUrl, type ChatRuntimeStatus, type RunState } from './runProgress';
 import { useRunProgress } from './useRunProgress';
 
 export type SavedChat = {
+  task_id?:string | null; current_turn_id?:string | null;
   id: string; request_id: string; prompt: string; state: RunState; text: string | null;
   chat_runtime?: ChatRuntimeStatus | null; file_sources?: ChatFileSource[];
   visual_sources?: {material_id: string; version: string; page: number}[];
@@ -25,26 +26,32 @@ export type SavedChat = {
 function interactionVersion(status?: ChatRuntimeStatus | null) {
   return JSON.stringify([
     status?.pending?.wait_id, status?.pending?.expected_revision, status?.plan?.revision,
-    status?.effects?.map(effect => [effect.effect_id, !!effect.target]),
+    status?.effects?.map(effect => [effect.effect_id, !!effect.target, effect.can_open]),
   ]);
 }
 
-export function ChatMessage({project, item, refresh, learnHref, handoffHref, isOrigin}: {
+export function ChatMessage({project, item, refresh, learnHref, handoffHref, isOrigin, taskSettled}: {
+  taskSettled?: boolean;
   handoffHref?: string; isOrigin: boolean; learnHref: string; project: string; item: SavedChat; refresh: (id: string) => Promise<void>;
 }) {
   const base = projectUrl(project);
-  const terminal = ['completed', 'canceled', 'partial'].includes(item.state);
+  // Current task controls live only in the session queue, including when the
+  // original message is on a different history page or belongs to an old turn.
+  const terminal = !!item.task_id || ['completed', 'canceled', 'partial'].includes(item.state);
   const {page, events, error, reconnect} = useRunProgress(base, 'activity', terminal ? null : item.id);
   const [problem, setProblem] = useState('');
   const [historyError, setHistoryError] = useState('');
   const [historyAttempt, setHistoryAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [answer, setAnswer] = useState('');
-  const controls = terminal ? item.chat_runtime : page?.chat_runtime;
+  const controls = item.task_id ? null : terminal ? item.chat_runtime : page?.chat_runtime;
   const pending = controls?.pending;
   // Revocation can remove a card without adding an event. Re-read the history projection too.
   const version = interactionVersion(controls);
-  const revision = page && !page.has_more ? page.last_seq + ':' + version : null;
+  // The first history and task reads can straddle completion. Refresh only
+  // the affected row, even if the final queue snapshot never changes again.
+  const stale = taskSettled && ['running','queued','waiting','interrupted'].includes(item.state);
+  const revision = stale ? 'settled' : page && !page.has_more ? page.last_seq + ':' + version : null;
   const synced = terminal || (!historyError && revision !== null && version === interactionVersion(item.chat_runtime));
   useEffect(() => {
     if (revision === null) return;
@@ -113,7 +120,7 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
       editions={item.editions} onOpen={() => void refresh(item.id).catch(e => setProblem(message(e)))} />
     {page ? <RunStatus page={page} events={events} error={error}
       stateText={unknown ? '结果待核对，系统不会自动重发' : undefined} />
-      : <small>{error || runStates[item.state]}</small>}
+      : !item.task_id && <small>{error || runLabel(item.state,item.reason)}</small>}
     {waiting && !item.notice && <label>补充说明
       <input maxLength={2000} value={answer} onChange={e => setAnswer(e.target.value)} />
       <button disabled={!answer.trim()} onClick={() => void command('answer')}>继续本次问答</button>

@@ -48,7 +48,8 @@ def source_library_routes(open_db, root: Path, max_bytes: int) -> APIRouter:
     personal = "/source-libraries"
     item = personal + "/{lid}"
     project = "/projects/{project_id}"
-    choice = project + "/chat-library-selection/{sid}"
+    # This prefix has no child routes. Old session IDs may contain slashes.
+    choice = project + "/chat-library-selection/{sid:path}"
 
     @router.get("/workspace-default")
     def initial():
@@ -217,12 +218,12 @@ def source_library_routes(open_db, root: Path, max_bytes: int) -> APIRouter:
         return access(project_id)
 
     @router.get(choice)
-    def get_selection(project_id: str, sid: str):
+    def get_selection(project_id: str, sid: Identifier):
         with closing(open_db()) as db:
             return selection.selection(db, project_id, sid)
 
     @router.put(choice)
-    def set_choice(project_id: str, sid: str, body: Choice):
+    def set_choice(project_id: str, sid: Identifier, body: Choice):
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             selection.set_selection(db, project_id, sid, body.mode, body.library_ids)

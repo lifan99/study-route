@@ -38,9 +38,11 @@ def activity_routes(
     r = APIRouter(prefix="/api/projects/{project_id}")
 
     from study_route.activities.chat_turn import ChatGateway
+    from study_route.agent.chat_model import supports_native
     from study_route.api.chat_history import history_routes
     from study_route.api.chat_tasks import task_routes
     from study_route.runtime.gateway import GatewayCapability
+    from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 
     chat = runtime.capabilities.get("chat")
     gateway = (
@@ -65,11 +67,18 @@ def activity_routes(
         with closing(open_db()) as db:
             store.get_project(db, project_id)
         efforts = reasoning_efforts(project_id)
+        native = {}
+        if gateway and gateway.tool_protocol_version == NATIVE_TOOL_PROTOCOL and gateway.model:
+            model = gateway.model
+            native["native_tools"] = supports_native(
+                model.route_id, model.model, model.config_revision
+            )
         return [
             {
                 "name": name,
                 "enabled": name in enabled,
                 "tools": sorted(tools & {"materials", *providers}),
+                **(native if name == "chat" else {}),
                 **({"reasoning_efforts": efforts} if name == "chat" and efforts else {}),
             }
             for name, tools in jobs.TOOLS.items()

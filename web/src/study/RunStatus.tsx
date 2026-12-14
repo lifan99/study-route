@@ -1,4 +1,4 @@
-import { runReasons, runStates, type RunPage } from './runProgress';
+import { runLabel, runReasons, type RunPage } from './runProgress';
 
 export function RunStatus({page, events, error, reasonText, stateText}: {
   page: RunPage | null;
@@ -22,13 +22,13 @@ export function RunStatus({page, events, error, reasonText, stateText}: {
   </>;
   return <>
     {page && <p role="status">
-      {stateText ?? runStates[page.state]}
+      {stateText ?? runLabel(page.state,page.reason)}
       {compact ? reason && ' · ' + reason : <> · {details}</>}
     </p>}
     {(events.length > 0 || compact) && <details>
       <summary>最近状态变化</summary>
       {compact && <p>{details}</p>}
-      {events.length > 0 && <ol start={events[0].seq}>{events.map(event => <li key={event.seq}>{runStates[event.state]}</li>)}</ol>}
+      {events.length > 0 && <ol start={events[0].seq}>{events.map(event => <li key={event.seq}>{runLabel(event.state,event.seq === page?.last_seq ? page.reason : null)}</li>)}</ol>}
     </details>}
     {error && <p role="alert">{error}</p>}
   </>;

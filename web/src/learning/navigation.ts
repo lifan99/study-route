@@ -73,7 +73,7 @@ export function projectRoute(hash: string) {
     const session = view === 'chat' ? params.get('session') : null;
     return {
       id, view, params, pathId, create, handoff, origin,
-      session: session && /^[\w-]{1,128}$/.test(session) ? session : null,
+      session: session && session.length <= 128 ? session : null,
       href,
     };
   } catch {

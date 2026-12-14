@@ -742,3 +742,50 @@ def test_slash_sessions_do_not_shadow_tasks_or_history(tmp_path):
             assert result["pause_reason"] == "user"
             assert c.post(path, params=params, json=body).json() == result
         assert listing(c, url, "team") == [original]
+
+
+def test_chat_capability_checks_native_configuration_without_dispatch(tmp_path):
+    from dataclasses import replace
+
+    from test_native_gateway import route
+
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    script = NativeScript([])
+    known = route(script)
+
+    def chat(client):
+        caps = client.get(url + "/capabilities").raise_for_status().json()
+        return next(cap for cap in caps if cap["name"] == "chat")
+
+    for model, supported in [(known, True), (replace(known, config_revision="unknown"), False)]:
+        with chat_client(tmp_path, url, script=script, gateway_options={"model": model}) as c:
+            assert chat(c)["native_tools"] is supported
+    assert not script.requests
+
+
+def test_slash_session_authorizes_only_its_own_library_selection(tmp_path):
+    pid, _, other = setup(tmp_path, None)
+    url = base(pid)
+    choice = "/chat-library-selection/"
+    inherit = {"mode": "inherit", "library_ids": []}
+    none = {"mode": "none", "library_ids": []}
+    with chat_client(tmp_path, url, script=NativeScript([]), start_worker=False) as c:
+        submit(c, url, spec("first", "第一项", session_id="team"))
+        submit(c, url, spec("second", "第二项", session_id="team/tasks"))
+        path = choice + "team%2Ftasks"
+        assert c.get(url + path).raise_for_status().json() == inherit
+        assert c.put(url + path, json=none).raise_for_status().json() == none
+        assert c.get(url + path).raise_for_status().json() == none
+        assert c.get(url + choice + "team").json() == inherit
+        assert c.get(base(other) + path).json() == inherit
+        assert c.get(base("missing") + path).status_code == 404
+        assert c.get(url + choice + "team%2Fmissing").json() == inherit
+        assert c.get(url + "/chat-tasks", params={"session_id": "team/missing"}).status_code == 404
+        invalid = {"mode": "selected", "library_ids": ["not-allowed"]}
+        assert c.put(url + path, json=invalid).status_code in (400, 422)
+        assert c.get(url + path).json() == none
+        assert c.put(url + choice, json=none).status_code in (404, 422)
+        assert listing(c, url, "team")[0]["scope_diff"] == []
+        tasks = c.get(url + "/chat-tasks", params={"session_id": "team/tasks"}).json()["tasks"]
+        assert tasks[0]["scope_diff"] == ["selection"]

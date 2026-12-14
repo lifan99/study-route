@@ -28,12 +28,12 @@ export function QuestionHint({project, objective, question, session, path, mater
     } catch (e) { setError(message(e)); }
     finally { setBusy(false); }
   }
-  return <div>
+  return <aside aria-label="原题提示">
     {hint ? <div ref={ref}><p><DeliveryMark />{hint.text}<DeliveryMark /></p>
       <Sources projectId={project} sources={hint.sources} />
       {receipt.error && <button type="button" onClick={receipt.retry}>重试提示送达回执</button>}
     </div> : <button type="button" disabled={busy} onClick={() => void reveal()}>
       {busy ? '正在读取提示…' : '查看原题提示'}</button>}
     {error && <p role="alert">{error}</p>}
-  </div>;
+  </aside>;
 }

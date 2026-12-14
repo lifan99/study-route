@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { ApiError, modelConfigurationText, projectUrl, request, type ModelStatus, type Project } from '../api/client';
+import { ApiError, chatHistoryUrl, modelConfigurationText, projectUrl, request, type ModelStatus, type Project } from '../api/client';
 import type { components } from '../api/generated';
 import { Icon } from '../ui/Icon';
 import { VisionSetting } from './VisionSetting';
 import { WebSearchSetting } from './WebSearchSetting';
 
 type ChatStatus = { modern: boolean; can_send: boolean };
-type Capability = { name: string; enabled: boolean; tools: string[] };
+type Capability = { native_tools?: boolean; name: string; enabled: boolean; tools: string[] };
 
 type ProjectContext = {
   project: Project;
@@ -61,6 +61,9 @@ export function ChatRecipient({project}: {project:string}) {
   return <div className="chat-recipient">
     {status ? <>
       <p><strong>聊天模型</strong> · {status.recipient || '尚无可核对的接收方'}</p>
+      {status.task_limits && <p>默认任务额度为模型调用 {status.task_limits.max_model_calls} 次、本地搜索 {status.task_limits.max_searches} 次、
+        外部调用 {status.task_limits.max_external} 次、工具行动 {status.task_limits.max_actions} 次。调整额度只影响指定任务。
+        {!status.cost_limit_available && '当前接收方没有可确认的计费上界。'}</p>}
       <p>授权后，本区聊天可按需向该模型发送已授权的资料、工作区文件和记忆，以及历史消息、附件或导入内容。各来源的限制仍然有效。搜索服务、目标网站和独立视觉模型不在此授权范围内。</p>
       <div className="actions">
         <span role="status">{status.enabled ? '允许发送私有内容' : '未授权发送私有内容'}</span>
@@ -83,6 +86,7 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   const [chatStatus, setChatStatus] = useState<string>();
+  const [native, setNative] = useState<boolean>();
   const [webStatus, setWebStatus] = useState<string>();
   const projectId = projectContext?.project.id;
   const session = projectContext?.session;
@@ -96,6 +100,7 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
     void request<Capability[]>(base + '/capabilities', { signal }).then(capabilities => {
       if (signal.aborted) return;
       const chat = capabilities.find(capability => capability.name === 'chat');
+      setNative(chat?.native_tools);
       const advertisedWeb = chat && Array.isArray(chat.tools) && typeof chat.enabled === 'boolean'
         ? chat.enabled && chat.tools.includes('web')
         : null;
@@ -107,7 +112,7 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
     });
     if (session) {
       // The first possible message is excluded, so we only use the chat endpoint's status fields.
-      void request<ChatStatus>(base + '/chats/' + encodeURIComponent(session) + '?before=1', { signal })
+      void request<ChatStatus>(chatHistoryUrl(projectId, session, {before:'1'}), { signal })
         .then(chat => {
           if (signal.aborted) return;
           setChatStatus(typeof chat.modern === 'boolean' && typeof chat.can_send === 'boolean'
@@ -163,6 +168,7 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
             </dt>
             <dd>
               <div className="settings-value" aria-live="polite">{projectChatStatus}</div>
+              {native === false && <p>当前模型仅支持普通聊天，不能调用工具检索资料或修改文件。</p>}
               <p>{session
                 ? '只读取服务器的发送状态，不试连模型。'
                 : '从已有聊天会话打开设置，才会读取该项目的发送状态。'}</p>
