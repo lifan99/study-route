@@ -15,14 +15,12 @@ from study_route.db import connect
 from study_route.runtime import gateway
 from study_route.runtime.contracts import Submission
 from study_route.runtime.service import TurnService
-from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 from study_route.tools import ToolCatalog
 
 
 def worker(root, pid, script=None):
     ports = replace(
         counting_gateway(pid, [], script or NativeScript([]), {"local": 0}),
-        tool_protocol_version=NATIVE_TOOL_PROTOCOL,
         tool_catalog=ToolCatalog(),
     )
     cap = gateway.GatewayCapability(ports, version=2, workflow=lambda *_: gateway.Outcome())

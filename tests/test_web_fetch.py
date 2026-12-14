@@ -227,13 +227,11 @@ def test_direct_url_without_search_and_no_fabricated_destination(tmp_path):
 
     def direct(packet, script):
         if packet["tool_results"]:
-            return {"action": "answer", "source_required": False}
+            return None
         return request_tool("web_fetch", url=OFFICIAL)
 
     script = ModelScript(direct)
-    with chat_client(
-        tmp_path, base, script=script, chat_tool_protocol=3, chat_web_transport=transport
-    ) as c:
+    with chat_client(tmp_path, base, script=script, chat_web_transport=transport) as c:
         settings = mode(c, "public")
         assert settings["web_fetch_available"] and not settings["web_search_available"]
         for n, prompt in enumerate(
@@ -271,12 +269,11 @@ def test_follow_summary_then_related_link_after_resume_without_resending(tmp_pat
             return request_tool("web_fetch", link_id=previous[1]["data"]["links"][0]["id"])
         if len(previous) == 4:
             return web("SQLAlchemy")
-        return {"action": "answer", "source_required": False}
+        return None
 
     script = ModelScript(plan)
     options = {
         "script": script,
-        "chat_tool_protocol": 3,
         "chat_web_transport": transport,
         "web": search,
     }
@@ -285,6 +282,9 @@ def test_follow_summary_then_related_link_after_resume_without_resending(tmp_pat
         run = submit(c, base, spec("follow", "请查阅 FastAPI 官方文档", web_requested=True))
         card = observed(c, run, "waiting")["chat_runtime"]["pending"]
     with chat_client(tmp_path, base, **options) as c:
+        from chat_activity_client import continue_after_restart
+
+        continue_after_restart(c, run.split("/runs/activity/")[0], run=run)
         c.post(run + "/tool-response", json=reply(card, "go", (), "继续")).raise_for_status()
         observed(c, run, "completed")
         assert transport.sent == [(OFFICIAL, IP), (RELATED, IP)]
@@ -314,9 +314,7 @@ def test_real_turn_cannot_follow_redirect_after_authority_ends(tmp_path, operati
 
     transport = Paused(redirect("/related"), page())
     script = ModelScript(lambda *_: request_tool("web_fetch", url=OFFICIAL))
-    with chat_client(
-        tmp_path, base, script=script, chat_tool_protocol=3, chat_web_transport=transport
-    ) as c:
+    with chat_client(tmp_path, base, script=script, chat_web_transport=transport) as c:
         mode(c, "public")
         run = submit(c, base, spec("during-hop", "请阅读 " + OFFICIAL))
         try:
@@ -328,9 +326,9 @@ def test_real_turn_cannot_follow_redirect_after_authority_ends(tmp_path, operati
                 c.post(run + "/cancel").raise_for_status()
         finally:
             release.set()
-        observed(c, run, "completed" if operation == "revoke" else "canceled")
+        observed(c, run, "interrupted" if operation == "revoke" else "canceled")
     assert transport.sent == [(OFFICIAL, IP)] and transport.resolved == [("docs.example.org", 443)]
-    assert script.stages == ["plan"]
+    assert script.stages == ["decide"]
 
 
 @pytest.mark.parametrize(
@@ -347,9 +345,7 @@ def test_unapproved_directive_or_identifier_never_leaves_host(tmp_path, prompt, 
     base, _ = prepare_chat(tmp_path)
     transport = Fake(page())
     script = ModelScript(lambda *_: request_tool("web_fetch", **arguments))
-    with chat_client(
-        tmp_path, base, script=script, chat_tool_protocol=3, chat_web_transport=transport
-    ) as c:
+    with chat_client(tmp_path, base, script=script, chat_web_transport=transport) as c:
         mode(c, "public")
         run = submit(c, base, spec("unapproved", prompt))
         observed(c, run, "completed")
@@ -371,13 +367,12 @@ def test_malformed_document_is_not_read_evidence(bad):
 def test_reader_disabled_by_legacy_mode_and_turn_override(tmp_path):
     base, _ = prepare_chat(tmp_path)
     transport = Fake(page())
-    script = ModelScript(lambda *_: {"action": "answer", "source_required": False})
+    script = ModelScript(lambda *_: None)
     with chat_client(
         tmp_path,
         base,
         script=script,
         web=lambda q: [],
-        chat_tool_protocol=3,
         chat_web_transport=transport,
     ) as c:
         for n, (grant, override) in enumerate(
@@ -389,7 +384,7 @@ def test_reader_disabled_by_legacy_mode_and_turn_override(tmp_path):
     assert all(
         "web_fetch" not in {t["name"] for t in p["tools"]}
         for p in script.packets
-        if p["stage"] == "plan"
+        if "stage" not in p
     )
     assert not transport.resolved and not transport.sent
 
@@ -404,7 +399,7 @@ def test_timeout_or_missing_body_does_not_upgrade_summary(tmp_path):
             return web("FastAPI")
         if count == 1:
             return request_tool("web_fetch", link_id="web-1")
-        return {"action": "answer", "source_required": False}
+        return None
 
     script = ModelScript(plan)
 
@@ -416,7 +411,6 @@ def test_timeout_or_missing_body_does_not_upgrade_summary(tmp_path):
         base,
         script=script,
         web=search,
-        chat_tool_protocol=3,
         chat_web_transport=transport,
     ) as c:
         mode(c, "public")
@@ -425,7 +419,18 @@ def test_timeout_or_missing_body_does_not_upgrade_summary(tmp_path):
         summary, failure = script.packets[2]["tool_results"]
         assert summary["data"]["hits"][0]["text"] == "A summary."
         assert failure["status"] == "unavailable" and not failure["refs"]
-        assert failure["data"] == {"reason": "timeout"}
+        assert failure["data"] == {} and failure["complete"] is False
+        from contextlib import closing
+
+        from study_route.db import connect
+
+        with closing(connect(tmp_path)) as db:
+            assert (
+                db.execute(
+                    "SELECT json_extract(checkpoint,'$.reason') FROM runtime_calls WHERE step='external.2'"
+                ).fetchone()[0]
+                == "timeout"
+            )
         assert transport.sent == [(OFFICIAL, IP)]
 
 
@@ -509,12 +514,10 @@ def test_each_user_url_requires_a_read_instruction_in_its_own_clause(tmp_path):
 
     def plan(packet, script):
         if packet["tool_results"]:
-            return {"action": "answer", "source_required": False}
+            return None
         return request_tool("web_fetch", url=current)
 
-    with chat_client(
-        tmp_path, base, script=ModelScript(plan), chat_tool_protocol=3, chat_web_transport=transport
-    ) as c:
+    with chat_client(tmp_path, base, script=ModelScript(plan), chat_web_transport=transport) as c:
         mode(c, "public")
         failures = []
         for i, (prompt, target, expected) in enumerate(cases):
@@ -537,7 +540,7 @@ def test_matching_link_and_url_cannot_be_submitted_together(tmp_path):
         [
             web("FastAPI"),
             request_tool("web_fetch", link_id="web-1", url=OFFICIAL),
-            {"action": "answer", "source_required": False},
+            None,
         ]
     )
     script = ModelScript(lambda *_: next(steps))
@@ -546,7 +549,6 @@ def test_matching_link_and_url_cannot_be_submitted_together(tmp_path):
         base,
         script=script,
         web=lambda q: [{"title": "Docs", "url": OFFICIAL, "text": "Summary"}],
-        chat_tool_protocol=3,
         chat_web_transport=transport,
     ) as c:
         mode(c, "public")

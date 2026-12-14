@@ -5,6 +5,7 @@ from contextlib import closing
 from dataclasses import replace
 
 import pytest
+from chat_activity_client import continue_after_restart
 from fastapi.testclient import TestClient
 from test_activity_runs import observed, submit
 from test_chat_read_tools import request_tool
@@ -56,9 +57,7 @@ def two(root, a, b, script):
         counting_gateway(a, [], script, {"local": 0}), allowed_projects=frozenset({a, b})
     )
     return TestClient(
-        create_app(
-            root, runtime_v2=True, chat_gateway=gate, chat_tool_protocol=3, research_sources={}
-        ),
+        create_app(root, runtime_v2=True, chat_gateway=gate, research_sources={}),
         base_url=BASE,
     )
 
@@ -220,7 +219,10 @@ def test_direct_preference_or_proposal(tmp_path, prompt, text, command, expected
             assert pending["preview"]["content"] == text and not entries(c, a)
             c.post(run + "/tool-response", json=choice(pending, command)).raise_for_status()
         page = observed(c, run, "completed")
-        assert not script.packets[-1]["tool_results"][-1]["data"]["memories"]
+        if expected or command:
+            assert not script.packets[-1]["tool_results"][-1]["data"]["memories"]
+        else:
+            assert script.plan_calls == 1 and not script.packets[0]["memories"]
         result = entries(c, a)
         if not expected:
             assert result == [] and not page["chat_runtime"].get("effects")
@@ -286,6 +288,8 @@ def test_personal_revocation_beats_replay(tmp_path, monkeypatch):
     with closing(connect(tmp_path)) as db, db:
         db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (claim.turn_id,))
     with routine(tmp_path, a, script) as c:
+        assert script.plan_calls == 1
+        continue_after_restart(c, base(a), run=run)
         runtime_observed(
             c, run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/"), "completed"
         )
@@ -416,11 +420,11 @@ def test_memory_off_retry_uses_original_grant(tmp_path, monkeypatch):
         return original(self, *args)
 
     monkeypatch.setattr(ChatGateway, "search", once)
-    with chat_client(tmp_path, url_, doc["material_ids"], script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, url_, doc["material_ids"], script=script) as c:
         create(c, a, "NO-RETRY-MEMORY")
         run = chat(c, a, "retry", "index", memory=False, material_ids=doc["material_ids"])
         page = observed(c, run, "failed")
-    with chat_client(tmp_path, url_, doc["material_ids"], script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, url_, doc["material_ids"], script=script) as c:
         c.post(run + "/retry", params={"after": page["last_seq"]}).raise_for_status()
         observed(c, run, "completed")
         assert len(attempts) == 2
@@ -449,6 +453,8 @@ def test_disable_before_resume_preserves_receipt_and_blocks_sends(tmp_path, monk
     with closing(connect(tmp_path)) as db, db:
         db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (claim.turn_id,))
     with routine(tmp_path, a, script) as c:
+        assert script.plan_calls == 1
+        continue_after_restart(c, base(a), run=run)
         runtime_observed(
             c, run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/"), "failed"
         )
@@ -492,6 +498,8 @@ def test_receipt_and_record_roll_back_together(tmp_path, monkeypatch):
             assert effects.receipts(db, claim.turn_id) is None
             db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (claim.turn_id,))
     with routine(tmp_path, a, script) as c:
+        assert script.plan_calls == 1
+        continue_after_restart(c, base(a), run=run)
         runtime_observed(
             c, run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/"), "completed"
         )
@@ -584,7 +592,13 @@ def test_time_bound_instructions_never_persist(tmp_path, prompt, text):
         page = observed(c, chat(c, pid, "limited", prompt), "completed")
         assert not page["chat_runtime"].get("effects")
         assert not entries(c, pid) and not entries(c, other)
-        assert script.packets[-1]["tool_results"][0]["status"] == "denied"
+        # A denied private preference stops here. No extra request may expose it.
+        assert script.plan_calls == 1
+        with closing(connect(tmp_path)) as db:
+            (status,) = db.execute(
+                "SELECT json_extract(checkpoint,'$.status') FROM runtime_calls WHERE step='write.1'"
+            ).fetchone()
+            assert status == "denied"
 
 
 @pytest.mark.parametrize("older", ["用中文回答", "用英文回答"])

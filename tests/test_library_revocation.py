@@ -22,12 +22,7 @@ def setup_library(tmp_path):
 
 def search(packet, script):
     if not packet["searches"] and any(t["name"] == "search_materials" for t in packet["tools"]):
-        return {
-            "action": "use_tool",
-            "tool": "search_materials",
-            "arguments": {"query": "quartzsignal"},
-            "source_required": True,
-        }
+        return {"tool": "search_materials", "arguments": {"query": "quartzsignal"}}
     return answer_plan(packet, script)
 
 
@@ -45,7 +40,7 @@ def test_no_leak_at_each_boundary(tmp_path):
         script.packets.clear()
         follow = submit(client, base, "next", session_id="s", prompt="hi")
         finish(client, base, follow)
-        assert [p["stage"] for p in script.packets] == ["plan", "answer"]
+        assert [p.get("stage", "decide") for p in script.packets] == ["decide"]
         assert all(
             m not in json.dumps(script.packets)
             for m in ["REV-TEXT", "private33.txt", doc.material_id, lid]
@@ -78,8 +73,8 @@ def test_withdraw_after_search_before_answer(tmp_path):
     base = f"/api/projects/{pid}"
     with loopback(tmp_path, counting_gateway(pid, [], script, {"local": 0})) as client:
         tid = submit(client, base, "turn", session_id="s", prompt="use book")
-        result = finish(client, base, tid, "failed")
-        assert result["reason"] == "scope_changed" and script.stages == ["plan", "plan"]
+        result = finish(client, base, tid, "interrupted")
+        assert not result.get("text") and script.stages == ["decide", "decide"]
 
 
 def test_revoke_during_answer_drops_late_result(tmp_path):
@@ -96,9 +91,9 @@ def test_revoke_during_answer_drops_late_result(tmp_path):
     base = f"/api/projects/{pid}"
     with loopback(tmp_path, counting_gateway(pid, [], script, {"local": 0})) as client:
         tid = submit(client, base, "turn", session_id="s", prompt="use book")
-        view = finish(client, base, tid, "failed")
+        view = finish(client, base, tid, "interrupted")
         assert not view.get("sources") and "REV-TEXT" not in str(view)
-        assert script.stages == ["plan", "plan", "answer"]
+        assert script.stages == ["decide", "decide"]
 
 
 def test_no_egress_when_model_project_disabled(tmp_path):
@@ -120,5 +115,61 @@ def test_no_egress_when_model_project_disabled(tmp_path):
             == 200
         )
         tid = submit(client, base, "ungranted", session_id="s", prompt="use book")
-        assert finish(client, base, tid, "failed")["reason"] == "egress_denied"
+        import time
+
+        from test_task_api import command, listing
+
+        # Let the queue worker evaluate the operator's project restriction.
+        # Reading before that transition can falsely pass a missing-resume check.
+        until = time.monotonic() + 5
+        while True:
+            (task,) = listing(client, base, "s")
+            if task["pause_reason"]:
+                break
+            assert time.monotonic() < until, task
+            time.sleep(0.02)
+        assert task["state"] == "queued" and task["current_turn_id"] == tid
+        assert task["pause_reason"] == "authorization" and "egress" in task["scope_diff"]
+        assert "cancel" in task["allowed"] and task["goal"] is None
+        blocked = command(client, base, task, "resume", sid="s")
+        assert blocked.status_code == 409
+        assert listing(client, base, "s") == [task]
+        assert not task["progress"] and not script.packets
+        assert "resume" not in task["allowed"]
+
+    # A live operator grant allows explicit reauthorization of this task. It
+    # cannot turn a plain resume into consent to send the original inputs.
+    script = ModelScript(answer_plan)
+    gate = counting_gateway(pid, [], script, {"local": 0})
+    with loopback(tmp_path, gate) as client:
+        (task,) = listing(client, base, "s")
+        assert "resume" in task["allowed"] and "egress" in task["scope_diff"]
+        assert command(client, base, task, "resume", sid="s", command_id="old").status_code == 409
         assert not script.packets
+        recipient = client.get(base + "/chat-recipient").raise_for_status().json()
+        if not recipient["enabled"]:
+            client.put(
+                base + "/chat-recipient", json={"enabled": True, "revision": recipient["revision"]}
+            ).raise_for_status()
+        (task,) = listing(client, base, "s")
+        fresh = (
+            command(
+                client,
+                base,
+                task,
+                "resume",
+                sid="s",
+                command_id="allowed",
+                selection={"mode": "none", "digest": task["scope_digest"]},
+                recipient_revision=task["recipient_revision"],
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert fresh["current_turn_id"] != tid
+        finish(client, base, fresh["current_turn_id"])
+        assert script.stages == ["decide"]
+        assert all(
+            value not in json.dumps(script.packets)
+            for value in [doc.material_id, lid, "REV-TEXT", "private33.txt"]
+        )

@@ -48,7 +48,7 @@ def test_verified_quote_must_support_each_claim(tmp_path, draft, verdicts, expec
         run = submit(c, url, spec("claims", "index", material_ids=quiz["material_ids"]))
         page = observed(c, run, "failed" if expected == "invalid" else "completed")
         detail = c.get(run.replace("/runs/activity/", "/activities/")).json()
-        assert script.stages == ["plan", "plan", "answer", "verify"]
+        assert script.stages == ["decide", "decide", "verify"]
         assert c.get(url).json()["turns"] == []
         if expected == "invalid":
             assert page["reason"] == "model_output_invalid" and not detail["output"]
@@ -128,6 +128,6 @@ def test_extra_answer_field_is_rejected_and_all_physical_calls_are_counted(tmp_p
         run = submit(c, url, spec("wire", "index", material_ids=quiz["material_ids"]))
         page = observed(c, run, "failed")
         assert page["reason"] == "model_output_invalid"
-        assert script.stages == ["plan", "plan", "answer"] and page["usage"]["total_tokens"] == 54
+        assert script.stages == ["decide", "decide"] and page["usage"]["total_tokens"] == 36
         detail = c.get(run.replace("/runs/activity/", "/activities/")).json()
         assert not detail["output"] and "PRIVATE" not in str(page)

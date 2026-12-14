@@ -1,5 +1,6 @@
 """Plain chat clarification and file decisions can coexist in one turn."""
 
+from chat_activity_client import answer_wait, clarification
 from test_activity_runs import observed, submit
 from test_chat_tool_planning import ModelScript, answer_plan, setup
 from test_chat_web_sources import spec
@@ -13,9 +14,14 @@ PROMPT = "把讨论场次保存为《场次.md》，写场次名称就行。"
 
 def planner(*writes):
     def plan(packet, script):
-        if not packet["clarification"]:
-            return {"action": "clarify", "question": "上午场还是下午场？", "source_required": False}
-        index = len(packet["tool_results"])
+        if not clarification(packet):
+            return {
+                "tool": "ask_user",
+                "arguments": {
+                    "questions": [{"question_id": "detail", "text": "上午场还是下午场？"}]
+                },
+            }
+        index = len(packet["tool_results"]) - 1
         return writes[index] if index < len(writes) else answer_plan(packet, script)
 
     return ModelScript(plan)
@@ -24,9 +30,7 @@ def planner(*writes):
 def clarify(c, pid, prompt=PROMPT, answer="下午场"):
     run = submit(c, base(pid), spec("meeting", prompt))
     waiting = observed(c, run, "waiting")
-    c.post(
-        run + "/answer", json={"after": waiting["last_seq"], "answer": answer}
-    ).raise_for_status()
+    answer_wait(c, run, answer, card=waiting["chat_runtime"]["pending"]).raise_for_status()
     card = observed(c, run, "waiting")["chat_runtime"]["pending"]
     return run, card
 
@@ -52,7 +56,18 @@ def test_rejection_after_clarification_also_blocks_renamed_retry(tmp_path):
         run, card = clarify(c, pid)
         c.post(run + "/tool-response", json=choice(card, "reject")).raise_for_status()
         assert not observed(c, run, "completed")["chat_runtime"].get("effects")
-        assert [r["status"] for r in script.packets[-1]["tool_results"]] == ["rejected", "denied"]
+        assert [r["status"] for r in script.packets[-1]["tool_results"]] == ["ok", "rejected"]
+        from contextlib import closing
+
+        from study_route.db import connect
+
+        with closing(connect(tmp_path)) as db:
+            assert (
+                db.execute(
+                    "SELECT json_extract(checkpoint,'$.status') FROM runtime_calls WHERE step='write.2'"
+                ).fetchone()[0]
+                == "denied"
+            )
         assert len(c.get(endpoint(pid)).raise_for_status().json()["files"]) == 1
         assert c.get(item(pid, original)).raise_for_status().text == "上午场"
 

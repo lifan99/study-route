@@ -24,12 +24,10 @@ def test_registered_reader_returns_exact_page_only(tmp_path):
         if not packet["tool_results"]:
             assert [t["name"] for t in packet["tools"]].count("read_material_page") == 1
             return {
-                "action": "use_tool",
                 "tool": "read_material_page",
                 "arguments": {"material_id": doc.material_id, "page": 2},
-                "source_required": True,
             }
-        return {"action": "answer", "source_required": True}
+        return None
 
     script = ModelScript(plan)
     with loopback(tmp_path, counting_gateway(pid, [], script, {"local": 0})) as client:

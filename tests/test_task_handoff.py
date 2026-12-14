@@ -18,7 +18,7 @@ from test_short_answer_flow import Tutor
 from study_route.app import create_app
 from study_route.db import connect
 from study_route.runtime import task_budget
-from study_route.runtime.tool_budget import CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
+from study_route.runtime.tool_budget import CHAT_LIMITS
 
 
 @contextmanager
@@ -34,7 +34,6 @@ def workspace(root, *steps):
         enabled_activities={"chat"},
         research_sources={},
         chat_gateway=counting_gateway(pid, [], script, {"local": 0}),
-        chat_tool_protocol=NATIVE_TOOL_PROTOCOL,
     )
     with TestClient(app, base_url=BASE) as c:
         yield ChatProject(c, pid), script
@@ -259,9 +258,10 @@ def test_selectors_must_be_strings_from_the_goal():
     from study_route.tools import BindContext, ToolInputInvalid, TurnView
     from study_route.tools.searches import chat_tool_catalog
 
-    catalog = chat_tool_catalog(None, None, protocol=NATIVE_TOOL_PROTOCOL)
+    catalog = chat_tool_catalog(None, None)
     definition = catalog.get("resume_learning")
-    assert not chat_tool_catalog(None, None, protocol=3).get("resume_learning")
+    with pytest.raises(TypeError):
+        chat_tool_catalog(None, None, protocol=3)
     assert not definition.visible(TurnView())
     context = BindContext(view=TurnView(may_resume_learning=True), prompt="继续代数")
     assert catalog.bind(definition, {"topic": "代数"}, context).plan_arguments == {"topic": "代数"}

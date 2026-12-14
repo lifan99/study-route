@@ -17,7 +17,6 @@ from test_runtime_kernel import BASE
 from study_route.activities import jobs, learning_handoff
 from study_route.app import create_app
 from study_route.db import connect
-from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 
 NOTE = "月标规程记载：纸轮的部件号是青七。"
 FOREIGN = "月标规程记载：另一个项目的部件号是赤九。"
@@ -133,7 +132,7 @@ def fixture(root: Path):
     # Keep a real V2 receipt for the archived recommendation. V1 messages
     # without a runtime scope remain read-only and may not issue a question.
     gate = counting_gateway(pid, [doc["id"]], NativeResponder(respond), {"local": 0})
-    with loopback(root, gate, protocol=NATIVE_TOOL_PROTOCOL) as api:
+    with loopback(root, gate) as api:
         run = submit(api, base, spec("legacy-start", prompt, session_id="legacy-start"))
         observed(api, run, "completed")
     with closing(connect(root)) as db, db:
@@ -154,6 +153,6 @@ if __name__ == "__main__":
     gate = counting_gateway(
         pid, [] if revoked else [doc["id"]], NativeResponder(respond), {"local": 0}
     )
-    with loopback(root, gate, protocol=NATIVE_TOOL_PROTOCOL) as client:
+    with loopback(root, gate) as client:
         print(json.dumps(data | {"url": str(client.base_url)}), flush=True)
         sys.stdin.readline()

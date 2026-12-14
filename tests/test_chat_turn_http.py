@@ -6,7 +6,6 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -14,6 +13,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+from chat_activity_client import answer_wait, clarification, continue_after_restart
 from fastapi.testclient import TestClient
 from test_chat_tool_planning import ModelScript, answer_plan, counting_gateway, loopback
 from test_runtime_kernel import BASE, observed, project, urls
@@ -34,40 +34,41 @@ from study_route.activities.chat_turn import ChatGateway
 from study_route.agent.chat_model import ChatModelGateway
 from study_route.db import connect
 from study_route.runtime import gateway
-from study_route.tools.searches import chat_tool_catalog
 
 NOTE = "月标规程规定，积水时不得启动纸轮。"
 PROMPT = "请说明指定规程里纸轮的启动条件。"
 RESOLVED = "按指定规程，纸轮能否在积水时启动？"
 
 
-def serve(root, pid, mids, pipe, stop, scenario, starts, provider, legacy):
+def serve(root, pid, mids, pipe, stop, scenario, starts, provider):
     def reply(req):
-        packet = json.loads(req.content)["messages"][-1]["content"]
-        packet = json.loads(packet)
+        request = json.loads(req.content)
+        packet = json.loads(request["messages"][1]["content"])
         action = "answer"
-        if packet["stage"] == "plan" and scenario != "direct":
+        decide = packet.get("stage") != "verify"
+        if decide and scenario != "direct":
             if not packet["searches"]:
                 action = "search:月标"
-            elif not packet["clarification"] and scenario == "wait":
+            elif not clarification(packet) and scenario == "wait":
                 action = "clarify"
-            elif len(packet["searches"]) == 1 and scenario in {"second", "duplicate", "repeat_hit"}:
+            elif (
+                len(packet["searches"]) == 1
+                and not packet.get("blocked")
+                and scenario in {"second", "duplicate", "repeat_hit"}
+            ):
                 action = (
                     "search:"
                     + {"second": "量子绒舟", "duplicate": "月标", "repeat_hit": "纸轮"}[scenario]
                 )
         body = fixed_body(packet, action)
-        if scenario == "invalid_cite" and packet["stage"] == "answer":
-            body["citations"][0]["quote"] = "这段话不在资料中。"
-        if scenario == "invalid_model" and packet["stage"] == "answer":
-            body = {"unsupported_shape": True}
-        if scenario == "wait" and packet["clarification"]:
-            if packet["stage"] == "plan":
-                assert "resolved_question" not in packet
-                assert packet["clarification"]["answer"] == "只核对积水时是否允许启动。"
-                body["resolved_question"] = RESOLVED
-            else:
-                assert packet["resolved_question"] == RESOLVED
+        if decide and action == "answer":
+            if scenario == "invalid_cite":
+                body["citations"][0]["quote"] = "这段话不在资料中。"
+            if scenario == "invalid_model":
+                body = {"text": 7, "citations": []}
+        if scenario == "wait" and clarification(packet):
+            assert "resolved_question" not in packet
+            assert clarification(packet) == "只核对积水时是否允许启动。"
         return fixed_response(body)
 
     model = ChatModelGateway(
@@ -79,11 +80,6 @@ def serve(root, pid, mids, pipe, stop, scenario, starts, provider, legacy):
     gate = ChatGateway(
         model=model, allowed_projects=frozenset({pid}), model_materials={pid: frozenset(mids)}
     )
-
-    if legacy:
-        gate = replace(
-            gate, tool_protocol_version=2, tool_catalog=chat_tool_catalog(gate, None, protocol=2)
-        )
 
     def broken_search(*args, **kwargs):
         raise gateway.Failure("execution_failed")
@@ -102,11 +98,11 @@ def serve(root, pid, mids, pipe, stop, scenario, starts, provider, legacy):
 
 
 @contextmanager
-def worker(root, pid, mids, scenario, starts=None, provider=None, *, legacy=False):
+def worker(root, pid, mids, scenario, starts=None, provider=None):
     parent, child = CTX.Pipe(duplex=False)
     stop = CTX.Event()
     proc = CTX.Process(
-        target=serve, args=(root, pid, mids, child, stop, scenario, starts, provider, legacy)
+        target=serve, args=(root, pid, mids, child, stop, scenario, starts, provider)
     )
     proc.start()
     child.close()
@@ -149,23 +145,14 @@ def submit(api, pid, material=None, *, prompt=PROMPT):
 
 
 @pytest.mark.parametrize(
-    ("scenario", "expected_searches", "legacy"),
-    [
-        ("direct", 0, False),
-        ("once", 1, False),
-        ("duplicate", 2, True),
-        ("duplicate", 1, False),
-        ("second", 2, False),
-        ("repeat_hit", 2, False),
-    ],
+    ("scenario", "expected_searches"),
+    [("direct", 0), ("once", 1), ("duplicate", 1), ("second", 2), ("repeat_hit", 2)],
 )
-def test_ordinary_chat_decisions_and_verbatim_source(
-    tmp_path, scope, scenario, expected_searches, legacy
-):
+def test_ordinary_chat_decisions_and_verbatim_source(tmp_path, scope, scenario, expected_searches):
     pid, doc = scope
     starts = CTX.Value("i", 0)
     prompt = "请解释为什么会有影子。" if scenario == "direct" else PROMPT
-    with worker(tmp_path, pid, [doc["id"]], scenario, starts, legacy=legacy) as (api, _):
+    with worker(tmp_path, pid, [doc["id"]], scenario, starts) as (api, _):
         tid = submit(api, pid, doc, prompt=prompt)
         url = urls(pid)[1] + "/turns/" + tid
         answer = observed(api, url, "completed")
@@ -175,9 +162,9 @@ def test_ordinary_chat_decisions_and_verbatim_source(
         assert len(search_rows) == starts.value == expected_searches
         assert all(r["state"] == "completed" and r["attempts"] == 1 for r in journal["calls"])
         model_steps = [r["step"] for r in journal["calls"] if not r["step"].startswith("search")]
-        assert model_steps[0] == "plan.0" and "answer" in model_steps
+        assert model_steps[0] == "plan.0" and "answer" not in model_steps
         if expected_searches:
-            assert model_steps[-1] == "verify" and answer["text"] == NOTE
+            assert model_steps[-1] == "verify." + model_steps[-2] and answer["text"] == NOTE
             (ref,) = answer["sources"]
             assert (ref["material_id"], ref["version"], ref["quote"]) == (
                 doc["id"],
@@ -243,13 +230,13 @@ def test_kill_waiting_chat_then_answer_with_persisted_search(tmp_path, scope, ch
         wait = observed(api, url, "waiting_input")
         old_url = old + "/runs/activity/" + tid
         progress = api.get(old_url).raise_for_status().json()
-        assert progress["chat_runtime"] == {
-            "phase": "waiting_input",
-            "allowed_actions": ["answer", "cancel"],
-        }
-        old_cursor = progress["last_seq"]
+        card = progress["chat_runtime"]["pending"]
+        assert (
+            card["kind"] == "answer" and card["questions"][0]["text"] == "请指明要核对的合成项目？"
+        )
+        assert progress["chat_runtime"]["phase"] == "waiting_input"
         saved = calls(api, url)
-        assert wait["question"] and saved["evidence"][0]["version"] == doc["version"]
+        assert wait["wait_id"] and saved["evidence"][0]["version"] == doc["version"]
         assert starts.value == 1 and edition_count(tmp_path, tid) == 0
         if change == "new_edition":
             newer = upload(api, pid, "新规程允许空载启动。", "月标.txt")
@@ -272,13 +259,12 @@ def test_kill_waiting_chat_then_answer_with_persisted_search(tmp_path, scope, ch
             assert current["sources"] == [] and current["text"] is None
             assert NOTE not in json.dumps(current, ensure_ascii=False)
             assert calls(api, url)["evidence"] == []
-        cmd = {"after": old_cursor, "answer": "只核对积水时是否允许启动。"}
-        api.post(old_url + "/answer", json=cmd).raise_for_status()
+        reply = "只核对积水时是否允许启动。"
+        assert answer_wait(api, old_url, reply, card=card, command="stale").status_code == 409
+        continue_after_restart(api, old, session="session", run=old_url)
         if change != "unchanged":
-            fail = observed(api, url, "failed")
-            assert fail["reason"] == (
-                "scope_changed" if change == "new_edition" else "egress_denied"
-            )
+            assert answer_wait(api, old_url, reply, card=card).status_code == 409
+            fail = observed(api, url, "waiting_input")
             assert not fail["text"] and edition_count(tmp_path, tid) == 0
             assert starts.value == 1
             with closing(connect(tmp_path)) as db:
@@ -290,12 +276,13 @@ def test_kill_waiting_chat_then_answer_with_persisted_search(tmp_path, scope, ch
                     )
                 ] == [(r["step"], r["attempts"]) for r in saved["calls"]]
             return
+        answer_wait(api, old_url, reply, card=card).raise_for_status()
         done = observed(api, url, "completed")
         assert done["text"] == NOTE and done["sources"][0]["quote"] == NOTE
         journal = calls(api, url)
         assert saved["evidence"] == journal["evidence"]
         assert all(r["attempts"] == 1 for r in journal["calls"])
-        assert api.post(old_url + "/answer", json=cmd).is_success
+        assert answer_wait(api, old_url, reply, card=card).is_success
         assert submit(api, pid, doc) == tid
         replay = api.get(url + "/events", params={"after_seq": wait["last_seq"]}).json()["events"]
         assert [e["seq"] for e in replay] == list(range(wait["last_seq"] + 1, done["last_seq"] + 1))
@@ -312,7 +299,7 @@ def test_real_chat_planner_unknown_or_late_response_cannot_publish(tmp_path, sco
             url = urls(pid)[1] + "/turns/" + tid
             assert received.wait(8)
             (sent,) = calls(api, url)["calls"]
-            assert (sent["step"], sent["state"], sent["attempts"]) == ("plan.0", "sent", 1)
+            assert (sent["step"], sent["state"], sent["attempts"]) == ("answer.0", "sent", 1)
             if case == "kill":
                 kill(proc)
             else:
@@ -350,41 +337,41 @@ def test_real_chat_planner_unknown_or_late_response_cannot_publish(tmp_path, sco
             release.set()
 
 
-def test_protocol_2_omits_enabled_memory_from_selected_material_plan(tmp_path, scope):
+def test_native_memory_respects_explicit_selection(tmp_path, scope):
     pid, doc = scope
     old, new = urls(pid)
     script = ModelScript(answer_plan)
     gate = counting_gateway(pid, [doc["id"]], script, {"local": 0})
     preference = "合成偏好只看短句。"
-    with loopback(tmp_path, gate, protocol=2) as api:
+    with loopback(tmp_path, gate) as api:
         api.post(
             old + "/organizer/memories",
             json={"source": "合成", "text": preference, "enabled": True},
         ).raise_for_status()
 
-        def first_plan(key, mids):
+        def first_plan(key, mids, *, memory=True):
             start = len(script.packets)
             body = {
                 "activity": "chat",
                 "request_id": key,
                 "session_id": key,
                 "prompt": PROMPT,
-                "memory": True,
+                "memory": memory,
                 "tools": ["materials"],
                 "material_ids": mids,
             }
             tid = api.post(old + "/runs/activity", json=body).raise_for_status().json()["run_id"]
             observed(api, new + "/turns/" + tid, "completed")
             packet = script.packets[start]
-            assert packet["stage"] == "plan"
+            assert script.stages[start] == "decide"
             return packet
 
         assert first_plan("plain", [])["memories"][0]["text"] == preference
-        selected = first_plan("selected", [doc["id"]])
+        selected = first_plan("selected", [doc["id"]], memory=False)
         assert selected["selected_materials"] == 1 and selected["selected_passage"] is None
         assert selected["memories"] == []
         assert preference not in str(selected)
-        assert selected["tool_protocol"] == 2
+        assert selected["tool_protocol"] == 4
 
 
 def test_independent_verifier_offline_frozen_cases_and_denied_scope(tmp_path):
@@ -506,11 +493,11 @@ def test_independent_verifier_offline_frozen_cases_and_denied_scope(tmp_path):
         )
         cases_by_id = {case["id"]: case for case in data["cases"]}
         assert cases_by_id["cited"]["checks"]["stage_output_caps"]
-        assert {d["stage"]: d["output_cap"] for d in cases_by_id["cited"]["dispatch"]} == {
-            "plan": 4000,
-            "answer": 8000,
-            "verify": 8000,
-        }
+        assert [(d["stage"], d["output_cap"]) for d in cases_by_id["cited"]["dispatch"]] == [
+            ("decide", 4000),
+            ("decide", 4000),
+            ("verify", 8000),
+        ]
         assert cases_by_id["cited"]["citations"][0]["original_verified"]
         assert len(cases_by_id["two_sources"]["citations"]) == 2
         assert cases_by_id["gap"]["kind"] == "insufficient_evidence"
@@ -659,11 +646,10 @@ def test_two_xlsx_sheets_keep_distinct_names_in_the_real_gateway_packet(tmp_path
         )
 
     def respond(request):
-        packet = json.loads(json.loads(request.content)["messages"][-1]["content"])
-        stage = packet["stage"]
-        if stage == "plan":
-            action = "answer" if packet["searches"] else "search:甲区测点"
-            return fixed_response(fixed_body(packet, action))
+        packet = json.loads(json.loads(request.content)["messages"][1]["content"])
+        stage = packet.get("stage", "decide")
+        if stage == "decide" and not packet["searches"]:
+            return fixed_response(fixed_body(packet, "search:甲区测点"))
         by_sheet = {item["sheet"]: item for item in packet["passages"]}
         assert by_sheet.keys() == {"温度", "湿度"}
         assert by_sheet["温度"]["text"] == by_sheet["湿度"]["text"]
@@ -709,11 +695,15 @@ def test_chat_receipt_get_does_not_create_or_redispatch(tmp_path, scope):
         url = new + "/turns/" + tid
         observed(api, url, "completed")
         journal = calls(api, url)
-        assert api.get(receipt).raise_for_status().json() == {"run_id": tid}
+        receipt_body = api.get(receipt).raise_for_status().json()
+        assert (
+            receipt_body["run_id"] == receipt_body["current_turn_id"] == tid
+            and receipt_body["task_id"]
+        )
         assert api.get(receipt).headers["cache-control"] == "no-store"
         assert api.get(receipt.replace(old, urls(project(api))[0])).status_code == 404
         assert submit(api, pid) == tid
-        assert api.get(receipt).json() == {"run_id": tid}
+        assert api.get(receipt).json() == receipt_body
         assert calls(api, url) == journal
         assert edition_count(tmp_path, tid) == 1
 
@@ -788,7 +778,7 @@ def test_source_free_history_across_chat_gateway_configuration(tmp_path, scope, 
     pid, _ = scope
     starts = CTX.Value("i", 0)
     old, new = urls(pid)
-    with worker(tmp_path, pid, [], "direct", starts, legacy=legacy) as (api, _):
+    with worker(tmp_path, pid, [], "direct", starts) as (api, _):
         other = project(api)
         tid = submit(api, pid, prompt="为什么会有影子？")
         url = new + "/turns/" + tid
@@ -798,7 +788,12 @@ def test_source_free_history_across_chat_gateway_configuration(tmp_path, scope, 
 
     # V2 kept these answers local. V3 also recorded a private project goal, so
     # withdrawing the receiver hides the result even after it is restored.
-    if not legacy:
+    if legacy:
+        from test_tool_scope import mark_historical
+
+        gate = counting_gateway(pid, [], ModelScript(answer_plan), {})
+        mark_historical(tmp_path, pid, gate, 2, tid)
+    else:
         from study_route.activities import tool_scope
 
         with closing(connect(tmp_path)) as db:
@@ -833,15 +828,15 @@ def test_history_separates_published_quote_from_other_search_hits(tmp_path, scop
     stages = []
 
     def respond(request):
-        packet = json.loads(json.loads(request.content)["messages"][-1]["content"])
-        stage = packet["stage"]
+        packet = json.loads(json.loads(request.content)["messages"][1]["content"])
+        stage = packet.get("stage", "decide")
         stages.append(stage)
-        if stage == "answer":
+        if stage == "decide" and packet["searches"]:
             cited = next(p for p in packet["passages"] if p["text"] == NOTE)
             return fixed_response(
                 {"text": NOTE, "citations": [{"passage_id": cited["id"], "quote": NOTE}]}
             )
-        action = "search:月标" if stage == "plan" and not packet["searches"] else "answer"
+        action = "search:月标" if stage == "decide" and not packet["searches"] else "answer"
         return fixed_response(fixed_body(packet, action))
 
     gate = ChatGateway(

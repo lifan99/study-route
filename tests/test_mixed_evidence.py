@@ -45,10 +45,7 @@ def mixed(root, *, web_first=False, answer=None, verify=None, read=True, book=Tr
     public = [web("FastAPI")]
     if read:
         public.append(request_tool("web_fetch", link_id="web-1"))
-    steps = iter(
-        (public + local if web_first else local + public)
-        + [{"action": "answer", "source_required": True}]
-    )
+    steps = iter((public + local if web_first else local + public) + [None])
 
     def draft(packet):
         return {
@@ -74,11 +71,12 @@ def mixed(root, *, web_first=False, answer=None, verify=None, read=True, book=Tr
         base,
         script=script,
         web=lambda q: [SUMMARY],
-        chat_tool_protocol=3,
         chat_web_transport=transport,
     ) as c:
         mode(c, "public")
-        run = submit(c, base, spec("compare", PROMPT, web_requested=True))
+        run = submit(
+            c, base, spec("compare", PROMPT.split("，把结果保存")[0] + "。", web_requested=True)
+        )
         observed(c, run, "completed")
         tid = run.split("/")[-1]
         snap = base.replace("/api/", "/api/v2/") + "/turns/" + tid
@@ -104,7 +102,7 @@ def test_mixed_order_and_distinct_refs(tmp_path, web_first):
         )
         assert "其他未获核实" not in result["text"] and "缺少" in result["text"]
         assert (
-            script.stages[-2:] == ["answer", "verify"]
+            script.stages[-2:] == ["decide", "verify"]
             and [ref["quote"] for ref in script.packets[-1]["citations"]] == [QUOTE] * 3
         )
         assert "passage_id" in script.systems[-2] and "web_id" in script.systems[-2]
@@ -213,9 +211,7 @@ def test_draft_write_and_history_verify_original_receipts(tmp_path):
 def test_public_web_only_uses_page_without_local_obligation(tmp_path):
     pid, _, _ = setup_library(tmp_path)
     base = "/api/projects/" + pid
-    steps = iter(
-        [request_tool("web_fetch", url=OFFICIAL), {"action": "answer", "source_required": False}]
-    )
+    steps = iter([request_tool("web_fetch", url=OFFICIAL), None])
     script = ModelScript(
         lambda *_: next(steps),
         answer=lambda p: {
@@ -227,7 +223,6 @@ def test_public_web_only_uses_page_without_local_obligation(tmp_path):
         tmp_path,
         base,
         script=script,
-        chat_tool_protocol=3,
         chat_web_transport=Fake(page(QUOTE.encode(), "text/plain")),
     ) as c:
         mode(c, "public")
@@ -235,15 +230,13 @@ def test_public_web_only_uses_page_without_local_obligation(tmp_path):
         observed(c, run, "completed")
         msg = history(c, base)
         assert msg["web_sources"][0]["kind"] == "page" and not msg["sources"]
-        assert script.stages == ["plan", "plan", "answer", "verify"]
+        assert script.stages == ["decide", "decide", "verify"]
 
 
 def test_no_website_facts_after_page_failure(tmp_path):
     pid, _, _ = setup_library(tmp_path)
     base = "/api/projects/" + pid
-    steps = iter(
-        [request_tool("web_fetch", url=OFFICIAL), {"action": "answer", "source_required": False}]
-    )
+    steps = iter([request_tool("web_fetch", url=OFFICIAL), None])
     script = ModelScript(
         lambda *_: next(steps), answer=lambda p: {"text": "我已核对网页正文。", "citations": []}
     )
@@ -251,14 +244,13 @@ def test_no_website_facts_after_page_failure(tmp_path):
         tmp_path,
         base,
         script=script,
-        chat_tool_protocol=3,
         chat_web_transport=Fake(page(b"", "text/plain")),
     ) as c:
         mode(c, "public")
         run = submit(c, base, spec("failed-page", "请阅读 " + OFFICIAL))
         observed(c, run, "completed")
         msg = history(c, base)
-        assert msg["reason"] == "missing_evidence" and "我已核对" not in msg["text"]
+        assert msg["reason"] == "web_search_unavailable" and "我已核对" not in msg["text"]
         assert not msg["web_sources"]
 
 
@@ -314,7 +306,7 @@ def test_saved_mixed_sources_survive_search_route_change_but_not_recipient_revoc
         previous = c.get(base + "/chat-recipient").json()
     script.packets.clear()
     # Search provider removed. The same private receiver can still read the local result.
-    with chat_client(tmp_path, base, script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base, script=script) as c:
         assert c.get(snap).json() == original
         assert history(c, base)["web_sources"] == original["external_sources"]
         assert history(c, base)["sources"] == original["sources"]
@@ -326,7 +318,6 @@ def test_saved_mixed_sources_survive_search_route_change_but_not_recipient_revoc
             tmp_path,
             runtime_v2=True,
             chat_gateway=changed,
-            chat_tool_protocol=3,
             research_sources={},
         ),
         base_url=BASE,
@@ -351,7 +342,7 @@ def test_failed_page_does_not_authorize_web_prose_or_links_beside_private_result
         ([request_tool("search_materials", query="quartzsignal")] if source == "library" else [])
         + [
             request_tool("web_fetch", url=OFFICIAL),
-            {"action": "answer", "source_required": source == "library"},
+            None,
         ]
     )
 
@@ -370,7 +361,6 @@ def test_failed_page_does_not_authorize_web_prose_or_links_beside_private_result
         base,
         script=script,
         private=True,
-        chat_tool_protocol=3,
         chat_web_transport=Fake(page(b"", "text/plain")),
     ) as c:
         mode(c, "public")
@@ -410,7 +400,7 @@ def test_internet_topic_is_not_an_attribution_to_a_website(tmp_path):
     steps = iter(
         [
             request_tool("read_material_page", material_id=doc.material_id, page=1),
-            {"action": "answer", "source_required": True},
+            None,
         ]
     )
     script = ModelScript(
@@ -420,7 +410,7 @@ def test_internet_topic_is_not_an_attribution_to_a_website(tmp_path):
             "citations": [{"passage_id": packet["passages"][0]["id"], "quote": quote}],
         },
     )
-    with chat_client(tmp_path, base, script=script, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base, script=script) as c:
         run = submit(c, base, spec("offline", "根据教材说明计算机网络原理", web_requested=False))
         observed(c, run, "completed")
         msg = history(c, base)

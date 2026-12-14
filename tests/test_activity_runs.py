@@ -712,4 +712,4 @@ def test_cancel_inflight_chat_does_not_publish_returning_answer(tmp_path, monkey
         assert page["last_seq"] == stopped["last_seq"]
         assert not c.get(run.replace("/runs/activity/", "/activities/")).json()["output"]
         assert c.get(url).json()["turns"] == []
-        assert script.stages == ["plan", "answer"]
+        assert script.stages == ["decide"]

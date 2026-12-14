@@ -3,7 +3,6 @@
 import json
 from contextlib import closing
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 from test_app import pdf
@@ -12,16 +11,13 @@ from test_runtime_kernel import BASE, observed, project
 from test_short_answer_flow import Tutor
 from test_turn_gateway_http import isolated_app
 
-from scripts.verify_chat_turn import fixed_body, fixed_response
-from scripts.verify_turn_gateway import OFFLINE
-from study_route.activities.chat_turn import ChatGateway
-from study_route.agent.chat_model import ChatModelGateway
 from study_route.app import create_app
 from study_route.db import connect
 
 
 class ChatProject:
-    def __init__(self, client, pid):
+    def __init__(self, client, pid, root=None):
+        self.root = root
         self.client = client
         self.pid = pid
         self.api = "/api/projects/" + pid
@@ -69,12 +65,41 @@ class ChatProject:
             },
         )["run_id"]
         url = "/api/v2/projects/" + self.pid + "/turns/" + tid
-        if clarification:
+        if clarification or prompt == "继续学习":
+            from chat_activity_client import answer_wait
+
             observed(self.client, url, "waiting_input")
-            run = "/runs/activity/" + tid
-            cursor = self.client.get(self.api + run).raise_for_status().json()["last_seq"]
-            self.post(run + "/answer", {"after": cursor, "answer": clarification})
+            run = self.api + "/runs/activity/" + tid
+            card = self.client.get(run).raise_for_status().json()["chat_runtime"]["pending"]
+            assert card["questions"][0]["question_id"] == "learning_target"
+            if clarification:
+                answer_wait(self.client, run, clarification, card=card).raise_for_status()
+            else:
+                from test_task_api import command, listing
+
+                (task,) = [
+                    t
+                    for t in listing(self.client, self.api, "conversation")
+                    if t["current_turn_id"] == tid
+                ]
+                command(
+                    self.client, self.api, task, "cancel", sid="conversation"
+                ).raise_for_status()
+                observed(self.client, url, "canceled")
+                return card
         observed(self.client, url, "completed")
+        if prompt.endswith("新一轮"):
+            # New-round advice is a historical read/issuance contract. No native
+            # action issues a question or makes a new-round recommendation.
+            from study_route.activities import learning_handoff
+
+            with closing(connect(self.root)) as db, db:
+                target = learning_handoff.propose(db, self.pid, [prompt], {"mode": "new"})
+                if target:
+                    db.execute(
+                        "UPDATE activity_runs SET output=json_set(output,'$.learning_handoff',json(?)) WHERE id=?",
+                        (json.dumps(target), tid),
+                    )
         messages = self.client.get(self.api + "/chats/conversation").json()["messages"]
         return next(m for m in messages if m["id"] == tid)
 
@@ -93,23 +118,20 @@ class ChatProject:
 def setup_app(tmp_path):
     with TestClient(isolated_app(tmp_path), base_url=BASE) as client:
         pid, other = project(client), project(client)
-    stages = []
-    plans = {
-        "继续代数": {"mode": "resume", "topic": "代数"},
-        "继续学习": {"mode": "resume"},
-        "继续原练习 practice": {"mode": "resume", "session": "practice"},
-        "新一轮": {"mode": "new"},
-        "再开新一轮": {"mode": "new"},
-        "开始新一轮": {"mode": "new"},
-        "我想回到学习": {"mode": "resume", "path": "代数", "session": "original"},
-        "试试别的": {"mode": "resume", "topic": "代数"},
+    from test_chat_tool_planning import ModelScript, counting_gateway
+
+    requests = {
+        "继续代数": {"topic": "代数"},
+        "继续学习": {},
+        "继续原练习 practice": {"session": "practice"},
+        "我想回到学习": {},
+        # An invented selector must never grant access to the original issue.
+        "试试别的": {"topic": "代数"},
     }
 
-    def respond(req):
-        packet = json.loads(json.loads(req.content)["messages"][-1]["content"])
-        stages.append(packet["stage"])
+    def respond(packet, script):
         assert all(
-            secret not in json.dumps(packet)
+            secret not in json.dumps(packet, ensure_ascii=False)
             for secret in (
                 "private-source",
                 TEXT,
@@ -117,27 +139,19 @@ def setup_app(tmp_path):
             )
         )
         prompt = packet["prompt"]
-        body = fixed_body(packet, "answer")
-        if packet["stage"] == "plan" and prompt in plans:
-            body = {
-                "action": "recommend_learning",
-                "source_required": False,
-                "learning": plans[prompt],
-            }
-            if prompt == "我想回到学习" and not packet["clarification"]:
-                body = {
-                    "action": "clarify",
-                    "source_required": False,
-                    "question": "你想继续哪个会话？",
-                }
-        return fixed_response(body)
+        if prompt in requests and not packet["tool_results"] and not packet.get("blocked"):
+            return {"tool": "resume_learning", "arguments": requests[prompt]}
+        text = (
+            "尚未签题"
+            if prompt.endswith("新一轮")
+            else "请指定原题"
+            if prompt == "试试别的"
+            else "可继续原题。"
+        )
+        return {"text": text, "citations": []}
 
-    model = ChatModelGateway(
-        enabled=True, base_url=OFFLINE, model="fixture", transport=httpx.MockTransport(respond)
-    )
-    gate = ChatGateway(
-        model=model, allowed_projects=frozenset({pid}), model_materials={pid: frozenset()}
-    )
+    script = ModelScript(respond)
+    gate = counting_gateway(pid, [], script, {"local": 0})
     tutor = Tutor()
     tutor.compose = FixedAuthor().compose
     app = create_app(
@@ -149,7 +163,7 @@ def setup_app(tmp_path):
         chat_gateway=gate,
     )
     with TestClient(app, base_url=BASE) as client:
-        yield ChatProject(client, pid), other, stages, tutor
+        yield ChatProject(client, pid, tmp_path), other, script.stages, tutor
 
 
 def counts(root):
@@ -175,7 +189,7 @@ def test_plan_resolves_locally_without_a_learning_write(setup_app, tmp_path):
     stages.clear()
     msg = app.send("继续代数")
     card = msg["learning_handoff"]
-    assert stages == ["plan"]
+    assert stages == ["decide", "decide"]
     assert all(card[k] == old[k] for k in ("path_id", "session_id", "question_id", "objective_id"))
     params = {"path_id": old["path_id"], "session_id": "conversation"}
     link = app.link(msg)
@@ -187,10 +201,11 @@ def test_plan_resolves_locally_without_a_learning_write(setup_app, tmp_path):
         app.client.get(link, params=params | {"session_id": "other-session"}),
     ]
     assert all(r.status_code == 409 and r.json() == invalid[0].json() for r in invalid)
-    for prompt in ("继续学习", "试试别的"):
-        reply = app.send(prompt)
-        assert not reply.get("learning_handoff") and "请指定" in reply["text"]
-    clarified = app.send("我想回到学习", "代数里的 original")
+    card = app.send("继续学习")
+    assert not card.get("learning_handoff") and "请填写" in card["questions"][0]["text"]
+    reply = app.send("试试别的")
+    assert not reply.get("learning_handoff") and "请指定" in reply["text"]
+    clarified = app.send("我想回到学习", "original")
     assert clarified["learning_handoff"]["session_id"] == "original"
     assert counts(tmp_path) == before and tutor.calls == 0
 

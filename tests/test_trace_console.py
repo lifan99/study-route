@@ -13,6 +13,7 @@ from test_library_revocation import search, setup_library
 from test_runtime_kernel import BASE
 from test_source_library_workflow import finish, submit
 from test_source_library_workflow import model as local_model  # noqa: F401
+from test_trace_store import historical_detail
 from test_workspace_files import base, endpoint
 from test_workspace_writes import NAME, plans, write
 
@@ -48,6 +49,12 @@ def test_selection_history_restart_retention_and_clear(tmp_path):
         trace.handle(f"on {pid} s")
         assert "REV-TEXT" not in trace.handle(chat(c, "other", "new"))
         saved = chat(c, "selected")
+        assert "REV-TEXT" not in trace.handle(saved) and "Find quartzsignal" not in trace.handle(
+            saved
+        )
+        historical_detail(
+            trace.runtime, trace.store, pid, "s", saved.split()[-1], "before REV-TEXT"
+        )
         trace.handle("off")
         result = trace.handle(saved)
         assert all(
@@ -59,7 +66,7 @@ def test_selection_history_restart_retention_and_clear(tmp_path):
         assert "REV-TEXT" not in trace.handle(chat(c, "off"))
         public = c.get(url + "/chats/s").raise_for_status().text
         assert script.systems[-1][:18] not in public and "prompt_tokens" not in public
-        assert script.systems[-1][:18] in result
+        assert script.systems[-1][:18] not in result
         trace.handle(f"on {pid} s")
     trace = TraceConsole(TraceStore(root, lambda: now))
     with chat_client(root, url, script=script, local_trace=trace) as c:
@@ -94,16 +101,16 @@ def test_late_answer_does_not_inherit_new_permission(tmp_path, switch):
         finish(c, base(pid), tid)
         result = trace.handle(f"show {pid} s {tid}")
         assert "LATE_BODY" not in result
-        assert ("Private question" in result) == (switch in ("off", "reselect"))
+        assert "Private question" not in result
         assert ("completed" in result) == (switch != "clear")
-        assert script.stages == ["plan", "answer"]
+        assert script.stages == ["decide"]
 
 
 @pytest.mark.parametrize("selected", [True, False])
 def test_actual_file_version_separate_from_failed_chat(tmp_path, selected):
     root = tmp_path / "workspace"
     pid, _, _ = setup(root, None)
-    script = plans(write(), answer=lambda _: {"malformed": "failure after write"})
+    script = plans(write(), answer=lambda _: {"text": 7, "citations": []})
     trace = TraceConsole(TraceStore(root))
     with chat_client(root, base(pid), script=script, local_trace=trace) as c:
         if selected:
@@ -117,7 +124,7 @@ def test_actual_file_version_separate_from_failed_chat(tmp_path, selected):
         files = c.get(endpoint(pid)).raise_for_status().json()["files"]
         assert len(files) == 1 and files[0]["version"] == 1
         assert files[0]["file_id"] in result
-        assert script.stages == ["plan", "plan", "answer"]
+        assert script.stages == ["decide", "decide"]
 
 
 def test_terminal_filters_and_revocation(tmp_path):
@@ -130,6 +137,8 @@ def test_terminal_filters_and_revocation(tmp_path):
         tid = submit(c, base(pid), "find", session_id="s", prompt=dirty)
         finish(c, base(pid), tid)
         command = f"show {pid} s {tid}"
+        assert "REV-TEXT" not in trace.handle(command)
+        historical_detail(trace.runtime, trace.store, pid, "s", tid, "REV-TEXT")
         result = trace.handle(command)
         assert "REV-TEXT" in result
         assert not any(s in result for s in ("example", "private\\", "\x1b", "\u202e"))
@@ -168,6 +177,8 @@ def test_reenable_after_clear_only_next_model_request(tmp_path):
     trace = TraceConsole(TraceStore(root))
 
     def change(packet, script):
+        if script.plan_calls > 1:
+            return answer_plan(packet, script)
         trace.handle(f"clear {pid} s")
         trace.handle(f"on {pid} s")
         return answer_plan(packet, script)
@@ -178,7 +189,15 @@ def test_reenable_after_clear_only_next_model_request(tmp_path):
         finish(c, base(pid), tid)
         result = trace.handle(f"show {pid} s {tid}")
         assert '"step": "plan.' not in result
-        assert "Private question" in result and "离线固定回答" in result
+        assert "unrecorded" in result
+        next_turn = submit(c, base(pid), "next", session_id="s", prompt="Next question")
+        finish(c, base(pid), next_turn)
+        result = trace.handle(f"show {pid} s {next_turn}")
+        assert (
+            "completed" in result
+            and "Private question" not in result
+            and "Next question" not in result
+        )
 
 
 def test_revoke_while_rendering_drops_previously_authorized_body(tmp_path, monkeypatch):
@@ -192,6 +211,7 @@ def test_revoke_while_rendering_drops_previously_authorized_body(tmp_path, monke
         tid = submit(c, base(pid), "find", session_id="s", prompt="Find quartzsignal")
         finish(c, base(pid), tid)
         command = f"show {pid} s {tid}"
+        historical_detail(trace.runtime, trace.store, pid, "s", tid, "REV-TEXT")
         assert "REV-TEXT" in trace.handle(command)
         sanitize = console._safe
         revoked = []
@@ -227,6 +247,7 @@ def test_detail_expires_while_rendering(tmp_path, monkeypatch):
         tid = submit(c, base(pid), "first", session_id="s", prompt="Private question")
         finish(c, base(pid), tid)
         command = f"show {pid} s {tid}"
+        historical_detail(trace.runtime, trace.store, pid, "s", tid, "Private question")
         assert "Private question" in trace.handle(command)
         original = effects.receipts
 
@@ -268,7 +289,7 @@ def test_chinese_credentials_stay_out_of_trace_storage_and_show(tmp_path):
         assert reply in client.get(base(pid) + "/chats/s").raise_for_status().text
         rendered = trace.handle(f"show {pid} s {tid}")
         stored = trace.store.path.read_bytes()
-        assert "completed" in rendered and b'"messages"' in stored
+        assert "completed" in rendered and b'"messages"' not in stored
         assert all(
             value not in rendered and value.encode() not in stored for value in (before, now, reply)
         )
@@ -290,7 +311,7 @@ def test_unsafe_personal_store_does_not_break_chat(tmp_path, enabled, capsys):
         base_url=BASE,
     ) as c:
         finish(c, base(pid), submit(c, base(pid), "first"))
-    assert script.stages == ["plan", "answer"]
+    assert script.stages == ["decide"]
     assert not list(directory.rglob("*.sqlite3"))
     warning = capsys.readouterr().err
     assert ("追踪" in warning) is enabled
@@ -331,7 +352,7 @@ def test_cli_terminal_and_redirected_input(tmp_path, monkeypatch, request, inter
                 assert select.select([master], [], [], 5)[0]
                 data += os.read(master, 65536)
             if fragment == "聊天交付":
-                assert b"CONSOLE_MARKER" in data
+                assert b"CONSOLE_MARKER" not in data
             assert b"SECRET_CANARY" not in data
 
         def inspect(application, **kwargs):
@@ -349,9 +370,13 @@ def test_cli_terminal_and_redirected_input(tmp_path, monkeypatch, request, inter
 
         monkeypatch.setattr(uvicorn, "run", inspect)
         app.main()
-        assert [p["stage"] for p in packets] == ["plan", "answer"]
+        assert (
+            len(packets) == 1
+            and packets[0]["tool_protocol"] == 4
+            and packets[0]["prompt"] == "CONSOLE_MARKER"
+        )
         db = next(Path.home().rglob("trace.sqlite3"))
-        assert (b"CONSOLE_MARKER" in db.read_bytes()) is interactive
+        assert b"CONSOLE_MARKER" not in db.read_bytes()
         assert b"SECRET_CANARY" not in db.read_bytes()
 
 
@@ -370,6 +395,8 @@ def test_startup_and_hourly_cleanup_leave_business_history(tmp_path, monkeypatch
         trace.handle(f"on {pid} s")
         tid = submit(c, base(pid), "current", session_id="s", prompt="Private question")
         finish(c, base(pid), tid)
+        assert b"Private question" not in store.path.read_bytes()
+        historical_detail(trace.runtime, store, pid, "s", tid, "Private question")
     assert b"Private question" in store.path.read_bytes()
     now += 7 * 86400
     tick, finished = Event(), Event()

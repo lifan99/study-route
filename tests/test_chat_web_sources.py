@@ -28,12 +28,9 @@ def spec(key, prompt, **changes):
 
 
 def plan_web(packet, script):
-    return {
-        "action": "use_tool",
-        "tool": "search_web_summaries",
-        "arguments": {"query": "North Quay"},
-        "source_required": False,
-    }
+    if packet["tool_results"]:
+        return None
+    return {"tool": "search_web_summaries", "arguments": {"query": "North Quay"}}
 
 
 def web_result(client, url, *, key="lookup"):
@@ -90,13 +87,15 @@ def test_unusable_search_results_leave_all_five_slots_for_valid_hits(tmp_path, f
         plan_web,
         answer=lambda p: {
             "text": QUOTE,
-            "citations": [{"web_id": p["web_evidence"][0]["id"], "quote": QUOTE}],
+            "citations": [
+                {"web_id": p["tool_results"][0]["data"]["hits"][0]["id"], "quote": QUOTE}
+            ],
         },
     )
     with chat_client(tmp_path, url, script=script, web=lambda q: rows) as c:
         set_web(c, True)
         out = web_result(c, url)
-        (hit,) = script.packets[1]["web_evidence"]
+        (hit,) = script.packets[1]["tool_results"][0]["data"]["hits"]
         (ref,) = out["external_sources"]
         assert hit["text"] == body[:1200].strip()
         assert ref["url"] == LINK and ref["quote"] == QUOTE
@@ -112,7 +111,7 @@ def test_unverified_web_text_is_never_published(tmp_path, fault):
             "text": QUOTE,
             "citations": []
             if fault == "uncited"
-            else [{"web_id": p["web_evidence"][0]["id"], "quote": QUOTE}],
+            else [{"web_id": p["tool_results"][0]["data"]["hits"][0]["id"], "quote": QUOTE}],
         },
         verify=lambda _: {
             "answers_question": True,
@@ -141,7 +140,7 @@ def test_same_completed_receipt_replays_after_web_provider_is_removed(tmp_path):
         assert submit(c, url, body) == run
         assert c.post(url + "/runs/activity", json=body | {"prompt": "changed"}).status_code == 409
         assert c.post(url + "/runs/activity", json=body | {"request_id": "new"}).status_code == 403
-        assert queries == ["North Quay"] and script.stages == ["plan", "answer", "verify"]
+        assert queries == ["North Quay"] and script.stages == ["decide", "decide", "verify"]
 
 
 def test_chat_rejects_unconfigured_web_and_ungranted_papers(tmp_path):

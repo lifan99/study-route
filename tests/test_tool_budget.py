@@ -14,7 +14,7 @@ from test_turn_gateway_http import isolated_app, upload
 from study_route.activities.chat_turn import ChatGateway
 from study_route.db import connect
 from study_route.runtime import ledger
-from study_route.runtime.gateway import Failure, GatewayCapability, Outcome
+from study_route.runtime.gateway import Failure, Outcome
 from study_route.tools import ToolCatalog
 
 
@@ -44,10 +44,10 @@ def test_limits_survive_recovery(tmp_path, material, legacy):
     pid, doc = material
     sent = []
     gate = gateway(material, ["clarify"], sent)
-    with loopback(tmp_path, gate, protocol=3) as api:
+    with loopback(tmp_path, gate) as api:
         tid = submit(api, pid, doc)
         url = urls(pid)[1] + "/turns/" + tid
-        wait = observed(api, url, "waiting_input")
+        observed(api, url, "waiting_input")
     if legacy:
         with closing(connect(tmp_path)) as db, db:
             db.execute(
@@ -56,21 +56,27 @@ def test_limits_survive_recovery(tmp_path, material, legacy):
                 (tid,),
             )
     live = gateway(
-        material, ["search:月标"], sent, max_external=2, max_actions=9, max_model_calls=4
+        material, ["search:月标", "answer"], sent, max_external=2, max_actions=9, max_model_calls=5
     )
-    with loopback(tmp_path, live, protocol=3) as api:
-        api.post(
-            url + "/commands",
-            json={
-                "action": "answer",
-                "answer": "雨天",
-                "wait_id": wait["wait_id"],
-                "expected_revision": wait["revision"],
-                "command_id": "reply",
-            },
-        ).raise_for_status()
-        assert observed(api, url, "completed")["sources"]
-    assert sent == [("plan", 4000)] * 2 + [("answer", 8000), ("verify", 8000)]
+    with loopback(tmp_path, live) as api:
+        from chat_activity_client import answer_wait, continue_after_restart
+
+        base = urls(pid)[0]
+        run = base + "/runs/activity/" + tid
+        assert sent == [("decide", 4000)]
+        if legacy:
+            # Stripping fields also invalidates the sealed grant for this native task.
+            from test_task_api import command, listing
+
+            (task,) = listing(api, base, "session")
+            assert command(api, base, task, "resume", sid="session").status_code == 409
+            assert sent == [("decide", 4000)]
+        else:
+            continue_after_restart(api, base, session="session", run=run)
+            answer_wait(api, run, "雨天").raise_for_status()
+            result = observed(api, url, "completed")
+            assert result["sources"], (sent, result["reason"])
+            assert sent == [("decide", 4000)] * 3 + [("verify", 8000)]
     with closing(connect(tmp_path)) as db:
         effective = ledger.pinned_limits(ledger.scope(db, tid)).restricted_by(live.limits)
         assert (effective.max_external, effective.max_actions) == (1 if legacy else 2, 9)
@@ -83,28 +89,30 @@ def test_simple_answer_only_reserves_one_call(tmp_path, material, actions):
         material, ["answer"], sent, max_actions=actions, max_model_calls=2, turn_output_tokens=3000
     )
     pid, _ = material
-    with loopback(tmp_path, gate, protocol=3) as api:
+    with loopback(tmp_path, gate) as api:
         tid = submit(api, pid, prompt="你好")
         assert (
             observed(api, urls(pid)[1] + "/turns/" + tid, "completed")["text"] == "离线固定回答。"
         )
-    assert sent == [("plan", 1500), ("answer", 1500)]
+    assert sent == [("decide", 1500 if actions else 3000)]
 
 
 def test_no_decision_without_evidence_reports_gap(tmp_path, material):
     pid, doc = material
     sent = []
-    gate = gateway(material, [], sent, max_model_calls=2)
-    with loopback(tmp_path, gate, protocol=3) as api:
-        tid = submit(api, pid, doc)
+    gate = gateway(material, ["answer"], sent, max_model_calls=2)
+    with loopback(tmp_path, gate) as api:
+        from test_chat_tool_planning import submit as submit_required
+
+        tid, _ = submit_required(api, pid, doc, source_required=True)
         assert (
             observed(api, urls(pid)[1] + "/turns/" + tid, "completed")["reason"]
             == "missing_evidence"
         )
-    assert sent == []
+    assert sent == [("decide", 8000)]
 
 
-def test_exact_action_boundaries(tmp_path, material):
+def test_exact_action_boundaries(tmp_path, material, monkeypatch):
     pid, _ = material
     starts = []
     denied = []
@@ -118,12 +126,16 @@ def test_exact_action_boundaries(tmp_path, material):
         model=gateway(material, [], []).model,
         allowed_projects=frozenset({pid}),
         tool_catalog=ToolCatalog(()),
-        tool_protocol_version=3,
     )
-    assert replace(ports, tool_protocol_version=2).limits.max_external == 1
+    assert replace(ports).limits.max_external == 4
     assert replace(ports, max_actions=13, max_external=5).limits == ports.limits
 
     def workflow(execution, request):
+        # Advertise an extra synthetic slot to isolate the debit check from catalog limits.
+        execution.capability = replace(
+            execution.capability, external_steps=frozenset(f"external.{i}" for i in range(1, 6))
+        )
+
         def external():
             starts.append("external")
             return {"status": "empty"}
@@ -144,24 +156,40 @@ def test_exact_action_boundaries(tmp_path, material):
                 denied.append(("read", i, exc.reason))
 
         def invoke(passages, *, max_tokens, before_send, on_usage):
-            before_send()
-            model_caps.append(max_tokens)
-            return {}
+            from study_route.activities import tool_scope
 
-        execution.model("plan.0", invoke)
-        execution.model("vision.page", invoke)
-        execution.model("vision.page", invoke)
+            before_send(record=lambda db: tool_scope.remember_inputs(db, execution.tid, step, ()))
+            model_caps.append(max_tokens)
+            on_usage({"total_tokens": 1, "completion_tokens": 1, "prompt_tokens": 0})
+            return {"received": True}
+
+        for step in ("plan.0", "vision.page", "vision.page"):
+            execution.model(step, invoke, max_tokens=1024 if step == "vision.page" else None)
         return Outcome(question="继续？")
 
-    cap = GatewayCapability(
-        ports, workflow=workflow, external_steps=frozenset(f"external.{i}" for i in range(1, 6))
+    from study_route.activities import chat_turn
+
+    monkeypatch.setattr(chat_turn, "workflow", workflow)
+    from study_route.app import create_app
+
+    app = create_app(
+        tmp_path,
+        runtime_v2=True,
+        enabled_activities={"chat"},
+        research_sources={},
+        chat_gateway=ports,
     )
-    app = isolated_app(tmp_path, runtime_v2=True, runtime_capabilities={"fixture": cap})
     with TestClient(app, base_url=BASE) as api:
         url = urls(pid)[1] + "/turns"
         tid = (
             api.post(
-                url, json={"capability": "fixture", "submission_id": "budget", "prompt": "合成"}
+                url,
+                json={
+                    "capability": "chat",
+                    "session_id": "budget",
+                    "submission_id": "budget",
+                    "prompt": "合成",
+                },
             )
             .raise_for_status()
             .json()["turn_id"]

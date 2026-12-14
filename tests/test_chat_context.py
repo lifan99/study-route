@@ -91,7 +91,7 @@ def test_existing_v1_receipt_and_opt_in_workbench_chat_use_their_own_engine(tmp_
     model = ChatModelGateway(
         enabled=True,
         base_url="http://127.0.0.1/v1",
-        model="fixture",
+        model="fixed-chat",
         transport=httpx.MockTransport(fixed),
     )
     gate = ChatGateway(model=model, allowed_projects=frozenset({pid}))
@@ -131,7 +131,7 @@ def test_existing_v1_receipt_and_opt_in_workbench_chat_use_their_own_engine(tmp_
         )
     with TestClient(enabled_app(False), base_url=BASE) as c:
         assert c.post(old + "/runs/activity", json=body).json()["run_id"] == native
-        assert len(sent) == 2
+        assert len(sent) == 1
 
 
 def test_unlabelled_session_can_follow_an_explicit_parent_only(tmp_path):
@@ -212,7 +212,7 @@ def test_followup_exposes_the_published_middle_quote_only_with_current_authority
     def reply(request):
         packet = json.loads(json.loads(request.content)["messages"][1]["content"])
         packets.append(packet)
-        if packet["stage"] == "answer" and packet["prompt"] in (first, repeat):
+        if not packet.get("stage") and packet["passages"] and packet["prompt"] in (first, repeat):
             passage = packet["passages"][0]
             # Without the exact prior receipt even another true sentence from this paragraph
             # would satisfy the structural quote check, but would not repeat the adopted quote.
@@ -236,7 +236,7 @@ def test_followup_exposes_the_published_middle_quote_only_with_current_authority
         model=ChatModelGateway(
             enabled=True,
             base_url="http://127.0.0.1/v1",
-            model="fixture",
+            model="fixed-chat",
             transport=httpx.MockTransport(reply),
         ),
         allowed_projects=frozenset({pid}),
@@ -317,7 +317,7 @@ def test_material_selection_does_not_reset_chat_or_replay_removed_source(tmp_pat
         model=ChatModelGateway(
             enabled=True,
             base_url="http://127.0.0.1/v1",
-            model="fixture",
+            model="fixed-chat",
             transport=httpx.MockTransport(reply),
         ),
         allowed_projects=frozenset({pid}),
@@ -356,20 +356,20 @@ def test_material_selection_does_not_reset_chat_or_replay_removed_source(tmp_pat
         submit("另一个会话。", [], session_id="different")
 
     second_packets = [p for p in packets if p["prompt"] == second]
-    assert [p["stage"] for p in second_packets] == ["plan", "answer"]
+    assert len(second_packets) == 1 and "stage" not in second_packets[0]
     for packet in second_packets:
         assert packet["history"] == [{"prompt": first}]
         assert packet["passages"] == [] and "previous_quotes" not in packet
         assert source not in json.dumps(packet, ensure_ascii=False)
 
     third_packets = [p for p in packets if p["prompt"] == third]
-    assert [p["stage"] for p in third_packets] == ["plan", "answer"]
+    assert len(third_packets) == 1 and "stage" not in third_packets[0]
     for packet in third_packets:
         assert [row["prompt"] for row in packet["history"]] == [first, second]
         assert packet["history"][-1] == {"prompt": second}
 
     other_packets = [p for p in packets if p["prompt"] == "另一个会话。"]
-    assert [p["history"] for p in other_packets] == [[], []]
+    assert [p["history"] for p in other_packets] == [[]]
 
 
 def test_history_reads_across_an_existing_selection_reset_without_relaxing_explicit_parent(

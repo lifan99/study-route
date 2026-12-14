@@ -153,7 +153,7 @@ def test_followup_uses_only_its_parent_chain_and_frozen_reading_selection(tmp_pa
     from test_activity_runs import observed, submit
 
     url, quiz = prepare_chat(tmp_path)
-    script = ModelScript(lambda p, s: {"action": "answer", "source_required": True})
+    script = ModelScript(lambda p, s: None)
     with chat_client(tmp_path, url, quiz["material_ids"], script=script) as c:
         (material,) = c.get(url + "/materials").json()
         mid, version = material["id"], material["version"]
@@ -219,7 +219,12 @@ def test_chat_clarification_and_display_have_separate_write_boundaries(tmp_path)
 
     def plan(packet, script):
         if packet["prompt"] == "which?":
-            return {"action": "clarify", "question": "Which observation?", "source_required": True}
+            return {
+                "tool": "ask_user",
+                "arguments": {
+                    "questions": [{"question_id": "detail", "text": "Which observation?"}]
+                },
+            }
         return search_index(packet, script)
 
     with chat_client(tmp_path, url, req["material_ids"], script=ModelScript(plan)) as c:
@@ -355,7 +360,7 @@ def test_new_project_chat_pins_default_goal_and_replays_implicit_request(tmp_pat
             c.post(url + "/activities", json=body).raise_for_status().json()["id"] == created["id"]
         )
         assert script.plan_calls == 2 and all(
-            p["goal"] == "index" for p in script.packets if p["stage"] == "plan"
+            p["goal"] == "index" for p in script.packets if "stage" not in p
         )
 
 
@@ -399,6 +404,9 @@ def test_reading_keeps_original_parser_and_queued_chat_rejects_changed_passage(
         resumed = c.get(url + "/reading").raise_for_status().json()
         assert resumed["passage_id"] == first and resumed["parser"] == old_parser
     with chat_client(tmp_path, url, req["material_ids"], script=script) as c:
+        from test_agent_loop import resume
+
+        resume(tmp_path, url.rsplit("/", 1)[1])
         page = observed(c, url + "/runs/activity/" + job["id"], "failed")
         assert page["reason"] == "scope_changed" and not script.stages
         detail = c.get(url + "/activities/" + job["id"]).raise_for_status().json()

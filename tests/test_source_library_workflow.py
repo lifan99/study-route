@@ -37,74 +37,57 @@ def model():
                     ]
                 }
             else:
-                packet = json.loads(json.loads(data)["messages"][-1]["content"])
+                from uuid import uuid4
+
+                from chat_activity_client import clarification
+                from test_agent_loop import answer, call, facts
+
+                request = json.loads(data)
+                packet = facts(request)
                 packets.append(packet)
-                stage = packet["stage"]
-                if stage == "plan":
-                    prompt = packet["prompt"]
+                if packet.get("stage") == "verify":
+                    choice = answer(_verify_body(packet))
+                else:
+                    packet["tools"] = [item["function"] for item in request.get("tools", ())]
                     names = {item["name"] for item in packet["tools"]}
+                    prompt = packet["prompt"]
+                    cid = uuid4().hex
                     if (
                         prompt.startswith("Find")
                         and not packet["tool_results"]
                         and "kb_files" in names
                     ):
-                        answer = {
-                            "action": "use_tool",
-                            "tool": "kb_files",
-                            "arguments": {"name": "33"},
-                            "source_required": False,
-                        }
+                        choice = call(cid, "kb_files", name="33")
                     elif (
                         prompt.startswith("Find")
                         and not packet["searches"]
                         and "search_materials" in names
                     ):
-                        answer = {
-                            "action": "use_tool",
-                            "tool": "search_materials",
-                            "arguments": {"query": "quartzsignal"},
-                            "source_required": True,
-                        }
+                        choice = call(cid, "search_materials", query="quartzsignal")
                     elif prompt == "Check SQLite releases." and "search_web_summaries" in names:
-                        answer = {
-                            "action": "use_tool",
-                            "tool": "search_web_summaries",
-                            "arguments": {"query": "SQLite releases"},
-                            "source_required": False,
-                        }
+                        choice = call(cid, "search_web_summaries", query="SQLite releases")
                     elif (
                         prompt.startswith("Find")
                         and packet["searches"]
                         and "wait" in prompt
-                        and not packet.get("clarification")
+                        and not clarification(packet)
                     ):
-                        answer = {
-                            "action": "clarify",
-                            "question": "Which detail?",
-                            "source_required": True,
-                        }
+                        choice = call(
+                            cid,
+                            "ask_user",
+                            questions=[dict(question_id="detail", text="Which detail?")],
+                        )
+                    elif packet.get("attachments") or packet.get("external_conversation"):
+                        private_text = (
+                            packet["attachments"][0]["content"]
+                            if packet.get("attachments")
+                            else packet["external_conversation"]["text"]
+                        )
+                        choice = answer(dict(text=private_text, citations=[]))
                     else:
-                        answer = {
-                            "action": "answer",
-                            "source_required": bool(packet["source_required"]),
-                        }
-                elif stage == "answer" and (
-                    packet.get("attachments") or packet.get("external_conversation")
-                ):
-                    private_text = (
-                        packet["attachments"][0]["content"]
-                        if packet.get("attachments")
-                        else packet["external_conversation"]["text"]
-                    )
-                    answer = {"text": private_text, "citations": []}
-                elif stage == "answer":
-                    answer = _answer_body(packet)
-                else:
-                    answer = _verify_body(packet)
+                        choice = answer(_answer_body(packet))
                 reply = {
-                    "choices": [
-                        {"finish_reason": "stop", "message": {"content": json.dumps(answer)}}
-                    ],
+                    "choices": [choice],
                     "usage": {"total_tokens": 4, "prompt_tokens": 2, "completion_tokens": 2},
                 }
             payload = json.dumps(reply).encode()
@@ -148,7 +131,14 @@ def cli(root, model_url, *flags):
         [
             sys.executable,
             "-c",
-            "from study_route.app import main; main()",
+            # Register only this disposable loopback provider in the test process.
+            """import os
+from study_route.agent.chat_model import ChatModelGateway,NATIVE_COMPATIBILITY
+from study_route.app import main
+model=ChatModelGateway(enabled=True,base_url=os.environ["ZHIBU_CHAT_MODEL_BASE_URL"],model="fixture")
+NATIVE_COMPATIBILITY[(model.route_id,model.model,model.config_revision)]=frozenset({"parallel_tool_calls"})
+main()
+""",
             "--port",
             str(port),
             *flags,
@@ -212,7 +202,15 @@ def test_v3_from_workspace_to_page_two(tmp_path, model):
         status = c.get(base + "/chats/empty").raise_for_status().json()
         assert status["modern"] and not status["can_send"] and status["send_blocker"]
         tid = submit(c, base, "ungranted")
-        assert finish(c, base, tid, "failed")["reason"] == "egress_denied"
+        from test_task_api import command, listing
+
+        (task,) = listing(c, base, "ungranted")
+        assert task["state"] == "queued" and task["current_turn_id"] == tid
+        assert "egress" in task["scope_diff"] and "resume" not in task["allowed"]
+        assert command(c, base, task, "resume", sid="ungranted").status_code == 409
+        (task,) = listing(c, base, "ungranted")
+        assert "resume" not in task["allowed"] and not task["progress"]
+        command(c, base, task, "cancel", sid="ungranted").raise_for_status()
         assert packets == []
 
     with cli(tmp_path, endpoint, "--chat-model-all-projects") as c:
@@ -292,7 +290,7 @@ def test_v3_from_workspace_to_page_two(tmp_path, model):
         finish(c, base, tid)
         calls = c.get(f"/api/v2/projects/{pid}/turns/{tid}/calls").json()["calls"]
         assert not any(row["step"].startswith(("search", "read")) for row in calls)
-        assert [p["stage"] for p in packets[prior:]] == ["plan", "answer"]
+        assert len(packets[prior:]) == 1 and "stage" not in packets[prior]
         tid = submit(c, base, "find", session_id=sid, prompt="Find quartzsignal")
         view = finish(c, base, tid)
         ref = view["sources"][0]
@@ -302,7 +300,7 @@ def test_v3_from_workspace_to_page_two(tmp_path, model):
             params={"passage_id": ref["passage_id"], "turn_id": tid},
         ).raise_for_status()
         assert ref["quote"] in opened.text
-        plan = next(p for p in packets if p["stage"] == "plan" and p.get("tool_results"))
+        plan = next(p for p in packets if "stage" not in p and p.get("tool_results"))
         exposed = json.dumps(packets[prior:], ensure_ascii=False)
         assert all(
             secret not in exposed for secret in (hidden["id"], "private-33.txt", "PRIVATE-33")
@@ -343,9 +341,9 @@ def test_v3_from_workspace_to_page_two(tmp_path, model):
             exposed = json.dumps(packets[start:], ensure_ascii=False)
             assert marker in exposed
             assert "Neighbor text" not in exposed and "PRIVATE-33" not in exposed
-            assert all(p["tool_protocol"] == 3 for p in packets[start:])
-            assert packets[start]["stage"] == "plan"
-            assert all(("tools" in p) == (p["stage"] == "plan") for p in packets[start:])
+            assert all(p["tool_protocol"] == 4 for p in packets[start:])
+            assert "stage" not in packets[start]
+            assert all(("tools" in p) == ("stage" not in p) for p in packets[start:])
             assert all(
                 "search_web_summaries" not in [t["name"] for t in p.get("tools", [])]
                 for p in packets[start:]
@@ -363,53 +361,37 @@ def test_v3_from_workspace_to_page_two(tmp_path, model):
                 "SELECT DISTINCT engine_version FROM activity_runs WHERE activity='chat'"
             ).fetchall() == [(2,)]
         waiting = submit(c, base, "pending", session_id=sid, prompt="Find quartzsignal and wait")
-        wait = finish(c, base, waiting, "waiting_input")
+        from chat_activity_client import answer_wait
+
+        finish(c, base, waiting, "waiting_input")
+        run = base + "/runs/activity/" + waiting
+        card = c.get(run).json()["chat_runtime"]["pending"]
         c.put(choose, json={"mode": "none", "library_ids": []}).raise_for_status()
         before = len(packets)
         url = f"/api/v2/projects/{pid}/turns/{waiting}"
-        post(
-            c,
-            url + "/commands",
-            {
-                "action": "answer",
-                "command_id": "resume",
-                "expected_revision": wait["revision"],
-                "wait_id": wait["wait_id"],
-                "answer": "The color",
-            },
-        )
-        assert finish(c, base, waiting, "failed")["reason"] == "scope_changed"
+        assert answer_wait(c, run, "The color", card=card).status_code == 409
+        assert not c.get(url).json()["text"]
+        c.post(run + "/cancel").raise_for_status()
         assert len(packets) == before
         assert any(d["id"] == mid for d in c.get(libs + f"/{first}/files").json())
         c.put(choose, json={"mode": "selected", "library_ids": [first]}).raise_for_status()
         waiting = submit(
             c, base, "edition-pending", session_id=sid, prompt="Find quartzsignal and wait"
         )
-        wait = finish(c, base, waiting, "waiting_input")
+        finish(c, base, waiting, "waiting_input")
+        run = base + "/runs/activity/" + waiting
+        card = c.get(run).json()["chat_runtime"]["pending"]
         fresh = putdoc(
             c, first, "note-33.pdf", pdf_bytes("Neighbor.", "The quartzsignal is copper.")
         )
         assert fresh["id"] == mid and fresh["version"] != target["version"]
         before = len(packets)
-        post(
-            c,
-            f"/api/v2/projects/{pid}/turns/{waiting}/commands",
-            {
-                "action": "answer",
-                "command_id": "resume-new-edition",
-                "expected_revision": wait["revision"],
-                "wait_id": wait["wait_id"],
-                "answer": "color",
-            },
-        )
-        completed = finish(c, base, waiting)
-        assert (
-            completed["sources"][0]["version"] == target["version"]
-            and "indigo" in completed["text"]
-        )
-        assert "copper" not in json.dumps(packets[before:])
+        assert answer_wait(c, run, "color", card=card).status_code == 409
+        assert "copper" not in json.dumps(packets[before:]) and len(packets) == before
         old_url = base + f"/materials/{mid}/versions/{target['version']}/units/2/view"
-        assert "indigo" in c.get(old_url, params={"turn_id": waiting}).raise_for_status().text
+        assert "indigo" in c.get(old_url).raise_for_status().text
+        assert c.get(old_url, params={"turn_id": waiting}).status_code == 404
+        c.post(run + "/cancel").raise_for_status()
         after = finish(
             c, base, submit(c, base, "new-edition", session_id=sid, prompt="Find quartzsignal")
         )

@@ -57,12 +57,10 @@ def test_page_read_binds_evidence_even_when_planner_does_not(tmp_path, page):
     def plan(packet, _):
         if not packet["tool_results"]:
             return {
-                "action": "use_tool",
                 "tool": "read_material_page",
                 "arguments": {"material_id": doc.material_id, "page": page},
-                "source_required": False,
             }
-        return {"action": "answer", "source_required": False}
+        return None
 
     script = ModelScript(plan)
     base = "/api/projects/" + pid
@@ -73,7 +71,7 @@ def test_page_read_binds_evidence_even_when_planner_does_not(tmp_path, page):
             assert seen["sources"] and seen["sources"][0]["page"] == 2 and "Exactly" in seen["text"]
         else:
             assert not seen["sources"] and "页" in seen["text"]
-            assert all(p["stage"] != "answer" for p in script.packets)
+            assert "verify" not in script.stages
 
 
 @pytest.mark.parametrize("case", ["other_book", "wrong_page", "journal", "search", "disabled"])
@@ -98,7 +96,7 @@ def test_open_and_observe_only_actual_evidence(tmp_path, case, monkeypatch):
 
     def plan(packet, script):
         result = search(packet, script)
-        if "arguments" in result:
+        if result and "arguments" in result:
             result["arguments"]["query"] = "zephyrproof"
         return result
 
@@ -123,7 +121,9 @@ def test_open_and_observe_only_actual_evidence(tmp_path, case, monkeypatch):
             assert c.get(url(doc, 1), params={"turn_id": tid}).status_code == 404
         if case == "search":
             hit = next(p["passages"][0] for p in script.packets if p.get("passages"))
-            assert (hit["material_id"], hit["version"], hit["page"]) == (
+            (ref,) = view["sources"]
+            assert hit["id"] == ref["passage_id"] and ref["quote"] in hit["text"]
+            assert (ref["material_id"], ref["version"], ref["page"]) == (
                 doc.material_id,
                 doc.version,
                 2,

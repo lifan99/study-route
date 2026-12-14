@@ -4,6 +4,7 @@ import json
 
 import httpx
 import pytest
+from chat_activity_client import answer_wait, clarification, continue_after_restart
 from fastapi.testclient import TestClient
 from test_runtime_kernel import BASE, observed, project, urls
 from test_turn_gateway_http import upload
@@ -14,7 +15,7 @@ from study_route.agent.chat_model import ChatModelGateway
 from study_route.app import create_app
 
 
-def app_for(root, provider=None, projects=(), materials=None, *, protocol=None):
+def app_for(root, provider=None, projects=(), materials=None):
     gateway = (
         ChatGateway(
             model=provider,
@@ -28,7 +29,6 @@ def app_for(root, provider=None, projects=(), materials=None, *, protocol=None):
         root,
         runtime_v2=bool(gateway),
         chat_gateway=gateway,
-        chat_tool_protocol=protocol,
         enabled_activities={"chat"},
         research_sources={},
     )
@@ -53,11 +53,16 @@ def test_reasoning_is_frozen_per_turn_and_reaches_every_provider_request(tmp_pat
 
     def complete(req):
         body = json.loads(req.content)
-        packet = json.loads(body["messages"][-1]["content"])
-        sent.append((packet["stage"], body.get("thinking"), body.get("reasoning_effort")))
+        packet = json.loads(body["messages"][1]["content"])
+        sent.append(
+            (packet.get("stage", "decide"), body.get("thinking"), body.get("reasoning_effort"))
+        )
         action = "answer"
-        if packet["stage"] == "plan" and packet["prompt"] != "另开一轮：为什么有影子？":
-            if not packet["clarification"]:
+        if (
+            packet.get("stage", "decide") == "decide"
+            and packet["prompt"] != "另开一轮：为什么有影子？"
+        ):
+            if not clarification(packet):
                 action = "clarify"
             elif not packet["searches"]:
                 action = "search:月标"
@@ -82,20 +87,12 @@ def test_reasoning_is_frozen_per_turn_and_reaches_every_provider_request(tmp_pat
         assert chat["reasoning_efforts"] == ["off", "low", "high", "max"]
         tid = submit(api, pid, **settings).raise_for_status().json()["run_id"]
         url = native + "/turns/" + tid
-        wait = observed(api, url, "waiting_input")
+        observed(api, url, "waiting_input")
         assert submit(api, pid, **settings).json()["run_id"] == tid
         assert submit(api, pid, **(settings | {"reasoning_effort": "low"})).status_code == 409
     with TestClient(app_for(tmp_path, model, [pid], permitted), base_url=BASE) as api:
-        api.post(
-            url + "/commands",
-            json={
-                "action": "answer",
-                "command_id": "resolve",
-                "expected_revision": wait["revision"],
-                "wait_id": wait["wait_id"],
-                "answer": "只核对纸轮。",
-            },
-        ).raise_for_status()
+        continue_after_restart(api, old, session="session")
+        answer_wait(api, old + "/runs/activity/" + tid, "只核对纸轮。").raise_for_status()
         assert observed(api, url, "completed")["sources"]
         assert api.get(old + "/activities/" + tid).json()["reasoning_effort"] == "high"
 
@@ -112,17 +109,9 @@ def test_reasoning_is_frozen_per_turn_and_reaches_every_provider_request(tmp_pat
         )
         assert next_turn != tid
         observed(api, native + "/turns/" + next_turn, "completed")
-    assert [stage for stage, *_ in sent] == [
-        "plan",
-        "plan",
-        "plan",
-        "answer",
-        "verify",
-        "plan",
-        "answer",
-    ]
+    assert [stage for stage, *_ in sent] == ["decide"] * 3 + ["verify", "decide"]
     assert [(thinking, effort) for _, thinking, effort in sent] == (
-        [({"type": "enabled"}, "high")] * 5 + [({"type": "enabled"}, "low")] * 2
+        [({"type": "enabled"}, "high")] * 4 + [({"type": "enabled"}, "low")]
     )
 
 
@@ -134,16 +123,13 @@ def test_reasoning_is_frozen_per_turn_and_reaches_every_provider_request(tmp_pat
         ("max", ({"type": "enabled"}, "max")),
     ],
 )
-@pytest.mark.parametrize("protocol,plan_cap", [(2, 8000), (None, 4000)])
-def test_auto_off_and_max_share_the_same_stage_reservations(
-    tmp_path, effort, wire, protocol, plan_cap
-):
+def test_auto_off_and_max_share_the_same_stage_reservations(tmp_path, effort, wire):
     sent = []
 
     def complete(req):
         body = json.loads(req.content)
         sent.append((body.get("thinking"), body.get("reasoning_effort"), body["max_tokens"]))
-        packet = json.loads(body["messages"][-1]["content"])
+        packet = json.loads(body["messages"][1]["content"])
         return fixed_response(fixed_body(packet, "answer"))
 
     with TestClient(app_for(tmp_path), base_url=BASE) as api:
@@ -155,14 +141,14 @@ def test_auto_off_and_max_share_the_same_stage_reservations(
         api_key="fixture",
         transport=httpx.MockTransport(complete),
     )
-    with TestClient(app_for(tmp_path, model, [pid], protocol=protocol), base_url=BASE) as api:
+    with TestClient(app_for(tmp_path, model, [pid]), base_url=BASE) as api:
         tid = (
             submit(api, pid, **({"reasoning_effort": effort} if effort else {}))
             .raise_for_status()
             .json()["run_id"]
         )
         observed(api, urls(pid)[1] + "/turns/" + tid, "completed")
-    assert sent == [(*wire, plan_cap), (*wire, 8000)]
+    assert sent == [(*wire, 8000)]
 
 
 def test_unsupported_route_and_legacy_refuse_an_explicit_level_before_dispatch(tmp_path):

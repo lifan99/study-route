@@ -4,6 +4,7 @@ from contextlib import closing
 from dataclasses import replace
 
 import pytest
+from chat_activity_client import answer_wait, clarification, continue_after_restart
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict, Field
 from test_chat_tool_planning import ModelScript, calls, counting_gateway, loopback
@@ -15,6 +16,8 @@ from study_route.db import connect
 from study_route.materials import library, turn_evidence
 from study_route.runtime import ledger
 from study_route.tools import ToolDefinition, ToolResult
+from study_route.tools.catalog import ToolFact
+from study_route.tools.library_tools import search_fact
 
 
 class Directory(BaseModel):
@@ -57,7 +60,11 @@ def page(bound, execution):
         return {"refs": [turn_evidence.reference(row) for row in rows[:5]]}
 
     result = execution.read_tool(bound.slot, read)
-    return ToolResult("read", information={"passage_count": len(result["refs"])})
+    return ToolResult(
+        "read",
+        information={"passage_count": len(result["refs"])},
+        refs=tuple(r["passage_id"] for r in result["refs"]),
+    )
 
 
 def definition(name, schema, execute, description):
@@ -71,6 +78,12 @@ def definition(name, schema, execute, description):
         normalize=lambda args, context: args.model_dump(),
         restore=lambda args, context: args,
         execute=execute,
+        project=search_fact
+        if execute is page
+        else lambda bound, result: ToolFact(
+            "information", result.status, (), result.information, True
+        ),
+        produces_evidence=execute is page,
     )
 
 
@@ -80,8 +93,8 @@ READS = (
 )
 
 
-def request_tool(name, **arguments):
-    return {"action": "use_tool", "tool": name, "arguments": arguments, "source_required": False}
+def request_tool(name, /, **arguments):
+    return {"tool": name, "arguments": arguments}
 
 
 def send(client, pid, docs, *, prompt, key="home", **fields):
@@ -174,7 +187,7 @@ def test_reads_through_home_and_reader(tmp_path, documents, mode):
         selected = previous[0]["data"]["materials"]
         if mode == "empty":
             assert selected == []
-            return {"action": "answer", "source_required": False}
+            return None
         assert selected == [{"id": doc["id"], "name": "selected.pdf"}]
         if len(previous) == 1:
             if mode == "limit":
@@ -189,7 +202,7 @@ def test_reads_through_home_and_reader(tmp_path, documents, mode):
             return request_tool("read_page", **args)
         if mode == "compare" and len(previous) == 2:
             return request_tool("read_page", material_id=selected[0]["id"], page=6)
-        return {"action": "answer", "source_required": True}
+        return None
 
     def verify(packet):
         return {
@@ -230,7 +243,7 @@ def test_reads_through_home_and_reader(tmp_path, documents, mode):
             ),
             **fields,
         )
-        status = "failed" if mode in {"wrong_type", "extra"} else "completed"
+        status = "failed" if mode == "limit" else "completed"
         view = observed(client, url, status)
         journal = calls(client, url)
         read_rows = [r for r in journal["calls"] if r["step"].startswith("read.")]
@@ -268,8 +281,14 @@ def test_reads_through_home_and_reader(tmp_path, documents, mode):
                 assert "Six marker." not in packets
         else:
             assert view["sources"] == []
-        if mode in {"foreign", "limit", "preview_only"}:
+        if mode in {"foreign", "preview_only"}:
             assert view["reason"] == "missing_evidence"
+        if mode in {"wrong_type", "extra"}:
+            assert (
+                view["reason"] == "partial" and script.packets[-1]["blocked"] == "invalid_arguments"
+            )
+        if mode == "limit":
+            assert view["reason"] == "model_output_invalid"
 
 
 @pytest.mark.parametrize("change", ["same", "revoked", "replaced"])
@@ -282,16 +301,22 @@ def test_saved_read_is_rechecked_before_continuation(tmp_path, documents, change
         if len(packet["tool_results"]) == 1:
             mid = packet["tool_results"][0]["data"]["materials"][0]["id"]
             return request_tool("read_page", material_id=mid, page=7)
-        if not packet["clarification"]:
-            return {"action": "clarify", "source_required": True, "question": "Which marker?"}
-        return {"action": "answer", "source_required": True}
+        if not clarification(packet):
+            return {
+                "tool": "ask_user",
+                "arguments": {"questions": [{"question_id": "detail", "text": "Which marker?"}]},
+            }
+        return None
 
     first = ModelScript(plan)
     with loopback(
         tmp_path, counting_gateway(pid, [doc["id"]], first, {"local": 0}), extra=READS
     ) as client:
         tid, url = send(client, pid, [doc], prompt="Read page 7")
-        waiting = observed(client, url, "waiting_input")
+        observed(client, url, "waiting_input")
+        card = client.get(f"/api/projects/{pid}/runs/activity/{tid}").json()["chat_runtime"][
+            "pending"
+        ]
         assert len(first.packets) == 3
         if change == "replaced":
             replaced = (
@@ -308,21 +333,25 @@ def test_saved_read_is_rechecked_before_continuation(tmp_path, documents, change
     with loopback(
         tmp_path, counting_gateway(pid, permitted, second, {"local": 0}), extra=READS
     ) as client:
-        client.post(
-            url + "/commands",
-            json={
-                "command_id": "continue",
-                "action": "answer",
-                "answer": "the marker",
-                "wait_id": waiting["wait_id"],
-                "expected_revision": waiting["revision"],
-            },
-        ).raise_for_status()
-        view = observed(client, url, "completed" if change == "same" else "failed")
+        endpoint = f"/api/projects/{pid}/runs/activity/{tid}"
+        from test_task_api import listing
+
+        base = f"/api/projects/{pid}"
+        (task,) = listing(client, base, "fixture")
+        assert task["pause_reason"] == "restart" and not second.packets
+        assert answer_wait(client, endpoint, "the marker", card=card).status_code == 409
         if change == "same":
-            assert view["sources"][0]["page"] == 7 and second.stages == ["plan", "answer", "verify"]
+            continue_after_restart(client, base, session="fixture", run=endpoint)
+            answer_wait(client, endpoint, "the marker", command="reply").raise_for_status()
+            view = observed(client, url, "completed")
+            assert view["sources"][0]["page"] == 7 and second.stages == ["decide", "verify"]
         else:
-            assert second.packets == [] and view["reason"] in {"egress_denied", "scope_changed"}
+            continue_after_restart(client, base, session="fixture", run=endpoint)
+            assert (
+                answer_wait(client, endpoint, "the marker", card=card, command="reply").status_code
+                == 409
+            )
+            assert not second.packets and observed(client, url, "waiting_input")["text"] is None
         with closing(connect(tmp_path)) as db:
             rows = db.execute(
                 "SELECT step,attempts FROM runtime_calls WHERE turn_id=? AND step GLOB 'read.*' ORDER BY step",
@@ -341,7 +370,7 @@ def test_reader_followup_keeps_user_history_and_only_the_new_selected_evidence(t
             mid = packet["tool_results"][0]["data"]["materials"][0]["id"]
             page = 6 if packet["prompt"].startswith("Six") else 7
             return request_tool("read_page", material_id=mid, page=page)
-        return {"action": "answer", "source_required": True}
+        return None
 
     script = ModelScript(plan)
     with loopback(

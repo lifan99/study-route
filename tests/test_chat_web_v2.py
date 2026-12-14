@@ -1,10 +1,13 @@
 import hashlib
+import json
 from contextlib import closing
 from threading import Event
 
 import httpx
 import pytest
+from chat_activity_client import continue_after_restart
 from fastapi.testclient import TestClient
+from test_chat_tool_planning import scripted_model
 from test_chat_web_sources import spec
 from test_runtime_kernel import observed, project
 from test_turn_gateway_http import upload
@@ -24,44 +27,55 @@ HIT = {
 
 
 class Planner:
-    enabled = True
-    route_id = "offline-chat-web-tests"
+    """Model calls run through the native HTTP gateway, including its pre-send fence."""
 
     def __init__(self, query=QUERY, *, action="web", quote=QUOTE):
-        self.query = query
-        self.action = action
-        self.quote = quote
+        self.query, self.action, self.quote = query, action, quote
         self.packets = []
+        self.requests = []
+        self.gateway = scripted_model(self)
 
-    def stage(self, stage, packet, *, before_send, on_usage, **kwargs):
-        before_send()
+    def __getattr__(self, key):
+        return getattr(self.gateway, key)
+
+    def decide(self, packet, **kwargs):
+        return self.gateway.decide(packet, **kwargs)
+
+    def stage(self, stage, packet, **kwargs):
+        return self.gateway.stage(stage, packet, **kwargs)
+
+    def __call__(self, request):
+        from test_agent_loop import answer, call, facts
+
+        body = json.loads(request.content)
+        self.requests.append(body)
+        packet = facts(body)
+        stage = packet.get("stage", "draft" if packet["tool_results"] else "initial")
         self.packets.append((stage, packet))
-        on_usage({"completion_tokens": 1})
-        if stage == "plan":
-            if self.action == "web":
-                return {
-                    "action": "use_tool",
-                    "tool": "search_web_summaries",
-                    "source_required": False,
-                    "arguments": {"query": self.query},
-                }
-            return {"action": "answer", "source_required": False}
-        if stage == "answer":
-            if not packet.get("web_evidence"):
-                return {"text": "普通回答。", "citations": []}
-            return {
-                "text": QUOTE,
-                "citations": [
-                    {"web_id": packet["web_evidence"][0]["id"], "quote": self.quote},
-                ],
-            }
-        return {
-            "answers_question": True,
-            "checks": [{"claim": 0, "verdict": "supported", "sources": [0]}],
-        }
+        if stage == "verify":
+            result = answer(
+                dict(
+                    answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0])]
+                )
+            )
+        elif stage == "initial" and self.action == "web":
+            result = call("search", "search_web_summaries", query=self.query)
+        elif hits := (packet["tool_results"] or [{"data": {}}])[-1]["data"].get("hits", []):
+            result = answer(
+                dict(text=QUOTE, citations=[dict(web_id=hits[0]["id"], quote=self.quote)])
+            )
+        else:
+            result = answer(dict(text="普通回答。", citations=[]))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [result],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
 
 
-def web_app(root, pid, planner, lookup, *, opted=True, material=None, protocol=None):
+def web_app(root, pid, planner, lookup, *, opted=True, material=None):
     gate = ChatGateway(
         model=planner,
         max_model_calls=3,
@@ -73,7 +87,6 @@ def web_app(root, pid, planner, lookup, *, opted=True, material=None, protocol=N
         runtime_v2=True,
         chat_gateway=gate,
         research_sources={"web": lookup},
-        chat_tool_protocol=protocol,
     )
 
 
@@ -108,10 +121,10 @@ def submit_web(client, pid, *, key="new", prompt=PROMPT, **edits):
 @pytest.mark.parametrize(
     ("enabled", "action", "query", "count", "reason"),
     [
-        (False, "web", QUERY, 0, "web_search_not_allowed"),
+        (False, "web", QUERY, 0, "model_output_invalid"),
         (True, "answer", QUERY, 0, None),
-        (True, "web", "SQLite rewritten", 0, "web_search_not_allowed"),
-        (True, "web", PROMPT, 0, "web_search_not_allowed"),
+        (True, "web", "SQLite rewritten", 0, "partial"),
+        (True, "web", PROMPT, 0, "partial"),
         (True, "web", QUERY, 1, None),
     ],
 )
@@ -137,7 +150,7 @@ def test_model_chooses_one_exact_current_phrase_only(
         if enabled:
             set_enabled(client, True)
         tid, url = submit_web(client, pid)
-        result = observed(client, url, "completed")
+        result = observed(client, url, "completed" if enabled else "failed")
         assert result["reason"] == reason
         assert sent == [QUERY] * count
         if count:
@@ -189,15 +202,22 @@ class PausedStage(Planner):
         self.started = Event()
         self.release = Event()
 
+    def decide(self, packet, **kwargs):
+        self.pause("draft" if packet["facts"]["tool_results"] else "initial")
+        return super().decide(packet, **kwargs)
+
     def stage(self, stage, packet, **kwargs):
+        self.pause(stage)
+        return super().stage(stage, packet, **kwargs)
+
+    def pause(self, stage):
         if stage == self.pause_stage and not self.started.is_set():
             self.started.set()
             assert self.release.wait(10)
-        return super().stage(stage, packet, **kwargs)
 
 
 def test_off_then_on_revokes_queued_web_grant_without_changing_receipt(tmp_path):
-    pid, planner, sent = init_project(tmp_path), PausedStage("plan"), []
+    pid, planner, sent = init_project(tmp_path), PausedStage("initial"), []
 
     def lookup(query):
         sent.append(query)
@@ -210,11 +230,11 @@ def test_off_then_on_revokes_queued_web_grant_without_changing_receipt(tmp_path)
         set_enabled(client, False)
         set_enabled(client, True)
         planner.release.set()
-        result = observed(client, url, "completed")
-        assert result["reason"] == "web_search_revoked"
+        result = observed(client, url, "interrupted")
+        assert result["text"] is None
         assert submit_web(client, pid)[0] == tid
         assert not sent and result["external_sources"] == []
-        _, fresh = submit_web(client, pid, key="fresh")
+        _, fresh = submit_web(client, pid, key="fresh", session_id="new")
         assert observed(client, fresh, "completed")["external_sources"]
         assert sent == [QUERY]
 
@@ -240,7 +260,7 @@ def test_inflight_web_never_reissued_or_published_after_losing_authority(tmp_pat
             case "revoke":
                 set_enabled(client, False)
                 set_enabled(client, True)
-                phase, expected_reason, slot_state = "completed", "web_search_revoked", "completed"
+                phase, expected_reason, slot_state = "interrupted", None, "completed"
             case "cancel":
                 client.post(
                     url + "/commands",
@@ -276,7 +296,7 @@ def test_inflight_web_never_reissued_or_published_after_losing_authority(tmp_pat
 
 
 def test_recovery_reopens_completed_search_without_another_dispatch(tmp_path):
-    pid, planner, sent = init_project(tmp_path), PausedStage("answer"), []
+    pid, planner, sent = init_project(tmp_path), PausedStage("draft"), []
 
     def lookup(query):
         sent.append(query)
@@ -294,8 +314,15 @@ def test_recovery_reopens_completed_search_without_another_dispatch(tmp_path):
             db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (tid,))
         observed(client, url, "interrupted")
         planner.release.set()
+        from test_task_api import command, listing
+
+        base = f"/api/projects/{pid}"
+        (task,) = listing(client, base, "s")
+        assert task["current_turn_id"] == tid
+        if "resume" in task["allowed"]:
+            command(client, base, task, "resume", sid="s").raise_for_status()
         assert observed(client, url, "completed")["external_sources"][0]["quote"] == QUOTE
-        assert [stage for stage, _ in planner.packets] == ["plan", "answer", "verify"]
+        assert [stage for stage, _ in planner.packets] == ["initial", "draft", "verify"]
         assert sent == [QUERY]
         assert submit_web(client, pid)[0] == tid
 
@@ -369,7 +396,7 @@ def test_only_current_phrase_leaves_even_with_goal_history_and_memory(tmp_path):
         planner.action = "answer"
         _, next_url = submit_web(client, pid, key="next", prompt="下一题是普通常识。")
         observed(client, next_url, "completed")
-        packet = planner.packets[-2][1]
+        packet = planner.packets[-1][1]
         assert packet["history"][-1] == {"prompt": PROMPT}
         assert QUOTE not in str(packet)
 
@@ -396,7 +423,11 @@ def test_private_scope_does_not_permit_web_action(tmp_path, scope):
             "source_required": {"source_required": True},
         }
         _, url = submit_web(client, pid, **edits[scope])
-        assert observed(client, url, "completed")["reason"] == "web_search_not_allowed"
+        if scope == "private_prompt":
+            result = observed(client, url, "completed")
+            assert result["reason"] == "partial" and not result["external_sources"]
+        else:
+            assert observed(client, url, "failed")["reason"] == "model_output_invalid"
         assert not sent
 
 
@@ -448,64 +479,42 @@ def test_web_parent_cannot_grant_consent_or_project_access_to_a_followup(tmp_pat
         assert planner.packets == before and queries == [QUERY]
 
 
-@pytest.mark.parametrize(
-    "protocol,stage,phase,reason",
-    [
-        (2, "answer", "completed", "web_search_revoked"),
-        (2, "verify", "completed", "web_search_revoked"),
-        (None, "answer", "completed", "web_search_revoked"),
-        # Once the answer saw the summary, revocation also fences publication.
-        (None, "verify", "failed", "scope_changed"),
-    ],
-)
-def test_revoking_web_consent_before_web_model_send_blocks_that_stage(
-    tmp_path, protocol, stage, phase, reason
-):
+@pytest.mark.parametrize("stage", ["draft", "verify"])
+def test_revoking_web_consent_before_web_model_send_blocks_that_stage(tmp_path, stage):
     pid, planner, sent = init_project(tmp_path), PausedStage(stage), []
 
     def lookup(query):
         sent.append(query)
         return [HIT]
 
-    with TestClient(
-        web_app(tmp_path, pid, planner, lookup, protocol=protocol), base_url="http://localhost"
-    ) as client:
+    with TestClient(web_app(tmp_path, pid, planner, lookup), base_url="http://localhost") as client:
         set_enabled(client, True)
         _, url = submit_web(client, pid)
         assert planner.started.wait(5)
         set_enabled(client, False)
         set_enabled(client, True)
         planner.release.set()
-        result = observed(client, url, phase)
-        assert result["reason"] == reason
+        result = observed(client, url, "interrupted")
+        assert result["text"] is None
         assert result["external_sources"] == [] and stage not in [
             name for name, _ in planner.packets
         ]
         assert sent == [QUERY]
 
 
-@pytest.mark.parametrize(
-    "protocol,phase,reason",
-    [
-        (2, "completed", "web_search_revoked"),
-        (None, "failed", "scope_changed"),
-    ],
-)
-def test_late_web_model_response_keeps_usage_but_discards_payload(
-    tmp_path, protocol, phase, reason
-):
+def test_late_web_model_response_keeps_usage_but_discards_payload(tmp_path):
     pid, started, release = init_project(tmp_path), Event(), Event()
 
     class LateModel(Planner):
-        def stage(self, stage, packet, **kwargs):
-            result = super().stage(stage, packet, **kwargs)
-            if stage == "answer":
+        def decide(self, packet, **kwargs):
+            result = super().decide(packet, **kwargs)
+            if packet["facts"]["tool_results"]:
                 started.set()
                 assert release.wait(10)
             return result
 
     with TestClient(
-        web_app(tmp_path, pid, LateModel(), lambda _: [HIT], protocol=protocol),
+        web_app(tmp_path, pid, LateModel(), lambda _: [HIT]),
         base_url="http://localhost",
     ) as client:
         set_enabled(client, True)
@@ -513,38 +522,31 @@ def test_late_web_model_response_keeps_usage_but_discards_payload(
         assert started.wait(5)
         set_enabled(client, False)
         release.set()
-        result = observed(client, url, phase)
-        assert result["reason"] == reason and result["external_sources"] == []
+        result = observed(client, url, "interrupted")
+        assert result["text"] is None and result["external_sources"] == []
         assert QUOTE not in str(result)
         with closing(connect(tmp_path)) as db:
             row = db.execute(
-                "SELECT state,checkpoint,usage FROM runtime_calls WHERE turn_id=? AND step='answer'",
+                "SELECT state,checkpoint,usage FROM runtime_calls WHERE turn_id=? AND step IN ('plan.1','answer.1')",
                 (tid,),
             ).fetchone()
         assert row["state"] == "completed" and row["checkpoint"] is None
         assert "completion_tokens" in row["usage"]
 
 
-def test_web_prompt_has_one_citation_schema_and_preserves_old_prompt(monkeypatch):
-    from study_route.agent.chat_model import ChatModelGateway
-
-    prompts = []
-
-    def request_json(self, system, packet, **kwargs):
-        prompts.append(system)
-        return {}
-
-    monkeypatch.setattr(ChatModelGateway, "request_json", request_json)
-    model = ChatModelGateway(enabled=True, base_url="https://example.org/v1", model="offline")
-    stage_args = dict(max_tokens=8, before_send=lambda: None, on_usage=lambda _: None)
-    model.stage("plan", {}, **stage_args)
-    model.stage("plan", {"may_search_web": True}, **stage_args)
-    model.stage("answer", {"web_evidence": [{"id": "web-1"}]}, **stage_args)
-    model.stage("verify", {"web_evidence": [{"id": "web-1"}]}, **stage_args)
-    assert "search_web" not in prompts[0] and "query 只属于 search，" in prompts[0]
-    assert "query 只属于 search 或 search_web，" in prompts[1]
-    assert '"web_id":"网页摘要 id"' in prompts[2] and '"passage_id":' not in prompts[2]
-    assert '"checks":' in prompts[3] and '"web_id":' not in prompts[3]
+def test_web_prompt_uses_native_tools_and_separate_verification(tmp_path):
+    pid, planner = init_project(tmp_path), Planner()
+    with TestClient(
+        web_app(tmp_path, pid, planner, lambda _: [HIT]), base_url="http://localhost"
+    ) as client:
+        set_enabled(client, True)
+        _, url = submit_web(client, pid)
+        assert observed(client, url, "completed")["external_sources"]
+    first, draft, verify = planner.requests
+    assert "search_web_summaries" in [t["function"]["name"] for t in first["tools"]]
+    assert "use_tool" not in first["messages"][0]["content"]
+    assert "web_id" in draft["messages"][0]["content"]
+    assert "tools" not in verify and "checks" in verify["messages"][0]["content"]
 
 
 def test_searxng_transmits_query_as_bounded_form_post_without_logging_url(monkeypatch, caplog):
@@ -589,6 +591,8 @@ def test_provider_route_change_does_not_rebind_queued_request(tmp_path, monkeypa
     with TestClient(
         web_app(tmp_path, pid, Planner(), replacement), base_url="http://localhost"
     ) as second:
-        assert observed(second, url, "completed")["reason"] == "web_search_not_allowed"
+        assert observed(second, url, "queued")["text"] is None
+        continue_after_restart(second, f"/api/projects/{pid}", session="s", run=url)
+        assert observed(second, url, "failed")["reason"] == "model_output_invalid"
         assert submit_web(second, pid)[0] == tid
         assert not sent

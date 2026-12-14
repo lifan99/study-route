@@ -2,7 +2,14 @@ import json
 from contextlib import closing
 
 import pytest
-from chat_activity_client import chat_client, prepare_chat, search_index
+from chat_activity_client import (
+    answer_wait,
+    chat_client,
+    clarification,
+    continue_after_restart,
+    prepare_chat,
+    search_index,
+)
 from test_activity_runs import observed, submit
 from test_chat_tool_planning import ModelScript
 from test_quiz_workflow import TEXT
@@ -41,13 +48,8 @@ def test_missing_evidence_cannot_borrow_an_unselected_file(tmp_path):
 
     def plan(packet, script):
         if packet["searches"]:
-            return {"action": "answer", "source_required": True}
-        return {
-            "action": "use_tool",
-            "tool": "search_materials",
-            "arguments": {"query": "zircon"},
-            "source_required": True,
-        }
+            return None
+        return {"tool": "search_materials", "arguments": {"query": "zircon"}}
 
     script = ModelScript(plan)
     with chat_client(tmp_path, url, q["material_ids"], script=script) as c:
@@ -58,7 +60,9 @@ def test_missing_evidence_cannot_borrow_an_unselected_file(tmp_path):
             {"prompt": "去哪儿翻牌子呀", "material_ids": q["material_ids"], "request_id": "gap"},
         )
         assert job["output"]["kind"] == "insufficient_evidence" and not job["output"]["sources"]
-        assert script.stages == ["plan", "plan"] and all(not p["passages"] for p in script.packets)
+        assert script.stages == ["decide", "decide"] and all(
+            not p["passages"] for p in script.packets
+        )
         assert (
             c.post(
                 url + "/activities/" + job["id"] + "/display", json={"delivery": "delivered"}
@@ -102,29 +106,28 @@ def test_unverified_or_unfinished_reply_after_rewrite_cannot_publish(tmp_path, r
                 material_ids=q["material_ids"],
             ),
         )
-        page = observed(c, endpoint, "failed" if reply == "another_search" else "completed")
+        page = observed(c, endpoint, "completed")
         out = c.get(endpoint.replace("/runs/activity/", "/activities/")).json()["output"]
+        assert out["kind"] == "insufficient_evidence" and not out["sources"]
+        assert "Unsupported guess." not in str(out)
+        assert script.stages == ["decide"] * (3 if reply == "unsupported" else 2)
         if reply == "another_search":
-            assert page["reason"] == "model_output_invalid" and not out
-        else:
-            assert out["kind"] == "insufficient_evidence" and not out["sources"]
-        assert "Unsupported guess." not in str(out) and script.stages == ["plan", "plan", "answer"]
+            assert page["reason"] == "unverified_evidence"
+            assert script.packets[-1]["searches"] == ["index"]
 
 
 def test_answer_to_clarification_remains_searchable_after_a_long_initial_prompt(tmp_path):
     url, q = prepare_chat(tmp_path)
 
     def plan(packet, script):
-        if not packet["clarification"]:
-            return {"action": "clarify", "source_required": True, "question": "Which term?"}
-        if not packet["searches"]:
+        if not clarification(packet):
             return {
-                "action": "use_tool",
-                "tool": "search_materials",
-                "arguments": {"query": packet["clarification"]["answer"]},
-                "source_required": True,
+                "tool": "ask_user",
+                "arguments": {"questions": [{"question_id": "detail", "text": "Which term?"}]},
             }
-        return {"action": "answer", "source_required": True}
+        if not packet["searches"]:
+            return {"tool": "search_materials", "arguments": {"query": clarification(packet)}}
+        return None
 
     script = ModelScript(plan)
     with chat_client(tmp_path, url, q["material_ids"], script=script) as c:
@@ -138,13 +141,11 @@ def test_answer_to_clarification_remains_searchable_after_a_long_initial_prompt(
                 material_ids=q["material_ids"],
             ),
         )
-        waiting = observed(c, run, "waiting")
-        c.post(
-            run + "/answer", json={"after": waiting["last_seq"], "answer": "index"}
-        ).raise_for_status()
+        observed(c, run, "waiting")
+        answer_wait(c, run, "index").raise_for_status()
         observed(c, run, "completed")
         out = c.get(run.replace("/runs/activity/", "/activities/")).json()["output"]
-        assert out["sources"][0]["quote"] == TEXT and script.packets[-1]["searches"] == ["index"]
+        assert out["sources"][0]["quote"] == TEXT and script.packets[-2]["searches"] == ["index"]
 
 
 def test_rebuild_leaves_stale_postings_out_and_archive_blocks_a_queued_run(tmp_path, monkeypatch):
@@ -171,7 +172,15 @@ def test_rebuild_leaves_stale_postings_out_and_archive_blocks_a_queued_run(tmp_p
     script = ModelScript(search_index)
     with chat_client(tmp_path, url, [mid], script=script, start_worker=False) as c:
         run = submit(
-            c, url, dict(activity="chat", prompt="index", material_ids=[mid], request_id="queued")
+            c,
+            url,
+            dict(
+                activity="chat",
+                prompt="index",
+                material_ids=[mid],
+                request_id="queued",
+                session_id="session",
+            ),
         )
         assert c.get(run).json()["state"] == "queued"
     with closing(connect(tmp_path)) as db, db:
@@ -190,6 +199,7 @@ def test_rebuild_leaves_stale_postings_out_and_archive_blocks_a_queued_run(tmp_p
             (mid,),
         ).fetchone()
     with chat_client(tmp_path, url, [mid], script=script) as c:
+        continue_after_restart(c, url, session="session", run=run)
         page = observed(c, run, "failed")
         assert page["reason"] == "scope_changed" and not script.stages
 
@@ -228,11 +238,11 @@ def test_revocation_after_lookup_prevents_the_next_model_send(tmp_path, monkeypa
         with closing(connect(tmp_path)) as db, db:
             sid = sync.register(db, pid, "folder", str(external), 3600)
             db.execute("INSERT INTO source_members VALUES(?,?,?,1)", (mid, sid, "index.txt"))
-        stage = ChatModelGateway.stage
+        decide = ChatModelGateway.decide
         changed = []
 
-        def revoke(gate, name, packet, **kwargs):
-            if packet["passages"] and not changed:
+        def revoke(gate, packet, **kwargs):
+            if packet["facts"]["passages"] and not changed:
                 changed.append(resource)
                 if resource == "memory":
                     c.patch(
@@ -248,9 +258,9 @@ def test_revocation_after_lookup_prevents_the_next_model_send(tmp_path, monkeypa
                                 "UPDATE activity_attachments SET expires_at=0 WHERE id=?",
                                 (attachment["id"],),
                             )
-            return stage(gate, name, packet, **kwargs)
+            return decide(gate, packet, **kwargs)
 
-        monkeypatch.setattr(ChatModelGateway, "stage", revoke)
+        monkeypatch.setattr(ChatModelGateway, "decide", revoke)
         run = submit(
             c,
             url,
@@ -266,7 +276,7 @@ def test_revocation_after_lookup_prevents_the_next_model_send(tmp_path, monkeypa
         failed = observed(c, run, "failed")
         assert changed == [resource] and failed["reason"] == "scope_changed"
         assert not c.get(run.replace("/runs/activity/", "/activities/")).json()["output"]
-        assert script.stages == ["plan"] and not script.packets[0]["passages"]
+        assert script.stages == ["decide"] and not script.packets[0]["passages"]
 
 
 def test_same_name_replacement_retires_old_backlinks_without_erasing_the_answer(tmp_path):

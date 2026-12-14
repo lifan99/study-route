@@ -257,7 +257,7 @@ def _queue_position(db, task):
     ).fetchone()[0]
 
 
-def _controls(db, task, changes):
+def _controls(db, task, changes, recipient):
     from study_route.runtime import task_commands
 
     allowed = ["explain"]
@@ -268,6 +268,10 @@ def _controls(db, task, changes):
         return allowed
     allowed.append("amend")
     if task["pause_reason"]:
+        # A blocked admission needs an explicit new grant. Until an operator
+        # makes a recipient available, even that form cannot resume the task.
+        if "egress" in changes and not recipient["recipient"]:
+            return allowed
         if (
             task["state"] != "running"
             and not db.execute(
@@ -374,7 +378,7 @@ def task_view(db, runtime, task, *, acknowledgement=False):
         scope_diff=diff["changes"],
         scope_digest=diff["digest"],
         recipient_revision=recipient["revision"],
-        allowed=_controls(db, task, diff["changes"]),
+        allowed=_controls(db, task, diff["changes"], recipient),
     )
     if not acknowledgement:
         view.progress = [

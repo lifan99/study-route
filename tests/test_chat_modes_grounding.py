@@ -28,7 +28,7 @@ def test_general_answers_need_no_lookup(tmp_path, prompt, answer):
             and not detail["sources"]
             and not detail.get("external_sources")
         )
-        assert script.stages == ["plan", "answer"] and not queries
+        assert script.stages == ["decide"] and not queries
         journal = c.get(
             run.replace("/api/projects/", "/api/v2/projects/").replace("/runs/activity/", "/turns/")
             + "/calls"
@@ -58,7 +58,7 @@ def test_missing_source_cannot_publish_an_invented_reference(tmp_path, invented)
             and not out["sources"]
             and "Invented" not in out["text"]
         )
-        assert script.stages == ["plan", "answer"]
+        assert script.stages == ["decide"] * (1 if invented else 2)
 
 
 @pytest.mark.parametrize(
@@ -121,7 +121,7 @@ def test_chat_uses_only_authorized_input_kinds(tmp_path, material, attachment, w
         assert out["kind"] == "answer"
         if attachment and not material:
             assert out["text"] == "Locker seven."
-        packet = script.packets[script.stages.index("answer")]
+        packet = script.packets[script.plan_calls - 1]
         assert ("Locker seven." in str(packet)) == attachment
         assert bool(packet["passages"]) == material
         assert queries == (["North Quay"] if web else [])

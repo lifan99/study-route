@@ -26,6 +26,43 @@ from study_route.tracing.store import TraceStore
 SECRET = "SECRET_CANARY"
 
 
+def historical_detail(runtime, store, pid, sid, tid, marker):
+    """Inject a sanitized prior-format record into only the disposable trace DB.
+
+    A new native call is always category-only, even with tracing enabled. An
+    already saved detail still has to pass the normal proof and expiry checks.
+    """
+    from study_route.activities.trace_view import _checked, _proof
+
+    with closing(runtime.open_db()) as db:
+        row, _, inputs, _, lineage = _checked(db, runtime, pid, sid, tid)
+    with store._db() as events:
+        assert (
+            events.execute(
+                "SELECT count(*) FROM events WHERE turn=? AND detail IS NOT NULL", (tid,)
+            ).fetchone()[0]
+            == 0
+        )
+        for step in inputs:
+            for state, data in [
+                ("attempted", {"request": {"messages": [{"role": "user", "content": marker}]}}),
+                ("response", {"response": {"text": marker}}),
+            ]:
+                assert (
+                    events.execute(
+                        "UPDATE events SET detail=?,proof=? WHERE turn=? AND step=? AND state=?",
+                        (
+                            json.dumps(data, ensure_ascii=False),
+                            _proof(row, inputs, step, lineage),
+                            tid,
+                            step,
+                            state,
+                        ),
+                    ).rowcount
+                    == 1
+                )
+
+
 @pytest.fixture
 def saved(tmp_path, monkeypatch, request):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -61,7 +98,7 @@ def saved(tmp_path, monkeypatch, request):
 
     monkeypatch.setattr(TurnService, "_gateway", inject)
     base = f"/api/projects/{pid}"
-    with loopback(root, counting_gateway(pid, [], script, {"local": 0}), protocol=None) as client:
+    with loopback(root, counting_gateway(pid, [], script, {"local": 0})) as client:
         if mode == "history":
             state.previous = submit(
                 client, base, "prior", session_id="session", prompt="prior-marker"
@@ -82,6 +119,10 @@ def saved(tmp_path, monkeypatch, request):
             == "recorded"
         )
     state.sink = active["current"]
+    marker = {"history": "prior-marker", "files": "第二段"}.get(mode, "REV-TEXT")
+    assert marker.encode() not in store.path.read_bytes()
+    if mode != "summary":
+        historical_detail(state.runtime, store, pid, "session", tid, marker)
     with closing(connect(root)) as db:
         state.db = db
         state.view = lambda: read_turn(db, state.runtime, state.store, pid, "session", tid)
@@ -338,19 +379,16 @@ def test_lost_tool_receipt_hides_summary_even_without_snapshot(saved, remove):
     s.store.prune()
     events = s.view()["events"]
     assert all("detail" not in event for event in events)
-    step, tool = next(
-        (event["step"], tool)
-        for event in events
-        for tool in event["summary"].get("tool_results", [])
-        if tool["refs"]
-    )
+    step = next(event["step"] for event in events if event["summary"].get("passages"))
     refs = json.loads(
         s.db.execute(
             "SELECT refs FROM chat_model_inputs WHERE turn_id=? AND step=?", (s.tid, step)
         ).fetchone()[0]
     )
-    slot = tool["slot"]
-    refs.remove(f"slot:{slot}" if remove == "slot" else f"ref:{slot}:{tool['refs'][0]}")
+    # Opaque refs stay out of native tool projections. Tamper the actual
+    # slot or passage dependency in the model's durable window instead.
+    prefix = "slot:search." if remove == "slot" else "passage:"
+    refs.remove(next(ref for ref in refs if ref.startswith(prefix)))
     with s.db:
         s.db.execute(
             "UPDATE chat_model_inputs SET refs=? WHERE turn_id=? AND step=?",

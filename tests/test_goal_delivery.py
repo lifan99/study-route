@@ -31,7 +31,7 @@ def admitted(root, prompt=ORIGINAL):
     seed(root, pid, "笔记.md", "开始")
     service = worker(root, pid)
     cap = service.capabilities["chat"]
-    catalog = chat_tool_catalog(cap.ports, None, protocol=4)
+    catalog = chat_tool_catalog(cap.ports, None)
     ports = replace(cap.ports, tool_catalog=catalog)
     service.capabilities["chat"] = replace(cap, ports=ports, guard=ports.guard)
     service.projection.chat_gateway = ports
@@ -137,7 +137,7 @@ def test_simple_answer_and_exhausted_correction():
 def test_directory_needs_a_whole_consistent_window():
     from study_route.agent.completion import assess
 
-    catalog = chat_tool_catalog(None, None, protocol=4)
+    catalog = chat_tool_catalog(None, None)
     context = BindContext(TurnView(has_library=True), "哪些缺讲")
 
     def page(offset, number, name="精讲", total=2, next_offset=None):
@@ -187,7 +187,8 @@ def test_user_amendment_supersedes_items_but_keeps_original(tmp_path):
 def test_plan_revision_and_native_declaration_are_distinct(tmp_path):
     service, _, host = admitted(tmp_path)
     catalog = host.ports.tool_catalog
-    assert chat_tool_catalog(None, None, protocol=3).get("declare_goal") is None
+    with pytest.raises(TypeError):
+        chat_tool_catalog(None, None, protocol=3)
     assert "declare_goal" not in {d.name for d in catalog.describe(TurnView())}
     with pytest.raises(ToolInputInvalid):
         call(host, "declare_goal", items=[APPEND | {"quote": "删除全部"}])
@@ -394,7 +395,7 @@ def test_amended_task_rechecks_preserved_work_without_repeating(tmp_path, amendm
 
 
 def file_fact(name, char, offset=0, next_offset=None, version=1):
-    catalog = chat_tool_catalog(None, None, protocol=4)
+    catalog = chat_tool_catalog(None, None)
     context = BindContext(TurnView(may_use_files=True), "")
     args = {"file_id": char * 32, "version": version, "offset": offset}
     bound = catalog.bind(catalog.get("read_file"), args, context)

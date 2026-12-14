@@ -21,7 +21,6 @@ from test_web_fetch import OFFICIAL, Fake, page
 from study_route.app import create_app
 from study_route.db import connect
 from study_route.materials import editions
-from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 from study_route.source_library import catalog
 
 BOOK = "Reuse connections in a pool."
@@ -119,7 +118,6 @@ def serve(root, engine):
         app = create_app(
             root,
             runtime_v2=True,
-            chat_tool_protocol=NATIVE_TOOL_PROTOCOL,
             chat_gateway=counting_gateway(pid, [], model, searches),
             chat_web_transport=transport,
         )

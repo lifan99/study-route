@@ -12,7 +12,6 @@ from test_agent_loop import call
 from test_chat_tool_planning import counting_gateway
 
 from study_route.app import create_app
-from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 
 
 def plan(packet):
@@ -33,9 +32,7 @@ if __name__ == "__main__":
         all_model_projects=True,
         open_admission=True,
     )
-    app = create_app(
-        Path(sys.argv[1]), chat_gateway=gateway, chat_tool_protocol=NATIVE_TOOL_PROTOCOL
-    )
+    app = create_app(Path(sys.argv[1]), chat_gateway=gateway)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         sock.listen()

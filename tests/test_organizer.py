@@ -1,4 +1,3 @@
-import pytest
 from test_app import api
 from test_quiz_workflow import setup_quiz
 
@@ -11,7 +10,7 @@ class Chat:
     def reply(self, context):
         return "fixed"
 
-    def client(self, root, *, protocol=None):
+    def client(self, root):
         import json
 
         import httpx
@@ -24,10 +23,10 @@ class Chat:
         from study_route.app import create_app
 
         def dispatch(request):
-            packet = json.loads(json.loads(request.content)["messages"][-1]["content"])
+            packet = json.loads(json.loads(request.content)["messages"][1]["content"])
             self.contexts.append(packet)
             answer = fixed_body(packet, "answer")
-            if packet["stage"] == "answer":
+            if not packet.get("stage"):
                 answer["text"] = self.reply(packet)
             return fixed_response(answer)
 
@@ -43,7 +42,7 @@ class Chat:
             private_input_projects=self.private_projects,
         )
         return TestClient(
-            create_app(root, chat_gateway=gateway, chat_tool_protocol=protocol),
+            create_app(root, chat_gateway=gateway),
             base_url="http://127.0.0.1:8787",
         )
 
@@ -154,14 +153,13 @@ def test_import_and_optional_memory_are_scoped_on_every_new_chat(tmp_path):
         )
 
 
-@pytest.mark.parametrize("protocol", [2, None])
-def test_cleared_memory_cannot_return_through_a_saved_reply(tmp_path, protocol):
+def test_cleared_memory_cannot_return_through_a_saved_reply(tmp_path):
     class Echo(Chat):
         def reply(self, context):
             return str(context["memories"]) or "reply"
 
     model = Echo()
-    with model.client(tmp_path, protocol=protocol) as c:
+    with model.client(tmp_path) as c:
         a, _ = setup_quiz(c)
         memory = c.post(
             a + "/organizer/memories",
@@ -194,13 +192,9 @@ def test_cleared_memory_cannot_return_through_a_saved_reply(tmp_path, protocol):
         send("second", parent_run_id=previous["id"])
         assert model.contexts and "remember-47" not in str(model.contexts)
         saved = c.get(a + "/activities/" + previous["id"]).raise_for_status().json()
-        if protocol == 2:
-            assert "remember-47" in saved["output"]["text"]
-        else:
-            # V3 tracks private inputs even if the answer did not cite a memory.
-            assert "remember-47" not in str(saved)
-            assert "暂不可展示" in saved["output"]["text"]
-            assert "remember-47" not in c.get(a + "/chats/one").raise_for_status().text
+        assert "remember-47" not in str(saved)
+        assert "暂不可展示" in saved["output"]["text"]
+        assert "remember-47" not in c.get(a + "/chats/one").raise_for_status().text
 
 
 def test_replayed_create_cannot_restore_deleted_memory(tmp_path):

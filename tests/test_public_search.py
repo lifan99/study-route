@@ -1,11 +1,11 @@
-"""Protocol 3 public topics, consent and provider traffic through ordinary chat."""
+"""Native public topics, consent and provider traffic through ordinary chat."""
 
 import json
 from contextlib import closing
 from threading import Event
 
 import pytest
-from chat_activity_client import chat_client, prepare_chat
+from chat_activity_client import chat_client, continue_after_restart, prepare_chat
 from test_activity_runs import observed, submit
 from test_chat_read_tools import request_tool
 from test_chat_tool_planning import HIT, WEB_PROMPT, WEB_QUERY, ModelScript, set_web
@@ -42,10 +42,8 @@ def test_legacy_and_extended_grants(tmp_path):
         )
         db.execute("INSERT INTO chat_web_settings VALUES(1,1,7)")
     sent = []
-    script = ModelScript(lambda *_: web(WEB_QUERY))
-    with chat_client(
-        tmp_path, base, script=script, web=lambda q: sent.append(q) or [HIT], chat_tool_protocol=3
-    ) as c:
+    script = ModelScript(lambda p, _: None if p["tool_results"] else web(WEB_QUERY))
+    with chat_client(tmp_path, base, script=script, web=lambda q: sent.append(q) or [HIT]) as c:
         old = c.get(SETTINGS).raise_for_status().json()
         assert old["revision"] == 7 and old["web_mode"] == "summary"
         assert old["web_search_available"] and type(old["web_fetch_available"]) is bool
@@ -56,7 +54,7 @@ def test_legacy_and_extended_grants(tmp_path):
         assert sent == [WEB_QUERY]
         history = base + "/chats/private-chat"
         sources = c.get(history).raise_for_status().json()["messages"][-1]["web_sources"]
-        assert sources and script.stages == ["plan", "answer", "verify"]
+        assert sources and script.stages == ["decide", "decide", "verify"]
         for invalid in (
             {},
             {"web_mode": "extended"},
@@ -71,7 +69,7 @@ def test_legacy_and_extended_grants(tmp_path):
         assert c.get(history).raise_for_status().json()["messages"][-1]["web_sources"] == sources
         assert set_web(c, True)["web_mode"] == "summary"
         assert mode(c, "public")["revision"] == 11
-    with chat_client(tmp_path, base, script=script, web=lambda q: [], chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base, script=script, web=lambda q: []) as c:
         assert c.get(SETTINGS).json()["web_mode"] == "public"
 
 
@@ -100,7 +98,7 @@ def test_only_verified_public_terms(tmp_path, monkeypatch):
             request_tool("search_materials", query="quartzsignal"),
             web("FastAPI"),
             web("SQLAlchemy"),
-            {"action": "answer", "source_required": True},
+            None,
         ]
     )
     script = ModelScript(lambda *_: next(steps))
@@ -109,7 +107,6 @@ def test_only_verified_public_terms(tmp_path, monkeypatch):
         base,
         script=script,
         web=research.Searxng("http://localhost:8088"),
-        chat_tool_protocol=3,
     ) as c:
         mode(c, "public")
         run = submit(c, base, spec("mixed", PROMPT, web_requested=True))
@@ -180,7 +177,7 @@ def test_private_only_clue_waits_for_public_phrase_and_replays_without_resend(tm
             web("quartzsignal"),
             web("FastAPI"),
             request_tool("ask_user", questions=[{"question_id": "other", "text": "还有要求吗？"}]),
-            {"action": "answer", "source_required": False},
+            None,
         ]
     )
     script = ModelScript(lambda *_: next(steps))
@@ -189,7 +186,7 @@ def test_private_only_clue_waits_for_public_phrase_and_replays_without_resend(tm
         sent.append(q)
         return [HIT]
 
-    with chat_client(tmp_path, base, script=script, web=provider, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base, script=script, web=provider) as c:
         mode(c, "public")
         run = submit(c, base, spec("private", "查询教材里的第一个术语"))
         card = observed(c, run, "waiting")["chat_runtime"]["pending"]
@@ -201,7 +198,8 @@ def test_private_only_clue_waits_for_public_phrase_and_replays_without_resend(tm
         ).raise_for_status()
         next_card = observed(c, run, "waiting")["chat_runtime"]["pending"]
         assert sent == ["FastAPI"]
-    with chat_client(tmp_path, base, script=script, web=provider, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base, script=script, web=provider) as c:
+        continue_after_restart(c, base, run=run)
         c.post(
             run + "/tool-response", json=reply(next_card, "other", (), "没有")
         ).raise_for_status()
@@ -221,7 +219,7 @@ def test_off_then_on_drops_inflight_results(tmp_path):
         return [HIT]
 
     script = ModelScript(lambda *_: web("FastAPI"))
-    with chat_client(tmp_path, base, script=script, web=provider, chat_tool_protocol=3) as c:
+    with chat_client(tmp_path, base, script=script, web=provider) as c:
         mode(c, "public")
         run = submit(c, base, spec("revoke", PROMPT))
         try:
@@ -230,15 +228,16 @@ def test_off_then_on_drops_inflight_results(tmp_path):
             mode(c, "public")
         finally:
             release.set()
-        observed(c, run, "completed")
-        assert sent == ["FastAPI"] and script.stages == ["plan"]
+        observed(c, run, "interrupted")
+        assert sent == ["FastAPI"] and script.stages == ["decide"]
         assert not c.get(base + "/chats/private-chat").json()["messages"][-1]["web_sources"]
         with closing(connect(tmp_path)) as db:
-            assert json.loads(
+            assert (
                 db.execute(
                     "SELECT checkpoint FROM runtime_calls WHERE step='external.1'"
                 ).fetchone()[0]
-            ) == {"status": "revoked", "hits": []}
+                is None
+            )
 
 
 def test_model_saw_private_context_but_cannot_send_any_of_it(tmp_path):
@@ -253,7 +252,7 @@ def test_model_saw_private_context_but_cannot_send_any_of_it(tmp_path):
         return ToolResult("read", information=saved["information"])
 
     base, _ = prepare_chat(tmp_path)
-    finish = {"action": "answer", "source_required": False}
+    finish = None
     steps = iter([finish, request_tool("private_fixture"), web("FastAPI"), web("FileMarker")])
     script = ModelScript(lambda *_: next(steps))
     sent = []
@@ -263,7 +262,6 @@ def test_model_saw_private_context_but_cannot_send_any_of_it(tmp_path):
         script=script,
         private=True,
         web=lambda q: sent.append(q) or [HIT],
-        chat_tool_protocol=3,
         chat_tool_definitions=(
             definition("private_fixture", Directory, read_private, "查看工作区文件"),
         ),
@@ -341,7 +339,7 @@ def test_unrelated_private_prompt_slices_are_not_public_topics(query, prompt):
 def test_local_or_unclear_search_waits_before_public_send(tmp_path, prompt):
     base, _ = prepare_chat(tmp_path)
     sent = []
-    steps = iter([web("Quokka"), web("FastAPI"), {"action": "answer", "source_required": False}])
+    steps = iter([web("Quokka"), web("FastAPI"), None])
     script = ModelScript(lambda *_: next(steps))
     with chat_client(
         tmp_path,
@@ -349,7 +347,6 @@ def test_local_or_unclear_search_waits_before_public_send(tmp_path, prompt):
         script=script,
         private=True,
         web=lambda q: sent.append(q) or [HIT],
-        chat_tool_protocol=3,
     ) as c:
         aid = (
             c.post(

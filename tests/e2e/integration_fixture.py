@@ -15,7 +15,6 @@ from test_chat_tool_planning import counting_gateway
 from test_runtime_kernel import BASE
 
 from study_route.app import create_app
-from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 
 
 class IntegratedTutor(MigrationTutor):
@@ -83,7 +82,6 @@ if __name__ == "__main__":
         tutor,
         runtime_v2=True,
         chat_gateway=gate,
-        chat_tool_protocol=NATIVE_TOOL_PROTOCOL,
         research_sources={"papers": research},
     )
     with socket.socket() as sock:
