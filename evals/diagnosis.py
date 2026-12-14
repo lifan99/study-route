@@ -90,6 +90,17 @@ _GUIDE = {
 }
 
 
+_JUDGE_ERRORS = ("judge_invalid", "judge_unavailable", "invalid_judgment", "judge_conflict")
+_SCRIPT_ERRORS = (
+    "script_interrupted",
+    "invalid_case",
+    "simulation_failed",
+    "invalid_simulation",
+    "simulation_limit",
+    "simulation_denied",
+)
+
+
 def classify(events: tuple[dict, ...], delivery: dict) -> str:
     """Summarize the recorded attempts separately from task or grading success."""
     starts = [t for t in events if type(t.get("attempts")) is int and t["attempts"] > 0]
@@ -99,23 +110,9 @@ def classify(events: tuple[dict, ...], delivery: dict) -> str:
     if partial_delivery(delivery):
         return "early_stop"
     reasons = (delivery.get("reason"), delivery.get("halt"), delivery.get("stage_reason"))
-    if any(
-        r in ("judge_invalid", "judge_unavailable", "invalid_judgment", "judge_conflict")
-        for r in reasons
-    ):
+    if any(r in _JUDGE_ERRORS for r in reasons):
         return "judge_invalid"
-    if any(
-        r
-        in (
-            "script_interrupted",
-            "invalid_case",
-            "simulation_failed",
-            "invalid_simulation",
-            "simulation_limit",
-            "simulation_denied",
-        )
-        for r in reasons
-    ):
+    if any(r in _SCRIPT_ERRORS for r in reasons):
         return "script_interrupted"
     if delivery.get("unknown"):
         return "unrecorded"
@@ -247,11 +244,6 @@ def _delivery_layer(f, response):
             if f.product.get("reason") == "missing_evidence" and text == _MISSING
             else "execution"
         )
-    if any(
-        a.get("correction") and a.get("step") == response["step_id"]
-        for a in f.product.get("actions", ())
-    ):
-        return "unknown"
     if _sha(text) == digest:
         return None
     # Only strip known, complete host decorations. Never match an arbitrary prefix.
@@ -312,6 +304,13 @@ def _trace(stage, f):
         completed.append(t)
     if len(completed) != len(f.tools) or len(actions) != len(f.product.get("actions", [])):
         return [_finding("unknown", f)]
+    drafts = _drafts(pairs)
+    if drafts:
+        final, draft = drafts[-1]
+        # An outstanding correction has no published final candidate, even if
+        # the host's limitation looks identical to a structured gap.
+        if actions.get(final["step_id"], {}).get("correction"):
+            return [_finding("unknown", f, final["call_id"])]
     answers = answer_pairs(f, pairs)
     findings = []
     for e in stage.evidence:
@@ -377,7 +376,6 @@ def _trace(stage, f):
         return sorted(findings, key=lambda finding: order.index(finding["layer"]))
     if len(answers) == 1:
         s, r = answers[0]
-        final, draft = _drafts(pairs)[-1]
         if layer := _delivery_layer(f, draft):
             return [_finding(layer, f, final["call_id"])]
         if r.get("status") == "ok":
@@ -453,9 +451,16 @@ def _probe_comparison(probe):
     )
 
 
-def stage_reasons(rows, run_ids, overall):
-    """A whole-case grade can describe a turn only on a single-turn legacy case."""
-    if not rows and len(run_ids) == 1 and overall != "missing_turn":
+def stage_reasons(rows, case, run_ids, overall, *, unmeasured):
+    """Only a known, complete, single-turn legacy case can use a whole-case judge."""
+    if (
+        not rows
+        and not unmeasured
+        and case is not None
+        and case.revision == "v1"
+        and len(case.user.nodes) == len(run_ids) == 1
+        and overall in _JUDGE_ERRORS
+    ):
         return {run_ids[0]: overall}
     return {row["run_id"]: row["decision"]["reason"] for row in rows}
 
@@ -465,9 +470,27 @@ def explain(
 ) -> Obj:
     objective = assess(case, facts)
     stages = {s.node_id: s for s in case.rubric.stages}
-    reasons = stage_reasons(stage_rows, [f.run_id for f in facts], verdict.reason)
-    target = next((f for f in facts if reasons.get(f.run_id) == verdict.reason), None)
-    if not target and not verdict.reason.startswith("judge_") and verdict.reason != "missing_turn":
+    reasons = stage_reasons(
+        stage_rows,
+        case,
+        [f.run_id for f in facts],
+        verdict.reason,
+        unmeasured=bool(verdict.remaining_nodes),
+    )
+    evaluation_error = verdict.reason.startswith("judge_") or verdict.reason in (
+        *_JUDGE_ERRORS,
+        *_SCRIPT_ERRORS,
+    )
+    target = next(
+        (
+            f
+            for f in facts
+            if verdict.reason
+            in (reasons.get(f.run_id), f.product.get("halt"), f.product.get("reason"), f.branch)
+        ),
+        None,
+    )
+    if not target and not evaluation_error and verdict.reason != "missing_turn":
         target = facts[0] if facts else None
     if (
         not facts
@@ -479,7 +502,7 @@ def explain(
     elif (
         objective.independent in ("pass", "fail")
         and verdict.independent != objective.independent
-        or verdict.reason.startswith("judge_")
+        or evaluation_error
         or contrasts.get("evaluation_error") is True
     ):
         findings = [_finding("evaluation", target)]
@@ -547,7 +570,7 @@ def explain(
         first_layer=first,
         observation=classify(
             (*target.responses, *target.tools),
-            target.product | dict(stage_reason=reasons.get(target.run_id)),
+            target.product | dict(stage_reason=reasons.get(target.run_id, target.branch)),
         )
         if target
         else "unrecorded",

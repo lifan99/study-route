@@ -348,7 +348,7 @@ _OBSERVED = {
 }
 
 
-def _behavior(turns, entry, stages=(), *, unmeasured=False):
+def _behavior(turns, entry, stages=(), *, case=None, unmeasured=False):
     """Describe actions, never infer an internal plan or understanding from sent text."""
     replies = [r for f in turns for r in f["responses"] if r.get("status") == "ok"]
     proposals = sum(r.get("action") == "use_tool" for r in replies)
@@ -411,12 +411,14 @@ def _behavior(turns, entry, stages=(), *, unmeasured=False):
         help_note += "，存在不必要求助，已扣自主性"
     elapsed = entry["timing"]["task"]["median_ms"]
     duration = "未记录" if elapsed is None else f"{elapsed} 毫秒"
-    reasons = stage_reasons(stages, [f.get("run_id") for f in turns], entry.get("reason"))
+    reasons = stage_reasons(
+        stages, case, [f.get("run_id") for f in turns], entry.get("reason"), unmeasured=unmeasured
+    )
     observations = [
         _OBSERVED[
             classify(
                 (*f["responses"], *f["tools"]),
-                f["product"] | dict(stage_reason=reasons.get(f.get("run_id"))),
+                f["product"] | dict(stage_reason=reasons.get(f.get("run_id"), f.get("branch"))),
             )
         ]
         for f in turns
@@ -615,6 +617,7 @@ def _attempt(snapshot, key, entry, item, all_events, selected, profile, conflict
                             turns,
                             entry,
                             stages,
+                            case=item,
                             unmeasured=bool(events["verdict:original"].get("remaining_nodes")),
                         ),
                     ]

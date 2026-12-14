@@ -1071,6 +1071,13 @@ def _correction_after_wait(tmp_path, reason):
         page = observed(client, run, "completed")
     assert facts(script.requests[3])["missing"] == ([] if reason == "wait" else ["教材"])
     assert len(script.requests) == 4 and page["reason"] == "partial"
+    with closing(connect(tmp_path)) as db:
+        drafts = db.execute(
+            """SELECT checkpoint FROM runtime_calls WHERE turn_id=? AND step GLOB 'plan.*'
+               AND json_type(checkpoint,'$.draft')='object' ORDER BY rowid""",
+            (run.rsplit("/", 1)[1],),
+        )
+        assert ["correction" in json.loads(row[0]) for row in drafts] == [True, False]
 
 
 def test_omitted_item_correction_survives_wait(tmp_path):

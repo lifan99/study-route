@@ -437,6 +437,10 @@ def test_answer_stage_reconstruction_keeps_original_and_adds_only_target(root, c
     with fixed_model(search_first) as model:
         with instance(j, key, item, profile, fixed_endpoint=model.endpoint) as app:
             f = run_chat(app)
+            assert [a["correction"] for a in f.product["actions"] if a["action"] == "answer"] == [
+                True,
+                False,
+            ]
             if mode == "different_cap":
                 next(c for c in f.product["calls"] if c["step"] == "plan.1")["max_tokens"] -= 1
             v = seal(j, item, key, f)

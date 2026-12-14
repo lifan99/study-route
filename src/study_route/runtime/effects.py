@@ -834,7 +834,10 @@ def declined_files(db, pid, tid, revision, ports) -> dict[str, list[int]] | None
     )
     closed = {}
     for row in rows:
-        proof = json.loads(row["checkpoint"]).get("declined") or {}
+        checkpoint = json.loads(row["checkpoint"])
+        proof = checkpoint.get("declined")
+        if checkpoint.get("receipt") != {} or not isinstance(proof, dict):
+            return None
         signature = proof.pop("digest", None)
         answer = json.loads(row["answer"] or "{}")
         card = json.loads(row["card"] or "{}")

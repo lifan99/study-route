@@ -69,10 +69,13 @@ class _Run:
         self.pair = None
         self.number = 0
 
-    def _progress(self, reason, missing=()):
+    def _correction_key(self, reason, missing):
         # Preserve presentation order in the request. Reordering omissions alone
         # cannot renew a correction, including after a wait or a new segment.
-        key = self.revision, frozenset(missing or self.missing), reason
+        return self.revision, frozenset(missing or self.missing), reason
+
+    def _progress(self, reason, missing=()):
+        key = self._correction_key(reason, missing)
         if key in self.corrections:
             return False
         self.corrections.add(key)
@@ -119,12 +122,13 @@ class _Run:
             draft = _draft(proposal["text"])
             decision = self._assess(window, draft)
             if decision.state in {"continue", "wait"}:
-                # Persist the host verdict in the same checkpoint as its validated
-                # draft. The provider's review.missing is not the set of omissions.
-                plan["correction"] = dict(
-                    reason="needs_input" if decision.state == "wait" else "incomplete",
-                    missing=list(decision.missing or self.missing),
-                )
+                # The checkpoint must describe a real retry. Only _accept consumes
+                # it, including when execution resumes from this very checkpoint.
+                reason = "needs_input" if decision.state == "wait" else "incomplete"
+                if self._correction_key(reason, decision.missing) not in self.corrections:
+                    plan["correction"] = dict(
+                        reason=reason, missing=list(decision.missing or self.missing)
+                    )
             return plan | {"draft": draft}
         call = NativeCall(**proposal["call"])
         self.last_call = call

@@ -475,7 +475,15 @@ def test_rereading_same_file_from_zero_can_supersede_an_incomplete_preview():
 
 
 @pytest.mark.parametrize(
-    "case", ["unchanged", "changed", "other_obligation", "other_target", "stale_after_review"]
+    "case",
+    [
+        "unchanged",
+        "changed",
+        "other_obligation",
+        "other_target",
+        "stale_after_review",
+        "conflict_after_review",
+    ],
 )
 def test_rejected_card_closes_only_its_unchanged_operation(tmp_path, case, monkeypatch):
     from chat_activity_client import chat_client
@@ -492,7 +500,7 @@ def test_rejected_card_closes_only_its_unchanged_operation(tmp_path, case, monke
         "other_obligation": "保存为笔记.md，再保存为计划.md",
         "other_target": "保存为计划.md",
     }.get(case, "保存为笔记.md")
-    if case == "stale_after_review":
+    if case in ("stale_after_review", "conflict_after_review"):
         from study_route.runtime import effects
 
         publish = gateway.Execution.publish
@@ -500,11 +508,20 @@ def test_rejected_card_closes_only_its_unchanged_operation(tmp_path, case, monke
         def invalidate(self, db, projection, row, result):
             if result.reply:
                 assert effects.declined_files(db, self.pid, self.tid, 2, self.ports) is None
-                db.execute(
-                    """UPDATE runtime_answers SET answer=json_set(answer,'$.approval_digest','stale')
-                       WHERE turn_id=?""",
-                    (self.tid,),
-                )
+                if case == "conflict_after_review":
+                    updated = db.execute(
+                        """UPDATE runtime_calls SET checkpoint=json_set(
+                               checkpoint,'$.receipt',json_object('effect_id','conflict'))
+                           WHERE turn_id=? AND json_extract(checkpoint,'$.status')='rejected'""",
+                        (self.tid,),
+                    )
+                    assert updated.rowcount == 1
+                else:
+                    db.execute(
+                        """UPDATE runtime_answers SET answer=json_set(answer,'$.approval_digest','stale')
+                           WHERE turn_id=?""",
+                        (self.tid,),
+                    )
             return publish(self, db, projection, row, result)
 
         monkeypatch.setattr(gateway.Execution, "publish", invalidate)
@@ -522,7 +539,7 @@ def test_rejected_card_closes_only_its_unchanged_operation(tmp_path, case, monke
         if case == "changed":
             seed(tmp_path, pid, "笔记.md", "新版本", version=2, file_id=fid)
         client.post(run + "/tool-response", json=approve(card, "reject")).raise_for_status()
-        if case == "stale_after_review":
+        if case in ("stale_after_review", "conflict_after_review"):
             page = observed(client, run, "failed")
             assert not page["chat_runtime"].get("effects")
             with closing(connect(tmp_path)) as db:

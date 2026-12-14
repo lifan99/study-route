@@ -260,6 +260,12 @@ def test_per_turn_report_preserves_partial_judge_and_unmeasured_node():
     observed = next(line for line in lines if line.startswith("观测"))
     assert observed.endswith("没有实际工具调用 → 程序提前结束 → 评委未给出有效判定")
     assert any("后续节点未测" in line for line in lines if line != observed)
+    for reason in ("simulation_failed", "judge_invalid"):
+        unfinished = _behavior([first], entry | dict(reason=reason), unmeasured=True)
+        assert (
+            next(line for line in unfinished if line.startswith("观测")) == "观测　没有实际工具调用"
+        )
+        assert "后续节点未测" in unfinished
 
 
 def test_explain_attributes_invalid_judge_turn_without_erasing_first(case):
@@ -295,6 +301,19 @@ def test_explain_attributes_invalid_judge_turn_without_erasing_first(case):
     missing = assess(item, (first,)).model_copy(update=dict(reason="missing_turn"))
     untested = explain(item, (first,), missing, {}, stage_rows=stages[1:])
     assert untested["run_id"] is None and untested["first_layer"] == "unknown"
+    interrupted = missing.model_copy(
+        update=dict(independent="invalid", reason="simulation_failed", remaining_nodes=("second",))
+    )
+    for rows in ((), stages[1:]):
+        unresolved = explain(item, (first,), interrupted, {}, stage_rows=rows)
+        assert unresolved["run_id"] is None and unresolved["observation"] == "unrecorded"
+        assert unresolved["findings"][0]["evidence_ids"] == []
+    script = verdict.model_copy(update=dict(independent="invalid", reason="simulation_failed"))
+    unresolved = explain(item, (first, last), script, {})
+    assert unresolved["run_id"] is None and not unresolved["eligible"]
+    stage = dict(run_id="last", decision=dict(reason="simulation_failed"))
+    measured = explain(item, (first, last), script, {}, stage_rows=(stages[1], stage))
+    assert measured["run_id"] == "last" and measured["observation"] == "script_interrupted"
 
 
 @pytest.mark.parametrize(
@@ -308,6 +327,9 @@ def test_explain_attributes_invalid_judge_turn_without_erasing_first(case):
         ("host_suffix", "response"),
         ("malformed_suffix", "execution"),
         ("insufficient", "response"),
+        ("pending_gap", "unknown"),
+        ("pending_gap_without_hit", "unknown"),
+        ("pending_gap_after_revision", "unknown"),
         ("fake_gap", "execution"),
         ("wrong_gap_digest", "unknown"),
         ("unresolved_retry", "unknown"),
@@ -346,7 +368,9 @@ def test_native_draft_binding_controls_supplement_eligibility(case, change, laye
     answers = [
         sent[0] | dict(status="ok", native=[dict(kind="proposal")], action="use_tool", tool=SEARCH)
     ]
-    if change in ("correction", "replaced_retry"):
+    pending_gap = change.startswith("pending_gap")
+    empty_hit = change in ("pending_gap_without_hit", "pending_gap_after_revision")
+    if change in ("correction", "replaced_retry", "pending_gap_after_revision"):
         actions.append(dict(step="plan.1", action="answer", correction=True))
         answers.append(
             sent[-1]
@@ -368,15 +392,19 @@ def test_native_draft_binding_controls_supplement_eligibility(case, change, laye
         reason = "partial"
     if change == "host_prefix":
         text = "当前无法看图，以下仅根据可读文字作答。\n" + text
-    if change in ("insufficient", "fake_gap", "wrong_gap_digest"):
+    if change == "pending_gap_after_revision":
+        sent[-1]["goal_revision"] = 2
+    if empty_hit:
+        sent[-1]["evidence"] = []
+    if pending_gap or change in ("insufficient", "fake_gap", "wrong_gap_digest"):
         reason = "missing_evidence"
         text = _MISSING
     draft = dict(action="answer", answer_digest=_sha("red"))
-    if change == "insufficient":
+    if pending_gap or change == "insufficient":
         draft = dict(action="insufficient", answer_digest=_sha('{"kind":"insufficient"}'))
     if change == "wrong_gap_digest":
         draft["action"] = "insufficient"
-    if change == "unresolved_retry":
+    if pending_gap or change == "unresolved_retry":
         actions[-1]["correction"] = True
     if change == "malformed_digest":
         draft["answer_digest"] = "invalid"
@@ -389,8 +417,8 @@ def test_native_draft_binding_controls_supplement_eligibility(case, change, laye
         state="completed",
         attempts=1,
         tool=SEARCH,
-        hits=[hit],
-        status="found",
+        hits=[] if empty_hit else [hit],
+        status="empty" if empty_hit else "found",
     )
     f = turn(
         item,
