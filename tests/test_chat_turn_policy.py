@@ -1,45 +1,22 @@
-"""Drive the production chat policy with chosen model decisions; HTTP recovery is tested separately."""
+"""Native chat decisions through the production worker and a disposable local library."""
 
-from collections import deque
+import json
 
 import pytest
-
-from study_route.runtime.contracts import StepInput
-from study_route.runtime.gateway import Failure
+from chat_activity_client import answer_wait, chat_client, clarification
+from native_chat import NativeResponder, from_passage
+from test_activity_runs import observed, submit
+from test_agent_loop import call, output
+from test_chat_tool_planning import calls, setup
+from test_chat_tool_planning import submit as turn
+from test_chat_web_sources import spec
+from test_runtime_kernel import observed as observed_turn
+from test_workspace_files import base
 
 TEXT = "试架不得在积水条件下启动。"
-PASSAGE = {
-    "id": "fixture:p",
-    "passage_id": "fixture:p",
-    "material_id": "fixture",
-    "version": "v1",
-    "page": 1,
-    "name": "合成规程",
-    "text": TEXT,
-}
-SCOPE = {
-    "history": [],
-    "memories": [],
-    "editions": {"fixture": "v1"},
-    "source_required": False,
-    "source": None,
-}
-
-
-def plan(action, required=False, **fields):
-    if action == "search":
-        return {
-            "action": "use_tool",
-            "tool": "search_materials",
-            "arguments": {"query": fields.pop("query")},
-            "source_required": required,
-            **fields,
-        }
-    return {"action": action, "source_required": required} | fields
-
-
-def draft(text=TEXT, quote=TEXT):
-    return {"text": text, "citations": [{"passage_id": "fixture:p", "quote": quote}]}
+OTHER = "第二组试架记录允许在积水条件下试启。"
+WAIT = "要核对哪台试架的启动条件？"
+REPLY = "东岸试架。"
 
 
 def review(*verdicts):
@@ -51,225 +28,158 @@ def review(*verdicts):
     }
 
 
-class Script:
-    enabled = True
-    route_id = "fixture"
-
-    def __init__(self, outputs):
-        self.outputs = deque(outputs)
-        self.packets = []
-
-    def stage(self, stage, packet, *, max_tokens, before_send, on_usage):
-        before_send()
-        self.packets.append((stage, packet))
-        on_usage({"completion_tokens": 1})
-        return self.outputs.popleft()
+def search(query="试架", cid="find"):
+    return call(cid, "search_materials", query=query)
 
 
-class Steps:
-    def __init__(self, *outputs, hits=()):
-        from study_route.activities.chat_turn import ChatGateway
-
-        self.model_api = Script(outputs)
-        from dataclasses import replace
-
-        from study_route.tools.searches import chat_tool_catalog
-
-        class Gate(ChatGateway):
-            def search(gate, db, pid, editions, query):
-                self.queries.append(query)
-                return self.hits.popleft()
-
-        gate = Gate(model=self.model_api)
-        # Exercise the original pure policy against its own decoder and limits.
-        # Protocol 3 reopens the real ledger for verification in test_general_agent_flow.
-        self.ports = replace(
-            gate, tool_protocol_version=2, tool_catalog=chat_tool_catalog(gate, None, protocol=2)
-        )
-        self.cache, self.queries, self.visible = {}, [], []
-        self.hits = deque(hits)
-
-    def plan_state(self):
-        from study_route.runtime.gateway import PlanState
-
-        return PlanState(self.editions, 2 - len(self.queries), len(self.visible), 0, 0)
-
-    def plan_checkpoints(self):
-        return [value for key, value in self.cache.items() if key.startswith("plan.")]
-
-    def local_slots(self):
-        return [{"step": key} for key in self.cache if key.startswith("search.")]
-
-    def checkpoint(self, step):
-        return self.cache.get(step)
-
-    def call_state(self, step):
-        return {"state": "completed", "attempts": 1} if step in self.cache else None
-
-    def model(self, step, invoke, *, max_tokens=None):
-        if step not in self.cache:
-            self.cache[step] = invoke(
-                self.visible,
-                max_tokens=max_tokens,
-                before_send=lambda: None,
-                on_usage=lambda _: None,
-            )
-        return self.cache[step]
-
-    def local(self, step, start):
-        if step not in self.cache:
-            rows = start(None, "fixture", self.editions)
-            self.visible.extend(row for row in rows if row not in self.visible)
-            self.cache[step] = True
-        return self.visible
-
-    def passages(self):
-        return self.visible
+def ask(question=WAIT):
+    return call("ask", "ask_user", questions=[dict(question_id="which", text=question)])
 
 
-def run(steps, *, answer=None, **scope):
-    from study_route.activities.chat_turn import decide_tools
+def scripted(*choices, verify=None):
+    responses = iter(choices)
 
-    frozen = SCOPE | scope
-    steps.editions = frozen["editions"]
-    return decide_tools(steps, StepInput("解释所问事项", answer), frozen)
+    def respond(packet):
+        choice = next(responses)
+        return choice(packet) if callable(choice) else choice
 
-
-def test_selected_general_question_can_answer_without_searching():
-    steps = Steps(plan("answer"), {"text": "可以分两步理解。", "citations": []})
-    result = run(steps)
-    assert result.reply["text"] == "可以分两步理解。"
-    assert steps.queries == []
-    assert [s for s, _ in steps.model_api.packets] == ["plan", "answer"]
+    return NativeResponder(respond, verify=verify)
 
 
-def test_a_source_obligation_cannot_be_relaxed_by_a_later_decision():
-    steps = Steps(plan("clarify", True, question="想核对哪种条件？"), plan("answer"))
-    assert run(steps).question == "想核对哪种条件？"
-    result = run(steps, answer="启动条件。")
-    assert "依据" in result.reply["text"] and not result.reply["citations"]
-    assert [s for s, _ in steps.model_api.packets] == ["plan", "plan"]
+def ask_turn(tmp_path, script, *, article=TEXT, phase="completed", **options):
+    pid, doc, _ = setup(tmp_path, article)
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script) as c:
+        _, url = turn(c, pid, doc, prompt="解释所问事项", **options)
+        view = observed_turn(c, url, phase)
+        journal = calls(c, url)["calls"]
+    return view, [r["step"] for r in journal if r["step"].startswith("search.")]
 
 
-def test_supplement_with_no_new_passages_keeps_the_first_quote_and_query():
-    steps = Steps(
-        plan("search", True, query="试架"),
-        plan("search", True, query="积水条件"),
-        plan("answer"),
-        draft(),
-        review("supported"),
-        hits=[[PASSAGE], []],
+def test_selected_general_question_can_answer_without_searching(tmp_path):
+    script = scripted({"text": "可以分两步理解。", "citations": []})
+    view, searches = ask_turn(tmp_path, script)
+    assert view["text"] == "可以分两步理解。" and not searches
+    assert script.stages == ["decide"]
+
+
+def test_a_source_obligation_cannot_be_relaxed_by_a_later_decision(tmp_path):
+    script = scripted(search("absentnonce"), ask(), {"text": "凭空推测。", "citations": []})
+    pid, doc, _ = setup(tmp_path, TEXT)
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script) as c:
+        run = submit(c, base(pid), spec("ask", "解释所问事项", material_ids=[doc["id"]]))
+        pending = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert pending["questions"][0]["text"] == WAIT
+        answer_wait(c, run, REPLY).raise_for_status()
+        assert observed(c, run, "completed")["reason"] == "missing_evidence"
+        out = output(c, run)
+        assert "凭空" not in out["text"] and not out["sources"]
+    assert script.packets[-1]["source_required"] and clarification(script.packets[-1]) == REPLY
+
+
+def test_supplement_with_no_new_passages_keeps_the_first_quote_and_query(tmp_path):
+    script = scripted(search(), search("absentnonce", "again"), from_passage)
+    view, searches = ask_turn(tmp_path, script)
+    assert len(searches) == 2
+    assert script.packets[2]["searches"] == ["试架", "absentnonce"]
+    assert script.packets[2]["tool_results"][-1]["status"] == "empty"
+    assert view["text"] == view["sources"][0]["quote"] == TEXT
+    assert script.packets[-1]["claims"] == [TEXT]
+
+
+def test_scope_requires_evidence_even_if_the_model_says_general(tmp_path):
+    script = scripted(dict(text="凭空推测。", citations=[]))
+    view, searches = ask_turn(tmp_path, script, source_required=True)
+    assert view["reason"] == "missing_evidence" and not view["sources"]
+    assert "凭空" not in view["text"] and not searches
+
+
+def test_contradicted_claim_does_not_escape_even_with_a_genuine_negative_quote(tmp_path):
+    script = scripted(
+        search(),
+        lambda p: from_passage(p) | {"text": "试架可以在积水中启动。"},
+        verify=lambda p: review("contradicted"),
     )
-    result = run(steps)
-    assert steps.queries == ["试架", "积水条件"]
-    assert result.reply["text"] == TEXT
-    assert result.reply["citations"][0]["quote"] == TEXT
-    assert steps.model_api.packets[-1][1]["claims"] == [TEXT]
+    view, _ = ask_turn(tmp_path, script)
+    assert script.stages[-1] == "verify"
+    assert not view["sources"] and "试架可以" not in view["text"]
 
 
-def test_scope_requires_evidence_even_if_the_planner_says_general():
-    steps = Steps(plan("answer"))
-    result = run(steps, source_required=True)
-    assert "依据" in result.reply["text"] and not result.reply["citations"]
+def test_invalid_quote_is_checked_before_verification(tmp_path):
+    def forged(packet):
+        draft = from_passage(packet)
+        draft["citations"][0]["quote"] = "可在积水中启动"
+        return draft
+
+    script = scripted(search(), forged)
+    view, _ = ask_turn(tmp_path, script)
+    assert not view["sources"] and view["reason"] == "unverified_evidence"
+    assert script.stages == ["decide", "decide"]
 
 
-def test_contradicted_claim_does_not_escape_even_with_a_genuine_negative_quote():
-    steps = Steps(
-        plan("search", True, query="试架"),
-        plan("answer"),
-        draft("试架可以在积水中启动。"),
-        review("contradicted"),
-        hits=[[PASSAGE]],
+def test_repeated_query_is_blocked_without_losing_the_first_hit(tmp_path):
+    script = scripted(search(), search(" 试架 ", "repeat"), from_passage)
+    view, searches = ask_turn(tmp_path, script)
+    assert view["text"] == TEXT and view["sources"][0]["quote"] == TEXT
+    assert len(searches) == 1 and script.packets[2]["blocked"] == "duplicate_read"
+    assert script.packets[2]["searches"] == ["试架"]
+
+
+def test_unknown_decision_schema_cannot_drive_a_tool(tmp_path):
+    script = scripted(call("unknown", "web", query="forbidden"))
+    view, searches = ask_turn(tmp_path, script, phase="failed")
+    assert view["reason"] == "model_output_invalid" and not searches
+    assert len(script.requests) == 1
+
+
+def test_implicit_history_with_a_citation_allows_an_unrelated_general_reply(tmp_path):
+    script = scripted(search(), from_passage, dict(text="影子来自光线被遮挡。", citations=[]))
+    pid, doc, _ = setup(tmp_path, TEXT)
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script) as c:
+        _, first = turn(c, pid, doc)
+        assert observed_turn(c, first, "completed")["sources"][0]["quote"] == TEXT
+        _, second = turn(c, pid, doc, key="next", prompt="为什么会有影子？")
+        result = observed_turn(c, second, "completed")
+    assert result["text"] == "影子来自光线被遮挡。" and not result["sources"]
+    packet = script.packets[-1]
+    assert packet["history"] and not packet["searches"] and not packet["passages"]
+    assert "previous_quotes" not in packet
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_partial_answer_only_publishes_supported_sentences_and_the_limitation(tmp_path, mixed):
+    change = {"text": TEXT + "试架可以在雨后立即启动。"} if mixed else {"partial": True}
+    verdicts = ("supported", "contradicted") if mixed else ("supported",)
+    script = scripted(
+        search(), lambda p: from_passage(p) | change, verify=lambda p: review(*verdicts)
     )
-    result = run(steps)
-    assert not result.reply["citations"] and "试架可以" not in result.reply["text"]
+    view, _ = ask_turn(tmp_path, script)
+    assert TEXT in view["text"] and "可以在雨后" not in view["text"]
+    assert "缺少" in view["text"] and view["sources"][0]["quote"] == TEXT
 
 
-def test_invalid_quote_is_checked_before_verification():
-    steps = Steps(
-        plan("search", True, query="试架"),
-        plan("answer"),
-        draft(quote="可在积水中启动"),
-        hits=[[PASSAGE]],
-    )
-    publication = run(steps)
-    assert not publication.reply["citations"]
-    assert [s for s, _ in steps.model_api.packets] == ["plan", "plan", "answer"]
-
-
-def test_repeated_query_in_a_new_step_spends_a_second_search_and_keeps_first_hit():
-    steps = Steps(
-        plan("search", True, query="试架"),
-        plan("search", True, query=" 试架 "),
-        plan("answer"),
-        draft(),
-        review("supported"),
-        hits=[[PASSAGE], []],
-    )
-    assert run(steps).reply["text"] == TEXT
-    assert steps.queries == ["试架", "试架"]
-
-
-def test_unknown_decision_schema_cannot_drive_a_tool():
-    steps = Steps({"action": "web", "source_required": False})
-    with pytest.raises(Failure, match="model_output_invalid"):
-        run(steps)
-
-
-def test_implicit_history_with_a_citation_allows_an_unrelated_general_reply():
-    steps = Steps(plan("answer"), {"text": "影子来自光线被遮挡。", "citations": []})
-    steps.visible = [PASSAGE]
-    result = run(steps, history=[{"prompt": "问试架", "reply": TEXT}])
-    text, refs = steps.ports.result(result.reply, steps.visible)
-    assert text == "影子来自光线被遮挡。" and refs == []
-    assert not steps.queries
-    assert steps.model_api.packets[-1][1]["passages"] == []
-
-
-def test_a_partial_answer_publishes_its_verified_claim_and_the_remaining_limitation():
-    steps = Steps(plan("answer", True), draft() | {"partial": True}, review("supported"))
-    steps.visible = [PASSAGE]
-    result = run(steps, source_required=True)
-    assert TEXT in result.reply["text"] and "缺少" in result.reply["text"]
-    assert result.reply["citations"] == [{"passage_id": "fixture:p", "quote": TEXT}]
-
-
-def test_mixed_supported_and_contradicted_sentences_publish_only_verified_text():
-    steps = Steps(
-        plan("answer", True),
-        draft(TEXT + "试架可以在雨后立即启动。"),
-        review("supported", "contradicted"),
-    )
-    steps.visible = [PASSAGE]
-    result = run(steps, source_required=True)
-    assert TEXT in result.reply["text"] and "可以在雨后" not in result.reply["text"]
-    assert "缺少" in result.reply["text"] and result.reply["citations"]
-
-
-def test_conflicting_records_keep_both_sources_with_their_own_claims():
-    other = PASSAGE | {
-        "id": "fixture:q",
-        "passage_id": "fixture:q",
-        "text": "第二组记录允许在积水条件下试启。",
-    }
+def test_conflicting_records_keep_both_sources_with_their_own_claims(tmp_path):
     claims = ["第一组记录禁止在积水时启动。", "第二组记录允许在积水时试启。"]
-    refs = [{"passage_id": row["id"], "quote": row["text"]} for row in (PASSAGE, other)]
-    steps = Steps(
-        plan("answer", True),
-        {"text": "".join(claims), "citations": refs},
-        {
-            "answers_question": True,
-            "checks": [{"claim": i, "verdict": "supported", "sources": [i]} for i in range(2)],
-        },
-    )
-    steps.visible = [PASSAGE, other]
-    result = run(steps, source_required=True)
-    text, published = steps.ports.result(result.reply, steps.visible)
-    assert text == "".join(claims)
-    assert [(ref["passage_id"], ref["quote"]) for ref in published] == [
-        (row["id"], row["text"]) for row in (PASSAGE, other)
-    ]
-    assert steps.model_api.packets[-1][1]["claims"] == claims
+
+    def draft(packet):
+        refs = [
+            dict(passage_id=next(p["id"] for p in packet["passages"] if q in p["text"]), quote=q)
+            for q in (TEXT, OTHER)
+        ]
+        return dict(text="".join(claims), citations=refs)
+
+    def verify(packet):
+        assert packet["claims"] == claims
+        return dict(
+            answers_question=True,
+            checks=[dict(claim=i, verdict="supported", sources=[i]) for i in range(2)],
+        )
+
+    script = scripted(search(), draft, verify=verify)
+    view, _ = ask_turn(tmp_path, script, article=TEXT + "\n\n" + OTHER)
+    assert view["text"] == "".join(claims)
+    refs = view["sources"]
+    assert [r["quote"] for r in refs] == [TEXT, OTHER]
+    assert len({r["passage_id"] for r in refs}) == 2
 
 
 @pytest.mark.parametrize(
@@ -280,116 +190,207 @@ def test_conflicting_records_keep_both_sources_with_their_own_claims():
         [],
     ],
 )
-def test_invalid_review_cannot_publish_a_source_claim(checks):
-    steps = Steps(plan("answer", True), draft(), {"answers_question": True, "checks": checks})
-    steps.visible = [PASSAGE]
-    with pytest.raises(Failure, match="model_output_invalid"):
-        run(steps, source_required=True)
-
-
-def test_clicked_original_is_scoped_to_its_seed_even_if_plan_requests_more():
-    steps = Steps(plan("search", True, query="另一组资料"), draft(), review("supported"))
-    steps.visible = [PASSAGE]
-    result = run(steps, source={"passage_id": PASSAGE["id"]})
-    assert result.reply["text"] == TEXT
-    assert not steps.model_api.packets[0][1]["tools"] and not steps.queries
-
-
-def test_a_clicked_paragraph_excludes_another_paragraph_even_within_same_edition():
-    other = PASSAGE | {"id": "fixture:q", "passage_id": "fixture:q", "text": "无关合成段。"}
-    steps = Steps(
-        plan("answer", True),
-        {
-            "text": "无关合成段。",
-            "citations": [{"passage_id": "fixture:q", "quote": "无关合成段。"}],
-        },
-        review("supported"),
+def test_invalid_review_cannot_publish_a_source_claim(tmp_path, checks):
+    script = scripted(
+        search(), from_passage, verify=lambda p: dict(answers_question=True, checks=checks)
     )
-    steps.visible = [PASSAGE, other]
-    result = run(steps, source={"passage_id": PASSAGE["id"]})
-    assert all(
-        [p["id"] for p in packet["passages"]] == [PASSAGE["id"]]
-        for _, packet in steps.model_api.packets
+    view, _ = ask_turn(tmp_path, script, phase="failed")
+    assert view["reason"] == "model_output_invalid" and not view.get("sources")
+    assert script.stages == ["decide", "decide", "verify"]
+
+
+def clicked(c, pid, doc):
+    mid, version = doc["id"], doc["version"]
+    blocks = (
+        c.get(f"{base(pid)}/materials/{mid}/versions/{version}/units/1")
+        .raise_for_status()
+        .json()["blocks"]
     )
-    assert result.completion_reason == "unverified_evidence" and not result.reply["citations"]
+    selected = next(row for row in blocks if row["text"] == TEXT)
+    other_blocks = (
+        c.get(f"{base(pid)}/materials/{mid}/versions/{version}/units/2")
+        .raise_for_status()
+        .json()["blocks"]
+    )
+    other = next(row for row in other_blocks if row["text"] == OTHER)
+    return dict(material_id=mid, version=version, unit=1, passage_id=selected["id"]), other["id"]
 
 
-def test_a_tutoring_question_wait_replays_the_actual_neutral_question():
+@pytest.mark.parametrize("attempt", ["search", "foreign", "valid"])
+def test_clicked_paragraph_excludes_another_in_same_edition(tmp_path, attempt):
+    pid, doc, _ = setup(tmp_path, TEXT + "\n\n" + OTHER)
+
+    def decide(packet):
+        if attempt == "search":
+            return search("第二组")
+        if attempt == "foreign":
+            return dict(text=OTHER, citations=[dict(passage_id=other, quote=OTHER)])
+        return from_passage(packet)
+
+    script = NativeResponder(decide)
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script) as c:
+        source, other = clicked(c, pid, doc)
+        _, url = turn(c, pid, doc, source=source, source_required=True)
+        view = observed_turn(c, url, "failed" if attempt == "search" else "completed")
+        steps = [r["step"] for r in calls(c, url)["calls"] if r["step"].startswith("search.")]
+    assert steps == ["search.seed"]
+    assert "search_materials" not in {t["name"] for t in script.packets[0]["tools"]}
+    assert all([r["id"] for r in p["passages"]] == [source["passage_id"]] for p in script.packets)
+    if attempt == "search":
+        assert view["reason"] == "model_output_invalid"
+    elif attempt == "foreign":
+        assert view["reason"] == "unverified_evidence" and not view["sources"]
+    else:
+        assert view["text"] == view["sources"][0]["quote"] == TEXT
+
+
+def test_a_tutoring_question_wait_replays_the_actual_neutral_question(tmp_path):
+    from fastapi.testclient import TestClient
+    from test_quiz_workflow import FixedAuthor, setup_quiz
+
     from study_route.activities.jobs import request_clarification
+    from study_route.app import create_app
 
     proposed = "合成答案选乙，想知道解法么？"
     _, neutral = request_clarification()
-    steps = Steps(
-        plan("clarify", question=proposed),
-        plan("answer"),
-        {"text": "先澄清概念。", "citations": []},
-    )
-    card = {"prompt": "合成练习"}
-    assert run(steps, question=card).question == neutral["text"]
-    run(steps, question=card, answer="概念的含义。")
-    clarification = steps.model_api.packets[-1][1]["clarification"]
-    assert clarification == {"question": neutral["text"], "answer": "概念的含义。"}
-
-
-def test_prior_quotes_are_filtered_against_the_exact_outgoing_source_window():
-    valid = {"passage_id": PASSAGE["id"], "quote": TEXT}
-    steps = Steps(plan("answer", True), draft(), review("supported"))
-    steps.visible = [PASSAGE, PASSAGE | {"id": "other", "text": "另一段也是合成材料。"}]
-    run(
-        steps,
-        source={"passage_id": PASSAGE["id"]},
-        previous_quotes=[
-            valid,
-            {"passage_id": PASSAGE["id"], "quote": "已不存在的句子。"},
-            {"passage_id": "other", "quote": "另一段也是合成材料。"},
+    with TestClient(
+        create_app(tmp_path, FixedAuthor(), research_sources={}), base_url="http://localhost"
+    ) as c:
+        url, req = setup_quiz(c)
+        card = (
+            c.post(url + "/quizzes", json=req | {"count": 1, "question_types": ["choice"]})
+            .raise_for_status()
+            .json()["questions"][0]
+        )
+    trap = "泄露选项乙"
+    suggestion = call(
+        "ask",
+        "ask_user",
+        questions=[
+            dict(
+                question_id="which",
+                text=proposed,
+                options=[dict(option_id="a", label="答案甲"), dict(option_id="b", label=trap)],
+                allow_text=True,
+            )
         ],
     )
-    assert all(packet["previous_quotes"] == [valid] for _, packet in steps.model_api.packets)
+    script = scripted(suggestion, dict(text="先澄清概念。", citations=[]))
+    with chat_client(tmp_path, url, req["material_ids"], script=script) as c:
+        run = submit(
+            c,
+            url,
+            spec(
+                "help",
+                "解释概念",
+                objective_id=req["objective_id"],
+                question_id=card["question_id"],
+                material_ids=req["material_ids"],
+            ),
+        )
+        pending = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert (
+            pending["questions"][0]["text"] == neutral["text"]
+            and proposed not in str(pending)
+            and trap not in str(pending)
+        )
+        answer_wait(c, run, "概念的含义。").raise_for_status()
+        observed(c, run, "completed")
+    answer = script.packets[-1]
+    assert clarification(answer) == "概念的含义。"
+    assert neutral["text"] in str(answer["tool_results"]) and proposed not in str(answer)
+    wire = json.dumps(script.requests[-1], ensure_ascii=False)
+    assert proposed not in wire and trap not in wire
 
 
-def test_clarified_question_survives_search_and_replay_without_a_second_rewrite():
-    wait = "要核对哪台试架的启动条件？"
-    reply = "东岸试架。"
-    resolved = "东岸试架的启动条件是什么？"
-    steps = Steps(
-        plan("clarify", True, question=wait),
-        plan("search", True, query="东岸 试架", resolved_question=resolved),
-        plan("answer", True, resolved_question="另一台试架的启动条件是什么？"),
-        draft(),
-        review("supported"),
-        hits=[[PASSAGE]],
+def test_prior_quotes_are_filtered_against_the_exact_outgoing_source_window(tmp_path):
+    pid, doc, _ = setup(tmp_path, TEXT + "\n\n" + OTHER)
+
+    def both(packet):
+        return dict(
+            text=TEXT + OTHER,
+            citations=[dict(passage_id=r["id"], quote=r["text"]) for r in packet["passages"]],
+        )
+
+    def verify(p):
+        return dict(
+            answers_question=True,
+            checks=[
+                dict(claim=i, verdict="supported", sources=[i]) for i in range(len(p["claims"]))
+            ],
+        )
+
+    script = scripted(search(), both, from_passage, from_passage, verify=verify)
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script) as c:
+        source, _ = clicked(c, pid, doc)
+        parent, url = turn(c, pid, doc)
+        assert len(observed_turn(c, url, "completed")["sources"]) == 2
+        # An explicit parent must retain the original scope. Implicit history is filtered.
+        denied = c.post(
+            f"/api/v2/projects/{pid}/turns",
+            json=dict(
+                capability="chat",
+                submission_id="changed",
+                session_id="synthetic",
+                prompt="仅看此段",
+                material_ids=[doc["id"]],
+                source=source,
+                parent_run_id=parent,
+            ),
+        )
+        assert denied.status_code == 409 and len(script.requests) == 3
+        pinned, second = turn(c, pid, doc, source=source, key="selected")
+        assert observed_turn(c, second, "completed")["sources"][0]["quote"] == TEXT
+        _, third = turn(c, pid, doc, source=source, parent_run_id=pinned, key="same")
+        assert observed_turn(c, third, "completed")["sources"][0]["quote"] == TEXT
+    for packet in script.packets[3:5]:
+        assert not packet.get("previous_quotes")
+        assert [p["text"] for p in packet["passages"]] == [TEXT]
+    for packet in script.packets[5:]:
+        assert packet["previous_quotes"] == [dict(passage_id=source["passage_id"], quote=TEXT)]
+        assert [p["text"] for p in packet["passages"]] == [TEXT]
+
+
+def test_clarified_question_survives_search_and_replay_without_a_second_rewrite(tmp_path):
+    pid, doc, _ = setup(tmp_path, TEXT)
+    prompt = "解释所问事项"
+    script = scripted(ask(), search(), from_passage)
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script) as c:
+        body = spec("clarify", prompt, material_ids=[doc["id"]])
+        run = submit(c, base(pid), body)
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert card["questions"][0]["text"] == WAIT and not script.packets[0]["searches"]
+        answer_wait(c, run, REPLY, card=card).raise_for_status()
+        observed(c, run, "completed")
+        assert output(c, run)["text"] == TEXT
+        answer_wait(c, run, REPLY, card=card).raise_for_status()
+        assert submit(c, base(pid), body) == run and output(c, run)["text"] == TEXT
+    assert script.stages == ["decide"] * 3 + ["verify"]
+    assert script.packets[2]["searches"] == ["试架"]
+    for p in script.packets:
+        assert "resolved_question" not in p and p["prompt"] == prompt
+    assert all(
+        clarification(p) == REPLY and WAIT in str(p["tool_results"]) for p in script.packets[1:]
     )
 
-    assert run(steps).question == wait
-    assert not steps.queries
-    assert run(steps, answer=reply).reply["text"] == TEXT
-    assert run(steps, answer=reply).reply["text"] == TEXT
 
-    packets = steps.model_api.packets
-    assert [stage for stage, _ in packets] == ["plan", "plan", "plan", "answer", "verify"]
-    assert steps.queries == ["东岸 试架"]
-    assert "resolved_question" not in packets[0][1]
-    assert "resolved_question" not in packets[1][1]
-    assert {p["resolved_question"] for _, p in packets[2:]} == {resolved}
-    assert all(p["clarification"] == {"question": wait, "answer": reply} for _, p in packets[1:])
-    assert all(p["prompt"] == "解释所问事项" for _, p in packets)
-
-
-def test_unanswered_question_cannot_be_rewritten_as_user_confirmed_scope():
-    steps = Steps(
-        plan("answer", resolved_question="只看东岸试架"),
-        {"text": "可以分两步理解。", "citations": []},
+def test_unanswered_question_cannot_be_rewritten_as_user_confirmed_scope(tmp_path):
+    attempt = search()
+    attempt["message"]["content"] = json.dumps(
+        {"resolved_question": "只看东岸试架"}, ensure_ascii=False
     )
-    assert run(steps).reply["text"] == "可以分两步理解。"
-    assert "resolved_question" not in steps.model_api.packets[-1][1]
+    script = scripted(attempt, from_passage)
+    view, _ = ask_turn(tmp_path, script)
+    assert view["text"] == TEXT
+    assert all(
+        "resolved_question" not in packet and "东岸" not in str(packet) for packet in script.packets
+    )
 
 
-def test_complete_review_with_no_supported_claims_is_still_insufficient():
-    steps = Steps(plan("answer", True), draft(), review("unknown"))
-    steps.visible = [PASSAGE]
-    result = run(steps, source_required=True)
-    assert result.completion_reason == "unverified_evidence"
-    assert result.reply["citations"] == []
+def test_complete_review_with_no_supported_claims_is_still_insufficient(tmp_path):
+    script = scripted(search(), from_passage, verify=lambda p: review("unknown"))
+    view, _ = ask_turn(tmp_path, script)
+    assert view["reason"] == "unverified_evidence" and not view["sources"]
 
 
 def test_closing_quote_stays_with_claim_without_swallowing_the_next_sentence():
@@ -406,53 +407,46 @@ def test_closing_quote_stays_with_claim_without_swallowing_the_next_sentence():
 
 
 @pytest.mark.parametrize("outcome", ["partial", "insufficient"])
-def test_planner_stop_after_empty_followup_still_lets_writer_read_the_first_result(outcome):
-    answer = draft() | {"partial": True} if outcome == "partial" else {"kind": "insufficient"}
-    steps = Steps(
-        plan("search", True, query="试架"),
-        plan("search", True, query="未记录持续时间"),
-        plan("insufficient", True),
-        answer,
-        *([review("supported")] if outcome == "partial" else []),
-        hits=[[PASSAGE], []],
-    )
-    result = run(steps, answer_policy="review")
-    assert steps.queries == ["试架", "未记录持续时间"]
-    assert steps.model_api.packets[3][0] == "answer"
-    assert steps.model_api.packets[3][1]["passages"] == [{"id": PASSAGE["id"], "text": TEXT}]
-    assert bool(result.reply["citations"]) == (outcome == "partial")
+def test_after_empty_followup_the_first_result_stays_in_the_answer_window(tmp_path, outcome):
+    def answer(packet):
+        return (
+            from_passage(packet) | {"partial": True}
+            if outcome == "partial"
+            else {"kind": "insufficient"}
+        )
+
+    script = scripted(search(), search("absentnonce", "again"), answer, answer)
+    view, searches = ask_turn(tmp_path, script)
+    assert len(searches) == 2 and script.packets[2]["searches"] == ["试架", "absentnonce"]
+    assert [r["text"] for r in script.packets[2]["passages"]] == [TEXT]
+    assert bool(view["sources"]) == (outcome == "partial")
     if outcome == "partial":
-        assert TEXT in result.reply["text"] and "缺少" in result.reply["text"]
+        assert TEXT in view["text"] and "缺少" in view["text"]
     else:
-        assert result.completion_reason == "missing_evidence"
+        assert view["reason"] == "missing_evidence"
 
 
-def test_planner_stop_with_no_passages_does_not_start_an_answer_model():
-    steps = Steps(plan("search", True, query="无结果"), plan("insufficient", True), hits=[[]])
-    result = run(steps, answer_policy="review")
-    assert result.completion_reason == "missing_evidence"
-    assert [stage for stage, _ in steps.model_api.packets] == ["plan", "plan"]
+def test_stop_with_no_passages_does_not_start_a_verifier(tmp_path):
+    script = scripted(search("absentnonce"), {"kind": "insufficient"}, {"kind": "insufficient"})
+    view, _ = ask_turn(tmp_path, script)
+    assert view["reason"] == "missing_evidence" and script.stages == ["decide"] * 3
 
 
 def test_table_supplies_sheet_as_context_not_as_quotable_text():
-    sheet = PASSAGE | {
+    from study_route.activities.chat_turn import _model_passage
+
+    sheet = {
+        "id": "fixture:p",
+        "text": TEXT,
         "locator": {"kind": "sheet", "sheet": "温度", "label": "第 3 行", "range": "A1:C3"},
         "name": "未发送的文件名",
     }
-    steps = Steps(plan("answer", True), draft(), review("supported"))
-    steps.visible = [sheet]
-    result = run(steps, source_required=True)
-    assert result.reply["citations"][0]["quote"] == TEXT
-    assert all(
-        packet["passages"] == [{"id": PASSAGE["id"], "text": TEXT, "sheet": "温度"}]
-        for _, packet in steps.model_api.packets
-    )
+    assert _model_passage(sheet) == {"id": "fixture:p", "text": TEXT, "sheet": "温度"}
 
 
-def test_already_admitted_review_is_replayed_with_the_old_claim_numbering():
+def test_legacy_claim_numbering_is_readable_without_replaying_an_old_turn():
+    from study_route.activities.chat_support import answer_claims
+
     text = f"规程原话是：“{TEXT}”"
-    steps = Steps(plan("answer", True), draft(text), review("supported", "supported"))
-    steps.visible = [PASSAGE]
-    result = run(steps, source_required=True)
-    assert result.reply["text"] == text
-    assert steps.model_api.packets[-1][1]["claims"] == [f"规程原话是：“{TEXT}", "”"]
+    assert answer_claims(text, legacy=True) == [f"规程原话是：“{TEXT}", "”"]
+    assert answer_claims(text) == [text]

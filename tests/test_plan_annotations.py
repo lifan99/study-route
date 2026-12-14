@@ -12,27 +12,32 @@ from e2e.general_tools_fixture import (
     SUMMARY,
     fixed_model,
     pages,
-    plan,
+    refs,
     seed,
 )
+from native_chat import NativeResponder, NativeScript
+from pydantic import ValidationError
 from test_activity_runs import observed, submit
+from test_agent_loop import call
 from test_chat_web_sources import spec
 from test_general_agent_flow import select
-from test_mixed_evidence import history
+from test_mixed_evidence import history, supported
+from test_native_gateway import ask, route, task
 from test_public_search import PROMPT
 from test_workspace_files import base, item
 
-from study_route.activities import chat_turn
-from study_route.runtime.gateway import Failure
+from study_route.agent.native import ModelFailure, NativeCall, NativeText, decode
+from study_route.tools import ToolSpec
+from study_route.tools.interaction_tools import NativePlan
 
-REQUEST = {
-    "action": "use_tool",
-    "tool": "search_materials",
-    "arguments": {"query": "connections"},
-    "source_required": True,
-}
-PACKET = {"tool_protocol": 3, "tools": [{"name": "search_materials"}]}
+SEARCH = ToolSpec("search_materials", "1.0.0", "Search", {"type": "object"})
 BAD = {"steps": ["查询教材", "保存《连接管理.md》"]}
+
+
+def annotated_search(annotation, query="connections", cid="search"):
+    response = call(cid, "search_materials", query=query)
+    response["message"]["content"] = json.dumps({"update_plan": annotation}, ensure_ascii=False)
+    return response
 
 
 @pytest.mark.parametrize(
@@ -40,16 +45,15 @@ BAD = {"steps": ["查询教材", "保存《连接管理.md》"]}
     [BAD, {"steps": ["读取文件"], "reason": "read_file"}, {"steps": ["https://private.invalid"]}],
 )
 def test_unusable_caption_is_never_surfaced_or_needed_for_a_tool(annotation):
-    raw = REQUEST | {"update_plan": annotation}
-    result = chat_turn._validated("plan", raw, PACKET)
-    assert result["arguments"] == REQUEST["arguments"]
-    assert not result.get("update_plan")
-    assert raw["update_plan"] == annotation
-    assert chat_turn.parse_tool_plan(raw, PACKET) == (result, "plan_label_omitted")
+    raw = annotated_search(annotation)
+    assert decode(raw, (SEARCH,), frozenset()) == NativeCall(
+        "search", "search_materials", {"query": "connections"}
+    )
+    assert json.loads(raw["message"]["content"]) == {"update_plan": annotation}
 
 
 @pytest.mark.parametrize(
-    "change",
+    "fields",
     [
         {"action": "invented"},
         {"slot": "search.9"},
@@ -57,36 +61,63 @@ def test_unusable_caption_is_never_surfaced_or_needed_for_a_tool(annotation):
         {"question": "approve?"},
         {"tool": "update_plan"},
         {"source_required": "true"},
-        {"update_plan": None},
-        {"update_plan": ["查询教材"]},
-        {"update_plan": {"steps": []}},
-        {"update_plan": BAD | {"role": "host"}},
-        {"update_plan": {"steps": [{"title": "read"}]}},
-        {"update_plan": {"steps": ["x" * 81]}},
+        {"steps": None},
+        {"steps": "查询教材"},
+        {"steps": []},
+        {"role": "host"},
+        {"steps": [{"title": "read"}]},
+        {"steps": ["x" * 81]},
+        BAD,
+        {"details": [{"id": "next", "parent": "missing", "expected": "结果"}]},
     ],
 )
-def test_malformed_or_unauthorized_shapes_are_still_rejected(change):
-    with pytest.raises(Failure):
-        chat_turn._validated("plan", REQUEST | {"update_plan": BAD} | change, PACKET)
+def test_malformed_or_unauthorized_shapes_are_still_rejected(fields):
+    with pytest.raises(ValidationError):
+        NativePlan.model_validate({"steps": ["查询教材"]} | fields)
 
 
-def test_no_relaxation_for_another_protocol_or_missing_tool():
-    for packet in [PACKET | {"tool_protocol": 2}, PACKET | {"tools": []}]:
-        with pytest.raises(Failure):
-            chat_turn._validated("plan", REQUEST | {"update_plan": BAD}, packet)
+def test_text_does_not_enable_a_hidden_or_missing_tool():
+    from test_agent_loop import answer
+
+    old = json.dumps(
+        {
+            "action": "use_tool",
+            "tool": "search_materials",
+            "arguments": {"query": "connections"},
+            "update_plan": BAD,
+        }
+    )
+    assert decode(answer(old), (SEARCH,), frozenset()) == NativeText(old)
+    for choice in (annotated_search(BAD), call("plan", "update_plan", steps=["查询教材"])):
+        with pytest.raises(ModelFailure):
+            decode(choice, (), frozenset())
 
 
 def test_invalid_caption_does_not_stop_a_real_multisource_delivery(tmp_path):
     pid, lid, doc = seed(tmp_path)
-    script = fixed_model()
 
-    def first(packet, context):
-        action = plan(packet, context)
-        if not packet["tool_results"]:
-            action["update_plan"] = BAD
-        return action
+    def respond(packet):
+        previous = packet["tool_results"]
+        if not previous:
+            return annotated_search(BAD)
+        last = previous[-1]
+        if last["tool"] == "search_materials":
+            return call("summary", "search_web_summaries", query="FastAPI")
+        if len(previous) in (2, 3):
+            links = last["data"]["hits" if len(previous) == 2 else "links"]
+            return call(f"page-{len(previous)}", "web_fetch", link_id=links[0]["id"])
+        if last["tool"] != "write_file":
+            return call(
+                "save",
+                "write_file",
+                operation="create",
+                path=NAME,
+                content=RESULT,
+                citations=refs(packet),
+            )
+        return dict(text=RESULT, citations=refs(packet))
 
-    script._plan = first
+    script = NativeResponder(respond, verify=lambda _: supported([0], [1]))
     with chat_client(
         tmp_path, base(pid), script=script, web=lambda _: [SUMMARY], chat_web_transport=pages()
     ) as c:
@@ -96,7 +127,7 @@ def test_invalid_caption_does_not_stop_a_real_multisource_delivery(tmp_path):
         message = history(c, base(pid))
         assert message["text"] == RESULT
         assert not result["chat_runtime"].get("plan")
-        assert script.stages == ["plan"] * 6 + ["answer", "verify"]
+        assert script.stages == ["decide"] * 6 + ["verify"]
         assert [t["tool"] for t in script.packets[5]["tool_results"]] == [
             "search_materials",
             "search_web_summaries",
@@ -116,50 +147,48 @@ def test_invalid_caption_does_not_stop_a_real_multisource_delivery(tmp_path):
         assert BAD["steps"][1] not in json.dumps(message, ensure_ascii=False)
 
 
-def test_detail_trace_omits_only_the_discarded_annotation():
+@pytest.mark.parametrize("annotation", [BAD, {"steps": ["查询教材"]}])
+def test_detail_trace_includes_native_tool_but_no_private_caption(annotation):
+    from functools import partial
+
     from test_trace_calls import Capture
 
     from study_route.tracing import calls
+    from study_route.tracing.redact import project_call
 
     key = calls.CallKey("turn", "plan.0", 1, 1)
-    for annotation in [BAD, {"steps": ["查询教材"]}]:
-        sink = Capture("detail")
-        with calls.bind_call(key, sink):
-            calls.confirm_attempt(key)
-            calls.attempted(b"{}")
-            raw = REQUEST | {"update_plan": annotation}
-            calls.received("response", {"total_tokens": 5}, json.dumps(raw))
-            chat_turn._validated("plan", raw, PACKET)
-        event = sink.events[-1][2]
-        assert event["usage"]["total_tokens"] == 5
-        assert event["response"]["tool"] == REQUEST["tool"]
-        if annotation == BAD:
-            assert "update_plan" not in event["response"]
-        else:
-            assert event["response"]["update_plan"] == annotation
+    sink = Capture("detail")
+    script = NativeScript([annotated_search(annotation)])
+    with calls.bind_call(key, sink):
+        ask(route(script), task(tools=(SEARCH,)), fence=partial(calls.confirm_attempt, key))
+    event = sink.events[-1][2]
+    assert event["usage"]["total_tokens"] == 18
+    assert project_call(event, detail=True)["tool"] == "search_materials"
+    assert "update_plan" not in repr(sink.events)
+    assert annotation["steps"][0] not in repr(sink.events)
 
 
 def test_rejected_label_cannot_bypass_tool_input_validation(tmp_path):
-    from test_chat_tool_planning import ModelScript
-
     pid, lid, _ = seed(tmp_path)
-    invalid = REQUEST | {"arguments": {"query": 5}, "update_plan": BAD}
-    script = ModelScript(lambda *_: invalid)
+    script = NativeScript([annotated_search(BAD, query=5, cid=cid) for cid in ("bad", "retry")])
     with chat_client(tmp_path, base(pid), script=script) as c:
         select(c, base(pid), lid)
         run = submit(c, base(pid), spec("bad-args", PROMPT, tools=["materials"]))
-        result = observed(c, run, "failed")
-        assert result["reason"] == "model_output_invalid"
-        assert script.stages == ["plan"]
+        result = observed(c, run, "completed")
+        assert result["reason"] == "partial"
+        assert len(script.requests) == 2
+        from test_agent_loop import facts
+
+        assert facts(script.requests[1])["blocked"] == "invalid_arguments"
         calls = (
             c.get(f"/api/v2/projects/{pid}/turns/{run.split('/')[-1]}/calls")
             .raise_for_status()
             .json()["calls"]
         )
-        assert len(calls) == 1
+        assert len(calls) == 2 and all(row["step"].startswith("plan.") for row in calls)
 
 
-def test_planner_examples_match_the_tools_on_the_wire(tmp_path):
+def test_plan_and_public_question_are_separate_tools_on_the_wire(tmp_path):
     from study_route.activities.chat_web import public_question
     from study_route.runtime.contracts import Questions
 
@@ -171,24 +200,19 @@ def test_planner_examples_match_the_tools_on_the_wire(tmp_path):
         select(c, base(pid), lid)
         run = submit(c, base(pid), spec("examples", PROMPT, tools=["materials"]))
         observed(c, run, "completed")
-    system = script.systems[0]
-    assert "唯一例外" not in system
-    examples = [
-        json.loads(line.split("：", 1)[1])
-        for line in system.splitlines()
-        if line.startswith(("附带计划：", "公开关键词参数："))
-    ]
-    assert len(examples) == 2
-    question, action = examples
-    assert Questions.model_validate(question).model_dump() == {"questions": [public_question()]}
-    checked, issue = chat_turn.parse_tool_plan(action, script.packets[0])
-    assert (
-        not issue
-        and checked["action"] == "use_tool"
-        and checked["update_plan"]["steps"][0] == "查询教材"
-    )
-    assert checked["tool"] == "search_materials" and checked["arguments"]["query"]
-    assert all(word in system for word in ("文件名", "读取教材页", "查询目录", "reason"))
+    tools = {
+        t["function"]["name"]: t["function"]["parameters"] for t in script.requests[0]["tools"]
+    }
+    assert {"ask_user", "update_plan", "search_materials"} <= tools.keys()
+    assert "steps" in tools["update_plan"]["required"]
+    assert "questions" in tools["ask_user"]["required"]
+    assert "query" in tools["search_materials"]["required"]
+    assert "update_plan" not in tools["search_materials"]["properties"]
+    assert Questions.model_validate({"questions": [public_question()]}).questions
+    results = script.packets[2]["tool_results"]
+    assert [r["tool"] for r in results] == ["update_plan", "search_materials"]
+    assert results[0]["data"]["steps"][0] == "查询教材"
+    assert script.packets[2]["searches"] == ["connections"]
 
 
 def test_reusing_an_applied_receipt_requires_the_registered_writer_and_matching_slot():
