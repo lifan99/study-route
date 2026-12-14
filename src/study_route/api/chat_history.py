@@ -129,6 +129,7 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                 history.append(
                     {
                         "id": row["id"],
+                        **progress.task_link(db, project_id, row["id"]),
                         **status,
                         **({"learning_handoff": handoff} if handoff else {}),
                         "request_id": row["request_id"],

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 if TYPE_CHECKING:
     from study_route.activities.chat_turn import ChatGateway
     from study_route.activities.web_fetch import PublicTransport
+    from study_route.runtime.task_budget import Quote
 
 
 from fastapi import (
@@ -147,6 +148,7 @@ def create_app(
     turn_gateway: TurnGateway | None = None,
     chat_gateway: "ChatGateway | None" = None,
     chat_tool_protocol: int | None = None,
+    chat_quote: "Quote | None" = None,
     chat_web_transport: "PublicTransport | None" = None,
     chat_tool_definitions: tuple[ToolDefinition, ...] = (),
     local_trace: TraceConsole | None = None,
@@ -265,6 +267,7 @@ def create_app(
         version=2,
         workflow=workflow,
         guard=chat_gateway.guard,
+        quote=chat_quote,
         publish_evidence=chat_gateway.publish_evidence,
     )
     capabilities["chat"] = chat
@@ -376,7 +379,7 @@ def create_app(
             fetch=can_browse and chat_gateway.web_fetch_available,
         )
     )
-    app.include_router(recipient_routes(open_db, chat_gateway))
+    app.include_router(recipient_routes(open_db, chat_gateway, priced=chat_quote is not None))
     app.include_router(file_routes(open_db))
     app.include_router(organizer_routes(open_db))
     app.include_router(reading_routes(open_db, tutor, enabled, root, runtime))

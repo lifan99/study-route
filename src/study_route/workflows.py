@@ -72,6 +72,35 @@ class ChatRuntimeStatus(BaseModel):
         return {k: v for k, v in handler(self).items() if v is not None}
 
 
+class TaskView(BaseModel):
+    task_id: str
+    revision: int
+    goal_revision: int
+    original_turn_id: str
+    goal: str | None = None
+    current_turn_id: str
+    state: str
+    reason: str | None
+    pause_reason: str | None
+    active: bool
+    position: int | None
+    plan: list[dict]
+    progress: list[dict]
+    results: list[dict]
+    missing: list[str]
+    budget: dict
+    scope_diff: list[str]
+    scope_digest: str
+    recipient_revision: str
+    allowed: list[str]
+    pending: WaitCard | None = None
+    explanation: str | None = None
+
+
+class TaskList(BaseModel):
+    tasks: list[TaskView]
+
+
 class RunPage(BaseModel):
     kind: RunKind
     run_id: str
@@ -84,12 +113,17 @@ class RunPage(BaseModel):
     last_seq: int
     has_more: bool
     chat_runtime: ChatRuntimeStatus | None = None
+    task_id: str | None = None
+    current_turn_id: str | None = None
     engine_version: Literal[2] | None = None
     allowed_actions: list[Action] | None = None
 
     @model_serializer(mode="wrap")
     def serialize(self, handler):
         data = handler(self)
+        if self.task_id is None:
+            data.pop("task_id", None)
+            data.pop("current_turn_id", None)
         if self.engine_version is None:
             data.pop("engine_version", None)
             data.pop("allowed_actions", None)

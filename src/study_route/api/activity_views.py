@@ -28,6 +28,8 @@ class Display(BaseModel):
 
 class ChatReceipt(BaseModel):
     run_id: str
+    task_id: str | None = None
+    current_turn_id: str | None = None
 
 
 def activity_routes(
@@ -37,6 +39,7 @@ def activity_routes(
 
     from study_route.activities.chat_turn import ChatGateway
     from study_route.api.chat_history import history_routes
+    from study_route.api.chat_tasks import task_routes
     from study_route.runtime.gateway import GatewayCapability
 
     chat = runtime.capabilities.get("chat")
@@ -173,6 +176,7 @@ def activity_routes(
                 job = json.loads(saved["activity"])
                 return visible_activity(db, project_id, job, 2)
             page = RunPage.model_validate_json(saved["progress"])
+            progress.link_task(db, project_id, page)
             if page.chat_runtime and not progress.interaction_visible(
                 db, runtime, project_id, turn.turn_id
             ):
@@ -218,7 +222,7 @@ def activity_routes(
             dispatch(project_id, page)
         return page
 
-    @r.get("/runs/activity/receipts/{request_id}")
+    @r.get("/runs/activity/receipts/{request_id}", response_model_exclude_none=True)
     def chat_receipt(
         project_id: str,
         request_id: Annotated[str, Path(min_length=1, max_length=128)],
@@ -229,13 +233,18 @@ def activity_routes(
         with closing(open_db()) as db:
             store.get_project(db, project_id)
             row = db.execute(
-                "SELECT id FROM activity_runs WHERE project_id=? AND request_id=? AND activity='chat'",
+                """SELECT r.id,a.id AS task_id,a.current_turn_id FROM activity_runs r
+                   LEFT JOIN agent_task_turns t ON t.turn_id=r.id
+                   LEFT JOIN agent_tasks a ON a.id=t.task_id AND a.project_id=r.project_id
+                   WHERE r.project_id=? AND r.request_id=? AND r.activity='chat'""",
                 (project_id, request_id),
             ).fetchone()
         if row is None:
             raise HTTPException(404, "未找到这次聊天发送", headers=headers)
         response.headers.update(headers)
-        return ChatReceipt(run_id=row["id"])
+        return ChatReceipt(
+            run_id=row["id"], task_id=row["task_id"], current_turn_id=row["current_turn_id"]
+        )
 
     @r.get("/runs/activity/{run_id}")
     def read_run(project_id: str, run_id: str, after: int = Query(0, ge=0)) -> RunPage:
@@ -607,5 +616,6 @@ def activity_routes(
     ):
         return confirm_book(project_id, run_id, "confirm", after, command_id, artifact_revision)
 
+    r.include_router(task_routes(open_db, runtime))
     r.include_router(history_routes(open_db, gateway, enabled, tutor, runtime))
     return r

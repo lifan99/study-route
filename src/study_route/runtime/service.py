@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from study_route.tracing.calls import TraceSink
 
-from . import gateway, interactions, ledger, store, task_budget, task_commands, tasks
+from . import effects, gateway, interactions, ledger, store, task_budget, task_commands, tasks
 from .contracts import (
     ActivitySubmission,
     Answer,
@@ -213,6 +213,11 @@ class TurnService:
             ):
                 raise Conflict("同一发送的内容或能力已改变")
             return self.public_snapshot(db, row)
+        if isinstance(req, Submission) and req.has_task_options:
+            if not self._task_chat:
+                raise Denied("当前协议未开放任务许可和限额")
+            if req.selection and req.selection.digest is not None:
+                raise Conflict("新任务不可沿用其他任务的许可")
         cap = self.capabilities.get(req.capability)
         if isinstance(cap, ActivityCapability):
             return self._admit_activity(db, project_id, req, cap)
@@ -247,7 +252,7 @@ class TurnService:
             task_id = tasks.admit(
                 db, project_id, req.session_id, req.submission_id, tid, req.model_dump()
             )
-            task_budget.configure(db, task_id, cap.ports.limits)
+            task_budget.configure_requested(db, task_id, req.limits, cap)
         self.projection.reserve(db, project_id, tid, req, editions)
         if self._task_chat and req.capability == "chat":
             task_commands.pin(db, tid)
@@ -339,13 +344,100 @@ class TurnService:
                 raise Denied("请使用此能力的专用入口")
             return self.public_snapshot(db, row, self._apply(db, row, cmd, "v2"))
 
-    def task_command(self, project_id: str, cmd: TaskCommand) -> dict:
+    def task_command(
+        self, project_id: str, cmd: TaskCommand, *, session_id=None, project=None
+    ) -> dict:
         if not self._task_chat:
             raise Denied("任务命令尚未开放")
-        with self._write(task_id=cmd.task_id if cmd.kind in {"cancel", "amend"} else None) as db:
+        with self._write(task_id=cmd.task_id) as db:
+            if session_id is not None:
+                for target in (cmd.task_id, cmd.other_task_id):
+                    if (
+                        target
+                        and tasks.snapshot(db, project_id, target)["session_id"] != session_id
+                    ):
+                        raise KeyError("此会话中找不到任务")
             return task_commands.apply(
-                db, project_id, cmd, publisher=self, ports=self.capabilities["chat"].ports
+                db,
+                project_id,
+                cmd,
+                publisher=self,
+                ports=self.capabilities["chat"].ports,
+                project=project,
             )
+
+    def resume_options(self, db, task, cmd):
+        """Only a confirmed scope can start a fresh segment. Never mutate an old pin."""
+        pid, tid = task["project_id"], task["current_turn_id"]
+        cap = self.capabilities["chat"]
+        if not self.chat_accepting or "chat" in self.closed_capabilities:
+            raise Denied("工作区未开放聊天")
+        diff = task_commands.differences(db, task, cap.ports)
+        if cmd.limits:
+            task_budget.configure_requested(db, task["id"], cmd.limits, cap)
+        choice = cmd.selection
+        if not choice and not cmd.recipient_revision:
+            return
+        if (
+            not choice
+            or not choice.mode
+            or not cmd.recipient_revision
+            or choice.digest != diff["digest"]
+        ):
+            raise Conflict("请重新核对接收方和本任务的许可")
+        # Only a new user grant can replace a frozen admission. A live reply,
+        # argument, file preview or attachment is never part of the new prompt.
+        successor = uuid4().hex
+        req = Submission(
+            capability="chat",
+            submission_id=successor,
+            session_id=task["session_id"],
+            prompt=task["goal"],
+            selection=choice,
+            recipient_revision=cmd.recipient_revision,
+            web_requested=choice.web_requested,
+            memory=choice.memory,
+        )
+        editions = cap.ports.pin(db, pid, req)
+        old_pin = ledger.scope(db, tid)
+        old_options = json.loads(old_pin["selection"])[-1]
+        prior_choice = old_options.get("selection", {})
+        prior_choice.pop("digest", None)
+        if (
+            not set(diff["changes"]) - {"budget"}
+            and prior_choice == choice.model_dump(exclude={"digest"}, exclude_none=True)
+            and json.loads(old_pin["editions"]) == editions
+        ):
+            # Confirming the same settings cannot release a fresh turn or discard a wait.
+            return
+        if cap.ports.dispatch_blocker(pid, editions):
+            raise Conflict("聊天接收方或来源不可用")
+        old = store.load(db, pid, tid)
+        if old["capability_version"] != cap.version:
+            raise Conflict("原聊天版本不可继续")
+        new = db.execute(
+            """INSERT INTO runtime_turns(id,project_id,capability,capability_version,replay_safe,prompt,phase)
+               VALUES(?,?,'chat',?,?,?,'queued') RETURNING *""",
+            (successor, pid, cap.version, cap.replay_safe, task["goal"]),
+        ).fetchone()
+        ledger.pin(db, successor, req, editions, cap.ports.limits, cap.ports.route_id, None)
+        db.execute("INSERT INTO agent_task_turns VALUES(?,?)", (successor, task["id"]))
+        self.projection.reserve(db, pid, successor, req, editions)
+        db.execute(
+            "UPDATE agent_tasks SET current_turn_id=?,authority=NULL WHERE id=?",
+            (successor, task["id"]),
+        )
+        task_commands.pin(db, successor)
+        if not task_budget.release(
+            db, task["id"], successor, progress="unblocked", receipt="consent:" + choice.digest
+        ):
+            raise Conflict("仍有未结算的操作或缺少可用额度")
+        effects.discard(db, tid)
+        db.execute(
+            "UPDATE runtime_calls SET state='canceled' WHERE turn_id=? AND state='prepared'", (tid,)
+        )
+        store.transition(db, self, old, "completed", reason="continued")
+        store.transition(db, self, new, "queued")
 
     def tool_response(self, project_id: str, tid: str, cmd: ToolResponse) -> Snapshot:
         with self._write() as db:

@@ -148,6 +148,16 @@ def revise(db: sqlite3.Connection, task_id: str, expected_revision: int, goal: d
     return expected_revision
 
 
+def authorized_start(db, task):
+    """The receipt remains anchored on the first turn, authority may move forward."""
+    row = db.execute(
+        """SELECT turn_id FROM agent_task_segments WHERE task_id=? AND progress='unblocked'
+           AND receipt LIKE 'consent:%' ORDER BY rowid DESC LIMIT 1""",
+        (task["id"],),
+    ).fetchone()
+    return row[0] if row else task["scope_turn_id"]
+
+
 def handoffs(db, task):
     """Local entry points belong to one parent revision, including across segments."""
     return {
@@ -157,8 +167,9 @@ def handoffs(db, task):
                FROM runtime_calls c JOIN agent_task_turns t USING(turn_id)
                WHERE t.task_id=? AND c.step GLOB 'interaction.*' AND c.state='completed'
                AND json_extract(c.checkpoint,'$.goal_revision')=?
+               AND t.rowid >= (SELECT rowid FROM agent_task_turns WHERE turn_id=?)
                AND json_extract(c.checkpoint,'$.handoff.state')='ready' ORDER BY c.rowid""",
-            (task["id"], task["goal_revision"]),
+            (task["id"], task["goal_revision"], authorized_start(db, task)),
         )
     }
 
@@ -168,7 +179,7 @@ def goal(db: sqlite3.Connection, tid: str) -> dict:
     from . import effects
 
     row = db.execute(
-        """SELECT a.id,t.prompt,a.goal,a.goal_revision,o.items FROM agent_tasks a
+        """SELECT a.id,a.scope_turn_id,t.prompt,a.goal,a.goal_revision,o.items FROM agent_tasks a
            JOIN runtime_turns t ON t.id=a.scope_turn_id
            LEFT JOIN agent_obligations o ON o.task_id=a.id AND o.goal_revision=a.goal_revision
            WHERE a.current_turn_id=?""",

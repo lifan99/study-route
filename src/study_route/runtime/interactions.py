@@ -51,6 +51,19 @@ def plan_details(db, tid, revision):
     return json.loads(row[0]) if row and row[0] else []
 
 
+def plan_revision(db, tid, slot):
+    # Interaction slots count actions. The decision that created the plan can
+    # be much later, after other tools and rejected proposals.
+    decision = db.execute(
+        """SELECT step FROM runtime_calls WHERE turn_id=? AND step GLOB 'plan.*'
+        AND state='completed' AND json_extract(checkpoint,'$.slot')=? ORDER BY rowid DESC LIMIT 1""",
+        (tid, slot),
+    ).fetchone()
+    if not decision:
+        return int(slot.split(".")[1])
+    return int(decision[0].split(".")[1]) + 1
+
+
 def set_plan(db, tid: str, steps: list[str], revision: int, *, reason=None, details=None) -> int:
     """A decision may be replayed many times but can publish at most one plan."""
     step = f"plan.{revision - 1}"

@@ -1,6 +1,7 @@
 """HTTP access to the local ordinary-chat settings, isolated from other settings schemas."""
 
 from contextlib import closing
+from dataclasses import asdict
 
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field
@@ -120,27 +121,39 @@ class RecipientChoice(BaseModel):
 
 class RecipientStatus(RecipientChoice):
     recipient: str | None
+    task_limits: dict[str, int] | None = None
+    cost_limit_available: bool | None = None
 
 
-def recipient_routes(open_db, gateway):
+def recipient_routes(open_db, gateway, *, priced=False):
     from study_route.activities import tool_scope
     from study_route.runtime.tool_budget import GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL
 
     router = APIRouter(prefix="/api/projects/{project_id}/chat-recipient")
 
-    @router.get("", response_model=RecipientStatus)
+    def view(status):
+        if gateway.tool_protocol_version == NATIVE_TOOL_PROTOCOL:
+            return status | dict(task_limits=asdict(gateway.limits), cost_limit_available=priced)
+        return status
+
+    @router.get("", response_model=RecipientStatus, response_model_exclude_unset=True)
     def get_recipient(project_id: str):
         if gateway.tool_protocol_version not in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL):
             raise Denied("当前协议未开放接收方设置")
         with closing(open_db()) as db:
-            return tool_scope.status(db, project_id, gateway)
+            return view(tool_scope.status(db, project_id, gateway))
 
-    @router.put("", response_model=RecipientStatus, responses={409: {"model": ApiError}})
+    @router.put(
+        "",
+        response_model=RecipientStatus,
+        response_model_exclude_unset=True,
+        responses={409: {"model": ApiError}},
+    )
     def set_recipient(project_id: str, body: RecipientChoice):
         if gateway.tool_protocol_version not in (GENERAL_TOOL_PROTOCOL, NATIVE_TOOL_PROTOCOL):
             raise Denied("当前协议未开放接收方设置")
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            return tool_scope.confirm(db, project_id, gateway, body.enabled, body.revision)
+            return view(tool_scope.confirm(db, project_id, gateway, body.enabled, body.revision))
 
     return router

@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from study_route.agent.model import ModelUnavailable
 from study_route.materials import library
 from study_route.materials.ingest import prepare_material
-from study_route.runtime.contracts import ReasoningEffort
+from study_route.runtime.contracts import ReasoningEffort, TaskOptions
 from study_route.turns import questions, store
 
 from . import book, media, progress, reading, research, solve
@@ -34,7 +34,7 @@ class Denied(ValueError):
     """The workspace has not enabled this activity or its requested resource."""
 
 
-class Request(BaseModel):
+class Request(TaskOptions):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     activity: str = Field(min_length=1, max_length=32)
     request_id: Identifier
@@ -57,6 +57,8 @@ class Request(BaseModel):
 
     @model_validator(mode="after")
     def chat_memory_only(self):
+        if self.activity != "chat" and self.has_task_options:
+            raise ValueError("只有聊天任务可以设置额度或许可")
         if self.activity != "chat" and "memory" in self.model_fields_set:
             raise ValueError("记忆开关仅适用于普通聊天")
         return self

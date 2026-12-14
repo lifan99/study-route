@@ -24,8 +24,10 @@ def project(db, pid: str, tid: str, effect_id: str, *, allow_details=True) -> di
     if not allow_details:
         return result
     try:
-        scope = tool_scope.stored_scope(db, tid)
-        tool_scope.checked(db, scope, "history", tool_scope.dependencies(db, tid))
+        # A new task segment cannot revive details withdrawn on the producing turn.
+        for origin in dict.fromkeys((tid, proof["turn_id"])):
+            scope = tool_scope.stored_scope(db, origin)
+            tool_scope.checked(db, scope, "history", tool_scope.dependencies(db, origin))
         writes.check_published(db, proof)
     except Failure:
         return result

@@ -159,7 +159,7 @@ def issued(db, pid, path, issue_id):
 
 
 def _allowed(db, task):
-    scope = tool_scope.stored_scope(db, task["scope_turn_id"])
+    scope = tool_scope.stored_scope(db, tasks.authorized_start(db, task))
     return (
         scope.private
         and not scope.demo

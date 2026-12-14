@@ -20,7 +20,7 @@ def _authority(db, task):
     policy = dict(
         db.execute("SELECT * FROM agent_task_policy WHERE task_id=?", (task["id"],)).fetchone()
     )
-    pin = ledger.scope(db, task["scope_turn_id"])
+    pin = ledger.scope(db, task["current_turn_id"])
     policy.update(route=pin["route_id"], limits=pin["limits_json"])
     return policy
 
@@ -49,16 +49,14 @@ def differences(db, task, ports=None):
         now["route"] = ports.route_id
     saved = json.loads(task["authority"] or "{}")
     changes = [key for key in now if now[key] != saved.get(key)]
-    scope = ledger.scope(db, task["scope_turn_id"])
+    scope = ledger.scope(db, task["current_turn_id"])
     limits = ledger.pinned_limits(scope)
     if ports:
         if ports.dispatch_blocker(task["project_id"], {}) or scope["dispatch_blocker"]:
             changes.append("egress")
         limits = limits.restricted_by(ports.limits)
     tid = task["current_turn_id"]
-    limits = task_budget.effective(
-        db, tid, limits.restricted_by(ledger.pinned_limits(ledger.scope(db, tid)))
-    )
+    limits = task_budget.effective(db, tid, limits)
     _, calls, tokens = ledger.spent(db, tid)
     if (
         calls >= limits.max_model_calls
@@ -226,7 +224,7 @@ def interrupt(db, publisher, row):
     return True
 
 
-def _execute(db, task, cmd, ports):
+def _execute(db, task, cmd, ports, publisher):
     tid = task["current_turn_id"]
     state = task["state"]
     if cmd.kind == "explain":
@@ -237,6 +235,11 @@ def _execute(db, task, cmd, ports):
         return {"explanation": "先核对任务目标和已完成的操作，避免重复执行。"}
     if state in TERMINAL or task["pending"] == "cancel":
         raise Conflict("任务已结束")
+    if cmd.kind == "clarify":
+        question = clarify(db, task["project_id"], task["id"], cmd.expected_revision)
+        if not question:
+            raise Conflict("没有待澄清的操作")
+        return {"explanation": question}
     if cmd.kind == "cancel":
         db.execute(
             "UPDATE agent_tasks SET pending='cancel',revision=revision+1 WHERE id=?", (task["id"],)
@@ -264,17 +267,18 @@ def _execute(db, task, cmd, ports):
     elif cmd.kind == "resume":
         if state == "running" or not task["pause_reason"] or task["pending"]:
             raise Conflict("任务尚不可继续")
-        if (
-            cmd.selection is not None
-            or cmd.limits is not None
-            or differences(db, task, ports)["changes"]
-        ):
-            raise Conflict("范围或额度已改变，请核对并重新授权")
         if db.execute(
             """SELECT 1 FROM agent_tasks WHERE project_id=? AND session_id=? AND active=1 AND id<>?""",
             (task["project_id"], task["session_id"], task["id"]),
         ).fetchone():
             raise Conflict("会话中已有执行任务")
+        if cmd.has_task_options:
+            if not publisher:
+                raise Conflict("请从任务入口确认范围和额度")
+            publisher.resume_options(db, task, cmd)
+            task = tasks.snapshot(db, task["project_id"], task["id"])
+        if differences(db, task, ports)["changes"]:
+            raise Conflict("范围或额度已改变，请核对并重新授权")
         db.execute(
             """UPDATE agent_tasks SET pause_reason=NULL,preempted_by=NULL,active=1,
                    revision=revision+1 WHERE id=?""",
@@ -295,7 +299,7 @@ def _execute(db, task, cmd, ports):
 
 
 def apply(
-    db: sqlite3.Connection, pid: str, cmd: TaskCommand, *, publisher=None, ports=None
+    db: sqlite3.Connection, pid: str, cmd: TaskCommand, *, publisher=None, ports=None, project=None
 ) -> dict:
     """The original scope turn anchors receipts even after a successor is admitted."""
     if not db.in_transaction:
@@ -311,10 +315,11 @@ def apply(
     if prior:
         if prior["request"] != request:
             raise Conflict("命令编号已用于不同内容")
-        return json.loads(prior["receipt"])
+        receipt = json.loads(prior["receipt"])
+        return project(db, task, receipt) if project else receipt
     if task["revision"] != cmd.expected_revision:
         raise Conflict("任务已改变，请刷新后重试")
-    detail = _execute(db, task, cmd, ports)
+    detail = _execute(db, task, cmd, ports, publisher)
     updated = tasks.snapshot(db, pid, cmd.task_id)
     if publisher and cmd.kind in {"cancel", "amend"}:
         synchronize(db, publisher, updated)
@@ -323,7 +328,8 @@ def apply(
     if updated["pending"]:
         receipt["pending"] = updated["pending"]
     receipt.update(task_id=cmd.task_id, command_id=cmd.command_id, kind=cmd.kind, **detail)
+    result = project(db, updated, receipt) if project else receipt
     db.execute(
         "INSERT INTO runtime_commands VALUES(?,?,?,?,?)", (*key, request, json.dumps(receipt))
     )
-    return receipt
+    return result

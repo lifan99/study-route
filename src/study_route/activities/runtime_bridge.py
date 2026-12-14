@@ -43,6 +43,9 @@ def from_legacy(req: Request, *, structured: bool = False) -> Submission | Activ
             import_id=req.import_id,
             web_requested=True if "web" in req.tools else req.web_requested,
             memory=req.memory,
+            limits=req.limits,
+            selection=req.selection,
+            recipient_revision=req.recipient_revision,
             **req.model_dump(
                 include={
                     "prompt",

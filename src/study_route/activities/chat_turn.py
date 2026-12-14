@@ -15,8 +15,9 @@ from study_route.agent import vision as page_vision
 from study_route.agent.completion import Review
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.agent.turn_gateway import ModelFailure
-from study_route.materials import library
+from study_route.materials import library, turn_evidence
 from study_route.runtime.contracts import (
+    Conflict,
     Denied,
     Publication,
     ReasoningEffort,
@@ -487,6 +488,22 @@ class ChatGateway(TurnGateway):
             and req.reasoning_effort not in self.available_reasoning(pid)
         ):
             raise Denied("当前对话模型不支持所选思考档位")
+        if req.recipient_revision is not None or req.selection:
+            status = tool_scope.status(db, pid, self)
+            if status["revision"] != req.recipient_revision or not status["enabled"]:
+                raise Conflict("请重新核对本任务的接收方")
+        if req.selection and (
+            not req.session_id
+            or not req.selection.mode
+            or req.source
+            or req.attachment_ids
+            or req.import_id
+            or req.parent_run_id
+            or req.material_ids
+            or req.question_id
+            or (not req.materials_requested and req.selection.mode != "none")
+        ):
+            raise Conflict("任务许可与当前聊天来源不一致")
         if req.source and (req.attachment_ids or req.import_id):
             raise Denied("阅读器选段只允许原版原段")
         if (
@@ -523,7 +540,10 @@ class ChatGateway(TurnGateway):
         ):
             return explicit
         policy = self.library_policy(db, pid)
-        frozen = scope.pin(db, pid, req.session_id, policy)
+        try:
+            frozen = scope.pin(db, pid, req.session_id, policy, choice=req.selection)
+        except turn_evidence.ScopeChanged:
+            raise Conflict("请选择会话许可范围内的资料库") from None
         if not frozen.grants:
             return explicit
         return scope.check(db, frozen, policy, "read")

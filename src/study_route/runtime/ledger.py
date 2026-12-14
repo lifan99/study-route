@@ -82,6 +82,14 @@ def selection(req: Submission) -> str:
                 mode="json",
             )
         )
+        if req.has_task_options:
+            fields[-1].update(
+                req.model_dump(
+                    include={"selection", "recipient_revision", "limits"},
+                    exclude_none=True,
+                    mode="json",
+                )
+            )
         # The old receipt format (and Auto) stays byte-identical.
         if req.reasoning_effort is not None:
             fields[-1]["reasoning_effort"] = req.reasoning_effort

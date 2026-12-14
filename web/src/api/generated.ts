@@ -631,6 +631,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/chats/{session_id}/tasks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Tasks */
+        get: operations["list_tasks_api_projects__project_id__chats__session_id__tasks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/chats/{session_id}/tasks/{task_id}/commands": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Send Command */
+        post: operations["send_command_api_projects__project_id__chats__session_id__tasks__task_id__commands_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project_id}/chats": {
         parameters: {
             query?: never;
@@ -2140,6 +2174,10 @@ export interface components {
         ChatReceipt: {
             /** Run Id */
             run_id: string;
+            /** Task Id */
+            task_id?: string | null;
+            /** Current Turn Id */
+            current_turn_id?: string | null;
         };
         /** ChatRuntimeStatus */
         ChatRuntimeStatus: {
@@ -2757,6 +2795,12 @@ export interface components {
             revision: string;
             /** Recipient */
             recipient: string | null;
+            /** Task Limits */
+            task_limits?: {
+                [key: string]: number;
+            } | null;
+            /** Cost Limit Available */
+            cost_limit_available?: boolean | null;
         };
         /** Record */
         Record: {
@@ -2783,6 +2827,10 @@ export interface components {
         };
         /** Request */
         Request: {
+            limits?: components["schemas"]["TaskLimits"] | null;
+            selection?: components["schemas"]["TaskSelection"] | null;
+            /** Recipient Revision */
+            recipient_revision?: string | null;
             /** Activity */
             activity: string;
             /** Request Id */
@@ -2887,6 +2935,10 @@ export interface components {
             /** Has More */
             has_more: boolean;
             chat_runtime?: components["schemas"]["ChatRuntimeStatus"] | null;
+            /** Task Id */
+            task_id?: string | null;
+            /** Current Turn Id */
+            current_turn_id?: string | null;
             /** Engine Version */
             engine_version?: 2 | null;
             /** Allowed Actions */
@@ -2985,6 +3037,117 @@ export interface components {
             answer: string;
             /** Material Ids */
             material_ids: string[];
+        };
+        /** TaskCommand */
+        TaskCommand: {
+            limits?: components["schemas"]["TaskLimits"] | null;
+            selection?: components["schemas"]["TaskSelection"] | null;
+            /** Recipient Revision */
+            recipient_revision?: string | null;
+            /** Command Id */
+            command_id: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Task Id */
+            task_id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "explain" | "clarify" | "amend" | "pause" | "resume" | "prioritize" | "cancel";
+            /** Text */
+            text?: string | null;
+            /** Other Task Id */
+            other_task_id?: string | null;
+        };
+        /** TaskLimits */
+        TaskLimits: {
+            /** Max Model Calls */
+            max_model_calls?: number | null;
+            /** Max Searches */
+            max_searches?: number | null;
+            /** Max External */
+            max_external?: number | null;
+            /** Max Actions */
+            max_actions?: number | null;
+            /** Stage Output Tokens */
+            stage_output_tokens?: number | null;
+            /** Turn Output Tokens */
+            turn_output_tokens?: number | null;
+            /** Max Microunits */
+            max_microunits?: number | null;
+        };
+        /** TaskList */
+        TaskList: {
+            /** Tasks */
+            tasks: components["schemas"]["TaskView"][];
+        };
+        /** TaskSelection */
+        TaskSelection: {
+            /** Mode */
+            mode?: ("none" | "selected" | "inherit") | null;
+            /** Library Ids */
+            library_ids?: string[];
+            /** Web Requested */
+            web_requested?: boolean;
+            /** Memory */
+            memory?: boolean;
+            /** Digest */
+            digest?: string | null;
+        };
+        /** TaskView */
+        TaskView: {
+            /** Task Id */
+            task_id: string;
+            /** Revision */
+            revision: number;
+            /** Goal Revision */
+            goal_revision: number;
+            /** Original Turn Id */
+            original_turn_id: string;
+            /** Goal */
+            goal?: string | null;
+            /** Current Turn Id */
+            current_turn_id: string;
+            /** State */
+            state: string;
+            /** Reason */
+            reason: string | null;
+            /** Pause Reason */
+            pause_reason: string | null;
+            /** Active */
+            active: boolean;
+            /** Position */
+            position: number | null;
+            /** Plan */
+            plan: {
+                [key: string]: unknown;
+            }[];
+            /** Progress */
+            progress: {
+                [key: string]: unknown;
+            }[];
+            /** Results */
+            results: {
+                [key: string]: unknown;
+            }[];
+            /** Missing */
+            missing: string[];
+            /** Budget */
+            budget: {
+                [key: string]: unknown;
+            };
+            /** Scope Diff */
+            scope_diff: string[];
+            /** Scope Digest */
+            scope_digest: string;
+            /** Recipient Revision */
+            recipient_revision: string;
+            /** Allowed */
+            allowed: string[];
+            pending?: components["schemas"]["WaitCard"] | null;
+            /** Explanation */
+            explanation?: string | null;
         };
         /** TextCard */
         TextCard: {
@@ -5044,6 +5207,120 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    list_tasks_api_projects__project_id__chats__session_id__tasks_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskList"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    send_command_api_projects__project_id__chats__session_id__tasks__task_id__commands_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                session_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaskCommand"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -249,14 +249,15 @@ class Execution:
             dict(row)
             for row in db.execute(
                 """SELECT p.turn_id,p.step,p.state,p.checkpoint,c.state AS action_state,
-                c.checkpoint AS result,e.binding,e.effect_id
+                c.checkpoint AS result,e.binding,e.effect_id,
+                a.rowid < (SELECT rowid FROM agent_task_turns WHERE turn_id=?) AS before_consent
                 FROM agent_task_turns a JOIN runtime_calls p USING(turn_id)
                 LEFT JOIN runtime_calls c ON c.turn_id=p.turn_id
                     AND c.step=json_extract(p.checkpoint,'$.slot')
                 LEFT JOIN runtime_effects e ON e.turn_id=c.turn_id AND e.step=c.step
                 WHERE a.task_id=? AND (p.step GLOB 'plan.*' OR p.step GLOB 'answer.*')
                 ORDER BY a.rowid,p.rowid""",
-                (task_id,),
+                (tasks.authorized_start(db, task), task_id),
             )
         ]
 
@@ -423,7 +424,11 @@ class Execution:
         goal = tasks.goal(db, self.tid)
         if not self._native_guard():
             return goal
-        for tid in dict.fromkeys((self.tid, current["scope_turn_id"])):
+        origin = tasks.authorized_start(db, current)
+        if origin != current["scope_turn_id"]:
+            # This consent covers the goal being continued, not superseded user input.
+            goal["original"] = store.load(db, self.pid, origin)["prompt"]
+        for tid in dict.fromkeys((self.tid, origin)):
             pinned = ledger.scope(db, tid)
             if (
                 not pinned
@@ -481,7 +486,7 @@ class Execution:
                 result = {"revision": revision, "count": len(declaration["items"])}
             elif plan is not None:
                 revision = (
-                    int(step.split(".")[1])
+                    interactions.plan_revision(db, self.tid, step)
                     if self._task
                     else db.execute(
                         "SELECT count(*) FROM runtime_calls WHERE turn_id=? AND step GLOB 'plan.*' AND state='completed'",

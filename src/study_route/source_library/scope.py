@@ -41,8 +41,13 @@ def _grants(db, pid, sid, ids):
     return {k: changes.get(k, 0) for k in sorted(ids)}
 
 
-def pin(db, pid, sid, policy):
+def pin(db, pid, sid, policy, *, choice=None):
     ids = selection.effective(db, pid, sid) if policy.enabled else set()
+    if choice and choice.mode != "inherit":
+        requested = set(choice.library_ids)
+        if not requested <= ids:
+            raise ScopeChanged("所选资料库超出会话可用范围")
+        ids = requested
     rows = db.execute(
         """SELECT id,library_id,version FROM current_materials
     WHERE library_id IN (SELECT value FROM json_each(?)) ORDER BY id""",

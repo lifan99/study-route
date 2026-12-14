@@ -77,6 +77,17 @@ def configure(db, task_id: str, limits: Limits, *, max_microunits: int | None = 
     )
 
 
+def configure_requested(db, task_id, requested, cap):
+    """Only server configuration may set a price. Changes retain omitted ceilings."""
+    task = _task(db, task_id)
+    initial = Limits(**json.loads(task["budget"])) if task["budget"] else cap.ports.limits
+    values = requested.model_dump(exclude_none=True) if requested else {}
+    amount = values.pop("max_microunits", task["max_microunits"])
+    if amount is not None and cap.quote is None:
+        raise Conflict("当前渠道没有可确认的计费上界")
+    configure(db, task_id, replace(initial, **values), max_microunits=amount)
+
+
 def remaining(db, task_id: str) -> Limits:
     """Counts span all turns. Output ceilings remain per stage and per turn."""
     return _left(db, _task(db, task_id))
@@ -105,6 +116,31 @@ def billing(db, task_id: str) -> tuple[int | None, int, bool]:
         elif state == "settled" and (not ledger.is_action(step) or step.startswith("external.")):
             unpriced = True
     return None if unpriced else charged, held, pending
+
+
+def report(db, task):
+    """A pending unpriced request has no certified upper bound or settled bill."""
+    key = task["id"]
+    charged, reserved, pending = billing(db, key)
+    if (
+        pending
+        and db.execute(
+            """SELECT 1 FROM runtime_call_attempts JOIN agent_task_turns USING(turn_id)
+           WHERE task_id=? AND state='held' AND reserved IS NULL LIMIT 1""",
+            (key,),
+        ).fetchone()
+    ):
+        reserved = None
+        if not charged:
+            charged = None
+    return dict(
+        limits=json.loads(task["budget"] or "{}"),
+        remaining=asdict(remaining(db, key)),
+        max_microunits=task["max_microunits"],
+        charged_microunits=charged,
+        reserved_microunits=reserved,
+        billing_pending=pending,
+    )
 
 
 def _initial(db, task_id):

@@ -54,3 +54,23 @@ def test_quality_and_region_contract_preserves_legacy_page_only_citations(tmp_pa
         assert "parser_version" not in models[name]["required"]
     for name in ("PageIssue", "QualityReport"):
         assert models[name]["additionalProperties"] is False
+
+
+def test_task_routes_advertise_strict_selection_and_limits(tmp_path):
+    schema = create_app(data_dir=tmp_path).openapi()
+    base = "/api/projects/{project_id}/chats/{session_id}/tasks"
+    paths = schema["paths"]
+    for endpoint, method, result in [
+        (base, "get", "TaskList"),
+        (base + "/{task_id}/commands", "post", "TaskView"),
+    ]:
+        response = paths[endpoint][method]["responses"]["200"]
+        assert response["content"]["application/json"]["schema"]["$ref"].endswith("/" + result)
+    models = schema["components"]["schemas"]
+    for name in ("TaskCommand", "TaskSelection", "TaskLimits"):
+        assert models[name]["additionalProperties"] is False
+    assert {"scope_diff", "budget", "allowed", "current_turn_id", "revision"} <= models["TaskView"][
+        "properties"
+    ].keys()
+    for name in ("RunPage", "ChatReceipt"):
+        assert "task_id" in models[name]["properties"] and "task_id" not in models[name]["required"]

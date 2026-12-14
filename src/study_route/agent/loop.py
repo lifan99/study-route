@@ -278,8 +278,17 @@ class _Run:
                 if cid in self.seen:
                     raise Failure("model_output_invalid")
                 self.seen.add(cid)
+            # Consumed IDs span the task. Only verified effects may cross a user
+            # reauthorization. Earlier prompts, proposals and corrections stay local.
+            retired = row.get("before_consent", False)
+            if retired and plan.get("channel") != "write":
+                continue
+            if retired and row["effect_id"] in recovery.needs_revision:
+                return _limited()
             node = task_inputs.key(tid, step)
-            live = node in recovery.reused and plan["goal_revision"] == self.revision
+            live = (
+                not retired and node in recovery.reused and plan["goal_revision"] == self.revision
+            )
             if "slot" not in plan:
                 if live and "draft" in plan:
                     if here and i == len(history) - 1:

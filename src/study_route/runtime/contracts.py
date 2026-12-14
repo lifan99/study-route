@@ -75,7 +75,60 @@ class ActivityIdentity(WireModel):
     editions: dict[Identifier, Identifier] | None = Field(default=None, max_length=32)
 
 
-class Submission(ActivityIdentity):
+TaskCount = Annotated[int, Field(ge=0, le=65536, strict=True)]
+
+
+class TaskLimits(WireModel):
+    max_model_calls: TaskCount | None = None
+    max_searches: TaskCount | None = None
+    max_external: TaskCount | None = None
+    max_actions: TaskCount | None = None
+    stage_output_tokens: int | None = Field(default=None, ge=1, le=8000, strict=True)
+    turn_output_tokens: int | None = Field(default=None, ge=1, le=48000, strict=True)
+    max_microunits: int | None = Field(default=None, ge=0, le=2**53 - 1, strict=True)
+
+    @model_validator(mode="after")
+    def explicit_amounts(self):
+        if not self.model_fields_set or any(
+            getattr(self, k) is None for k in self.model_fields_set
+        ):
+            raise ValueError("请明确指定要修改的额度")
+        return self
+
+
+class TaskSelection(WireModel):
+    mode: Literal["none", "selected", "inherit"] | None = None
+    library_ids: list[Identifier] = Field(default_factory=list)
+    web_requested: bool = Field(default_factory=lambda: False, strict=True)
+    memory: bool = Field(default_factory=lambda: False, strict=True)
+    digest: Identifier | None = None
+
+    @model_validator(mode="after")
+    def consistent(self):
+        if (self.mode == "selected") != bool(self.library_ids) or (
+            not self.mode and not self.digest
+        ):
+            raise ValueError("请选择本任务可用的资料库")
+        return self
+
+
+class TaskOptions(WireModel):
+    limits: TaskLimits | None = Field(default=None, exclude_if=lambda value: value is None)
+    selection: TaskSelection | None = Field(default=None, exclude_if=lambda value: value is None)
+    recipient_revision: Identifier | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @property
+    def has_task_options(self):
+        return (
+            self.limits is not None
+            or self.selection is not None
+            or self.recipient_revision is not None
+        )
+
+
+class Submission(ActivityIdentity, TaskOptions):
     materials_requested: bool = Field(default=True, strict=True)
     attachment_ids: list[Identifier] = Field(default_factory=list, max_length=5)
     import_id: Identifier | None = None
@@ -92,6 +145,16 @@ class Submission(ActivityIdentity):
 
     @model_validator(mode="after")
     def chat_fields(self):
+        if self.selection:
+            if (not self.memory and self.selection.memory) or self.web_requested not in (
+                None,
+                self.selection.web_requested,
+            ):
+                raise ValueError("任务许可与本轮聊天选择冲突")
+            self.memory = self.selection.memory
+            self.web_requested = self.selection.web_requested
+        if self.capability != "chat" and self.has_task_options:
+            raise ValueError("只有聊天任务可以设置额度或许可")
         if self.capability != "chat" and self.reasoning_effort is not None:
             raise ValueError("思考档位只用于普通对话")
         if self.capability != "chat" and self.model_fields_set & {
@@ -124,13 +187,11 @@ class Command(WireModel):
     expected_revision: int = Field(ge=1, strict=True)
 
 
-class TaskCommand(Command):
+class TaskCommand(Command, TaskOptions):
     task_id: Identifier
-    kind: Literal["explain", "amend", "pause", "resume", "prioritize", "cancel"]
+    kind: Literal["explain", "clarify", "amend", "pause", "resume", "prioritize", "cancel"]
     text: Text | None = None
     other_task_id: Identifier | None = None
-    selection: dict | None = None
-    limits: dict | None = None
 
     @model_validator(mode="after")
     def payload(self):
@@ -140,7 +201,7 @@ class TaskCommand(Command):
             raise ValueError("请提供修订后的完整目标")
         if self.kind not in {"amend", "explain"} and self.text is not None:
             raise ValueError("此命令不接受普通消息")
-        if self.kind != "resume" and (self.selection is not None or self.limits is not None):
+        if self.kind != "resume" and self.has_task_options:
             raise ValueError("只有明确继续时才能核对范围和额度")
         return self
 

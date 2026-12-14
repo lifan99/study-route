@@ -139,6 +139,22 @@ def chat_status(db, turn, *, visible: bool, output: dict | None = None) -> ChatR
     )
 
 
+def task_link(db, pid, tid):
+    row = db.execute(
+        """SELECT a.id AS task_id,a.current_turn_id FROM agent_task_turns t JOIN agent_tasks a
+        ON t.task_id=a.id WHERE t.turn_id=? AND a.project_id=?""",
+        (tid, pid),
+    ).fetchone()
+    return dict(row) if row else {}
+
+
+def link_task(db, pid, page):
+    link = task_link(db, pid, page.run_id)
+    if link:
+        page.task_id = link["task_id"]
+        page.current_turn_id = link["current_turn_id"]
+
+
 def page(db: sqlite3.Connection, row: sqlite3.Row, after: int, *, runtime=None) -> RunPage:
     run_id = row["id"]
     output = json.loads(row["output"])
@@ -198,6 +214,8 @@ def page(db: sqlite3.Connection, row: sqlite3.Row, after: int, *, runtime=None) 
         events=events,
         chat_runtime=chat_runtime,
     )
+    if chat_runtime:
+        link_task(db, row["project_id"], page)
     if artifact_actions is not None:
         page.engine_version = 2
         page.allowed_actions = artifact_actions
@@ -227,3 +245,149 @@ def claim_calls(
     finally:
         before_model_call.reset(check_token)
         model_usage.reset(token)
+
+
+def _queue_position(db, task):
+    if task["active"] or task["pause_reason"] or task["state"] not in ("queued", "interrupted"):
+        return None
+    return db.execute(
+        """SELECT count(*) FROM agent_tasks WHERE project_id=? AND session_id=? AND position<=?
+         AND state IN ('queued','interrupted') AND active=0 AND pause_reason IS NULL""",
+        (task["project_id"], task["session_id"], task["position"]),
+    ).fetchone()[0]
+
+
+def _controls(db, task, changes, enabled):
+    from study_route.runtime import task_commands
+
+    if not enabled:
+        return []
+    allowed = ["explain"]
+    if task["state"] in task_commands.TERMINAL or task["pending"] == "cancel":
+        return allowed
+    allowed.append("cancel")
+    if task["state"] == "reconciliation_required" or task["pending"]:
+        return allowed
+    allowed.append("amend")
+    if task["pause_reason"]:
+        if (
+            task["state"] != "running"
+            and not db.execute(
+                """SELECT 1 FROM agent_tasks WHERE project_id=? AND session_id=? AND active=1 AND id<>?""",
+                (task["project_id"], task["session_id"], task["id"]),
+            ).fetchone()
+        ):
+            allowed.append("resume")
+    else:
+        allowed.append("pause")
+        if (
+            task["active"]
+            and not changes
+            and db.execute(
+                """SELECT 1 FROM agent_tasks WHERE project_id=? AND session_id=? AND active=0
+             AND pause_reason IS NULL AND state IN ('queued','interrupted')""",
+                (task["project_id"], task["session_id"]),
+            ).fetchone()
+        ):
+            allowed.append("prioritize")
+    return allowed
+
+
+def _task_details(db, runtime, task, turn, view):
+    from . import learning_handoff, task_inputs
+
+    pid, tid = task["project_id"], turn["id"]
+    visible = interaction_visible(db, runtime, pid, tid)
+    try:
+        recovery = task_inputs.recover(db, task["id"])
+    except (Failure, Conflict):
+        recovery = None
+        visible = False
+    status = chat_status(db, turn, visible=visible)
+    view.results = status.effects or []
+    if recovery is not None:
+        for result in view.results:
+            if result["effect_id"] in recovery.needs_revision:
+                result["needs_revision"] = True
+    if not visible or set(view.scope_diff) - {"budget"}:
+        return
+    view.goal = task["goal"]
+    if status.plan:
+        view.plan = [step.model_dump() for step in status.plan.steps]
+    if (
+        status.pending
+        and task["active"]
+        and not (view.scope_diff or task["pending"] or task["pause_reason"])
+    ):
+        view.pending = status.pending
+        view.allowed.append("tool-response")
+        if status.pending.kind == "decision":
+            view.allowed.append("clarify")
+    if view.state == "completed" and turn["result"]:
+        view.results.append({"kind": "answer", "turn_id": tid, "can_open": True})
+    if handoff := learning_handoff.task_target(db, pid, task["session_id"], tid):
+        view.results.append(
+            {"kind": "learning", "turn_id": tid, "can_open": True, "learning_handoff": handoff}
+        )
+    if view.state == "partial":
+        correction = db.execute(
+            """SELECT json_extract(checkpoint,'$.correction.missing') FROM runtime_calls
+               WHERE turn_id=? AND state='completed' AND json_extract(checkpoint,'$.goal_revision')=?
+               AND json_type(checkpoint,'$.correction')='object' ORDER BY rowid DESC LIMIT 1""",
+            (tid, task["goal_revision"]),
+        ).fetchone()
+        if correction:
+            view.missing = [q for q in json.loads(correction[0]) if q in task["goal"]]
+
+
+def task_view(db, runtime, task, *, acknowledgement=False):
+    """Project the live turn separately from its immutable submission and user commands."""
+    from study_route.runtime import task_budget, task_commands
+    from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
+    from study_route.workflows import PUBLIC_REASONS, TaskView
+
+    from . import tool_scope
+
+    pid, tid, key = task["project_id"], task["current_turn_id"], task["id"]
+    turn = runtime_store.load(db, pid, tid)
+    cap = runtime.capabilities.get("chat")
+    ports = cap.ports
+    diff = task_commands.differences(db, task, ports)
+    enabled = ports.tool_protocol_version == NATIVE_TOOL_PROTOCOL
+    recipient = tool_scope.status(db, pid, ports)
+    state = task["state"]
+    reason = turn["reason"] if turn["reason"] in PUBLIC_REASONS else None
+    if state == "completed" and reason in {"partial", "missing_evidence", "unverified_evidence"}:
+        state = "partial"
+    view = TaskView(
+        task_id=key,
+        revision=task["revision"],
+        goal_revision=task["goal_revision"],
+        original_turn_id=task["scope_turn_id"],
+        current_turn_id=tid,
+        active=bool(task["active"]),
+        state=state,
+        pause_reason=task["pause_reason"],
+        reason=reason,
+        position=_queue_position(db, task),
+        plan=[],
+        progress=[],
+        results=[],
+        missing=[],
+        budget=task_budget.report(db, task),
+        scope_diff=diff["changes"],
+        scope_digest=diff["digest"],
+        recipient_revision=recipient["revision"],
+        allowed=_controls(db, task, diff["changes"], enabled),
+    )
+    if not acknowledgement:
+        view.progress = [
+            dict(r)
+            for r in db.execute(
+                """SELECT t.turn_id,c.step,c.state FROM runtime_calls c JOIN agent_task_turns t USING(turn_id)
+               WHERE t.task_id=? AND c.step!='search.seed' ORDER BY t.rowid,c.rowid""",
+                (key,),
+            )
+        ]
+        _task_details(db, runtime, task, turn, view)
+    return view
