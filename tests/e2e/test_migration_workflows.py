@@ -9,25 +9,16 @@ from contextlib import closing
 import pytest
 from fastapi.testclient import TestClient
 from migration_fixture import MigrationTutor
+from native_chat import NativeResponder, from_passage
 from PIL import Image
-from test_chat_tool_planning import ModelScript, counting_gateway
+from test_chat_tool_planning import counting_gateway
 
 from study_route.app import create_app
 from study_route.backup import export_backup, restore_backup
 from study_route.db import connect
+from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 
 TYPES = ["choice", "concept", "fill_in_blank", "short_answer", "written", "coding"]
-
-
-def chat_plan(packet, _script):
-    if packet["searches"] or packet["selected_passage"]:
-        return {"action": "answer", "source_required": True}
-    return {
-        "action": "use_tool",
-        "tool": "search_materials",
-        "arguments": {"query": packet["prompt"]},
-        "source_required": True,
-    }
 
 
 def open_app(directory, *, chat_scope=None):
@@ -36,8 +27,9 @@ def open_app(directory, *, chat_scope=None):
         pid, material_ids = chat_scope
         options = {
             "runtime_v2": True,
+            "chat_tool_protocol": NATIVE_TOOL_PROTOCOL,
             "chat_gateway": counting_gateway(
-                pid, material_ids, ModelScript(chat_plan), {"local": 0}
+                pid, material_ids, NativeResponder(from_passage), {"local": 0}
             ),
         }
     return TestClient(
@@ -52,7 +44,11 @@ def start_chat(client, base, **body):
         base + "/runs/activity", json={"activity": "chat", "tools": ["materials"], **body}
     )
     assert response.status_code == 202, response.text
-    run_id = response.json()["run_id"]
+    receipt = response.json()
+    run_id = receipt["run_id"]
+    assert receipt["task_id"]
+    lookup = get(client, base + "/runs/activity/receipts/" + body["request_id"])
+    assert (lookup["run_id"], lookup["task_id"]) == (run_id, receipt["task_id"])
     progress = base + "/runs/activity/" + run_id
     deadline = time.monotonic() + 5
     while (page := get(client, progress))["state"] in {"queued", "running"}:

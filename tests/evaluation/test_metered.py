@@ -15,6 +15,19 @@ from evals.revisions import revised
 from evals.runner import _Batch
 from evals.sandbox import _events
 from evals.suites import schedule
+from study_route.activities.chat_settings import NATIVE_COMPATIBILITY
+from study_route.agent.chat_model import ChatModelGateway
+
+
+@pytest.fixture(autouse=True)
+def synthetic_control(monkeypatch):
+    """The metered rehearsal has a distinct loopback control. Never register a live route."""
+    control = ChatModelGateway(base_url="http://127.0.0.1/v1", model="pro")
+    monkeypatch.setitem(
+        NATIVE_COMPATIBILITY,
+        (control.route_id, control.model, control.config_revision),
+        frozenset({"parallel_tool_calls"}),
+    )
 
 
 @pytest.fixture(scope="module")
@@ -51,7 +64,7 @@ def test_admission_is_explicit_and_preserves_the_full_quote(cards, profile):
     assert info["sends"] == 0 and info["cost_micro_cny"] == original["cost_micro_cny"]
     assert info["fingerprint"] != original["fingerprint"]
     assert not inspect(cards, p, keys, True, 55999)["live_ready"]
-    for update in (dict(price=None), dict(key_env="ABSENT")):
+    for update in (dict(price=None), dict(key_env="ABSENT"), dict(model="unsupported")):
         blocked = p.model_copy(update={"control": p.control.model_copy(update=update)})
         report = inspect(cards, blocked, keys, True, 56000)
         assert "control" in report["missing"] and not report["live_ready"]

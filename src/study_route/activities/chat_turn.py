@@ -1133,13 +1133,27 @@ def _finish(
     if packet["source_required"] and not passages and not web_hits:
         return _gap()
     file_evidence = general and _file_evidence(packet)
+    # A failed native summary has no data payload. Preserve its verified
+    # status even when the model follows up with an unsupported direct answer.
+    web_failure = next(
+        (
+            item["status"]
+            for item in reversed(packet.get("tool_results", ()))
+            if item["slot"].startswith("external.")
+            and item.get("status") in {"empty", "unavailable"}
+        ),
+        None,
+    )
     web_gap = (
         (packet.get("public_web") or goal is not None)
         and not public_hits
-        and any(
-            item["slot"].startswith("external.")
-            and ("reason" in item["data"] or "hits" in item["data"])
-            for item in packet.get("tool_results", ())
+        and (
+            web_failure is not None
+            or any(
+                item["slot"].startswith("external.")
+                and ("reason" in item["data"] or "hits" in item["data"])
+                for item in packet.get("tool_results", ())
+            )
         )
     )
     if (
@@ -1149,6 +1163,8 @@ def _finish(
         and not packet.get("attachments")
         and not packet.get("external_conversation")
     ):
+        if web_failure:
+            return _web_gap(f"web_search_{web_failure}")
         return _gap(_WEB_NO_EVIDENCE)
     if public_hits or file_evidence:
         # Keep each body in tool_results once. Pure summary grants keep the

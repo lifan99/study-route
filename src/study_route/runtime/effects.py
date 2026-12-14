@@ -489,7 +489,7 @@ def decide(db, tid: str, wait_id: str, command: ToolResponse, *, ports=None) -> 
                     matches=[
                         i
                         for i, request in enumerate(_requirements(task["goal"]))
-                        if _satisfies(request, change, change, change.goal_revision)
+                        if _satisfies(request, change, change, change.goal_revision, declined=True)
                     ],
                 )
                 declined["digest"] = _decline_digest(
@@ -775,7 +775,7 @@ def applied(db, tid: str, *, tool: str):
             yield owner, receipt
 
 
-def _satisfies(request, proposed, change, revision):
+def _satisfies(request, proposed, change, revision, *, declined=False):
     """Match an actual decision, including an explicitly approved collision or copy."""
     if not change.goal_revision or change.goal_revision > revision:
         return False
@@ -790,7 +790,11 @@ def _satisfies(request, proposed, change, revision):
             request["quote"],
         )
     if operation != change.operation and not (
-        operation == "create" and change.operation == "overwrite" and change.instruction_span
+        # A clause may name a file exactly without authorizing an automatic
+        # write. Rejecting the collision closes only this named obligation.
+        operation == "create"
+        and change.operation == "overwrite"
+        and (change.instruction_span or (declined and request["target"] == change.target))
     ):
         return False
     return request["target"] in (None, proposed.target, change.target)

@@ -403,7 +403,7 @@ def offline_reply(item, *, miss=False):
     return reply
 
 
-def run_reference(root, item, *, miss=False, expected_memory="用中文回答"):
+def run_reference(root, item, *, miss=False, expected_memory="用中文回答", observe=None):
     journal, (key,), profile = fixed_batch(root, item)
     with fixed_model(offline_reply(item, miss=miss)) as fixed:
         with instance(journal, key, item, profile, fixed_endpoint=fixed.endpoint) as app:
@@ -432,6 +432,8 @@ def run_reference(root, item, *, miss=False, expected_memory="用中文回答"):
 
             def save(f):
                 journal.put(key, "facts:" + f.run_id, f.model_dump(mode="json"))
+                if observe:
+                    observe(app, f)
 
             if item.scene.entry == "chat":
                 turns = dialogue.play(

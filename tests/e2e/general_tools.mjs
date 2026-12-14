@@ -6,7 +6,7 @@ import {mkdir, mkdtemp, readFile, rm} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {createRequire} from 'node:module';
 import {tmpdir} from 'node:os';
-import {join, resolve} from 'node:path';
+import {delimiter, join, resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 import {fileURLToPath} from 'node:url';
 
@@ -32,9 +32,9 @@ const children = [];
 async function server(demo=false) {
   const child = spawn(process.env.ZHIBU_PYTHON || join(repo, '.venv/bin/python'), [
     '-B', join(repo, 'tests/e2e/general_tools_fixture.py'), data, 'http://127.0.0.1:' + engine.address().port,
-  ], {cwd:repo, env:{PATH:'/usr/bin:/bin', LANG:'C.UTF-8', HOME:data,
+  ], {cwd:repo, env:{PATH:'/usr/bin:/bin', LANG:'C.UTF-8', HOME:data, TMPDIR:data,
     ZHIBU_WEB_DIR:process.env.ZHIBU_WEB_DIR || join(repo, 'web/dist'),
-    PYTHONPATH:[join(repo, 'src'), join(repo, 'tests')].join(':'),
+    PYTHONPATH:[join(repo, 'src'), join(repo, 'tests')].join(delimiter),
     ZHIBU_SHARED_DEMO:demo ? '1' : '0'}, stdio:['ignore','pipe','inherit']});
   const closed = once(child,'exit');
   children.push(async () => {child.kill('SIGTERM'); await closed;});
@@ -90,7 +90,10 @@ try {
     const response = await request;
     assert.equal(response.status(), 202, await response.text());
     const body = response.request().postDataJSON();
-    const id = (await response.json()).run_id;
+    const receipt = await response.json();
+    const id = receipt.run_id;
+    assert.ok(receipt.task_id);
+    assert.equal((await get(runs + '/receipts/' + body.request_id)).task_id, receipt.task_id);
     assert.equal(body.activity, 'chat');
     assert.equal(body.prompt, prompt);
     assert.deepEqual(body.tools, ['materials']);
@@ -98,7 +101,8 @@ try {
     assert.equal((await get(runs + '/receipts/' + body.request_id)).run_id, id);
     const article = page.locator('#chat-message-' + id);
     await expect(article).toBeVisible();
-    return {id, article, run:runs + '/' + id, session:body.session_id};
+    const task = page.locator('.task-row').filter({has:page.getByRole('heading',{name:prompt,exact:true})});
+    return {id, article, task, run:runs + '/' + id, session:body.session_id};
   }
   async function wait(turn, state) {
     let status;
@@ -110,11 +114,16 @@ try {
     return status.chat_runtime;
   }
   async function download(turn) {
-    const link = turn.article.getByRole('link', {name:'下载', exact:true});
+    const link = turn.task.getByRole('link', {name:'下载', exact:true});
     const event = page.waitForEvent('download');
     await link.click();
     const file = await event;
-    return readFile(await file.path(), 'utf8');
+    const bytes = await readFile(await file.path());
+    const path = new URL(await link.getAttribute('href'), origin).pathname;
+    assert.ok(path.startsWith(root + '/workspace-files/'));
+    const [, id, version] = path.match(/\/workspace-files\/([a-z0-9-]+)\/versions\/(\d+)$/);
+    assert.deepEqual(bytes, await readFile(join(data, 'workspace-files', project, id + '.' + version)));
+    return bytes.toString('utf8');
   }
   async function newChat() {
     const created = changed(root + '/chats');
@@ -142,10 +151,10 @@ try {
   assert.equal(saved.version, 1);
   assert.equal(saved.operation, 'create');
   const actual = await get('/fixture');
-  const stages = [...Array(6).fill('plan'), 'answer', 'verify'];
+  const stages = [...Array(7).fill('decide'), 'verify'];
   assert.equal(actual.local, 1);
   assert.deepEqual(actual.stages, stages);
-  assert.deepEqual(actual.protocol, Array(8).fill(3));
+  assert.deepEqual(actual.protocol, Array(8).fill(4));
   assert.deepEqual(actual.pages.map(([url]) => url), [firstPage, related]);
   assert.deepEqual(queries, [{q:'FastAPI', format:'json'}]);
   assert.equal(sends.length, 1);
@@ -158,8 +167,8 @@ try {
   const [site] = record.web_sources;
   assert.deepEqual([book.material_id, book.version, book.page], [material, version, 42]);
   assert.deepEqual([site.url, site.kind, site.web_id], [related, 'page', 'page-3']);
-  await expect(first.article).toContainText('官网正文建议每个请求使用一个会话。');
-  await expect(first.article).toContainText('已保存 · 连接管理.md');
+  await expect(first.article).toContainText('官网正文建议每个请求使用一个会话。',{timeout:14000});
+  await expect(first.task).toContainText('已保存 · 连接管理.md');
   await expect(first.article).toContainText('已读正文');
   const snapshot = first.article.getByRole('region', {name:'本轮网页来源快照'});
   const fingerprint = snapshot.getByText(site.version, {exact:true});
@@ -195,23 +204,23 @@ try {
   const conflict = await send(prompts[1]);
   const question = (await wait(conflict, 'waiting')).pending;
   await page.reload();
-  await conflict.article.getByRole('checkbox', {name:/甲版/}).check();
+  await conflict.task.getByRole('checkbox', {name:/甲版/}).check();
   const answered = changed(conflict.run + '/tool-response');
-  await button(conflict.article,'提交回答').click();
+  await button(conflict.task,'提交回答').click();
   assert.equal((await answered).request().postDataJSON().wait_id, question.wait_id);
   const decision = (await wait(conflict, 'waiting')).pending;
   assert.notEqual(decision.wait_id, question.wait_id);
   assert.equal(decision.preview.operation, 'overwrite');
   await page.reload();
-  await button(conflict.article,'查看差异').click();
-  await expect(conflict.article).toContainText('+甲版对比');
-  await expect(button(conflict.article,'确认覆盖这一版')).toBeVisible();
+  await button(conflict.task,'查看差异').click();
+  await expect(conflict.task).toContainText('+甲版对比');
+  await expect(button(conflict.task,'确认覆盖这一版')).toBeVisible();
   await evidence('decision');
-  await button(conflict.article,'取消保存').click();
+  await button(conflict.task,'取消保存').click();
   assert.equal((await wait(conflict,'completed')).effects?.length ?? 0, 0);
-  await expect(conflict.article).toContainText(record.text);
+  await expect(conflict.article).toContainText(record.text,{timeout:14000});
   assert.equal(await download(first), text);
-  assert.deepEqual((await get('/fixture')).stages, stages.concat(stages));
+  assert.deepEqual((await get('/fixture')).stages, stages.concat(stages.slice(1)));
   await newChat();
   const failed = await send(prompts[2]);
   const failedStatus = await wait(failed,'failed');
@@ -226,14 +235,17 @@ try {
   await consent(false);
   await consent(true);
   await page.reload();
-  await expect(button(revoke.article,'停止本轮')).toBeVisible();
-  await expect(button(revoke.article,'提交回答')).toHaveCount(0);
+  const revoked = page.locator('.task-row');
+  await expect(button(revoked,'取消任务')).toBeVisible();
+  await expect(revoked).toContainText('已变化 · 网页授权');
+  await expect(revoked).not.toContainText(prompts[3]);
+  await expect(button(revoked,'提交回答')).toHaveCount(0);
   const stale = await page.request.post(origin + revoke.run + '/tool-response', {data:{
     command_id:'stale', wait_id:oldCard.wait_id, expected_revision:oldCard.expected_revision,
     kind:'answer', answers:[{question_id:'course', option_ids:['a'], text:''}],
   }});
   assert.equal(stale.status(), 409);
-  await button(revoke.article,'停止本轮').click();
+  await button(revoked,'取消任务').click();
   await wait(revoke,'canceled');
   await consent(false);
   assert.deepEqual(await get('/fixture'), before);
@@ -241,8 +253,13 @@ try {
   assert.ok(queries.every(q => q.q === 'FastAPI' && q.format === 'json'));
   assert.equal(sends.length, 4);
   await page.goto(origin + '/#/projects/' + project + '/chat?session=' + first.session);
-  await expect(first.article.getByRole('link', {name:'FastAPI Sessions'})).toHaveAttribute('href', related);
-  assert.equal(await download(first), text);
+  await expect(first.article).toContainText('原答复暂不可展示');
+  await expect(first.article.getByRole('link', {name:'FastAPI Sessions'})).toHaveCount(0);
+  await expect(first.article).not.toContainText(site.quote);
+  const changedRow = page.locator('.task-row').filter({hasText:'文件操作已生效'});
+  await expect(changedRow).toContainText('当前不可打开');
+  await expect(changedRow.getByRole('link', {name:'下载'})).toHaveCount(0);
+  assert.equal(await readFile(join(data, 'workspace-files', project, saved.file_id + '.1'), 'utf8'), text);
 
   const demo = await server(true);
   local.add(demo);

@@ -90,17 +90,36 @@ export async function verifyLearningQuizRetry(page, url, expect, engine, release
     assert.equal((await read()).turns.length, 0);
 
     const newer = changed ? await upload(changed, (changed === '出题讲义.txt' ? definition : notes) + '新版补充。') : null;
+    if (changed === '出题讲义.txt') {
+      // The issued question itself is stale. Reload must neither silently
+      // substitute a new edition nor retry an answer against the old card.
+      const writes = [];
+      const track = r => { if (r.method() === 'POST' && r.url().startsWith(api)) writes.push(r.url()); };
+      page.on('request', track);
+      const home = page.waitForResponse(r => r.url().startsWith(api + '/learning-home'));
+      await page.reload();
+      assert.equal((await home).status(), 409);
+      await expect(page.getByRole('alert')).toContainText('学习目标已变化，请重新选择');
+      await expect(resume).toHaveCount(0);
+      await expect(submit).toHaveCount(0);
+      await expect(choice).toHaveCount(0);
+      assert.notEqual(newer.version, originalVersions[source.id]);
+      assert.equal((await read()).turns.length, 0);
+      assert.deepEqual(writes, []);
+      page.off('request', track);
+      console.log('出题讲义换版后旧题失效，未恢复旧卡，也未发出或保存作答。');
+      continue;
+    }
     await page.reload();
     if (changed && newer) {
       assert.notEqual(newer.version, originalVersions[newer.id]);
-      const changedBox = changed === '出题讲义.txt' ? sourceBox : notesBox;
-      await expect(changed === '出题讲义.txt' ? notesBox : sourceBox).toBeChecked();
-      await expect(changedBox).not.toBeChecked();
+      await expect(sourceBox).toBeChecked();
+      await expect(notesBox).not.toBeChecked();
       await resume.click();
       await expect(page.getByRole('alert')).toContainText('所选材料已变化，请重新确认版本。');
       await expect(choice).toHaveCount(0);
       assert.equal((await read()).turns.length, 0);
-      await changedBox.check();
+      await notesBox.check();
     } else {
       await expect(sourceBox, '同材料刷新后仍应勾选原讲义').toBeChecked();
       await expect(notesBox).toBeChecked();
@@ -164,7 +183,7 @@ export async function verifyLearningQuizRetry(page, url, expect, engine, release
       assert.equal(run.engine_version, engine);
       assert.deepEqual(run.usage, {});
     }
-    assert.equal(grade.score, changed === '出题讲义.txt' ? 'unconfirmed' : 'correct');
+    assert.equal(grade.score, 'correct');
     await expect(page.getByText(grade.text, { exact: true })).toBeVisible();
     const saved = (await read()).turns;
     assert.equal(saved.length, 1);
@@ -180,8 +199,7 @@ export async function verifyLearningQuizRetry(page, url, expect, engine, release
       assert.equal(repeated.question_id, questionId);
       assert.notEqual(repeated.submission_id, sent.submission_id);
     }
-    console.log(changed === '出题讲义.txt' ? '出题讲义换版：只保留作答，评分待确认。' :
-      changed ? '练习重选新版后用新编号，原题依据仍有效。' : '练习刷新后恢复原答和原选材，原编号重试只保存一次。');
+    console.log(changed ? '练习重选新版后用新编号，原题依据仍有效。' : '练习刷新后恢复原答和原选材，原编号重试只保存一次。');
   }
 }
 

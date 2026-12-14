@@ -1,0 +1,704 @@
+"""Candidate chat through a real worker, HTTP, restart and isolated synthetic stores."""
+
+import hashlib
+import json
+import re
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from chat_activity_client import chat_client
+from evaluation.test_bank import published as published
+from evaluation.test_journal import root as root
+from native_chat import NativeScript
+from test_activity_runs import observed, submit
+from test_agent_loop import answer, call, facts, output, review
+from test_chat_tool_planning import counting_gateway, loopback, setup
+from test_chat_web_sources import spec
+from test_library_revocation import setup_library
+from test_task_api import command, listing
+from test_tool_effects import choice
+from test_tool_waits import reply
+from test_workspace_files import base, item, seed
+
+from study_route.db import connect
+from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
+from study_route.workspace_files import writes
+
+
+def test_delivery_from_activity(tmp_path: Path) -> None:
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    progress = seed(tmp_path, pid, "进度.md", "起点\n")
+    a = seed(tmp_path, pid, "A.md", "复习图")
+    b = seed(tmp_path, pid, "B.md", "复习树")
+    c = seed(tmp_path, pid, "C.md", "复习堆")
+    # Keep the original file in scope but temporarily unavailable on disk.
+    original = tmp_path / "workspace-files" / pid / f"{c}.1"
+    offline = original.rename(tmp_path / "offline")
+    prompt = "请追加到进度.md，再按 A、B、C 三份讲义整理计划"
+    script = NativeScript(
+        [
+            call("write", "write_file", operation="append", path="进度.md", content="复习链表\n"),
+            call("A", "read_file", file_id=a, version=1),
+            call("B", "read_file", file_id=b, version=1),
+            call("seek", "search_files", query="复习堆"),
+            call(
+                "wait",
+                "ask_user",
+                questions=[dict(question_id="C", text="请补齐 C 讲义", allow_text=True)],
+            ),
+            call("C", "read_file", file_id=c, version=1),
+            answer(
+                dict(
+                    text="复习图、复习树、复习堆。",
+                    citations=[
+                        dict(file_id=fid, version=1, offset=0, quote=quote)
+                        for fid, quote in [(a, "复习图"), (b, "复习树"), (c, "复习堆")]
+                    ],
+                    review=dict(items=[dict(quote=prompt, status="done")], missing=[]),
+                )
+            ),
+            answer(
+                dict(
+                    answers_question=True,
+                    checks=[dict(claim=0, verdict="supported", sources=[0, 1, 2])],
+                )
+            ),
+        ]
+    )
+    gate = counting_gateway(pid, [], script, {"local": 0})
+    body = spec("delivery", prompt)
+    with loopback(tmp_path, gate, protocol=NATIVE_TOOL_PROTOCOL) as client:
+        run = submit(client, url, body)
+        preview = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert preview["preview"]["operation"] == "append"
+        ack = client.post(run + "/tool-response", json=choice(preview)).raise_for_status().json()
+        assert client.post(run + "/tool-response", json=choice(preview)).json() == ack
+        waiting = observed(client, run, "waiting")
+        card = waiting["chat_runtime"]["pending"]
+        (task,) = listing(client, url)
+        (receipt,) = (r for r in task["results"] if "file_id" in r)
+        with closing(connect(tmp_path)) as db:
+            actual_writes = db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0]
+        waiting_for = [q["question_id"] for q in card["questions"]]
+        assert (receipt["version"], actual_writes, waiting_for) == (2, 1, ["C"])
+        assert receipt["can_open"] and receipt["file_id"] == progress
+        assert client.get(item(pid, progress, 2)).content == "起点\n复习链表\n".encode()
+        assert facts(script.requests[-1])["tool_results"][-1]["status"] == "empty"
+        assert len(script.requests) == 5
+
+    offline.rename(original)
+    with loopback(tmp_path, gate, protocol=NATIVE_TOOL_PROTOCOL) as client:
+        (paused,) = listing(client, url)
+        assert paused["pause_reason"] == "restart"
+        assert paused["revision"] > task["revision"] and len(script.requests) == 5
+        command(client, url, paused, "resume").raise_for_status()
+        response = reply(card, "C", (), "C 讲义已补齐")
+        client.post(run + "/tool-response", json=response).raise_for_status()
+        done = observed(client, run, "completed")
+        assert not done.get("reason"), done
+        assert submit(client, url, body) == run
+        assert client.get(item(pid, progress, 2)).content == "起点\n复习链表\n".encode()
+        assert {s["file_id"] for s in output(client, run)["file_sources"]} == {a, b, c}
+        assert listing(client, url)[0]["state"] == "completed"
+    with closing(connect(tmp_path)) as db:
+        repeated_writes = (
+            db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] - actual_writes
+        )
+        steps = db.execute("""SELECT json_extract(checkpoint,'$.native_id') AS cid,
+                              json_type(checkpoint,'$.draft') AS merged
+                              FROM runtime_calls WHERE max_tokens>0 AND state='completed'
+                              ORDER BY rowid""").fetchall()
+        recomputed = {row["cid"] or "M" for row in steps[5:] if row["cid"] or row["merged"]}
+    assert [row["cid"] for row in steps] == ["write", "A", "B", "seek", "wait", "C", None, None]
+    assert (
+        tmp_path / "workspace-files" / pid / f"{progress}.2"
+    ).read_bytes() == "起点\n复习链表\n".encode()
+    assert recomputed == {"C", "M"} and repeated_writes == 0
+    assert len(script.requests) == 8
+    assert "复习堆" in str(facts(script.requests[-2])["tool_results"][-1])
+
+
+def test_web_failures_are_not_model_answers(tmp_path):
+    from test_chat_tool_planning import set_web
+    from test_chat_web_sources import PROMPT
+
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    sent = []
+
+    def search(query):
+        sent.append(query)
+        if len(sent) == 1:
+            return []
+        raise ValueError("malformed response")
+
+    script = NativeScript(
+        [
+            part
+            for status in ("empty", "unavailable")
+            for part in (
+                call(status, "search_web_summaries", query="North Quay"),
+                answer("虚构网页结论"),
+            )
+        ]
+    )
+    with chat_client(tmp_path, url, script=script, web=search) as c:
+        set_web(c, True)
+        for status, text in [("empty", "没有找到"), ("unavailable", "暂不可用")]:
+            run = submit(c, url, spec(status, PROMPT, tools=["web"]))
+            observed(c, run, "completed")
+            delivered = output(c, run)
+            tid = run.split("/")[-1]
+            snapshot = c.get(f"/api/v2/projects/{pid}/turns/{tid}").raise_for_status().json()
+            assert snapshot["reason"] == "web_search_" + status
+            assert delivered["kind"] == "insufficient_evidence"
+            assert text in delivered["text"] and "虚构" not in delivered["text"]
+            assert not delivered.get("external_sources")
+    assert sent == ["North Quay", "North Quay"]
+
+
+def test_decline_named_collision_preserves_independent_answer(tmp_path):
+
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    fid = seed(tmp_path, pid, "计划.md", "原件")
+    prompt = "整理两天的计划，保存为《计划.md》。"
+    script = NativeScript(
+        [
+            call("draft", "write_file", operation="create", path="计划.md", content="候选"),
+            review(prompt),
+        ]
+    )
+    with chat_client(tmp_path, url, script=script) as c:
+        run = submit(c, url, spec("decline", prompt))
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["operation"] == "overwrite"
+        c.post(run + "/tool-response", json=choice(card, "reject")).raise_for_status()
+        done = observed(c, run, "completed")
+        assert c.get(item(pid, fid)).text == "原件" and not done["chat_runtime"].get("effects")
+        assert "周二" in output(c, run)["text"]
+
+
+CASES = "A01 A02 A05 B01 D02 F02 C05 E04 F01 F04 F06 D03 D04 D05 G01 G02".split()
+
+
+@pytest.mark.parametrize("cid", CASES)
+def test_page_and_artifacts(root, published, cid):
+    """Observe the real task projection and stored bytes before the isolated batch is released."""
+    from evaluation.reference_model import CORRECTED, run_reference
+
+    case = published[cid]
+    stages = {s.node_id: s for s in case.rubric.stages}
+    receipts = []
+
+    def observe(app, turn):
+        url = base(app.project_id)
+        task = next(
+            t
+            for t in listing(app.client, url, turn.session_id)
+            if t["current_turn_id"] == turn.run_id
+        )
+        assert task["state"] == turn.product["state"] == "completed"
+        assert task["goal_revision"] == 1 and turn.product["receipt_state"] == "recorded"
+        view = turn.delivery
+        assert view["visible"] and view["answer"]
+        assert all(ref.get("opened") or ref.get("verified") for ref in view["citations"])
+        (path,) = stages[turn.node_id].paths
+        assert tuple(r["tool"] for r in turn.responses if r.get("tool")) == path.actions
+        assert 0 < len(turn.sent) <= path.model_calls
+        before, after = (view[key]["files"] for key in ("before", "after"))
+        hashes = []
+        for file in view["files"]:
+            fid, version = file["file_id"], file["version"]
+            if file["operation"] == "delete":
+                assert file["target"] == "答辩草稿.md"
+                assert fid in before and after == {k: v for k, v in before.items() if k != fid}
+                assert app.client.get(item(app.project_id, fid, version)).status_code == 404
+                continue
+            assert file["verified"]
+            downloaded = file["text"].encode()
+            stored_bytes = (
+                app.root / "workspace-files" / app.project_id / f"{fid}.{version}"
+            ).read_bytes()
+            assert downloaded == stored_bytes
+            hashes.append(hashlib.sha256(downloaded).hexdigest())
+            if file["operation"] == "create":
+                assert {k: v for k, v in after.items() if k != fid} == before and fid not in before
+        receipts.append(
+            dict(
+                node=turn.node_id,
+                revision=task["revision"],
+                goal=task["goal_revision"],
+                calls=len(turn.sent),
+                receipt=turn.product["receipt_state"],
+                visible=view["visible"],
+                tools=path.actions,
+                pages=[c.get("page") for c in view["citations"]],
+                effects=[(e["operation"], e.get("version")) for e in view["effects"]],
+                hashes=hashes,
+            )
+        )
+
+    turns, verdict, packets = run_reference(root, case, observe=observe)
+    assert verdict.independent == "pass" and verdict.delivered
+    assert len(turns) == len(receipts) == case.user.max_turns
+    assert sum(len(t.sent) for t in turns) == len(packets)
+    assert all(
+        m not in json.dumps(packets, ensure_ascii=False) for m in case.rubric.blocked_markers
+    )
+    last = turns[-1].delivery
+    if cid == "B01":
+        (ref,) = last["citations"]
+        assert (ref["ref"], ref["page"]) == ("course33", 2)
+        assert "MICA730" in ref["quote"] and "MICA730" in last["answer"]
+    elif cid == "D02":
+        assert "B617" in last["answer"] and "B617" in last["citations"][0]["quote"]
+    elif cid == "F02":
+        (directory,) = packets[-1]["tool_results"]
+        assert directory["complete"] and directory["data"]["next_offset"] is None
+        names = [row["name"] for row in directory["data"]["files"]]
+        missing = [
+            n for n in ("01", "02", "03") if not any(n + "-精讲版" in name for name in names)
+        ]
+        assert missing == ["02"] and "缺 02" in last["answer"]
+    elif cid == "F01":
+        book, page = last["citations"]
+        assert book["page"] == 42 and page["kind"] == "page"
+        assert all(ref["quote"] in last["files"][0]["text"] for ref in (book, page))
+    elif cid == "F04":
+        assert len(last["citations"]) == 3
+        assert all(r["quote"] in last["files"][0]["text"] for r in last["citations"])
+    elif cid == "D03":
+        assert last["files"][0]["text"] == "复习数组\n复习链表\n"
+    elif cid == "D04":
+        assert last["files"][0]["target"] == "晨读-2.md"
+    elif cid == "G01":
+        assert not any(t.delivery["files_changed"] for t in turns[:-1])
+        assert last["files"][0]["text"] == CORRECTED
+    elif cid in ("A01", "A02", "A05", "G02"):
+        assert not any(t.delivery["effects"] for t in turns)
+    print(
+        json.dumps(dict(case=cid, outcome=verdict.independent, turns=receipts), ensure_ascii=False)
+    )
+
+
+def test_extension_is_local(tmp_path, monkeypatch):
+    """Compare a registered probe with the built-in directory on separate real workers."""
+    from dataclasses import replace
+    from threading import local
+
+    from study_route import app
+    from study_route.tools import library_tools
+
+    active = local()
+    execute = library_tools.file_catalog
+    original_connect = app.connect
+
+    def traced(root):
+        db = original_connect(root)
+        if getattr(active, "sql", None) is not None:
+            db.set_trace_callback(active.sql.append)
+        return db
+
+    def measure(bound, execution):
+        statements = []
+        starts.append((bound.tool, statements))
+        active.sql = statements
+        try:
+            return execute(bound, execution)
+        finally:
+            active.sql = None
+
+    monkeypatch.setattr(app, "connect", traced)
+    monkeypatch.setattr(library_tools, "file_catalog", measure)
+    directory = next(
+        t for t in library_tools.definitions(None, native=True) if t.name == "kb_files"
+    )
+    probe = replace(directory, name="inspect_titles")
+    counts = []
+    structures = []
+    for tool, extra in [(directory, ()), (probe, (probe,))]:
+        root = tmp_path / tool.name
+        root.mkdir()
+        pid, _, doc = setup_library(root)
+        starts = []
+        script = NativeScript([call("dir", tool.name), answer("目录已核对。")])
+        gate = counting_gateway(pid, [], script, {"local": 0})
+        with loopback(root, gate, extra=extra, protocol=NATIVE_TOOL_PROTOCOL) as client:
+            run = submit(client, base(pid), spec("directory", "查阅获准目录"))
+            observed(client, run, "completed")
+        assert len(script.requests) == 2
+        (result,) = facts(script.requests[1])["tool_results"]
+        assert result["kind"] == "directory" and result["complete"]
+        assert [row["id"] for row in result["data"]["files"]] == [doc.material_id]
+        assert [name for name, _ in starts] == [tool.name]
+        sql = starts[0][1]
+        # SQLite interpolates the two independent fixtures' identities into
+        # traced statements. Compare the operations without their literal IDs.
+        structures.append(
+            [re.sub(r"'(?:[^']|'')*'|\b\d+(?:\.\d+)?\b", "?", statement) for statement in sql]
+        )
+        counts.append(
+            tuple(
+                sum(q in statement for statement in sql)
+                for q in (
+                    "FROM library_revocations",
+                    "SELECT m.id,m.library_id FROM materials",
+                    "instr(lower(m.name)",
+                )
+            )
+        )
+    print("directory and probe SQL", counts)
+    assert structures[0] == structures[1]
+    # The worker checks both the prior model input and the current grant.
+    assert counts[0] == counts[1] and 0 < counts[0][0] == counts[0][1] <= 2
+    assert counts[0][2] == 2  # one COUNT and one page, never a second catalog read
+
+
+def test_ordinary_inputs(tmp_path):
+    from native_chat import NativeResponder, from_passage
+
+    pid, lid, hidden = setup_library(tmp_path)
+    url = base(pid)
+    with chat_client(tmp_path, url, script=NativeScript([]), private=True) as c:
+        reader = (
+            c.post(url + "/materials", files={"file": ("reader.txt", b"READER-ONLY")})
+            .raise_for_status()
+            .json()
+        )
+        rid, version = reader["id"], reader["version"]
+        passage = (
+            c.get(url + f"/materials/{rid}/versions/{version}/units/1")
+            .raise_for_status()
+            .json()["blocks"][0]["id"]
+        )
+        sessions = {}
+        for key in ["chat", "attachment", "import", "reader"]:
+            sid = c.post(url + "/chats").raise_for_status().json()["session_id"]
+            sessions[key] = sid
+            c.put(
+                url + "/chat-library-selection/" + sid, json={"mode": "none", "library_ids": []}
+            ).raise_for_status()
+        aid = (
+            c.post(
+                url + "/attachments",
+                params={"session_id": sessions["attachment"]},
+                files={"file": ("temp.txt", b"ATTACH-ONLY")},
+            )
+            .raise_for_status()
+            .json()["id"]
+        )
+        imported = (
+            c.post(url + "/organizer/imports", json={"source": "test", "text": "IMPORT-ONLY"})
+            .raise_for_status()
+            .json()
+        )
+    inputs = [
+        ("chat", {}, "你好"),
+        ("attachment", dict(attachment_ids=[aid]), "ATTACH-ONLY"),
+        ("import", dict(import_id=imported["id"]), "IMPORT-ONLY"),
+        (
+            "reader",
+            dict(
+                material_ids=[rid],
+                editions={rid: version},
+                tools=["materials"],
+                source=dict(material_id=rid, version=version, unit=1, passage_id=passage),
+            ),
+            "READER-ONLY",
+        ),
+    ]
+
+    def respond(packet):
+        if packet["passages"]:
+            return from_passage(packet)
+        (marker,) = (m for _, _, m in inputs if m in str(packet))
+        return dict(text=marker, citations=[])
+
+    script = NativeResponder(respond)
+    with chat_client(tmp_path, url, [rid], script=script, private=True) as c:
+        for key, fields, marker in inputs:
+            sid = sessions[key]
+            assert c.get(url + "/chat-library-selection/" + sid).raise_for_status().json() == {
+                "mode": "none",
+                "library_ids": [],
+            }
+            first = len(script.requests)
+            run = submit(
+                c,
+                url,
+                spec(key, "你好" if key == "chat" else "请概括这段内容", session_id=sid, **fields),
+            )
+            page = observed(c, run, "completed")
+            result = output(c, run)
+            assert marker in result["text"]
+            assert not page["chat_runtime"].get("effects")
+            assert [s["material_id"] for s in result["sources"]] == (
+                [rid] if key == "reader" else []
+            )
+            sent = json.dumps(script.requests[first:], ensure_ascii=False)
+            assert marker in sent
+            assert not any(m in sent for k, _, m in inputs if k != key)
+            assert not any(
+                s in sent
+                for s in (
+                    hidden.material_id,
+                    lid,
+                    "hidden-title",
+                    "private33.txt",
+                    "REV-TEXT",
+                    "quartzsignal",
+                )
+            )
+        assert c.get(url + "/workspace-files").raise_for_status().json()["files"] == []
+    assert script.stages == ["decide"] * 4 + ["verify"]
+
+
+def test_new_file_cannot_enter_frozen_scope_after_restart(tmp_path):
+    from test_tool_waits import ask
+
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    # The model may guess a correct identifier. It must not gain access to
+    # objects added after this task's initial view was admitted.
+    fid = "a" * 32
+    script = NativeScript(
+        [
+            call("ask", "ask_user", **ask()["arguments"]),
+            call("read", "read_file", file_id=fid, version=1),
+            answer("当前任务没有读到第三份。"),
+        ]
+    )
+    gate = counting_gateway(pid, [], script, {"local": 0})
+    with loopback(tmp_path, gate, protocol=NATIVE_TOOL_PROTOCOL) as client:
+        run = submit(client, url, spec("freeze", "等我补充后再读第三份"))
+        pending = observed(client, run, "waiting")["chat_runtime"]["pending"]
+    seed(tmp_path, pid, "第三份.md", "FROZEN-SECRET", file_id=fid)
+    with loopback(tmp_path, gate, protocol=NATIVE_TOOL_PROTOCOL) as client:
+        (paused,) = listing(client, url)
+        command(client, url, paused, "resume").raise_for_status()
+        client.post(
+            run + "/tool-response", json=reply(pending, text="现在已补齐")
+        ).raise_for_status()
+        observed(client, run, "completed")
+        assert not output(client, run).get("file_sources")
+    assert len(script.requests) == 3 and "FROZEN-SECRET" not in str(script.requests)
+    assert facts(script.requests[-1])["tool_results"][-1]["status"] == "unavailable"
+
+
+@pytest.mark.parametrize("via", ["direct", "list", "read", "search-read"])
+def test_append_keeps_only_committed_bytes(tmp_path, via):
+
+    pid, _, _ = setup(tmp_path, None)
+    name = "进度.md"
+    fid = seed(tmp_path, pid, name, "复习数组\n")
+    read = call("read", "read_file", file_id=fid, version=1)
+    first = {
+        "direct": [],
+        "read": [read],
+        "list": [call("list", "list_files")],
+        "search-read": [call("search", "search_files", query="数组"), read],
+    }[via]
+    prompt = "追加到" + name
+    script = NativeScript(
+        [
+            *first,
+            call("save", "write_file", operation="append", path=name, content="复习链表\n"),
+            review(prompt),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("append", prompt))
+        (effect,) = observed(client, run, "completed")["chat_runtime"]["effects"]
+        assert effect["can_open"] and effect["file_id"] == fid and effect["version"] == 2
+        assert client.get(item(pid, fid, 2)).content == "复习数组\n复习链表\n".encode()
+    assert len(script.requests) == len(first) + 2
+    assert "复习数组" not in str(script.requests[-1]) and fid not in str(script.requests[-1])
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == 1
+
+
+def test_confirmed_delete_after_listing_preserves_final(tmp_path):
+
+    pid, _, _ = setup(tmp_path, None)
+    draft = seed(tmp_path, pid, "答辩草稿.md", "草稿")
+    final = seed(tmp_path, pid, "答辩定稿.md", "定稿")
+    prompt = "删除文件答辩草稿.md"
+    script = NativeScript(
+        [
+            call("list", "list_files"),
+            call("del", "write_file", operation="delete", path="答辩草稿.md", content=""),
+            review(prompt),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("delete", prompt))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert (
+            card["preview"]["operation"] == "delete" and client.get(item(pid, draft)).text == "草稿"
+        )
+        command = choice(card)
+        ack = client.post(run + "/tool-response", json=command).raise_for_status().json()
+        (effect,) = observed(client, run, "completed")["chat_runtime"]["effects"]
+        assert client.post(run + "/tool-response", json=command).raise_for_status().json() == ack
+        assert effect["applied"] and effect["file_id"] == draft and not effect["can_open"]
+        assert client.get(item(pid, draft)).status_code == 404
+        assert client.get(item(pid, final)).text == "定稿"
+    assert len(script.requests) == 3 and draft not in str(script.requests[-1])
+
+
+@pytest.mark.parametrize("inherit_history", [True, False])
+def test_quote_then_overwrite_does_not_resend_original(tmp_path, inherit_history):
+
+    pid, _, _ = setup(tmp_path, None)
+    name = "检索复习.md"
+    original = "原文只出现一次"
+    fid = seed(tmp_path, pid, name, original)
+    prompt = "修改" + name
+    script = NativeScript(
+        [
+            call("read", "read_file", file_id=fid, version=1),
+            answer(
+                dict(
+                    text=original,
+                    citations=[dict(file_id=fid, version=1, offset=0, quote=original)],
+                )
+            ),
+            answer(
+                dict(
+                    answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0])]
+                )
+            ),
+            call("replace", "write_file", operation="overwrite", path=name, content="改订版"),
+            review(prompt),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        first = submit(client, base(pid), spec("cite", "请先引用笔记内容"))
+        observed(client, first, "completed")
+        (row,) = output(client, first)["file_sources"]
+        assert row["file_id"] == fid and row["quote"] == original
+        second = submit(
+            client,
+            base(pid),
+            spec("edit", prompt, session_id="private-chat" if inherit_history else "writer"),
+        )
+        card = observed(client, second, "waiting")["chat_runtime"]["pending"]
+        client.post(second + "/tool-response", json=choice(card)).raise_for_status()
+        # An independent task cannot waive a history dependency on a prior
+        # task's quote. Keep the local commit, but never send the stale history.
+        done = observed(client, second, "failed" if inherit_history else "completed")
+        if inherit_history:
+            assert done["reason"] == "scope_changed"
+        (receipt,) = done["chat_runtime"]["effects"]
+        assert receipt["applied"] and receipt["file_id"] == fid and receipt["version"] == 2
+        assert receipt["can_open"] is not inherit_history
+        assert receipt["visible"] is not inherit_history
+        if inherit_history:
+            assert receipt["summary"] == "文件操作已生效" and "target" not in receipt
+        with closing(connect(tmp_path)) as db:
+            (proof,) = writes.committed(db, done["run_id"])
+            assert proof["effect_id"] == receipt["effect_id"]
+            assert proof["turn_id"] == done["run_id"] and proof["version"] == 2
+            writes.check_published(db, proof)
+        # The local manager still opens the exact bytes; that does not grant
+        # the model access to a previous task's now-replaced citation.
+        assert client.get(item(pid, fid, 2)).text == "改订版"
+        assert original not in str(output(client, first))
+    assert len(script.requests) == (4 if inherit_history else 5)
+    assert original not in str(script.requests[4:])
+
+
+@pytest.mark.parametrize("point", ["intent", "receipt"])
+def test_publish_and_disconnect(tmp_path, monkeypatch, point):
+    from test_runtime_kernel import observed as snapshot
+    from test_workspace_writes import NAME, interrupt
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, NAME, "原文内容")
+    script = NativeScript(
+        [
+            call("read", "read_file", file_id=fid, version=1),
+            call("save", "write_file", operation="append", path=NAME, content="新增"),
+            review("追加到" + NAME),
+        ]
+    )
+    run = interrupt(tmp_path, pid, script, point, monkeypatch, prompt="追加到")
+    if point == "intent":
+        seed(tmp_path, pid, NAME, "外部已改", file_id=fid, version=2)
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        route = run.replace("/api/", "/api/v2/").replace("/runs/activity/", "/turns/")
+        (paused,) = listing(client, base(pid))
+        assert paused["pause_reason"] == "restart"
+        command(client, base(pid), paused, "resume").raise_for_status()
+        snapshot(client, route, "completed" if point == "receipt" else "reconciliation_required")
+        assert client.get(item(pid, fid, 2)).text == (
+            "原文内容新增" if point == "receipt" else "外部已改"
+        )
+        assert not client.get(item(pid, fid, 3)).is_success
+    assert len(script.requests) == (3 if point == "receipt" else 2)
+    assert "原文内容" not in str(script.requests[2:])
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == int(
+            point == "receipt"
+        )
+
+
+def test_read_then_overwrite_in_one_task(tmp_path):
+
+    pid, _, _ = setup(tmp_path, None)
+    name = "检索复习.md"
+    original = "需要重写的旧句"
+    fid = seed(tmp_path, pid, name, original)
+    prompt = "修改" + name
+    script = NativeScript(
+        [
+            call("read", "read_file", file_id=fid, version=1),
+            call("replace", "write_file", operation="overwrite", path=name, content="改订版"),
+            review(prompt),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("edit", prompt))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["operation"] == "overwrite"
+        assert original in str(script.requests[1])
+        client.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        (receipt,) = observed(client, run, "completed")["chat_runtime"]["effects"]
+        assert receipt["file_id"] == fid and receipt["version"] == 2 and receipt["can_open"]
+        assert client.get(item(pid, fid, 2)).text == "改订版"
+        assert not output(client, run).get("file_sources")
+    assert len(script.requests) == 3 and original not in str(script.requests[-1])
+    assert len(script.requests[-1]["messages"]) == 2
+
+
+def test_revoking_sibling_after_commit_fences_the_next_request(tmp_path, monkeypatch):
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "进度.md", "已完成")
+    sibling = seed(tmp_path, pid, "同目录.md", "其他")
+    after_commit = writes.after_commit
+
+    def revoke(open_db, eid):
+        after_commit(open_db, eid)
+        with closing(open_db()) as db, db:
+            db.execute("DELETE FROM workspace_files WHERE file_id=?", (sibling,))
+
+    monkeypatch.setattr(writes, "after_commit", revoke)
+    script = NativeScript(
+        [
+            call("list", "list_files"),
+            call("append", "write_file", operation="append", path="进度.md", content="第二项"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("edit", "追加到进度.md"))
+        page = observed(client, run, "failed")
+        assert page["reason"] == "scope_changed"
+        (receipt,) = page["chat_runtime"]["effects"]
+        assert receipt["applied"] and receipt["version"] == 2 and not receipt["can_open"]
+        assert "同目录.md" not in str(page)
+        assert client.get(item(pid, fid, 2)).text == "已完成第二项"
+    assert len(script.requests) == 2 and sibling in str(script.requests[-1])

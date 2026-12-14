@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -54,8 +54,8 @@ await once(engine, 'listening');
 const engineUrl = 'http://127.0.0.1:' + engine.address().port;
 const api = spawn(process.env.ZHIBU_PYTHON || join(repo, '.venv/bin/python'), [
   '-B', join(repo, 'tests/e2e/chat_web_fixture.py'), data, engineUrl,
-], {cwd: repo, env: {PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: data,
-  PYTHONPATH: [join(repo, 'src'), join(repo, 'tests')].join(':'), ZHIBU_WEB_DIR: process.env.ZHIBU_WEB_DIR || join(repo, 'web/dist')},
+], {cwd: repo, env: {PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: data, TMPDIR: data,
+  PYTHONPATH: [join(repo, 'src'), join(repo, 'tests')].join(delimiter), ZHIBU_WEB_DIR: process.env.ZHIBU_WEB_DIR || join(repo, 'web/dist')},
   stdio: ['ignore', 'pipe', 'inherit']});
 const closed = once(api, 'exit');
 let browser;
@@ -122,7 +122,12 @@ try {
       const request = response.request().postDataJSON();
       assert.equal(request.activity, 'chat');
       assert.equal(request.tools.includes('web'), expectedWeb);
-      const runId = (await response.json()).run_id;
+      const receipt = await response.json();
+      const runId = receipt.run_id;
+      assert.ok(receipt.task_id);
+      const lookup = await page.request.get(base + root + '/runs/activity/receipts/' + request.request_id);
+      assert.equal(lookup.status(), 200);
+      assert.equal((await lookup.json()).task_id, receipt.task_id);
       let run;
       await expect.poll(async () => {
         const details = await page.request.get(base + root + '/activities/' + runId);

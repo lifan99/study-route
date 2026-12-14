@@ -27,6 +27,10 @@ DRIVER = REPO / "tests/e2e/evaluation_entry.mjs"
 
 def _browser(app, fixed, record):
     node = app.case.user.nodes[0]
+    recipient = (
+        app.client.get(f"/api/projects/{app.project_id}/chat-recipient").raise_for_status().json()
+    )
+    assert recipient["enabled"]
     args = [
         "node",
         str(DRIVER),
@@ -73,6 +77,8 @@ def _browser(app, fixed, record):
                 proc.kill()
 
     run = record["run"]
+    # This nonce is local to each installation. The batch uses a frozen provider manifest.
+    assert record["body"]["recipient_revision"] == recipient["revision"]
     assert Chat(app, app.journal, app.key).recover(body["request_id"]) == run
     facts = collect(app, run, app.journal.read(app.key))
     product = facts.product
@@ -140,6 +146,22 @@ def _snapshot(app, facts, record, fixed):
     body = record["body"].copy()
     assert body.pop("request_id") == facts.request_id
     assert body.pop("session_id") == facts.session_id == app.session_id
+    root = f"/api/projects/{app.project_id}"
+    receipt = (
+        app.client.get(f"{root}/runs/activity/receipts/{facts.request_id}")
+        .raise_for_status()
+        .json()
+    )
+    tasks = (
+        app.client.get(f"{root}/chats/{app.session_id}/tasks").raise_for_status().json()["tasks"]
+    )
+    (task,) = [t for t in tasks if t["task_id"] == receipt["task_id"]]
+    assert (
+        receipt["run_id"] == receipt["current_turn_id"] == task["current_turn_id"] == facts.run_id
+    )
+    assert task["goal_revision"] == 1 and task["revision"] >= task["goal_revision"]
+    if "run" in record:
+        assert body.pop("recipient_revision") == task["recipient_revision"]
     assert body == dict(
         activity="chat",
         prompt=item.user.nodes[0].prompt,
@@ -170,6 +192,12 @@ def _snapshot(app, facts, record, fixed):
             assert c.pop("material_id") == pinned["material_id"] and c.pop("passage_id")
             assert c["version"] == pinned["version"] and c["opened"]
         citations.append(c)
+    if cid == "B01":
+        assert len(app.materials) == 33
+        (book,) = citations
+        assert book["page"] == 2 and "MICA730" in book["quote"] and "MICA730" in delivery["answer"]
+        if "run" in record:
+            assert record["opened"] == {"page": 2, "quote": book["quote"]}
     if cid == "F01":
         assert [c["page"] for c in citations if c["kind"] == "passage"] == [42]
         (effect,) = delivery["effects"]
@@ -197,6 +225,8 @@ def _snapshot(app, facts, record, fixed):
     assert verdict.independent == "pass" and verdict.delivered, verdict
     return dict(
         body=body,
+        revision=task["goal_revision"],
+        calls=len(facts.sent),
         command=command,
         status=record.get("status"),
         wait=pending.get("kind"),
@@ -221,7 +251,7 @@ def _snapshot(app, facts, record, fixed):
     )
 
 
-@pytest.mark.parametrize("cid", ["F01", "A03", "D01", "H02"])
+@pytest.mark.parametrize("cid", ["F01", "A03", "D01", "H02", "B01"])
 def test_ui_and_batch(root, published, cid):
     if not (REPO / "web/dist/index.html").is_file():
         if os.environ.get("STUDYROUTE_REQUIRE_BROWSER"):

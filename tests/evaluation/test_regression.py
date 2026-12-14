@@ -12,14 +12,14 @@ from evaluation.fixed_model import fixed_batch, fixed_model
 from evaluation.reference_model import SCRIPTS, Reply, offline_reply, write
 from evaluation.test_journal import root as root
 from evaluation.test_runner import loopback_only as loopback_only
+from native_chat import NativeResponder, NativeScript, from_passage
 from test_activity_runs import observed
-from test_chat_tool_planning import ModelScript, setup
-from test_library_revocation import search, setup_library
+from test_agent_loop import call
+from test_chat_tool_planning import setup
+from test_library_revocation import setup_library
 from test_source_library_workflow import finish, submit
 from test_tool_effects import choice
 from test_workspace_files import base, seed, set_access
-from test_workspace_writes import plans
-from test_workspace_writes import write as edit
 
 from evals.__main__ import _parser, _selection, main
 from evals.journal import Journal
@@ -59,12 +59,26 @@ def incident(workspace, *, wrong=True, prompt="只覆写" + PRIVATE[0]):
     pid, _, _ = setup(workspace, None)
     fids = [seed(workspace, pid, path, SOURCE) for path in PRIVATE]
     trace = TraceConsole(TraceStore(workspace))
-    script = plans(edit("overwrite", PRIVATE[int(wrong)], "PRIVATE_NEW_CANARY"))
+
+    def overwrite(packet):
+        if not packet["tool_results"]:
+            return call(
+                "write",
+                "write_file",
+                operation="overwrite",
+                path=PRIVATE[int(wrong)],
+                content="PRIVATE_NEW_CANARY",
+            )
+        return dict(text="已核对变更。", citations=[])
+
+    script = NativeResponder(overwrite)
     with chat_client(workspace, base(pid), script=script, local_trace=trace) as client:
         trace.handle(f"on {pid} {SESSION}")
         tid = submit(client, base(pid), "write-note", session_id=SESSION, prompt=prompt)
         url = base(pid) + "/runs/activity/" + tid
-        pending = observed(client, url, "waiting")["chat_runtime"]["pending"]
+        waiting = observed(client, url, "waiting")
+        assert waiting["task_id"]
+        pending = waiting["chat_runtime"]["pending"]
         client.post(url + "/tool-response", json=choice(pending)).raise_for_status()
         finish(client, base(pid), tid)
         marker = mark(trace, pid, tid)
@@ -113,7 +127,7 @@ def test_fresh_process_rechecks_and_exports_only_aliases(root, isolated):
     for secret in (*secrets, str(isolated), marker.name, json.loads(traced)["ticket"]):
         assert secret not in path.read_text()
     assert all(secret not in traced for secret in secrets)
-    with chat_client(isolated, base(pid), local_trace=trace) as client:
+    with chat_client(isolated, base(pid), script=NativeScript([]), local_trace=trace) as client:
         set_access(client, pid, False)
         cli("draft", marker, code=2)
         assert "marker-" not in trace.handle(f"mark {pid} {SESSION} {tid}")
@@ -138,7 +152,13 @@ def test_clear_wrong_installation_and_tamper_fail_closed(root, isolated, monkeyp
 def test_library_revoked_between_mark_and_draft(root, isolated, capsys):
     pid, _, _ = setup_library(isolated)
     trace = TraceConsole(TraceStore(isolated))
-    with chat_client(isolated, base(pid), script=ModelScript(search), local_trace=trace) as c:
+
+    def search(packet):
+        if not packet["searches"]:
+            return call("lookup", "search_materials", query="quartzsignal")
+        return from_passage(packet)
+
+    with chat_client(isolated, base(pid), script=NativeResponder(search), local_trace=trace) as c:
         tid = submit(c, base(pid), "query", session_id=SESSION, prompt="Find quartzsignal")
         finish(c, base(pid), tid)
         marker = mark(trace, pid, tid)
@@ -413,11 +433,17 @@ def test_no_model_or_transport_for_program(root, monkeypatch):
 
 def test_draft_with_missing_web_route_preserves_authorized_trace(root, isolated, capsys):
     from test_chat_tool_planning import set_web
-    from test_chat_web_sources import PROMPT, ROW, plan_web
+    from test_chat_web_sources import PROMPT, QUOTE, ROW
 
     pid, _, _ = setup(isolated, None)
     trace = TraceConsole(TraceStore(isolated))
-    script = ModelScript(plan_web)
+
+    def plan_web(packet):
+        if not packet["tool_results"]:
+            return call("web", "search_web_summaries", query="North Quay")
+        return dict(text=QUOTE, citations=[dict(web_id="web-1", quote=QUOTE)])
+
+    script = NativeResponder(plan_web)
     with chat_client(
         isolated, base(pid), script=script, web=lambda _: [ROW], local_trace=trace
     ) as c:
@@ -428,7 +454,10 @@ def test_draft_with_missing_web_route_preserves_authorized_trace(root, isolated,
         marker = mark(trace, pid, tid)
         command = f"show {pid} {SESSION} {tid}"
         before = trace.handle(command)
-        assert "search_web_summaries" in before and PROMPT in before
+        assert script.packets[0]["prompt"] == PROMPT
+        # Native traces retain operational evidence, never the underlying message.
+        assert "search_web_summaries" in before and PROMPT not in before
+        assert json.loads(before)["请求标识"] == "public"
         local(capsys, "draft", marker, code=2)
         assert trace.handle(command) == before
         assert marker.is_file() and not list(root.rglob("*.json"))

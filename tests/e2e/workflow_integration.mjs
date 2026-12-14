@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -16,23 +16,19 @@ const data = await mkdtemp(join(tmpdir(), 'zhibu-wf-integration-'));
 const server = spawn(process.env.ZHIBU_PYTHON || join(repo, '.venv/bin/python'),
   ['-B', join(repo, 'tests/e2e/integration_fixture.py'), data], {
     cwd: repo,
-    env: {...process.env, PYTHONPATH: join(repo, 'src'), ZHIBU_WEB_DIR: join(repo, 'web/dist')},
+    env: {...process.env, PYTHONPATH: [join(repo, 'src'), join(repo, 'tests')].join(delimiter), ZHIBU_WEB_DIR: join(repo, 'web/dist')},
     stdio: ['ignore', 'pipe', 'inherit'],
   });
 const closed = once(server, 'exit');
 let browser;
 try {
-  const { value: base } = await createInterface({input: server.stdout})[Symbol.asyncIterator]().next();
+  const { value: seed } = await createInterface({input: server.stdout})[Symbol.asyncIterator]().next();
+  const {base, pid, mat} = JSON.parse(seed);
   assert.match(base || '', /^http:\/\/127\.0\.0\.1:\d+$/);
   browser = await chromium.launch({headless: true, chromiumSandbox: true});
   const page = await browser.newPage();
   page.setDefaultTimeout(12000);
   await page.context().route(url => url.origin !== base, route => route.abort('blockedbyclient'));
-  const create = await page.request.post(base + '/api/projects', {data: {
-    title: '叶片观测', goal: '解释叶片观测条件',
-  }});
-  assert.equal(create.status(), 201);
-  const pid = (await create.json()).id;
   const api = base + '/api/projects/' + pid;
   const openView = view => page.goto(base + '/#/projects/' + pid + '/' + view);
   const get = async path => {
@@ -49,7 +45,7 @@ try {
   };
   const original = '同一株植物的两次叶片观测需要记录光照条件。';
   const replacement = '同一株植物的两次叶片观测需要记录土壤湿度。';
-  const mat = await upload(original);
+  assert.ok((await get("/materials")).some(m => m.id === mat.id && m.version === mat.version));
   const button = name => page.getByRole('button', {name, exact: true});
   const chooseRun = page.getByLabel('已保存活动');
   const activityGroup = page.getByRole('group', {name: '创建活动'});
@@ -71,13 +67,17 @@ try {
       button('创建活动').click(),
     ]);
     assert.equal(response.status(), 202, await response.text());
-    const {run_id:id} = await response.json();
+    const {run_id:id, task_id:task} = await response.json();
+    if (kind === "chat") assert.ok(task);
     await expect(chooseRun).toHaveValue(id);
     return id;
   };
 
   const chat = await start('chat', '叶片观测记录什么？');
   await runState(chat, 'completed');
+  const initial = await get('/activities/' + chat);
+  assert.equal(initial.output.sources[0].version, mat.version);
+  assert.equal(initial.output.sources[0].quote, original);
   const research = await start('research', '核查叶片观测的对照资料');
   await runState(research, 'partial');
   const beforeRetry = await get('/activities/' + research);
@@ -147,7 +147,15 @@ try {
   assert.equal(revised.id, mat.id);
   assert.notEqual(revised.version, mat.version);
   await openView('activities');
-  for (const [id, kind, originalText] of [[chat, '资料问答', original], [solve, '分步解题', original], [research, null, original]]) {
+  const redacted = await get('/activities/' + chat);
+  assert.equal(redacted.output.kind, 'insufficient_evidence');
+  assert.deepEqual(redacted.output.sources, []);
+  assert.ok(!JSON.stringify(redacted.output).includes(original));
+  assert.ok(!JSON.stringify(redacted.output).includes(replacement));
+  await chooseRun.selectOption(chat);
+  await expect(page.getByText(redacted.output.text, {exact:true})).toBeVisible();
+  await expect(page.getByText(original, {exact:true})).toHaveCount(0);
+  for (const [id, kind, originalText] of [[solve, '分步解题', original], [research, null, original]]) {
     await chooseRun.selectOption(id);
     if (kind) await button('打开' + kind + '内容').click();
     const saved = await get('/activities/' + id);

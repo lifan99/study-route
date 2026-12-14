@@ -49,7 +49,7 @@ def upload(c, pid, name=NAME, raw=b"local"):
 
 
 def routine(root, pid, script):
-    return chat_client(root, base(pid), script=script, chat_tool_protocol=3)
+    return chat_client(root, base(pid), script=script)
 
 
 def get_effect(c, run, state="completed"):

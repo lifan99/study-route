@@ -8,18 +8,20 @@ from pathlib import Path
 
 import uvicorn
 from fastapi.responses import JSONResponse
-from test_chat_read_tools import request_tool
-from test_chat_tool_planning import ModelScript, counting_gateway
+from native_chat import NativeResponder
+from test_agent_loop import call
+from test_chat_tool_planning import counting_gateway
 from test_materials import pdf_bytes
 from test_mixed_evidence import supported
-from test_public_search import PROMPT, web
+from test_native_protocol import choice
+from test_public_search import PROMPT
 from test_tool_waits import ask
 from test_web_fetch import OFFICIAL, Fake, page
-from test_workspace_writes import write
 
 from study_route.app import create_app
 from study_route.db import connect
 from study_route.materials import editions
+from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 from study_route.source_library import catalog
 
 BOOK = "Reuse connections in a pool."
@@ -30,7 +32,6 @@ FAILED = "保存为《回执.md》。"
 REVOKE = "请公开搜索 FastAPI"
 NAME = "连接管理.md"
 SUMMARY = {"title": "FastAPI", "url": OFFICIAL, "text": "Guide to database sessions."}
-FINISH = {"action": "answer", "source_required": False}
 
 
 def seed(root):
@@ -61,50 +62,49 @@ def refs(packet):
     ]
 
 
-def plan(packet, _script):
+def plan(packet):
     prompt = packet["prompt"]
     previous = packet["tool_results"]
     if prompt == FAILED:
-        return FINISH if previous else write(path="回执.md", content="已提交")
+        if previous:
+            return choice(finish="length", content="截断")
+        return call("save", "write_file", operation="create", path="回执.md", content="已提交")
     if prompt == REVOKE:
-        return ask() if previous else web("FastAPI")
-    if prompt not in (PROMPT, CONFLICT):
-        return FINISH
+        if previous:
+            return call("wait", "ask_user", **ask()["arguments"])
+        return call("query", "search_web_summaries", query="FastAPI")
+    assert prompt in (PROMPT, CONFLICT)
     conflict = prompt == CONFLICT
-    if conflict and not previous:
-        return ask()
-    step = len(previous) - int(conflict)
-    if step == 0:
-        decision = request_tool("search_materials", query="connections")
-        if not conflict:
-            decision["update_plan"] = {
-                "steps": ["查询教材", "搜索官网", "阅读正文", "追读链接", "保存文件"]
-            }
-    elif step == 1:
-        decision = web("FastAPI")
-    elif step in (2, 3) and len(previous) < 4:
-        source = previous[-1]["data"]
-        link = source["hits" if step == 2 else "links"][0]["id"]
-        decision = request_tool("web_fetch", link_id=link)
-    elif len(previous) == 4:
-        decision = write(
-            path=NAME, content=("甲版对比\n" if conflict else "") + RESULT, citations=refs(packet)
+    if not previous:
+        if conflict:
+            return call("confirm", "ask_user", **ask()["arguments"])
+        return call(
+            "steps",
+            "update_plan",
+            steps=["查询教材", "搜索官网", "阅读正文", "追读链接", "保存文件"],
         )
-    else:
-        decision = FINISH
-    return decision | {"source_required": True}
-
-
-def answer(packet):
-    if packet["prompt"] == FAILED:
-        return {"malformed": "failure after commit"}
-    if packet["prompt"] in (PROMPT, CONFLICT):
-        return {"text": RESULT, "citations": refs(packet)}
-    return {"text": "普通回答。", "citations": []}
+    if len(previous) == 1:
+        return call("search", "search_materials", query="connections")
+    if len(previous) == 2:
+        return call("public", "search_web_summaries", query="FastAPI")
+    if len(previous) == 3 or (len(previous) == 4 and not conflict):
+        source = previous[-1]["data"]
+        link = source["hits" if len(previous) == 3 else "links"][0]["id"]
+        return call(f"fetch-{len(previous)}", "web_fetch", link_id=link)
+    if previous[-1]["tool"] != "write_file":
+        return call(
+            "write",
+            "write_file",
+            operation="create",
+            path=NAME,
+            content=("甲版对比\n" if conflict else "") + RESULT,
+            citations=refs(packet),
+        )
+    return dict(text=RESULT, citations=refs(packet))
 
 
 def fixed_model():
-    return ModelScript(plan, answer=answer, verify=lambda _: supported([0], [1]))
+    return NativeResponder(plan, verify=lambda _: supported([0], [1]))
 
 
 def serve(root, engine):
@@ -119,6 +119,7 @@ def serve(root, engine):
         app = create_app(
             root,
             runtime_v2=True,
+            chat_tool_protocol=NATIVE_TOOL_PROTOCOL,
             chat_gateway=counting_gateway(pid, [], model, searches),
             chat_web_transport=transport,
         )

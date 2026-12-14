@@ -72,7 +72,7 @@ try {
   const page = await browser.newPage({
     viewport: { width: 1280, height: 920 },
   });
-  if (migrationDev) {
+  if (migrationDev || learningSubmitRetry) {
     await page.context().route("**/*", route =>
       new URL(route.request().url()).origin === url
         ? route.continue() : route.abort("blockedbyclient"));

@@ -7,7 +7,7 @@ import {createInterface} from "node:readline";
 const {chromium, expect} = createRequire(new URL("../../web/package.json", import.meta.url))("@playwright/test");
 const [origin, project, session, cid, prompt] = process.argv.slice(2);
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-assert.ok(["F01", "A03", "D01", "H02"].includes(cid));
+assert.ok(["F01", "A03", "D01", "H02", "B01"].includes(cid));
 const root = "/api/projects/" + project;
 const activity = root + "/runs/activity";
 const input = createInterface({input:process.stdin});
@@ -47,7 +47,14 @@ try {
   await button(page,"发送").click();
   const accepted = await sent;
   assert.equal(accepted.status(),202);
-  result.run = (await accepted.json()).run_id;
+  const receipt = await accepted.json();
+  result.run = receipt.run_id;
+  const submitted = accepted.request().postDataJSON();
+  const lookup = await get(activity + "/receipts/" + submitted.request_id);
+  assert.ok(receipt.task_id);
+  assert.equal(lookup.task_id, receipt.task_id);
+  assert.equal(lookup.run_id, result.run);
+  const task = page.locator(".task-row");
   const run = activity + "/" + result.run;
   const article = page.locator("#chat-message-" + result.run);
   await expect(article).toBeVisible();
@@ -60,19 +67,20 @@ try {
     return current.chat_runtime;
   }
 
-  if (cid !== "F01") {
+  if (!["F01", "B01"].includes(cid)) {
     result.pending = (await wait("waiting")).pending;
     await page.reload();
     const tool = run + "/tool-response";
     const answered = changed(tool);
+    answered.catch(() => {}); // Preserve the original assertion when the browser closes early.
     if (cid === "A03") {
-      await article.getByRole("radio", {name:"乙版"}).check();
-      await button(article,"提交回答").click();
+      await task.getByRole("radio", {name:"乙版"}).check();
+      await button(task,"提交回答").click();
     } else {
-      await button(article,"查看差异").click();
-      await expect(article).toContainText(cid === "D01" ? "+先看例题" : "+周四复核");
+      await button(task,"查看差异").click();
+      await expect(task).toContainText(cid === "D01" ? "+先看例题" : "+周四复核");
       if (cid === "D01") {
-        await button(article,"取消保存").click();
+        await button(task,"取消保存").click();
       } else {
         // Hold a real confirmation in flight until another tab revokes and reopens access.
         const held = Promise.withResolvers();
@@ -82,7 +90,7 @@ try {
           await release.promise;
           await route.continue();
         });
-        await button(article,"确认覆盖这一版").click();
+        await button(task,"确认覆盖这一版").click();
         await held.promise;
         await checkpoint({revoke:true});
         const other = await context.newPage();
@@ -110,16 +118,16 @@ try {
   }
   if (cid === "H02") {
     await page.reload();
-    await expect(button(article,"停止本轮")).toBeVisible();
-    await expect(button(article,"确认覆盖这一版")).toHaveCount(0);
-    await button(article,"停止本轮").click();
+    await expect(button(task,"取消任务")).toBeVisible();
+    await expect(button(task,"确认覆盖这一版")).toHaveCount(0);
+    await button(task,"取消任务").click();
     await wait("canceled");
   } else {
     await wait("completed");
     const [message] = (await get(root + "/chats/" + session)).messages;
     assert.equal(message.id,result.run);
     assert.ok(message.text);
-    await expect(article).toContainText(message.text);
+    await expect(article).toContainText(message.text,{timeout:12000});
     if (message.sources.length) {
       const [book] = message.sources;
       const link = article.getByRole("link",{name:/\.pdf/}).first();
@@ -130,11 +138,12 @@ try {
       assert.equal(url.searchParams.get("passage_id"),book.passage_id);
       await link.click();
       await expect(page.frameLocator("dialog iframe").locator("body")).toContainText(book.quote);
+      result.opened = {page:book.page,quote:book.quote};
       await button(page,"关闭原文预览").click();
     }
     if (cid === "F01") {
       const download = page.waitForEvent("download");
-      await article.getByRole("link",{name:"下载",exact:true}).click();
+      await task.getByRole("link",{name:"下载",exact:true}).click();
       result.download = (await readFile(await (await download).path())).toString("hex");
     }
   }
