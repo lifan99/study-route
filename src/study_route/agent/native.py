@@ -53,20 +53,32 @@ def _finite(value: str) -> float:
     return number
 
 
-def _check_argument_depth(arguments: dict) -> None:
-    # JSON decoding can accept deeper structures than a subsequent dataclass
-    # copy or checkpoint comparison. Bound containers before any recursive use.
-    pending = [(arguments, 1)]
-    while pending:
-        node, depth = pending.pop()
-        if depth > 64:
-            raise ModelFailure("model_output_invalid")
-        children = node.values() if isinstance(node, dict) else node
-        pending.extend((v, depth + 1) for v in children if isinstance(v, (list, dict)))
+def _check_argument_depth(raw: str) -> None:
+    # Check the wire before decoding. Incomplete containers or trailing junk
+    # must not turn a depth violation into a correctable JSON syntax error.
+    depth = 0
+    quoted = escaped = False
+    for char in raw:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in "[{":
+            depth += 1
+            if depth > 64:
+                raise ModelFailure("model_output_invalid")
+        elif char in "]}":
+            depth = max(0, depth - 1)
 
 
 def _arguments(raw: str) -> dict | None:
     """Only ordinary JSON syntax errors may be corrected. Never chain the source text."""
+    _check_argument_depth(raw)
     try:
         arguments = json.loads(
             raw, object_pairs_hook=unique_fields, parse_float=_finite, parse_constant=_finite
@@ -77,7 +89,6 @@ def _arguments(raw: str) -> dict | None:
         arguments = None
     if not isinstance(arguments, dict):
         raise ModelFailure("model_output_invalid")
-    _check_argument_depth(arguments)
     return arguments
 
 

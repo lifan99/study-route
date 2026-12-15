@@ -80,6 +80,20 @@ def test_ordered_group(effort):
         pytest.param(
             proposal(arguments='{"p":' + "[" * 64 + "1" + "]" * 64 + "}"), {}, None, id="depth"
         ),
+        pytest.param(
+            proposal(arguments='{"p":' + "[" * 64 + "1" + "]" * 64 + "}!"),
+            {},
+            None,
+            id="depth-trailing",
+        ),
+        pytest.param(proposal(arguments='{"p":' + "[" * 64), {}, None, id="depth-incomplete"),
+        pytest.param(proposal(arguments='{"p":' + "[" * 63), {}, FORMAT, id="depth-at-limit"),
+        pytest.param(
+            proposal(arguments=json.dumps({"p": 'private " \\' + "[{" * 64}) + "!"),
+            {},
+            FORMAT,
+            id="depth-quoted",
+        ),
         pytest.param(proposal(name="private-unknown"), {}, None, id="unknown-tool"),
         pytest.param(proposal(), {"function_call": {"name": "private"}}, None, id="conflict"),
         pytest.param(proposal(), {"server_tool_calls": [{}]}, None, id="server-tool"),
@@ -109,6 +123,12 @@ def test_bad_group_zero_effects(bad, fields, issue):
     ask(model, follow_group(packet, prefix, [{"status": "fake"}]))
     assert [m["role"] for m in script.requests[1]["messages"]] == ["system", "user"]
     assert "private" not in json.dumps(script.requests[1])
+
+
+def test_argument_depth_at_limit_ignores_escaped_quotes_and_brackets():
+    raw = '{"p":' + "[" * 63 + json.dumps('private " \\' + "[{" * 64) + "]" * 63 + "}"
+    batch = decode(choice(proposal(arguments=raw)), specs, frozenset())
+    assert batch.calls[0].arguments == json.loads(raw)
 
 
 @pytest.mark.parametrize("backwards", [False, True])
