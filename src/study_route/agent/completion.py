@@ -1,5 +1,6 @@
 """Evidence checks for the proposed answer. No storage, dispatch or authorization."""
 
+import re
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
@@ -297,11 +298,19 @@ def assess(goal: dict, facts: tuple[ToolFact, ...], review: dict | None) -> Deci
         if omitted:
             needs_review = True
     if missing:
-        # Both explicit gaps and omissions can name a closed action. A
-        # misleading declaration cannot undo the host's matching receipt.
-        closed = {r["quote"] for r in goal.get("required_effects", ())}
-        closed.update(item["quote"] for item in items if item["kind"] == "effect")
-        remaining = tuple(dict.fromkeys(q for q in missing if q not in closed))
+        # A declaration may span the whole task. Even the host's write request
+        # can include preceding comparison clauses. Only suppress a gap that
+        # points unambiguously to the final, confirmed action clause.
+        closed = [
+            re.split(r"[，。；,;\n]", request["quote"])[-1]
+            for request in goal.get("required_effects", ())
+            if request["quote"] in current
+        ]
+        remaining = tuple(
+            q
+            for q in dict.fromkeys(missing)
+            if current.find(q) != current.rfind(q) or not any(q in clause for clause in closed)
+        )
         if not remaining:
             return unreported
         return Decision(

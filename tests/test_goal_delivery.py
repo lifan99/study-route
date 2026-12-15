@@ -126,6 +126,7 @@ def test_completion_gap_reason(tmp_path):
     for review in (
         DONE | {"missing": ["整理计划"]},
         DONE | {"missing": ["追加一行", "整理计划"]},
+        DONE | {"missing": ["追加", "整理计划"]},
         {"items": [], "missing": ["整理计划"]},
     ):
         decision = assess(goal, (fact,), review)
@@ -133,6 +134,38 @@ def test_completion_gap_reason(tmp_path):
         assert decision.reason == "work_missing"
     omitted = assess(goal | {"items": [APPEND, PLAN]}, (fact,), DONE)
     assert omitted.reason == "work_missing" and omitted.missing == ("整理计划",)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "direct", "gaps", "expected"),
+    [
+        ("追加一行，再整理计划", False, ["追加"], ()),
+        (
+            "追加一行，再解释追加的含义",
+            False,
+            ["追加", "解释追加的含义"],
+            ("追加", "解释追加的含义"),
+        ),
+        ("追加一行，再整理计划", False, ["整理计划"], ("整理计划",)),
+        ("比较甲乙，说明变化，把结果追加到笔记.md", True, ["说明变化", "追加"], ("说明变化",)),
+    ],
+)
+def test_completion_closed_quote(tmp_path, prompt, direct, gaps, expected):
+    from study_route.agent.completion import assess
+
+    service, owner, host = admitted(tmp_path, prompt)
+    # A declaration can cover more than the action proven by the receipt.
+    assert call(host, "declare_goal", items=[APPEND | {"quote": prompt}]).complete
+    if direct:
+        fact = call(host, "write_file", operation="append", path="笔记.md", content="增加")
+        assert fact.status == "applied"
+    else:
+        _, host, fact = append(service, owner, host)
+    with closing(service.open_db()) as db:
+        goal = host.review_goal(db) | {"answer": "已追加"}
+    decision = assess(goal, (fact,), done(prompt) | {"missing": gaps})
+    assert decision.missing == expected
+    assert decision.reason == ("work_missing" if expected else "review_missing")
 
 
 def test_completion_gap_reason_for_read_coverage():
