@@ -48,7 +48,8 @@ class ArgumentRepairs:
         self.identified: set[str] = set()
         self.exhausted: set[str] = set()
         self.ambiguous: set[str] = set()
-        self._group_reads: set[tuple[str, str]] = set()
+        self._group_reads: dict[tuple[str, str], set[str]] = {}
+        self._page_gaps: dict[str, dict[tuple[str, int], str]] = {}
 
     @property
     def unread(self):
@@ -75,9 +76,13 @@ class ArgumentRepairs:
             # This target spent its chance under the original omission key.
             self.identified.add(exact)
 
-    def refused(self, run, tool, key):
+    def refused(self, run, node, item):
+        tool, key = item["tool"], item["correction_key"]
         unresolved = self.unresolved.setdefault(tool, set())
         active = unresolved & run.corrections
+        if target := item.get("page_target"):
+            self._page_gaps.setdefault(key, {})[node, item["ordinal"]] = target
+            unresolved.add(key)
         anonymous = key == self.anonymous.get(tool) or key == _anonymous(run, tool)
         if anonymous and len(active) > 1:
             # An already charged anonymous key is still only one candidate.
@@ -108,19 +113,40 @@ class ArgumentRepairs:
             exact = _key(run, tool, "file:" + fact.data["file_id"])
         elif fact.kind == "material_page" and "page_ref" in fact.data:
             exact = _key(run, tool, "material:" + fact.data["page_ref"]["material_id"])
-        if exact and fact.complete:
-            self._group_reads.add((tool, exact))
-        if exact in active and exact in run.corrections:
+        if exact and (fact.complete or exact in run.corrections):
+            covered = self._group_reads.setdefault((tool, exact), set())
+            if fact.kind == "material_page":
+                ref = fact.data["page_ref"]
+                covered.add(run.host.page_target(ref["material_id"], ref["version"], ref["page"]))
+                if exact in run.corrections:
+                    covered.add(run.host.page_target(ref["material_id"], ref["version"], None))
+        if exact in active and exact in run.corrections and exact not in self._page_gaps:
             self._resolve(tool, exact)
         elif self.anonymous.get(tool) in active & run.corrections and exact not in run.corrections:
             self._identify(tool, exact)
 
-    def finish(self):
+    def finish(self, run):
         # An exact read can precede or follow a sibling's missing arguments.
         # Reconcile at the same decision boundary on first execution and replay.
-        for tool, key in self._group_reads:
-            if key in self.unresolved.get(tool, ()) and key not in self.exhausted:
+        matched = set()
+        for (tool, key), covered in self._group_reads.items():
+            if key not in self.unresolved.get(tool, ()) or key in self.exhausted:
+                continue
+            # A single material repair can include multiple independent pages.
+            gaps = self._page_gaps.get(key, {})
+            for position, target in list(gaps.items()):
+                if target in covered:
+                    matched.add(position)
+                    del gaps[position]
+            if not gaps:
                 self._resolve(tool, key)
+        if matched:
+            run.feedback[run.sent_feedback :] = [
+                entry
+                for entry in run.feedback[run.sent_feedback :]
+                if (entry[0], entry[1]["ordinal"]) not in matched
+            ]
+            run.pairs = None
         self._group_reads.clear()
         self.exhausted.update(self.ambiguous)
         self.ambiguous.clear()
@@ -162,12 +188,14 @@ def _binding(run, call, item, state, host, after_read):
     try:
         bound = run.catalog.bind(definition, call.arguments, context)
     except ToolInputInvalid as exc:
+        page_target = run.host.rejected_page(call, state)
         return refused(
             "invalid_arguments",
             tool=call.name,
             correction_key=key or run.repairs.key(run, call, state),
             missing=list(exc.missing),
             replayable=exc.missing_only,
+            **({"page_target": page_target} if page_target else {}),
         )
     except ToolRejected as exc:
         bound = interaction_tools.clarification(run.catalog, context, exc.question)
@@ -206,7 +234,7 @@ def blocked(run: _Run, node, item, *, step=None):
             ):
                 raise Failure("model_output_invalid")
             feedback["missing"] = item["missing"]
-            used = run.repairs.refused(run, item["tool"], item["correction_key"])
+            used = run.repairs.refused(run, node, item)
             if step is not None:
                 run.ex.record_issue(step, "bind", reason, int(used))
             if used:
@@ -305,11 +333,11 @@ def advance(run: _Run, plan: dict, step: str, window: NativeWindow) -> Outcome |
             stop = outcome
         else:
             continued = True
-    run.repairs.finish()
     if len(pairs) == len(group):
         run.pairs = tuple(pairs)
     else:
         run.exchange.take(None, None)
+    run.repairs.finish(run)
     if not continued:
         if all(i in run.denied for i in range(len(group))):
             raise Failure("model_output_invalid", stage="native")

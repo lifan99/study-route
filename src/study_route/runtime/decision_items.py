@@ -140,10 +140,16 @@ def items(plan: dict) -> tuple[dict, ...]:
                 _invalid()
             _binding(item)
         elif state == "blocked":
-            if item.keys() - _IDENTITY - {"blocked", "correction_key", "missing"}:
+            if item.keys() - _IDENTITY - {"blocked", "correction_key", "missing", "page_target"}:
                 _invalid()
             _blocked(item)
-            if {"correction_key", "missing"} & item.keys():
+            if "page_target" in item and (
+                item.get("tool") != "read_material_page"
+                or not isinstance(item["page_target"], str)
+                or not re.fullmatch("[0-9a-f]{64}", item["page_target"])
+            ):
+                _invalid()
+            if {"correction_key", "missing", "page_target"} & item.keys():
                 key, missing = item.get("correction_key"), item.get("missing")
                 if (
                     item["blocked"] != "invalid_arguments"

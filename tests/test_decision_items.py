@@ -432,6 +432,28 @@ def test_authorization_loss_does_not_make_a_corrupt_decision(task):
         dict(state="blocked", blocked="duplicate_plan", tool=["update_plan"]),
         dict(state="blocked", blocked=[]),
         dict(state="skipped", blocked="duplicate_plan"),
+        dict(
+            state="blocked",
+            blocked="invalid_arguments",
+            tool="read_material_page",
+            page_target="a" * 64,
+        ),
+        dict(
+            state="blocked",
+            blocked="invalid_arguments",
+            tool="read_material_page",
+            correction_key="a" * 64,
+            missing=[],
+            page_target="not a digest",
+        ),
+        dict(
+            state="blocked",
+            blocked="invalid_arguments",
+            tool="read_file",
+            correction_key="a" * 64,
+            missing=[],
+            page_target="b" * 64,
+        ),
     ],
 )
 def test_bad_blocked_shape_rolls_back_binding(task, malformed):

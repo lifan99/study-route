@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from study_route.activities import chat_context
 from study_route.agent.runtime import encode_context
 from study_route.materials import library, pages
 from study_route.tools import ToolDefinition, ToolResult, TurnView
@@ -166,6 +167,9 @@ def read_page(bound, execution):
         if passage_id:
             return {"refs": [], "information": {"status": "unavailable"}}
         args = bound.arguments
+        mid = args["material_id"]
+        if mid in editions:
+            chat_context.check_current_editions(db, editions, {mid})
         fallback = args["view"] == "image" and not (editions.pin and editions.pin.vision)
         result = pages.read_page(
             db, editions, args["material_id"], args["page"], "text" if fallback else args["view"]

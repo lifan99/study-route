@@ -390,7 +390,7 @@ class _Run:
                     stop = outcome
                 else:
                     continued = True
-            self.repairs.finish()
+            self.repairs.finish(self)
             if latest and stop and not continued:
                 return stop
         if previous != self.ex.tid:

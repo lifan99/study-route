@@ -568,12 +568,17 @@ def check_task_editions(db, ctx, refs):
             mids.add(mid)
     if not mids:
         return {}
+    return check_current_editions(db, ctx["editions"], mids)
+
+
+def check_current_editions(db, editions, mids):
+    """New task inputs must still be current, even when the historic pin remains readable."""
     rows = db.execute(
         """SELECT id,version FROM current_materials
                        WHERE id IN (SELECT value FROM json_each(?))""",
         (json.dumps(sorted(mids)),),
     )
     actual = dict(rows)
-    if actual != {mid: ctx["editions"].get(mid) for mid in mids}:
+    if actual != {mid: editions.get(mid) for mid in mids}:
         raise Failure("scope_changed")
     return actual

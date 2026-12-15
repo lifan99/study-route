@@ -968,3 +968,146 @@ def test_answer_repair_takeover_uses_only_dispatched_feedback(tmp_path, monkeypa
     assert "PRIVATE" not in str(script.requests) + str(saved) + str(plan(tmp_path, 1))
     assert not reads(tmp_path)
     assert [len(k) for k in charges(tmp_path)] == ([1, 1] if mixed else [1])
+
+
+@pytest.mark.parametrize("takeover", [False, True])
+@pytest.mark.parametrize("case", ["other", "same", "repair", "both", "wrong_repair"])
+def test_material_repair_matches_only_the_requested_page(tmp_path, monkeypatch, takeover, case):
+    from native_chat import NativeResponder, from_passage
+    from test_chat_support import _capture_services, _take_over
+    from test_materials import pdf_bytes
+
+    from study_route.materials.editions import put
+
+    pid, lid, _ = setup_library(tmp_path)
+    with closing(connect(tmp_path)) as db, db:
+        doc = put(db, tmp_path, lid, "original.pdf", pdf_bytes("Alpha", "Beta"))
+
+    def read(cid, page, **args):
+        return call(cid, "read_material_page", material_id=doc.material_id, page=page, **args)
+
+    def respond(packet):
+        if not packet["tool_results"]:
+            missing = read("bad", 1, view="PRIVATE")
+            valid = read("read-two", 2)
+            if case == "wrong_repair":
+                return missing if len(script.requests) == 1 else valid
+            if case == "same":
+                return batch(valid, read("same", 2, view="PRIVATE"))
+            if case == "both":
+                return batch(missing, read("also-bad", 2, view="PRIVATE"), valid)
+            return batch(missing, valid)
+        if case == "repair" and len(packet["tool_results"]) == 1:
+            return read("read-one", 1)
+        return from_passage(packet)
+
+    script = NativeResponder(respond)
+    services = _capture_services(monkeypatch)
+    with chat_client(
+        tmp_path, base(pid), [doc.material_id], script=script, start_worker=False
+    ) as client:
+        run = submit(client, base(pid), spec("page-match", "请读指定页"))
+        (service,) = services
+        owner = service.claim()
+        result = service.execute(owner)
+        if takeover:
+            owner = _take_over(service, owner)
+            result = service.execute(owner)
+        assert service.finish(owner, result)
+        page = observed(client, run, "completed")
+        saved = output(client, run)
+    incomplete = case in ("other", "both", "wrong_repair")
+    assert page["reason"] == ("partial" if incomplete else None)
+    assert ("未能读取" in saved["text"]) is incomplete
+    assert "Beta" in saved["text"]
+    assert [src["page"] for src in saved["sources"]] == [2]
+    assert "PRIVATE" not in str(plan(tmp_path)) + str(script.requests)
+    assert [i["ordinal"] for i in script.packets[1].get("tool_feedback", [])] == (
+        [] if case == "same" else [0]
+    )
+    assert [len(group) for group in charges(tmp_path)] == ([] if case == "same" else [1])
+    decisions = 3 if case in ("repair", "wrong_repair") else 2
+    assert script.stages == ["decide"] * decisions + ["verify"]
+    assert [
+        row[0]
+        for row in rows(
+            tmp_path,
+            """
+      SELECT json_extract(checkpoint, '$.information.page_ref.page') FROM runtime_calls
+      WHERE step GLOB 'read.*' ORDER BY rowid""",
+        )
+    ] == ([2, 1] if case == "repair" else [2])
+
+
+@pytest.mark.parametrize(
+    "changed", [{}, {"page": 2}, {"page": 2**40}, {"page": 1, "extra": "PRIVATE"}]
+)
+def test_page_argument_changes_cannot_renew_the_material_repair(tmp_path, changed):
+    from test_materials import pdf_bytes
+
+    from study_route.materials.editions import put
+
+    pid, lid, _ = setup_library(tmp_path)
+    with closing(connect(tmp_path)) as db, db:
+        doc = put(db, tmp_path, lid, "original.pdf", pdf_bytes("Alpha", "Beta"))
+    script = NativeScript(
+        [
+            call("bad", "read_material_page", material_id=doc.material_id, page=1, view="PRIVATE"),
+            call(
+                "again",
+                "read_material_page",
+                material_id=doc.material_id,
+                view="PRIVATE",
+                **changed,
+            ),
+            answer("不应继续"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), [doc.material_id], script=script) as client:
+        run = submit(client, base(pid), spec("page-limit", "请读第 1 页"))
+        page = observed(client, run, "completed")
+    assert page["reason"] == "partial" and len(script.requests) == 2
+    first, second = [plan(tmp_path, n)["items"][0] for n in (0, 1)]
+    assert first["correction_key"] == second["correction_key"]
+    assert charges(tmp_path) == [[first["correction_key"]]]
+    assert "PRIVATE" not in str((first, second, script.requests))
+    assert not reads(tmp_path)
+
+
+@pytest.mark.parametrize("change, after", [("replace", 1), ("replace", 2), ("revoke", 2)])
+def test_material_repair_requires_the_original_authority(tmp_path, change, after):
+    from study_route.materials.editions import put
+
+    pid, lid, doc = setup_library(tmp_path)
+
+    class ChangeScope(NativeScript):
+        def __call__(self, request):
+            result = super().__call__(request)
+            if len(self.requests) == after:
+                if change == "replace":
+                    with closing(connect(tmp_path)) as db, db:
+                        put(db, tmp_path, lid, "private33.txt", b"Replacement")
+                else:
+                    client.put(
+                        base(pid) + "/chat-library-selection/private-chat",
+                        json=dict(mode="none", library_ids=[]),
+                    ).raise_for_status()
+            return result
+
+    script = ChangeScope(
+        [
+            call("bad", "read_material_page", material_id=doc.material_id, page=1, view="PRIVATE"),
+            call("corrected", "read_material_page", material_id=doc.material_id, page=1),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), [doc.material_id], script=script) as client:
+        run = submit(client, base(pid), spec("page-auth", "请读第 1 页"))
+        if change == "replace":
+            assert observed(client, run, "failed")["reason"] == "scope_changed"
+        else:
+            observed(client, run, "interrupted")
+    assert len(script.requests) == after and not reads(tmp_path)
+    assert [len(group) for group in charges(tmp_path)] == ([1] if after == 2 else [])
+    assert all(
+        value not in str(script.requests) for value in ("PRIVATE", "Replacement", "REV-TEXT")
+    )

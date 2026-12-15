@@ -1091,6 +1091,38 @@ class NativeHost:
                     return "file:" + target
         return None
 
+    @staticmethod
+    def page_target(mid, version, page):
+        return _digest(dict(material_id=mid, version=version, page=page))
+
+    def rejected_page(self, call, state):
+        """A page can narrow what counts as a receipt, never enlarge the repair budget."""
+        mid = call.arguments.get("material_id")
+        if (
+            call.name != "read_material_page"
+            or not isinstance(mid, str)
+            or mid not in state.editions
+        ):
+            return None
+        page = call.arguments.get("page")
+        version = state.editions[mid]
+        ex = self.execution
+        with closing(ex.open_db()) as db:
+            db.execute("BEGIN")
+            editions = self.ports.guard(db, ex.pid, ex.tid, action="send")
+            if not editions or editions.get(mid) != version:
+                raise Failure("scope_changed")
+            chat_context.check_current_editions(db, editions, {mid})
+            if type(page) is int and page >= 1:
+                try:
+                    info = library.edition_info(db, editions, mid, version)
+                except FileNotFoundError:
+                    raise Failure("scope_changed") from None
+                if page <= info["pages"]:
+                    return self.page_target(mid, version, page)
+        # A missing or unverifiable number cannot identify a sibling's page.
+        return self.page_target(mid, version, None)
+
     def tools(self, state, prior, results, required, prompt):
         web = bool(self.frozen.get("web")) and _web_authorized_now(self.execution)
         public = self.ports.public_web(self.frozen)
