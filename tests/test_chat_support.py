@@ -958,3 +958,85 @@ def test_takeover_review_refusal_preserves_the_settled_failure(
             "verify.plan.1.repair",
             dict(stage="verify_shape", reason=reason, used=1),
         )
+
+
+@pytest.mark.parametrize("change", ["revoke", "replace"])
+def test_direct_page_survives_review_budget_until_scope_changes(tmp_path, change):
+    from native_chat import NativeResponder, from_passage
+    from test_agent_loop import call
+    from test_library_revocation import setup_library
+    from test_materials import pdf_bytes
+    from test_workspace_files import base
+
+    from study_route.materials.editions import put
+
+    pid, lid, _ = setup_library(tmp_path)
+    url = base(pid)
+    with closing(connect(tmp_path)) as db, db:
+        doc = put(db, tmp_path, lid, "original.pdf", pdf_bytes("Other", "PRIVATE page two"))
+
+    def respond(packet):
+        if not packet["tool_results"]:
+            return call("read", "read_material_page", material_id=doc.material_id, page=2)
+        return from_passage(packet) | {"text": "DRAFT 不得发布。"}
+
+    script = NativeResponder(respond, verify=lambda _: dict(answers_question=True, checks=[]))
+    options = dict(script=script, gateway_options=dict(max_model_calls=3))
+    with chat_client(tmp_path, url, [doc.material_id], **options) as client:
+        run = submit(client, url, spec("budget-page", "请读第 2 页"))
+        page = observed(client, run, "failed")
+        assert page["reason"] == "budget_exhausted" and page["usage"]["total_tokens"] == 54
+        assert script.stages == ["decide", "decide", "verify"]
+        assert _delivery_issues(tmp_path, run)[-1][1]["stage"] == "verify_coverage"
+
+    tid = run.rsplit("/", 1)[1]
+    with chat_client(tmp_path, url, [doc.material_id], **options) as client:
+
+        def reopen():
+            (saved,) = client.get(url + "/chats/private-chat").raise_for_status().json()["messages"]
+            detail = client.get(url + "/activities/" + tid).raise_for_status().json()
+            assert saved["reason"] == "budget_exhausted" and not saved["sources"]
+            assert "DRAFT" not in str((detail, saved))
+            return saved, detail
+
+        saved, detail = reopen()
+        (step,) = saved["retrieval"]["steps"]
+        (ref,) = step["sources"]
+        assert (step["kind"], ref["page"], ref["version"]) == ("read", 2, doc.version)
+        assert detail["retrieval"] == saved["retrieval"] and detail["reason"] == "budget_exhausted"
+        link = url + f"/materials/{doc.material_id}/versions/{doc.version}/units/2/view"
+        params = dict(turn_id=tid, passage_id=ref["passage_id"])
+        assert "PRIVATE" in client.get(link, params=params).raise_for_status().text
+        # A budget stop without a settled verification failure is insufficient.
+        with closing(connect(tmp_path)) as db, db:
+            checkpoint = db.execute(
+                "SELECT checkpoint FROM runtime_calls WHERE turn_id=? AND step GLOB 'verify.*'",
+                (tid,),
+            ).fetchone()[0]
+            db.execute(
+                """UPDATE runtime_calls SET checkpoint=json_remove(checkpoint,'$.issue')
+                   WHERE turn_id=? AND step GLOB 'verify.*'""",
+                (tid,),
+            )
+        hidden, no_proof = reopen()
+        assert not hidden["retrieval"]["steps"] and no_proof["retrieval"] == hidden["retrieval"]
+        with closing(connect(tmp_path)) as db, db:
+            db.execute(
+                "UPDATE runtime_calls SET checkpoint=? WHERE turn_id=? AND step GLOB 'verify.*'",
+                (checkpoint, tid),
+            )
+        assert reopen()[0]["retrieval"] == saved["retrieval"]
+        if change == "revoke":
+            client.put(
+                url + "/chat-library-selection/private-chat", json=dict(mode="none", library_ids=[])
+            ).raise_for_status()
+        else:
+            with closing(connect(tmp_path)) as db, db:
+                put(db, tmp_path, lid, "original.pdf", pdf_bytes("Other", "Replacement"))
+        saved, detail = reopen()
+        assert not saved["retrieval"]["steps"] and detail["retrieval"] == saved["retrieval"]
+        assert all(
+            x not in str((saved, detail)) for x in ("PRIVATE", "original.pdf", "Replacement")
+        )
+        assert client.get(link, params=params).status_code == 404
+        assert len(script.requests) == 3

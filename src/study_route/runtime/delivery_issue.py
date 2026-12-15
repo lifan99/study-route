@@ -1,5 +1,6 @@
 """Private delivery diagnostics on the original model step, never on a tool result."""
 
+import json
 import sqlite3
 
 from . import ledger, task_budget, task_commands
@@ -61,4 +62,31 @@ def mark(
                  WHERE a.turn_id=c.turn_id AND a.step=c.step
                    AND a.attempt=c.attempts AND a.state='settled')""",
         (stage, reason, used, tid, step),
+    )
+
+
+def failed_review(db: sqlite3.Connection, tid: str) -> bool:
+    """A budget stop alone does not establish that an answer reached review."""
+    row = db.execute(
+        """SELECT c.checkpoint FROM runtime_calls c
+           JOIN runtime_call_attempts a USING(turn_id,step)
+           WHERE c.turn_id=? AND c.step GLOB 'verify.*' AND c.state='completed'
+             AND c.invalidated=0 AND a.attempt=c.attempts AND a.state='settled'
+           ORDER BY c.rowid DESC LIMIT 1""",
+        (tid,),
+    ).fetchone()
+    try:
+        value = json.loads(row[0]) if row else None
+    except (TypeError, ValueError, RecursionError):
+        return False
+    if not isinstance(value, dict):
+        return False
+    stage = value.get("review_error")
+    issue = value.get("issue")
+    return (
+        stage in ("verify_shape", "verify_coverage")
+        and isinstance(issue, dict)
+        and issue.get("stage") == stage
+        and isinstance(issue.get("reason"), str)
+        and issue["reason"] in _REASONS[stage]
     )

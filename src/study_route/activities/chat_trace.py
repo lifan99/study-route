@@ -4,7 +4,7 @@ import json
 import sqlite3
 from typing import TYPE_CHECKING
 
-from study_route.runtime import ledger
+from study_route.runtime import delivery_issue, ledger
 from study_route.runtime.contracts import ReadScope
 from study_route.runtime.gateway import Failure
 from study_route.workspace_files import store as file_store
@@ -110,7 +110,9 @@ def process(
     pinned = ledger.scope(db, tid) if engine == 2 else None
     if pinned is None or gateway is None or not gateway.model_project(pid):
         return {"status": "unrecorded", "steps": []}
-    keep_reads = reason == "unverified_evidence"
+    keep_reads = reason == "unverified_evidence" or (
+        reason == "budget_exhausted" and delivery_issue.failed_review(db, tid)
+    )
     try:
         steps = checked_steps(db, pid, tid, gateway, pinned, state=state, include_reads=keep_reads)
         extra = _other_reads(db, tid) if keep_reads else {}

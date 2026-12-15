@@ -325,13 +325,16 @@ def activity_routes(
         return page
 
     def visible_activity(db, project_id, job, engine, *, reason=None):
-        if engine != 2 or job["activity"] != "chat" or not job["output"]:
+        if engine != 2 or job["activity"] != "chat":
             return job
         output = job["output"]
+        show_trace = reason in ("unverified_evidence", "budget_exhausted")
+        if not output and not show_trace:
+            return job
         read = runtime.saved_visibility(
             db, project_id, job["id"], output.get("sources", []), output=output
         )
-        if reason == "unverified_evidence":
+        if show_trace:
             job["reason"] = reason
             job["retrieval"] = chat_trace.process(
                 db,
@@ -343,7 +346,7 @@ def activity_routes(
                 engine=engine,
                 reason=reason,
             )
-        if not read.answer_visible:
+        if output and not read.answer_visible:
             job["output"] = {
                 "kind": "insufficient_evidence",
                 "text": "本轮资料权限或版本已变更，原答复暂不可展示。",
