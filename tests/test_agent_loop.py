@@ -1214,6 +1214,12 @@ def test_missing_correction_survives_a_new_segment(tmp_path):
     assert facts(script.requests[3])["missing"] == ["整理计划"]
     assert facts(script.requests[3])["items"] == facts(script.requests[2])["items"]
     assert len(script.requests) == 4 and page["reason"] == "partial"
+    with closing(connect(tmp_path)) as db:
+        linked = db.execute(
+            """SELECT turn_id FROM runtime_calls
+            WHERE json_type(checkpoint,'$.correction_keys')='array'"""
+        )
+        assert [row[0] for row in linked] == [latest]
 
 
 def test_verification_fit_rechecks_web_excerpt_after_trimming(tmp_path, monkeypatch):
@@ -1272,6 +1278,13 @@ def test_many_missing_items_reordered_after_wait_are_still_one_problem(tmp_path)
         page = observed(client, run, "completed")
     assert facts(script.requests[2])["missing"] == [first, second]
     assert len(script.requests) == 3 and page["reason"] == "partial"
+    assert "correction_keys" not in json.dumps(script.requests)
+    with closing(connect(tmp_path)) as db:
+        linked = db.execute(
+            """SELECT step,json_array_length(checkpoint,'$.correction_keys')
+            FROM runtime_calls WHERE json_type(checkpoint,'$.correction_keys') IS NOT NULL"""
+        )
+        assert [tuple(row) for row in linked] == [("plan.1", 1)]
 
 
 def test_rewording_a_plan_cannot_replace_real_progress(tmp_path):
@@ -1368,3 +1381,38 @@ def test_hidden_search_cannot_start_a_clarification(tmp_path):
     assert not requests and len(script.requests) == 1
     with closing(connect(tmp_path)) as db:
         assert db.execute("SELECT count(*) FROM runtime_waits").fetchone()[0] == 0
+
+
+def test_recovered_repeated_binding_failure_cannot_start_a_third_request(tmp_path, monkeypatch):
+    from test_chat_support import _take_over
+
+    from study_route import app
+
+    pid, doc, _ = setup(tmp_path)
+    script = NativeScript(
+        [
+            call("first", "search_materials", unexpected=True),
+            call("changed", "search_materials", count=1),
+            answer("unexpected"),
+        ]
+    )
+    services = []
+    new_service = app.TurnService
+
+    def capture(*args, **kwargs):
+        service = new_service(*args, **kwargs)
+        services.append(service)
+        return service
+
+    monkeypatch.setattr(app, "TurnService", capture)
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script, start_worker=False) as c:
+        submit(c, base(pid), search(doc))
+        (service,) = services
+        owner = service.claim()
+        initial = service.execute(owner)
+        assert len(script.requests) == 2 and initial.completion_reason == "partial"
+        current = _take_over(service, owner)
+        recovered = service.execute(current)
+        assert len(script.requests) == 2
+        assert recovered == initial
+        assert service.finish(current, recovered)

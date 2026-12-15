@@ -11,6 +11,7 @@ from uuid import uuid4
 from study_route.tracing.calls import CallKey, TraceSink, bind_call, confirm_attempt
 
 from . import (
+    corrections,
     decision_items,
     delivery_issue,
     effects,
@@ -309,10 +310,10 @@ class Execution:
         self.capability, self.ports = capability, capability.ports
         self.pid, self.tid, self.generation = pid, tid, generation
 
-    def _owned(self, db: sqlite3.Connection) -> None:
+    def _owned(self, db: sqlite3.Connection) -> dict | None:
         if self._task:
-            task_commands.boundary(db, self.tid, self.generation)
-        elif not store.owns(store.load(db, self.pid, self.tid), self.generation):
+            return task_commands.boundary(db, self.tid, self.generation)
+        if not store.owns(store.load(db, self.pid, self.tid), self.generation):
             raise Conflict("回合执行权已失效")
 
     def _scope(self, db: sqlite3.Connection, *, action="read") -> tuple[dict, Limits, str | None]:
@@ -391,14 +392,7 @@ class Execution:
         task = task_commands.boundary(db, self.tid, self.generation)
         if task_id != task["id"]:
             raise Conflict("任务执行权已失效")
-        if (
-            task_budget.billing(db, task_id)[2]
-            or db.execute(
-                """SELECT 1 FROM runtime_calls JOIN agent_task_turns USING(turn_id)
-            WHERE task_id=? AND state IN ('unknown','sent')""",
-                (task_id,),
-            ).fetchone()
-        ):
+        if task_budget.unsettled(db, task_id):
             raise Failure("external_result_unknown")
         return native_records(db, task)
 
@@ -438,12 +432,18 @@ class Execution:
         with self.write() as db:
             delivery_issue.mark(db, self.tid, step, stage, reason, used, generation=self.generation)
 
+    def spent_corrections(self) -> frozenset[str]:
+        with closing(self.open_db()) as db:
+            db.execute("BEGIN")
+            task = task_commands.boundary(db, self.tid, self.generation)
+            return corrections.spent(db, task["id"])
+
     def require_settled(self):
         """An adapter may accept late usage. A task cannot act on it until then."""
         with closing(self.open_db()) as db:
             db.execute("BEGIN")
             task = task_commands.boundary(db, self.tid, self.generation)
-            if task_budget.billing(db, task["id"])[2]:
+            if task_budget.unsettled(db, task["id"]):
                 raise Failure("external_result_unknown")
 
     def next_segment(self, receipts, *, verify):
@@ -861,6 +861,7 @@ class Execution:
         record=None,
         verify=True,
         attempt=1,
+        correction_keys: tuple[str, ...] = (),
     ) -> None:
         with self.write() as db:
             self._owned(db)
@@ -871,7 +872,9 @@ class Execution:
                 record(db)
             if self._cap(db, step, cap, verify=verify) != cap:
                 raise Failure("budget_exhausted")
-            self._owned(db)
+            task = self._owned(db)
+            if task and task_budget.unsettled(db, task["id"]):
+                raise Failure("external_result_unknown")
             if self._task and not task_budget.reserve(
                 db,
                 self.tid,
@@ -893,6 +896,8 @@ class Execution:
             ).fetchone()
             if claimed is None:
                 raise Failure("external_result_unknown")
+            if self._task:
+                corrections.claim(db, self.tid, step, attempt, correction_keys)
         if self.trace_sink is not None:
             confirm_attempt(CallKey(self.tid, step, self.generation, claimed["attempts"]))
 
@@ -947,10 +952,17 @@ class Execution:
         max_tokens: int | None = None,
         authorized: StageAuthorization | None = None,
         verify: bool = True,
+        correction_keys: tuple[str, ...] = (),
     ) -> dict:
         """Checkpoint a parsed stage response. Reopening it never sends or reserves twice."""
         return self._model(
-            step, invoke, max_tokens, checkpoint=True, authorized=authorized, verify=verify
+            step,
+            invoke,
+            max_tokens,
+            checkpoint=True,
+            authorized=authorized,
+            verify=verify,
+            correction_keys=correction_keys,
         )
 
     def _model(
@@ -962,8 +974,9 @@ class Execution:
         checkpoint: bool,
         authorized: StageAuthorization | None = None,
         verify: bool = True,
+        correction_keys: tuple[str, ...] = (),
     ) -> dict:
-        if ledger.is_action(step):
+        if ledger.is_action(step) or (correction_keys and not self._task):
             raise ValueError("invalid model step")
         with self.write() as db:
             self._owned(db)
@@ -972,12 +985,11 @@ class Execution:
             passages = self._passages(db, for_model=True)
             saved = ledger.call(db, self.tid, step)
             if saved and saved["state"] == "completed":
-                if saved["checkpoint"] is None:
+                if saved["invalidated"] or saved["checkpoint"] is None:
                     raise Failure(STAGE_SCOPE_CHANGED)
-                reply = json.loads(saved["checkpoint"])
                 if self._task:
-                    reply.pop("issue", None)
-                return reply
+                    return decision_items.read(saved["checkpoint"])
+                return json.loads(saved["checkpoint"])
             if ledger.sent(db, self.tid):
                 raise Failure("external_result_unknown")
             if self._task and saved and saved["state"] != "prepared":
@@ -996,7 +1008,13 @@ class Execution:
                     passages,
                     max_tokens=cap,
                     before_send=lambda *, record=None: self._send(
-                        step, cap, authorized, record=record, verify=verify, attempt=key.attempt
+                        step,
+                        cap,
+                        authorized,
+                        record=record,
+                        verify=verify,
+                        attempt=key.attempt,
+                        correction_keys=correction_keys,
                     ),
                     on_usage=lambda counts: self._usage(step, counts, attempt=key.attempt),
                 )
@@ -1019,9 +1037,9 @@ class Execution:
                 # A lost owner may settle usage but never return a publishable payload.
                 with self._returned(step, key.attempt) as db:
                     db.execute(
-                        """UPDATE runtime_calls SET state='completed' WHERE
+                        """UPDATE runtime_calls SET state='completed',checkpoint=NULL,invalidated=? WHERE
                          turn_id=? AND step=? AND generation=? AND attempts=? AND state='sent' AND usage<>'{}'""",
-                        (self.tid, step, self.generation, key.attempt),
+                        (int(bool(correction_keys)), self.tid, step, self.generation, key.attempt),
                     )
             if checkpoint:
                 with self._returned(step, key.attempt) as db:
@@ -1029,11 +1047,16 @@ class Execution:
                     if not revoked:
                         self._passages(db, for_model=True)
                     self._owned(db)
+                    payload = reply
+                    if correction_keys and not revoked:
+                        payload = reply | corrections.confirmed_link(
+                            db, self.tid, step, key.attempt, correction_keys
+                        )
                     saved = db.execute(
                         """UPDATE runtime_calls SET state='completed',checkpoint=?,invalidated=? WHERE
                            turn_id=? AND step=? AND generation=? AND attempts=? AND state='sent'""",
                         (
-                            None if revoked else json.dumps(reply, ensure_ascii=False),
+                            None if revoked else json.dumps(payload, ensure_ascii=False),
                             int(revoked),
                             self.tid,
                             step,

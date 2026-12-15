@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from functools import partial
 
 from study_route.activities import chat_turn, task_inputs, tool_steps
-from study_route.runtime import decision_items
+from study_route.runtime import corrections, decision_items
 from study_route.runtime.contracts import StepInput
 from study_route.runtime.gateway import Execution, Failure, Outcome
 from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL, stage_cap
@@ -61,6 +61,7 @@ class _Run:
         self.missing: tuple[str, ...] = ()
         self.problem = None
         self.corrections = set()
+        self.pending_corrections = set()
         self.disabled = set()
         self.plans = {}
         self.paused_plans = set()
@@ -73,13 +74,17 @@ class _Run:
     def _correction_key(self, reason, missing):
         # Preserve presentation order in the request. Reordering omissions alone
         # cannot renew a correction, including after a wait or a new segment.
-        return self.revision, frozenset(missing or self.missing), reason
+        target = json.dumps(sorted(set(missing or self.missing)), separators=(",", ":"))
+        stage, family = (
+            ("bind", "arguments") if reason == "invalid_arguments" else ("progress", reason)
+        )
+        return corrections.key(self.task, self.revision, stage, target, family)
 
     def _progress(self, reason, missing=()):
         key = self._correction_key(reason, missing)
-        if key in self.corrections:
+        if key in self.corrections or key in self.pending_corrections:
             return False
-        self.corrections.add(key)
+        self.pending_corrections.add(key)
         self.problem = reason
         return True
 
@@ -123,10 +128,12 @@ class _Run:
             draft = _draft(proposal["text"])
             decision = self._assess(window, draft)
             if decision.state in {"continue", "wait"}:
-                # The checkpoint must describe a real retry. Only _accept consumes
-                # it, including when execution resumes from this very checkpoint.
+                # Record intent only. The next actual send consumes it, even
+                # across a pause, owner change or successor segment.
                 reason = "needs_input" if decision.state == "wait" else "incomplete"
-                if self._correction_key(reason, decision.missing) not in self.corrections:
+                if self._correction_key(reason, decision.missing) not in (
+                    self.corrections | self.pending_corrections
+                ):
                     plan["correction"] = dict(
                         reason=reason, missing=list(decision.missing or self.missing)
                     )
@@ -298,7 +305,13 @@ class _Run:
     def _restore(self, history, recovery):
         self.last_call = None
         previous = None
+        charged = self.ex.spent_corrections()
         for i, row in enumerate(history):
+            if i == len(history) - 1:
+                # Replay earlier progress in order. Only the latest decision
+                # may need a fresh send, checked against all physical attempts.
+                self.corrections.update(charged)
+                self.pending_corrections.difference_update(charged)
             tid, step = row["turn_id"], row["step"]
             here = tid == self.ex.tid
             if tid != previous:
@@ -311,17 +324,19 @@ class _Run:
             plan = decision_items.read(row["checkpoint"])
             if plan.get("tool_protocol") != NATIVE_TOOL_PROTOCOL or not plan.get("goal_revision"):
                 raise Failure("model_output_invalid")
-            # IDs include unexecuted proposals and older grants. Facts do not.
-            self.seen.update(child["native_id"] for child in row["children"])
             node = task_inputs.key(tid, step)
             live = (
                 not row["before_consent"]
                 and node in recovery.reused
                 and plan["goal_revision"] == self.revision
             )
+            # Re-evaluate a final single-item rejection exactly as before a
+            # takeover. _accept records its ID and enforces the spent limit.
+            if live and here and i == len(history) - 1 and ("draft" in plan or plan.get("blocked")):
+                return self._accept(plan, step, self._window(self.ex.plan_state()))
+            # IDs include unexecuted proposals and older grants. Facts do not.
+            self.seen.update(child["native_id"] for child in row["children"])
             if live and "draft" in plan:
-                if here and i == len(history) - 1:
-                    return self._accept(plan, step, self._window(self.ex.plan_state()))
                 if correction := plan.get("correction"):
                     self.missing = tuple(correction["missing"])
                     self._progress(correction["reason"], self.missing)
@@ -395,6 +410,7 @@ class _Run:
 
     def drive(self):
         goal, history, recovery = self.host.resume()
+        self.task = goal["task_id"]
         self.revision = goal["revision"]
         self.compound = len(goal["items"]) > 1
         model = self.host.model
@@ -458,8 +474,12 @@ class _Run:
                 partial(self._normalize, window=window),
                 cap,
                 verify,
+                correction_keys=tuple(sorted(self.pending_corrections)),
             )
             self.ex.require_settled()
+            if self.pending_corrections:
+                self.corrections.update(self.ex.spent_corrections())
+                self.pending_corrections.difference_update(self.corrections)
             if plan.get("blocked") == "invalid_arguments":
                 used = self._correction_key("invalid_arguments", ()) in self.corrections
                 self.ex.record_issue(step, "bind", "invalid_arguments", int(used))

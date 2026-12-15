@@ -118,6 +118,17 @@ def billing(db, task_id: str) -> tuple[int | None, int, bool]:
     return None if unpriced else charged, held, pending
 
 
+def unsettled(db, task_id: str) -> bool:
+    """A usage receipt alone does not establish the result of an interrupted send."""
+    return billing(db, task_id)[2] or bool(
+        db.execute(
+            """SELECT 1 FROM runtime_calls JOIN agent_task_turns USING(turn_id)
+            WHERE task_id=? AND state IN ('sent','unknown') LIMIT 1""",
+            (task_id,),
+        ).fetchone()
+    )
+
+
 def report(db, task):
     """A pending unpriced request has no certified upper bound or settled bill."""
     key = task["id"]
@@ -163,13 +174,8 @@ def release(db, task_id: str, tid: str, *, progress: str, receipt: str) -> bool:
     if (
         task["current_turn_id"] != tid
         or _initial(db, task_id) == tid
-        or db.execute(
-            """SELECT 1 FROM runtime_calls JOIN agent_task_turns USING(turn_id)
-            WHERE task_id=? AND state IN ('sent','unknown') LIMIT 1""",
-            (task_id,),
-        ).fetchone()
+        or unsettled(db, task_id)
         or not remaining(db, task_id).max_model_calls
-        or billing(db, task_id)[2]
     ):
         return False
     return bool(
@@ -309,7 +315,7 @@ def settle(db, tid: str, step: str, attempt: int, usage: dict | None) -> None:
         if (
             ledger.call(db, tid, step)
             and not db.execute(
-                """UPDATE runtime_calls SET state='prepared',max_tokens=0
+                """UPDATE runtime_calls SET state='prepared',max_tokens=0,checkpoint=NULL
                WHERE turn_id=? AND step=? AND attempts=?
                  AND state IN ('sent','unknown') AND usage='{}'""",
                 key,

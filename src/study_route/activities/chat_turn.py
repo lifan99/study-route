@@ -1045,7 +1045,20 @@ class NativeHost:
             host, snapshot, fitted, facts, parents, fitted != packet or len(parents) != len(results)
         )
 
-    def decide(self, step, window, tools, seen, exchange, pair, normalize, cap, verify):
+    def decide(
+        self,
+        step,
+        window,
+        tools,
+        seen,
+        exchange,
+        pair,
+        normalize,
+        cap,
+        verify,
+        *,
+        correction_keys: tuple[str, ...] = (),
+    ):
         ex = self.execution
 
         def invoke(passages, *, max_tokens, before_send, on_usage):
@@ -1085,6 +1098,7 @@ class NativeHost:
             max_tokens=cap,
             verify=verify,
             authorized=lambda db: ex.review_goal(db) == window.snapshot,
+            correction_keys=correction_keys,
         )
 
     def execute(self, bound, prompt, node):

@@ -64,6 +64,10 @@ def migrate(db: sqlite3.Connection) -> None:
         attempt INTEGER NOT NULL, state TEXT NOT NULL, max_tokens INTEGER NOT NULL,
         quote TEXT, reserved INTEGER, charged INTEGER, usage TEXT,
         PRIMARY KEY(turn_id,step,attempt))""")
+    if "correction_keys" not in {
+        row[1] for row in db.execute("PRAGMA table_info(runtime_call_attempts)")
+    }:
+        db.execute("ALTER TABLE runtime_call_attempts ADD COLUMN correction_keys TEXT")
 
 
 def selection(req: Submission) -> str:

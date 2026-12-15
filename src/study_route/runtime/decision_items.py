@@ -29,6 +29,8 @@ def read(raw: str) -> dict:
     if not isinstance(plan, dict):
         _invalid()
     plan.pop("issue", None)
+    plan.pop("correction_keys", None)
+    plan.pop("attempt", None)
     return plan
 
 

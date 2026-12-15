@@ -49,9 +49,13 @@ def mark(
     # call with a NULL checkpoint was fenced and must remain unreadable.
     db.execute(
         """UPDATE runtime_calls AS c SET checkpoint=json_set(
-              CASE WHEN state='failed' THEN '{}' ELSE checkpoint END,
+              CASE WHEN state='completed' THEN checkpoint
+                   WHEN json_type(checkpoint,'$.correction_keys')='array'
+                   THEN json_object('correction_keys',json_extract(checkpoint,'$.correction_keys'),
+                                    'attempt',json_extract(checkpoint,'$.attempt'))
+                   ELSE '{}' END,
               '$.issue',json_object('stage',?,'reason',?,'used',?))
-           WHERE turn_id=? AND step=?
+           WHERE turn_id=? AND step=? AND invalidated=0
              AND (state='failed' OR (state='completed' AND json_valid(checkpoint)))
              AND EXISTS (SELECT 1 FROM runtime_call_attempts a
                  WHERE a.turn_id=c.turn_id AND a.step=c.step
