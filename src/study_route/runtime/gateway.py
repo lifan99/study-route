@@ -70,19 +70,28 @@ def validate_native_slots(history, actions):
             raise Failure("model_output_invalid")
         next_step[tid] = number + 1
         row["children"] = []
-        if row["state"] != "completed" or not row["checkpoint"]:
+        if row["state"] in ("prepared", "failed", "canceled"):
+            continue
+        if row["state"] != "completed":
+            raise Failure("model_output_invalid")
+        if row.get("invalidated"):
+            if row["checkpoint"] is not None:
+                raise Failure("model_output_invalid")
             continue
         plan = decision_items.read(row["checkpoint"])
         group = decision_items.items(plan)
         if group and row["step"].startswith("answer."):
             raise Failure("model_output_invalid")
         unfinished = False
+        stopped = False
         for item in group:
             cid = item.get("native_id")
             if not isinstance(cid, str) or not cid or cid in seen:
                 raise Failure("model_output_invalid")
             seen.add(cid)
             if unfinished and item.get("state") != "pending":
+                raise Failure("model_output_invalid")
+            if stopped and item.get("state") not in ("pending", "skipped"):
                 raise Failure("model_output_invalid")
             slot = item.get("slot")
             key = tid, slot
@@ -93,7 +102,13 @@ def validate_native_slots(history, actions):
                     raise Failure("model_output_invalid")
                 starts[tid, channel] = count
             action = actions.get(key)
-            child = item | dict(action_state=None, result=None, binding=None, effect_id=None)
+            child = item | dict(
+                action_state=None,
+                result=None,
+                binding=None,
+                effect_id=None,
+                action_invalidated=False,
+            )
             if action:
                 child.update(action)
             row["children"].append(child)
@@ -101,7 +116,16 @@ def validate_native_slots(history, actions):
                 unfinished |= item.get("state") == "pending"
                 continue
             state = child["action_state"]
-            if state == "completed" and not child["result"]:
+            if state not in (None, "completed", "prepared", "failed", "canceled"):
+                raise Failure("model_output_invalid")
+            if child["action_invalidated"]:
+                if (
+                    state != "completed"
+                    or item["channel"] != "external"
+                    or child["result"] is not None
+                ):
+                    raise Failure("model_output_invalid")
+            elif state == "completed" and not child["result"]:
                 raise Failure("external_result_unknown")
             if child["effect_id"] and (
                 item["channel"] != "write" or child["binding"] != item["binding_digest"]
@@ -117,7 +141,10 @@ def validate_native_slots(history, actions):
                 "canceled",
             ):
                 raise Failure("external_result_unknown")
-            if state == "completed" and "items" in plan:
+            # A failed or fenced call may end its group. Only an actual
+            # completed receipt allows another binding in that same decision.
+            stopped = state != "completed" or child["action_invalidated"]
+            if not stopped and "items" in plan:
                 child["state"] = "completed"
             if state == "prepared" and index != len(history) - 1:
                 raise Failure("model_output_invalid")
@@ -135,7 +162,7 @@ def native_records(db, task):
     history = [
         dict(row)
         for row in db.execute(
-            """SELECT p.turn_id,p.step,p.state,p.checkpoint,
+            """SELECT p.turn_id,p.step,p.state,p.checkpoint,p.invalidated,
             a.rowid < (SELECT rowid FROM agent_task_turns WHERE turn_id=?) AS before_consent
             FROM agent_task_turns a JOIN runtime_calls p USING(turn_id)
             WHERE a.task_id=? AND (p.step GLOB 'plan.*' OR p.step GLOB 'answer.*')
@@ -144,9 +171,15 @@ def native_records(db, task):
         )
     ]
     actions = {
-        (tid, slot): dict(action_state=state, result=result, binding=binding, effect_id=eid)
-        for tid, slot, state, result, binding, eid in db.execute(
-            """SELECT c.turn_id,c.step,c.state,c.checkpoint,e.binding,e.effect_id
+        (tid, slot): dict(
+            action_state=state,
+            result=result,
+            binding=binding,
+            effect_id=eid,
+            action_invalidated=invalidated,
+        )
+        for tid, slot, state, result, binding, eid, invalidated in db.execute(
+            """SELECT c.turn_id,c.step,c.state,c.checkpoint,e.binding,e.effect_id,c.invalidated
                FROM runtime_calls c JOIN agent_task_turns t USING(turn_id)
                LEFT JOIN runtime_effects e USING(turn_id,step)
                WHERE t.task_id=?""",
@@ -740,7 +773,7 @@ class Execution:
                 # No response body, no replay permission. Missing model usage
                 # remains unresolved, as does any call that never returned.
                 db.execute(
-                    """UPDATE runtime_calls SET state='completed',checkpoint=NULL
+                    """UPDATE runtime_calls SET state='completed',checkpoint=NULL,invalidated=1
                        WHERE turn_id=? AND step=? AND generation=? AND state='sent'
                          AND attempts=? AND (step GLOB 'external.*' OR usage<>'{}')""",
                     (self.tid, step, self.generation, attempt),
@@ -997,10 +1030,11 @@ class Execution:
                         self._passages(db, for_model=True)
                     self._owned(db)
                     saved = db.execute(
-                        """UPDATE runtime_calls SET state='completed',checkpoint=? WHERE
+                        """UPDATE runtime_calls SET state='completed',checkpoint=?,invalidated=? WHERE
                            turn_id=? AND step=? AND generation=? AND attempts=? AND state='sent'""",
                         (
                             None if revoked else json.dumps(reply, ensure_ascii=False),
+                            int(revoked),
                             self.tid,
                             step,
                             self.generation,

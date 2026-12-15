@@ -52,6 +52,13 @@ def migrate(db: sqlite3.Connection) -> None:
         max_tokens INTEGER NOT NULL DEFAULT 0, usage TEXT NOT NULL DEFAULT '{}',
         checkpoint TEXT, PRIMARY KEY(turn_id,step))""")
 
+    # An intentionally fenced response keeps its charge, never its body.
+    # A legacy NULL alone cannot distinguish this from a lost checkpoint.
+    if "invalidated" not in {row[1] for row in db.execute("PRAGMA table_info(runtime_calls)")}:
+        db.execute(
+            "ALTER TABLE runtime_calls ADD COLUMN invalidated INTEGER NOT NULL DEFAULT 0 CHECK(invalidated IN (0,1))"
+        )
+
     db.execute("""CREATE TABLE IF NOT EXISTS runtime_call_attempts(
         turn_id TEXT NOT NULL REFERENCES runtime_turns(id), step TEXT NOT NULL,
         attempt INTEGER NOT NULL, state TEXT NOT NULL, max_tokens INTEGER NOT NULL,

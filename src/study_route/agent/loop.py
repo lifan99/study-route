@@ -306,7 +306,7 @@ class _Run:
                 self.prior = ()
             if here:
                 self.number += 1
-            if row["state"] != "completed" or not row["checkpoint"]:
+            if row["state"] != "completed" or row.get("invalidated"):
                 continue
             plan = decision_items.read(row["checkpoint"])
             if plan.get("tool_protocol") != NATIVE_TOOL_PROTOCOL or not plan.get("goal_revision"):
@@ -346,7 +346,7 @@ class _Run:
                 # without fabricating receipts or asking a tool to replay a proposal.
                 skipped = {k: item[k] for k in ("ordinal", "native_id", "tool") if k in item}
                 self.ex.bind_item(row["step"], item["ordinal"], skipped | {"state": "skipped"})
-            if live and item.get("blocked"):
+            if live and item.get("state", "blocked") == "blocked" and item.get("blocked"):
                 if item["blocked"] == "duplicate_plan":
                     self.paused_plans.add(item["tool"])
                     self.problem = item["blocked"]
@@ -372,7 +372,11 @@ class _Run:
         )
         bound = self._bind(item, host)
         self.prior += (bound,)
-        if item["action_state"] == "canceled" or (not live and effect not in recovery.applied):
+        if (
+            item["action_state"] in ("canceled", "failed")
+            or item["action_invalidated"]
+            or (not live and effect not in recovery.applied)
+        ):
             return
         result = None
         if row["turn_id"] != self.ex.tid or effect in recovery.applied:

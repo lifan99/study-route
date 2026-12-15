@@ -380,3 +380,144 @@ def test_completed_blocked_and_skipped_share_one_decision(task):
         assert [c["state"] for c in children] == ["completed", "blocked", "skipped"]
         assert [c["action_state"] for c in children] == ["completed", None, None]
         assert [c["step"] for c in ledger.action_slots(db, tid)] == ["read.1"]
+
+
+@pytest.mark.parametrize("state", ["impossible", "failed", "canceled"])
+def test_unsettled_first_item_rolls_back_second_binding(task, state):
+    ex, tid, _, _ = task
+    before = HEADER | {"items": [child(0, state="bound"), pending(1)]}
+    with ex.write() as db:
+        record(db, tid, "plan.0", before)
+        record(db, tid, "read.1", None, state)
+    with pytest.raises(Failure, match="model_output_invalid|external_result_unknown"):
+        ex.bind_item("plan.0", 1, child(1, state="bound"))
+    assert ex.checkpoint("plan.0") == before
+    assert ex.call_state("read.2") is None
+
+
+@pytest.mark.parametrize("step", ["plan.0", "answer.0"])
+def test_lost_completed_decision_is_not_deliberate_invalidation(task, step):
+    ex, tid, task_id, _ = task
+    with ex.write() as db:
+        record(db, tid, step, None)
+        with pytest.raises(Failure, match="model_output_invalid"):
+            ex.native_history(db, task_id)
+
+
+def test_authorization_loss_does_not_make_a_corrupt_decision(task):
+    ex, tid, task_id, _ = task
+    allowed = True
+
+    def reply(_, before_send, on_usage, **kwargs):
+        nonlocal allowed
+        before_send()
+        on_usage({"total_tokens": 14})
+        allowed = False
+        return ANSWER
+
+    with pytest.raises(Failure, match="stage_scope_changed"):
+        ex.model("plan.0", reply, authorized=lambda db: allowed)
+    with ex.write() as db:
+        (row,) = ex.native_history(db, task_id)
+        assert row["state"] == "completed" and row["checkpoint"] is None
+        assert row["children"] == [] and row["invalidated"]
+        assert json.loads(ledger.call(db, tid, "plan.0")["usage"]) == {"total_tokens": 14}
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        dict(state="blocked", blocked="duplicate_plan"),
+        dict(state="blocked", blocked="duplicate_plan", tool=" "),
+        dict(state="blocked", blocked="duplicate_plan", tool=["update_plan"]),
+        dict(state="blocked", blocked=[]),
+        dict(state="skipped", blocked="duplicate_plan"),
+    ],
+)
+def test_bad_blocked_shape_rolls_back_binding(task, malformed):
+    ex, tid, _, _ = task
+    with ex.write() as db:
+        record(db, tid, "plan.0", HEADER | {"items": [pending(0)]})
+    with pytest.raises(Failure, match="model_output_invalid"):
+        ex.bind_item("plan.0", 0, pending(0) | malformed)
+    assert ex.checkpoint("plan.0")["items"] == [pending(0)]
+
+
+@pytest.mark.parametrize("state", ["pending", "skipped", "blocked", "legacy"])
+def test_corrupt_blocked_feedback_never_reaches_restore(task, state):
+    from study_route.runtime.contracts import StepInput
+
+    ex, tid, task_id, _ = task
+    run = _Run(ex, StepInput("test", None), {"source": None, "source_required": False})
+    run.revision, run.compound = 1, False
+    data = {"native_id": "call-0", "blocked": "duplicate_plan"}
+    plan = data if state == "legacy" else {"items": [data | {"ordinal": 0, "state": state}]}
+    with ex.write() as db:
+        task_inputs.record(db, tid, "plan.0", (), ())
+        record(db, tid, "plan.0", HEADER | plan)
+        recovery = task_inputs.recover(db, task_id)
+    with pytest.raises(Failure, match="model_output_invalid"):
+        with ex.write() as db:
+            history = ex.native_history(db, task_id)
+        run._restore(history, recovery)
+    assert run.corrections == set() and run.paused_plans == set()
+
+
+def test_repeated_migration_does_not_bless_an_old_null_checkpoint():
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("""CREATE TABLE runtime_calls(
+            turn_id TEXT NOT NULL, step TEXT NOT NULL, state TEXT NOT NULL,
+            generation INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+            max_tokens INTEGER NOT NULL DEFAULT 0, usage TEXT NOT NULL DEFAULT '{}',
+            checkpoint TEXT, PRIMARY KEY(turn_id,step))""")
+        insert = (
+            "INSERT INTO runtime_calls(turn_id,step,state,generation) VALUES('t',?,'completed',1)"
+        )
+        db.execute(insert, ("plan.0",))
+        ledger.migrate(db)
+        ledger.migrate(db)
+        db.execute(insert, ("answer.1",))
+        assert "invalidated" in {r[1] for r in db.execute("PRAGMA table_info(runtime_calls)")}
+        assert db.execute(
+            "SELECT step, checkpoint, invalidated FROM runtime_calls ORDER BY rowid"
+        ).fetchall() == [("plan.0", None, 0), ("answer.1", None, 0)]
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_interrupted_dispatch_marks_invalidation_without_replay(task, external):
+    ex, tid, task_id, _ = task
+    starts = []
+
+    def interrupted(*args, **kwargs):
+        if not external:
+            kwargs["before_send"]()
+            kwargs["on_usage"]({"total_tokens": 14})
+        starts.append(True)
+        with ex.write() as db:
+            db.execute("UPDATE agent_tasks SET pause_reason='user' WHERE id=?", (task_id,))
+        return {"text": "obsolete"}
+
+    if external:
+        with ex.write() as db:
+            first = child(0, "external", state="bound")
+            record(db, tid, "plan.0", HEADER | {"items": [first, pending(1)]})
+        with pytest.raises(Conflict):
+            ex.external("external.1", authorized=lambda db: True, invoke=interrupted)
+    else:
+        with pytest.raises(Conflict):
+            ex.model("plan.0", interrupted)
+    with ex.write() as db:
+        db.execute("UPDATE agent_tasks SET pause_reason=NULL WHERE id=?", (task_id,))
+        (row,) = ex.native_history(db, task_id)
+        if external:
+            assert row["children"][0]["action_invalidated"]
+            assert row["children"][0]["result"] is None
+        else:
+            assert row["invalidated"] and row["checkpoint"] is None
+    if external:
+        with pytest.raises(Failure):
+            ex.bind_item("plan.0", 1, child(1, slot="read.1", state="bound"))
+    assert starts == [True]

@@ -1,6 +1,7 @@
 """Index host decisions by their original ordinal, independently of action slots."""
 
 import json
+import re
 import sqlite3
 from typing import NoReturn
 
@@ -10,7 +11,7 @@ from . import ledger
 from .tool_budget import NATIVE_TOOL_PROTOCOL
 
 _BOUND = {"bound", "waiting", "completed"}
-_UNBOUND = {"pending", "blocked", "skipped"}
+_IDENTITY = {"ordinal", "native_id", "state", "tool"}
 _FIELDS = {"tool_version", "channel", "slot", "arguments", "binding_digest"}
 
 
@@ -52,6 +53,16 @@ def _binding(item):
         _invalid()
 
 
+def _blocked(item):
+    reason = item.get("blocked")
+    if not isinstance(reason, str) or not reason.strip():
+        _invalid()
+    if reason == "duplicate_plan" or "tool" in item:
+        tool = item.get("tool")
+        if not isinstance(tool, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", tool):
+            _invalid()
+
+
 def items(plan: dict) -> tuple[dict, ...]:
     """A legacy native call is its own item. Answers have no action positions."""
     if not isinstance(plan, dict):
@@ -66,8 +77,8 @@ def items(plan: dict) -> tuple[dict, ...]:
         if "native_id" in plan:
             if "slot" in plan:
                 _binding(plan)
-            elif not plan.get("blocked"):
-                _invalid()
+            else:
+                _blocked(plan)
         return (plan,)
 
     group = plan["items"]
@@ -102,12 +113,16 @@ def items(plan: dict) -> tuple[dict, ...]:
             _invalid()
         seen.add(cid)
         if state in _BOUND:
-            if "blocked" in item or (
+            if item.keys() - _IDENTITY - _FIELDS - {"rejected"} or (
                 state == "waiting" and item.get("channel") not in ("interaction", "write")
             ):
                 _invalid()
             _binding(item)
-        elif state not in _UNBOUND or _FIELDS & item.keys():
+        elif state == "blocked":
+            if item.keys() - _IDENTITY - {"blocked"}:
+                _invalid()
+            _blocked(item)
+        elif state not in ("pending", "skipped") or item.keys() - _IDENTITY:
             _invalid()
     return tuple(group)
 
