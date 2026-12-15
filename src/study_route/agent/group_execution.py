@@ -54,15 +54,16 @@ class ArgumentRepairs:
         if target := run.host.resource(call, state):
             return _key(run, tool, target)
         active = self.unresolved.get(tool, set()) & run.corrections
-        if self.anonymous.get(tool) in active:
-            return self.anonymous[tool]
         if len(active) == 1:
             return next(iter(active))
-        return _anonymous(run, tool)
+        return self.anonymous.get(tool) or _anonymous(run, tool)
+
+    def _resolve(self, tool, key):
+        self.unresolved[tool].remove(key)
+        self.ambiguous.discard(key)
 
     def _identify(self, tool, exact):
-        original = self.anonymous.pop(tool)
-        self.unresolved[tool].remove(original)
+        self._resolve(tool, self.anonymous.pop(tool))
         if exact:
             # This target spent its chance under the original omission key.
             self.identified.add(exact)
@@ -70,15 +71,16 @@ class ArgumentRepairs:
     def refused(self, run, tool, key):
         unresolved = self.unresolved.setdefault(tool, set())
         active = unresolved & run.corrections
+        anonymous = key == self.anonymous.get(tool) or key == _anonymous(run, tool)
+        if anonymous and len(active) > 1:
+            # An already charged anonymous key is still only one candidate.
+            # Wait for this decision's receipts before closing unresolved gaps.
+            self.ambiguous.update(active)
+            return True
         if key in run.corrections or key in self.identified:
             self.exhausted.add(key)
             return True
-        if key == _anonymous(run, tool):
-            if len(active) > 1:
-                # The proposal lost its ID. Wait for all actual receipts in
-                # this decision before closing the remaining candidates.
-                self.ambiguous.update(active)
-                return True
+        if anonymous:
             self.anonymous[tool] = key
         elif self.anonymous.get(tool) in active - self.exhausted:
             self._identify(tool, key)
@@ -99,8 +101,7 @@ class ArgumentRepairs:
         elif fact.kind == "material_page" and "page_ref" in fact.data:
             exact = _key(run, tool, "material:" + fact.data["page_ref"]["material_id"])
         if exact in active:
-            self.unresolved[tool].remove(exact)
-            self.ambiguous.discard(exact)
+            self._resolve(tool, exact)
         elif self.anonymous.get(tool) in active and exact not in run.corrections:
             self._identify(tool, exact)
 

@@ -613,11 +613,20 @@ def test_resolved_anonymous_read_does_not_spend_another_files_repair(tmp_path, u
         assert unknown not in str(plan(tmp_path))
 
 
+@pytest.mark.parametrize("initially_unknown", [False, True])
 @pytest.mark.parametrize("anonymous_first", [False, True])
-def test_dropped_id_cannot_move_failure_to_a_repaired_file_on_takeover(tmp_path, anonymous_first):
+def test_dropped_id_cannot_move_failure_to_a_repaired_file_on_takeover(
+    tmp_path, initially_unknown, anonymous_first
+):
     pid, _, _ = setup(tmp_path, None)
     url = base(pid)
     a, b = [seed(tmp_path, pid, k + ".md", "内容" + k) for k in "AB"]
+    missing_a = call("one", "read_file", file_id=a)
+    initial = (
+        batch(call("no-id", "read_file", version=1), missing_a)
+        if initially_unknown
+        else batch(missing_a, call("two", "read_file", file_id=b))
+    )
     repair = [
         call("done", "read_file", file_id=b, version=1),
         call("dropped", "read_file", version=1),
@@ -626,7 +635,7 @@ def test_dropped_id_cannot_move_failure_to_a_repaired_file_on_takeover(tmp_path,
         repair.reverse()
     script = NativeScript(
         [
-            batch(call("one", "read_file", file_id=a), call("two", "read_file", file_id=b)),
+            initial,
             batch(*repair, call("question", "ask_user", **ask()["arguments"])),
             call("try-again", "read_file", file_id=a, version=1),
             answer("不得再次执行。"),
