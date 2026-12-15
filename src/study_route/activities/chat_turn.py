@@ -47,8 +47,12 @@ from . import chat_context, chat_evidence, chat_web, tool_scope, tool_steps
 from .chat_support import (
     SupportReview,
     answer_claims,
+    claims_absence,
     claims_file_content,
+    conflicts_with_scope,
+    covers_scope,
     matches_evidence,
+    requested_page,
     supported_claims,
 )
 from .research import Provider
@@ -656,8 +660,9 @@ def _stage(
     goal: dict,
     repair: dict | None = None,
     correction_keys: tuple[str, ...] = (),
-) -> dict:
+) -> tuple[dict, dict | None]:
     sent_digest = None
+    sent_packet = None
 
     def review_packet(passages):
         # Send bounded original text, its identity and, for a table, the sheet name.
@@ -680,11 +685,11 @@ def _stage(
         return packet
 
     def invoke(passages, *, max_tokens, before_send, on_usage):
-        nonlocal sent_digest
+        nonlocal sent_digest, sent_packet
         model = execution.ports.model
         if model is None:
             raise Failure("model_disabled")
-        packet = review_packet(passages)
+        sent_packet = packet = review_packet(passages)
         sent_digest = _digest(packet)
         if repair is not None and repair["review_digest"] != sent_digest:
             raise Failure("scope_changed")
@@ -750,10 +755,11 @@ def _stage(
     if sent_digest is None and "review_digest" in result:
         # A completed slot bypasses invoke. Validate its original inputs before
         # reusing either the verdict or a saved correction request.
-        sent_digest = _digest(review_packet(execution.passages(for_model=True)))
+        sent_packet = review_packet(execution.passages(for_model=True))
+        sent_digest = _digest(sent_packet)
         if sent_digest != result["review_digest"]:
             raise Failure("scope_changed")
-    return result
+    return result, sent_packet
 
 
 def _file_evidence(packet):
@@ -761,6 +767,65 @@ def _file_evidence(packet):
         o["data"].get("kind") == "file" and o["data"].get("text")
         for o in packet.get("tool_results", ())
     )
+
+
+def _requested_document(db, editions, source, current):
+    mid, name = source["material_id"], source["name"]
+    if editions.get(mid) != source["version"]:
+        return False
+    if mid in current or len(editions) == 1:
+        return True
+    if name not in current:
+        return False
+    # Names are unique in a legacy project, but can recur under several library paths.
+    if isinstance(editions, library.LibraryEditions):
+        matches = library.file_page(db, editions, name, 0)
+        exact = [f["id"] for f in matches["files"] if f["name"] == name]
+        return matches["next_offset"] is None and exact == [mid]
+    return True
+
+
+def _reviewed_sources(execution, packet, sources, page) -> dict[int, dict]:
+    """Return quote indices for one fully reviewed and still authorized edition."""
+    if not packet or packet.get("selected_passage"):
+        return {}
+    candidates = {
+        s["citation_index"]: s
+        for s in sources
+        if (page is None or s["page"] == page) and not conflicts_with_scope(packet["current"], s)
+    }
+    identity = {(s["material_id"], s["version"], s["parser_version"]) for s in candidates.values()}
+    if len(identity) != 1:
+        return {}
+    ((mid, version, parser),) = identity
+    first = next(iter(candidates.values()))
+    shown = {p["id"]: p["text"] for p in packet["passages"]}
+    with closing(execution.open_db()) as db:
+        db.execute("BEGIN")
+        pinned = tool_scope.pin(db, execution.pid, execution.tid, execution.ports.model.route_id)
+        ctx, verified, _ = tool_scope.require(db, pinned, "publish", ())
+        editions = verified if verified is not None else ctx["editions"]
+        if not parser or not _requested_document(db, editions, first, packet["current"]):
+            return {}
+        owner = verified if verified is not None else execution.pid
+        try:
+            info = library.edition_info(db, owner, mid, version, parser=parser)
+            pages = range(1, info["pages"] + 1) if page is None else (page,)
+            # Every page needs at least one visible paragraph. No unbounded document scan.
+            if not pages or len(pages) > len(shown) or info.get("historical"):
+                return {}
+            issues = library.page_issues(db, owner, mid, version, parser=parser)
+            if any(page is None or issue.get("page") in (None, page) for issue in issues):
+                return {}
+            for number in pages:
+                blocks = library.unit_contents(db, owner, mid, version, number, parser=parser)
+                if any(b["evidence_use"] != "eligible" for b in blocks):
+                    return {}
+                if not covers_scope({b["id"]: b["text"] for b in blocks}, shown):
+                    return {}
+        except (FileNotFoundError, KeyError, ValueError):
+            return {}
+    return candidates
 
 
 def _finish(
@@ -844,6 +909,8 @@ def _finish(
             return _gap(_WEB_NO_EVIDENCE)
         draft = draft | {"text": "\n".join(retained)}
     if not packet["source_required"]:
+        if packet.get("selected_materials") and claims_absence(draft["text"]):
+            return source_gap("missing")
         if any(o.get("kind") in {"file_list", "file_status", "file"} for o in observations) and any(
             claims_file_content(claim) for claim in answer_claims(draft["text"])
         ):
@@ -893,7 +960,7 @@ def _finish(
         max_tokens=output_cap,
         reasoning_effort=reasoning_effort,
     )
-    decision = check(review_step)
+    decision, reviewed = check(review_step)
     used_repair = 0
     if "review_error" in decision:
         key = corrections.key(goal["task_id"], goal["revision"], "verify", "", "invalid")
@@ -903,7 +970,7 @@ def _finish(
             # receipt. A key spent in another segment grants no further send.
             if not execution.checkpoint(review_step, correction_key=key):
                 return unverified("verify")
-        decision = check(review_step, repair=decision, correction_keys=(key,))
+        decision, reviewed = check(review_step, repair=decision, correction_keys=(key,))
         used_repair = 1
         if "review_error" in decision:
             return unverified("verify")
@@ -921,6 +988,23 @@ def _finish(
         for i, refs in supported.items()
         if matches_evidence(claims[i], {levels[n] for n in refs})
     }
+    scoped = {
+        item.claim
+        for item in review.checks
+        if item.claim in supported
+        and (item.requires_full_scope or claims_absence(claims[item.claim]))
+    }
+    if scoped:
+        page = requested_page(goal["current"])
+        indices = {i for claim in scoped for i in supported[claim]}
+        sources = [s for s in checked.sources if s["citation_index"] in indices]
+        covered = _reviewed_sources(execution, reviewed, sources, page)
+        for i in scoped:
+            if any(
+                n not in covered or conflicts_with_scope(claims[i], covered[n], page)
+                for n in supported[i]
+            ):
+                del supported[i]
     if not supported:
         verdict = "unsupported" if review.answers_question else "off_topic"
         execution.record_issue(review_step, "verdict", verdict, used_repair)

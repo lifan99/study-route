@@ -41,6 +41,10 @@ _VERIFY = (
     "另一对象或不同条件的数值不是反证；只有适用范围相同且结论互斥才算冲突。"
     "确有冲突时，区分分别报告两份原文与无条件断定其中一个值。"
     "只有至少有一项所问得到了有引句支持的回答，answers_question 才为 true；不要求答全。仅说查不到或只列同一对象的其他事实，不算作答。"
+    "用户问指定资料或某页是否记载某事时，核对该范围所有原文后，确未记载也能作答。"
+    "这类断言逐句标 requires_full_scope 为 true，sources 给出定位到该范围的真实引句编号。"
+    "检索为空、仅有目录、摘要或片段均不足。原文明说的否定可由引句直接支持，无需此标记。"
+    "用户要求具体事实时，仅说资料没有写须标 unrelated，不能据此令 answers_question 为 true。"
     "每个 claim 返回一项，claim 和 sources 均从零开始。supported 需列出实际支持的引句序号。"
     "切题但引句不足标 unknown，被同一适用范围内的原文反驳标 contradicted。"
     '返回一个 JSON 对象。例如仅有一条无关主张时：{"answers_question":false,"checks":[{"claim":0,"verdict":"unrelated","sources":[]}]}。'

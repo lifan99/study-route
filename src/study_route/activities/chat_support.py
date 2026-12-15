@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from study_route.agent.model import check_call_allowed
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
+from study_route.materials.formats import supported_extensions
 
 from .authoring import compose
 
@@ -16,6 +17,7 @@ class ClaimCheck(BaseModel):
     claim: int = Field(ge=0)
     verdict: Literal["supported", "contradicted", "unrelated", "unknown"]
     sources: list[int] = Field(max_length=5)
+    requires_full_scope: bool = False
 
 
 class SupportReview(BaseModel):
@@ -85,6 +87,67 @@ def claims_file_content(claim: str) -> bool:
             claim,
             re.I,
         )
+    )
+
+
+def covers_scope(expected: dict[str, str], shown: dict[str, str]) -> bool:
+    """A visible quote is not proof that the end of its passage was reviewed."""
+    return bool(expected) and all(
+        text.strip() and shown.get(pid) == text for pid, text in expected.items()
+    )
+
+
+# A reviewer may omit the flag. Look for claims of silence, not every negative
+# proposition (e.g. a prohibition stated directly in the quoted sentence).
+_ABSENCE = re.compile(
+    r"(?:未曾?|没有|没|不曾|并无|无)(?:明确|具体|详细|直接)?"
+    r"(?:写|提及|提到|提过|列出|列明|载明|说明|注明|标明|记载|记录|涉及|给出|披露|出现|明确)"
+    r"|没(?:有)?找到|找不到|只字未提"
+    r"|(?:未见|没有|未提供|缺少|并无|无)[^。！？\n]{0,32}(?:信息|记载|描述|记录|说明|内容)"
+    r"|\b(?:not|never|doesn't|isn't|no)\s+(?:explicitly\s+)?"
+    r"(?:mention\w*|stat(?:e|ed)|list(?:ed)?|specif(?:y|ied)|include[ds]?|record(?:ed)?)\b"
+    r"|\b(?:silent on|no reference to|not found in)\b",
+    re.I,
+)
+
+
+def claims_absence(claim: str) -> bool:
+    return bool(_ABSENCE.search(claim))
+
+
+_PAGE_NUMBER = re.compile(r"第\s*([1-9]\d{0,5})\s*页|\bpage\s+([1-9]\d{0,5})\b", re.I)
+_WHOLE = re.compile(r"全文|全篇|全书|整(?:份|篇|本|个)|所有页|\b(?:whole|entire|full)\b", re.I)
+_DOCUMENT_SUFFIX = re.compile(
+    "(?:" + "|".join(re.escape(ext) for ext in supported_extensions()) + ")(?![a-z0-9])", re.I
+)
+
+
+def requested_page(current: str) -> int | None:
+    """Only a single explicit locator in the user's current request can narrow coverage."""
+    pages = _PAGE_NUMBER.findall(current)
+    if (
+        len(pages) != 1
+        or _WHOLE.search(current)
+        or re.search(
+            r"页|\bpages?\b|(?:[-–—~至到]|\bto\b)\s*\d", _PAGE_NUMBER.sub("", current), re.I
+        )
+    ):
+        return None
+    return int(pages[0][0] or pages[0][1])
+
+
+def conflicts_with_scope(text: str, source: dict, page: int | None = None) -> bool:
+    """Reject an explicit switch of document, edition, or requested page."""
+    ids = set(re.findall(r"(?<![0-9a-f])[0-9a-f]{32}(?:[0-9a-f]{32})?(?![0-9a-f])", text))
+    # Chinese can put a verb directly before a filename. Anchor the entire phrase
+    # so a title ending in another file's name cannot identify that shorter file.
+    boundary = r"(?<![\w./\\-])(?:(?:请|请帮我|帮我)?(?:核对|核实|检查|查看|查阅|阅读|根据|关于|看|读|问|在))?"
+    rest = re.sub(boundary + re.escape(source["name"]), "", text)
+    return bool(
+        ids - {source["material_id"], source["version"]}
+        or _DOCUMENT_SUFFIX.search(rest)
+        or page
+        and (_WHOLE.search(text) or (_PAGE_NUMBER.search(text) and requested_page(text) != page))
     )
 
 

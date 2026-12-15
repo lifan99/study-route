@@ -1152,3 +1152,139 @@ def test_completion_repair_takeover(tmp_path, monkeypatch, mode):
             assert db.execute("SELECT count(*) FROM runtime_waits").fetchone()[0] == 1
         saved = tmp_path / "workspace-files" / pid / f"{fid}.1"
         assert saved.read_bytes() == card["preview"]["content"].encode()
+
+
+def test_absence_after_packet_fit_requires_every_character():
+    from study_route.activities.chat_support import covers_scope
+
+    full = {"one": "A", "two": "x" * 1600 + "G820"}
+    assert covers_scope(full, full)
+    assert not covers_scope({}, {})
+    assert not covers_scope(full, {"one": "A"})
+    assert not covers_scope(full, {"one": "A", "two": "x" * 1600})
+    assert not covers_scope(full, {"one": "A", "other": full["two"]})
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_absence_after_packet_fit_keeps_supported_claim_only(tmp_path, monkeypatch, marked):
+    from test_agent_loop import output
+
+    from study_route.activities import tool_steps
+
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+    fit = tool_steps.fit_packet
+
+    def crop(packet, stage):
+        packet = fit(packet, stage)
+        if stage == "verify":
+            packet["passages"][0]["text"] = "An index maps a label"
+        return packet
+
+    monkeypatch.setattr(tool_steps, "fit_packet", crop)
+    absent = "The document is silent on addresses." if marked else "全文没有提到地址。"
+
+    def answer(packet):
+        return dict(
+            text="An index maps a label. " + absent,
+            citations=[dict(passage_id=packet["passages"][0]["id"], quote="An index maps a label")],
+        )
+
+    def verify(packet):
+        checks = [dict(claim=i, verdict="supported", sources=[0]) for i in range(2)]
+        if marked:
+            checks[1]["requires_full_scope"] = True
+        return dict(answers_question=True, checks=checks)
+
+    script = ModelScript(search_index, answer=answer, verify=verify)
+    with chat_client(tmp_path, url, mids, script=script) as client:
+        run = submit(client, url, spec("cropped", "检查 index 和地址的说明", material_ids=mids))
+        result = observed(client, run, "completed")
+        out = output(client, run)
+        assert script.stages == ["decide", "decide", "verify"]
+        assert script.packets[-1]["passages"][0]["text"] == "An index maps a label"
+        assert result["reason"] == "partial"
+        assert out["text"].startswith("An index maps a label.") and absent not in out["text"]
+        assert [r["quote"] for r in out["sources"]] == ["An index maps a label"]
+
+
+@pytest.mark.parametrize("change", ["same", "window", "digest", "issue"])
+def test_absence_after_packet_fit_takeover(tmp_path, monkeypatch, change):
+    from test_agent_loop import output
+
+    from study_route.activities import tool_steps
+
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+    services = _capture_services(monkeypatch)
+    script = ModelScript(
+        search_index,
+        answer=lambda p: dict(
+            text="没有提及排序。",
+            citations=[dict(passage_id=p["passages"][0]["id"], quote="An index")],
+        ),
+    )
+    with chat_client(tmp_path, url, mids, script=script, start_worker=False) as client:
+        run = submit(client, url, spec("resume", "资料是否提及排序？", material_ids=mids))
+        (service,) = services
+        old = service.claim()
+        candidate = service.execute(old)
+        assert candidate.reply["text"] == "没有提及排序。"
+        current = _take_over(service, old)
+        if change == "window":
+            fit = tool_steps.fit_packet
+
+            def crop(packet, stage):
+                packet = fit(packet, stage)
+                if stage == "verify":
+                    packet["passages"][0]["text"] = "An index"
+                return packet
+
+            monkeypatch.setattr(tool_steps, "fit_packet", crop)
+        elif change == "digest":
+            with closing(connect(tmp_path)) as db, db:
+                db.execute("""UPDATE runtime_calls SET checkpoint=json_remove(checkpoint,'$.review_digest')
+                              WHERE step GLOB 'verify.*'""")
+        elif change == "issue":
+            with closing(connect(tmp_path)) as db, db:
+                db.execute(
+                    "UPDATE material_layouts SET issues=?", ('[{"page":1,"kind":"legacy"}]',)
+                )
+        restored = service.execute(current)
+        assert script.stages == ["decide", "decide", "verify"]
+        if change == "window":
+            assert restored.reason == "scope_changed"
+        else:
+            assert service.finish(current, restored)
+            status = observed(client, run, "completed")
+            if change == "same":
+                assert not status.get("reason") and output(client, run)["text"] == "没有提及排序。"
+            else:
+                assert status["reason"] == "unverified_evidence"
+                assert "没有提及" not in output(client, run)["text"]
+
+
+def test_absence_after_packet_fit_summary_is_not_a_document(tmp_path):
+    from test_agent_loop import output
+    from test_chat_tool_planning import set_web
+    from test_chat_web_sources import QUOTE, ROW, plan_web
+
+    url, _ = prepare_chat(tmp_path)
+    script = ModelScript(
+        plan_web,
+        answer=lambda p: dict(
+            text="The notice does not mention tickets.",
+            citations=[dict(web_id=p["tool_results"][0]["data"]["hits"][0]["id"], quote=QUOTE)],
+        ),
+    )
+    with chat_client(tmp_path, url, script=script, web=lambda q: [ROW]) as client:
+        set_web(client, True)
+        run = submit(
+            client,
+            url,
+            spec("summary", "Check the public North Quay notice for tickets.", tools=["web"]),
+        )
+        result = observed(client, run, "completed")
+        assert script.stages == ["decide", "decide", "verify"]
+        assert result["reason"] == "unverified_evidence"
+        assert not output(client, run).get("external_sources")
