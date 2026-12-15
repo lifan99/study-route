@@ -993,6 +993,7 @@ def _finish(
         for i, refs in supported.items()
         if matches_evidence(claims[i], {levels[n] for n in refs})
     }
+    originals = {p["id"]: p["text"] for p in passages}
     scoped = {
         item.claim
         for item in review.checks
@@ -1001,7 +1002,11 @@ def _finish(
             item.requires_full_scope
             or claims_absence(
                 claims[item.claim],
-                (citations[n]["quote"] for n in item.sources if levels[n] == "material"),
+                (
+                    (citations[n]["quote"], originals[citations[n]["passage_id"]])
+                    for n in item.sources
+                    if levels[n] == "material"
+                ),
             )
         )
     }

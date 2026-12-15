@@ -118,18 +118,28 @@ _POSSIBLE_OMISSION = re.compile(
 )
 
 
-def claims_absence(claim: str, quotes: Iterable[str] = ()) -> bool:
+def claims_absence(claim: str, sources: Iterable[tuple[str, str]] = ()) -> bool:
     if _ABSENCE.search(claim):
         return True
     # A negative statement about inclusion may be a quoted exclusion. Without
     # that evidence, it may be reporting something omitted from a document.
     if not _POSSIBLE_OMISSION.search(claim):
         return False
-    statement = claim.rstrip(".!?").casefold()
-    return not any(statement in quote.casefold() for quote in quotes)
+    # Check both boundaries against the original: the cited slice can omit a
+    # condition, and a line break may simply be a wrap inside the sentence.
+    return not any(
+        claim in answer_claims(quote.replace("\n", " "))
+        and claim in answer_claims(original.replace("\n", " "))
+        for quote, original in sources
+    )
 
 
 _PAGE_NUMBER = re.compile(r"第\s*([1-9]\d{0,5})\s*页|\bpage\s+([1-9]\d{0,5})\b", re.I)
+# A second page can omit "page" after a conjunction. Keep numbers attached
+# to units or IDs separate from a repeated locator or a parallel "N for ..." clause.
+_CONTINUED_PAGE = re.compile(
+    r"\b(?:and|or)\s+(?:on\s+[1-9]\d*\b|[1-9]\d*\b(?=\s*(?:for\b|[.,;!?]|$)))", re.I
+)
 _WHOLE = re.compile(r"全文|全篇|全书|整(?:份|篇|本|个)|所有页|\b(?:whole|entire|full)\b", re.I)
 _DOCUMENT_SUFFIX = re.compile(
     "(?:" + "|".join(re.escape(ext) for ext in supported_extensions()) + ")(?![a-z0-9])", re.I
@@ -137,11 +147,13 @@ _DOCUMENT_SUFFIX = re.compile(
 
 
 def _single_locator(text: str) -> re.Match[str] | None:
-    """Reject ranges adjoining the locator, not quantities inside the search term."""
+    """Reject explicit and elided page lists without treating all numbers as pages."""
     locator = _PAGE_NUMBER.search(text)
     if not locator:
         return None
     tail = text[locator.end() :]
+    if _CONTINUED_PAGE.search(tail):
+        return None
     if re.search(r"页|\bpages?\b", text[: locator.start()] + tail, re.I) or re.match(
         r"\s*(?:[-–—~至到、和及,，&/]|\b(?:and|or|to|through)\b)\s*\d", tail, re.I
     ):

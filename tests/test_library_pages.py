@@ -62,7 +62,7 @@ def test_registered_reader_returns_exact_page_only(tmp_path):
         assert not result["refs"] and result["information"]["page_ref"]["view"] == "image"
 
 
-def _notice(root, last="请提前到场。"):
+def _notice(root, last="请提前到场。", *, first="禁止携带酒精。"):
     from study_route.app import create_app
     from study_route.source_library import catalog, selection
 
@@ -71,18 +71,20 @@ def _notice(root, last="请提前到场。"):
         pid = catalog.home(db)
         lid = catalog.create(db, "announcements")
         selection.set_defaults(db, pid, [lid])
-        doc = editions.put(db, root, lid, "notice.pdf", pdf_bytes("禁止携带酒精。", last))
+        doc = editions.put(db, root, lid, "notice.pdf", pdf_bytes(first, last))
     return f"/api/projects/{pid}", lid, doc
 
 
-def _notice_script(reads, text, *, answers=True, source=0, marked=False, on_verify=None):
+def _notice_script(
+    reads, text, *, answers=True, source=0, quote=None, marked=False, on_verify=None
+):
     def respond(packet):
         pos = len(packet["tool_results"])
         if pos < len(reads):
             doc, page = reads[pos]
             return call(str(pos), "read_material_page", material_id=doc.material_id, page=page)
         hit = packet["passages"][source]
-        return dict(text=text, citations=[dict(passage_id=hit["id"], quote=hit["text"])])
+        return dict(text=text, citations=[dict(passage_id=hit["id"], quote=quote or hit["text"])])
 
     def verify(packet):
         if on_verify:
@@ -111,6 +113,10 @@ def _notice_script(reads, text, *, answers=True, source=0, marked=False, on_veri
         ("请核实车次信息", (1,), "通知并未明确返程车次。", True, False),
         ("请核实 notice.pdf", (1, 2), "other.pdf 未提及车次。", True, False),
         ("Check page 1 for tickets", (1,), "No mention of tickets.", True, True),
+        ("Check page 1 for tickets and 2 for fares", (1,), "No mention of tickets.", True, False),
+        ("Check page 1 for tickets", (1,), "No mention of tickets on page 1 or on 2.", True, False),
+        ("Check page 1 for 2 tickets and 3 meals", (1,), "No mention of meals.", True, True),
+        ("Check page 1 for G820 and A12", (1,), "No mention of G820 or A12.", True, True),
         ("Check page 1 for train G820", (1,), "No mention of G820.", True, True),
         ("Does page 1 mention 2027?", (1,), "No mention of 2027 on page 1.", True, True),
         ("第 1 页是否提到 2027 年？", (1,), "第 1 页未提及 2027 年。", True, True),
@@ -389,3 +395,47 @@ def test_notice_absence_cannot_join_two_versions_of_one_document(tmp_path, monke
         assert mixed == [(doc.material_id, 1, doc.version), (doc.material_id, 2, old.version)]
         assert result["reason"] == "scope_changed" and script.stages == ["decide"] * 3
         assert "未提及" not in str(result) and prior["text"] not in str(script.packets)
+
+
+@pytest.mark.parametrize(
+    "first,quote,accepted",
+    [
+        ("The notice does not include ticket details for children.", None, False),
+        (
+            "The notice does not include ticket details for children.",
+            "The notice does not include ticket details",
+            False,
+        ),
+        (
+            "For children, the notice does not include ticket details.",
+            "the notice does not include ticket details.",
+            False,
+        ),
+        (
+            "For children only: The notice does not include ticket details.",
+            "The notice does not include ticket details.",
+            False,
+        ),
+        (
+            "Other terms apply. The notice does not include ticket details.",
+            "The notice does not include ticket details.",
+            True,
+        ),
+    ],
+)
+def test_notice_absence_exclusion_needs_complete_sentence(tmp_path, first, quote, accepted):
+    last = "Call ahead." if accepted else "Adult tickets cost $12."
+    url, _, doc = _notice(tmp_path, last, first=first)
+    claim = "The notice does not include ticket details."
+    script = _notice_script([(doc, 1)], claim, quote=quote)
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit_activity(
+            client, url, spec("conditions", "Does this notice include ticket details?")
+        )
+        result = observed(client, run, "completed")
+        assert script.stages == ["decide", "decide", "verify"]
+        assert script.packets[-1]["citations"][0]["quote"] == (quote or first)
+        if accepted:
+            assert not result.get("reason") and output(client, run)["text"] == claim
+        else:
+            assert result["reason"] == "unverified_evidence" and not output(client, run)["sources"]
