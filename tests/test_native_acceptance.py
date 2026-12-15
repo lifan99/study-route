@@ -200,24 +200,119 @@ def test_group_delivery_from_activity(tmp_path: Path) -> None:
         assert (value["slot"], data["file_id"], data["text"]) == (slot, docs[key], text)
 
 
-@pytest.mark.parametrize(
-    "gap", ["review_missing", "review_invalid", "work_missing", "effect_unproven"]
-)
-def test_group_completion_evidence(tmp_path, gap, monkeypatch):
-    from test_chat_support import _delivery_issues
-    from test_group_execution import batch, reads
+def _completion_case(root, gap="review_missing"):
+    """One real approval. Do not use NativeResponder's automatic review."""
+    from test_group_execution import batch
 
-    from study_route.runtime.gateway import Execution
-
-    pid, _, _ = setup(tmp_path, None)
-    url = base(pid)
-    prompt = "按顺序合并 A、B、C 三份讲义，保存为复习.md，并解释联系"
+    pid, _, _ = setup(root, None)
+    prompt = "按顺序合并 A、B、C 三份讲义原文，保存为复习.md，并解释联系"
     texts = ("复习图", "复习树", "复习堆")
-    docs = [seed(tmp_path, pid, key + ".md", text) for key, text in zip("ABC", texts, strict=True)]
+    docs = [seed(root, pid, key + ".md", text) for key, text in zip("ABC", texts, strict=True)]
     citations = [
         dict(file_id=fid, version=1, offset=0, quote=text)
         for fid, text in zip(docs, texts, strict=True)
     ]
+    body = "复习图[1]。\n复习树[2]。\n复习堆[3]。"
+    if gap == "footer_only":
+        body = "复习图[1]。\n复习树[2]。"
+    elif gap == "wrong_order":
+        body = "复习堆[3]。\n复习树[2]。\n复习图[1]。"
+    elif gap == "receipt_only":
+        body = "内容待整理。"
+    approved = [] if gap == "receipt_only" else citations
+    replies = []
+    if approved:
+        order = docs[::-1] if gap == "reverse_reads" else docs
+        replies.append(
+            batch(
+                *(call(str(i), "read_file", file_id=fid, version=1) for i, fid in enumerate(order))
+            )
+        )
+    replies.append(
+        call(
+            "save",
+            "write_file",
+            operation="create",
+            path="复习.md",
+            content=body,
+            citations=approved,
+        )
+    )
+    raw = dict(text="旧自评标记", citations=approved)
+    good = dict(
+        text="图、树、堆都是复习主题。",
+        citations=citations,
+        review=dict(items=[dict(quote=prompt, status="done")], missing=[]),
+    )
+    if gap in {"normal", "unsupported"}:
+        raw = good
+    elif gap == "effect_unproven":
+        # Even a cited partial answer cannot certify a mismatched receipt.
+        raw.update(text="三份讲义均已保存到复习.md。", partial=True)
+    elif gap in {"review_invalid", "work_missing", "bad_quote"}:
+        raw["review"] = dict(
+            revision=2 if gap == "review_invalid" else 1,
+            items=[
+                dict(quote="旧自评标记" if gap == "bad_quote" else "保存为复习.md", status="done")
+            ],
+            missing=["解释联系"] if gap == "work_missing" else [],
+        )
+    elif gap == "format_spent":
+        raw["extra"] = True
+    replies.append(answer(raw))
+    if gap in {"review_missing", "bad_quote", "no_budget", "reverse_reads", "repair_unsupported"}:
+        replies.append(answer(good))
+    elif gap == "work_missing":
+        replies.append(answer(raw))
+    elif gap == "receipt_review":
+        review = dict(items=[dict(quote="保存为复习.md", status="done")], missing=[])
+        replies.append(answer(good | {"review": review}))
+    elif gap in {"uncertain", "format_spent"}:
+        replies.append(answer(dict(text="仍然不确定。", citations=citations)))
+    elif gap == "tool":
+        replies.append(
+            call("again", "write_file", operation="create", path="重试.md", content=body)
+        )
+    negative = gap in {"unsupported", "repair_unsupported"}
+    verdict = "unknown" if negative else "supported"
+    replies.append(
+        answer(
+            dict(
+                answers_question=True,
+                checks=[dict(claim=0, verdict=verdict, sources=[] if negative else [0, 1, 2])],
+            )
+        )
+    )
+    return pid, prompt, NativeScript(replies), body
+
+
+@pytest.mark.parametrize(
+    "gap,repair,reason,first_issue,calls",
+    [
+        ("normal", False, None, None, 4),
+        ("review_missing", True, None, "review_missing", 5),
+        ("reverse_reads", True, None, "review_missing", 5),
+        ("bad_quote", True, None, "review_invalid", 5),
+        ("review_invalid", False, "partial", "review_invalid", 3),
+        ("work_missing", False, "partial", "work_missing", 4),
+        ("effect_unproven", False, "partial", "effect_unproven", 3),
+        ("receipt_only", False, "partial", "review_missing", 2),
+        ("footer_only", False, "partial", "review_missing", 3),
+        ("wrong_order", False, "partial", "review_missing", 3),
+        ("uncertain", True, "partial", "review_missing", 4),
+        ("receipt_review", True, "partial", "review_missing", 4),
+        ("unsupported", False, "unverified_evidence", None, 4),
+        ("repair_unsupported", True, "unverified_evidence", "review_missing", 5),
+    ],
+)
+def test_group_completion_evidence(tmp_path, monkeypatch, gap, repair, reason, first_issue, calls):
+    from test_chat_support import _delivery_issues
+    from test_group_execution import charges, reads
+
+    from study_route.runtime.gateway import Execution
+
+    pid, prompt, script, body = _completion_case(tmp_path, gap)
+    url = base(pid)
     if gap == "effect_unproven":
         original = Execution.review_goal
 
@@ -229,37 +324,6 @@ def test_group_completion_evidence(tmp_path, gap, monkeypatch):
 
         monkeypatch.setattr(Execution, "review_goal", different_version)
 
-    raw = dict(text="复习图、复习树、复习堆。", citations=citations)
-    if gap == "effect_unproven":
-        # Even a cited partial answer cannot certify a mismatched receipt.
-        raw.update(text="三份讲义均已保存到复习.md。", partial=True)
-    if gap != "review_missing":
-        raw["review"] = dict(
-            revision=2 if gap == "review_invalid" else 1,
-            items=[dict(quote="保存为复习.md", status="done")],
-            missing=["解释联系"] if gap == "work_missing" else [],
-        )
-    verify = dict(
-        answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0, 1, 2])]
-    )
-    script = NativeScript(
-        [
-            batch(
-                *(call(str(i), "read_file", file_id=fid, version=1) for i, fid in enumerate(docs))
-            ),
-            call(
-                "save",
-                "write_file",
-                operation="create",
-                path="复习.md",
-                content="复习图[1]。\n复习树[2]。\n复习堆[3]。",
-                citations=citations,
-            ),
-            answer(raw),
-            *([answer(raw)] if gap == "work_missing" else []),
-            answer(verify),
-        ]
-    )
     gate = counting_gateway(pid, [], script, {"local": 0})
     with loopback(tmp_path, gate) as client:
         run = submit(client, url, spec("group-evidence", prompt))
@@ -267,23 +331,120 @@ def test_group_completion_evidence(tmp_path, gap, monkeypatch):
         assert card["preview"]["target"] == "复习.md"
         client.post(run + "/tool-response", json=choice(card)).raise_for_status()
         result = observed(client, run, "completed")
-        assert result["reason"] == "partial"
         (receipt,) = result["chat_runtime"]["effects"]
+        text = output(client, run)["text"]
+        saved = client.get(item(pid, receipt["file_id"])).raise_for_status().text
+        assert saved == card["preview"]["content"] and saved.startswith(body)
+        if gap == "footer_only":
+            assert "复习堆" in saved and "复习堆" not in body
+
+    with loopback(tmp_path, gate) as client:
         (message,) = client.get(url + "/chats/private-chat").raise_for_status().json()["messages"]
         assert message["chat_runtime"]["effects"] == [receipt]
-        saved = client.get(item(pid, receipt["file_id"])).raise_for_status().text
-        assert "复习图[1]。\n复习树[2]。\n复习堆[3]。" in saved
+        assert client.get(item(pid, receipt["file_id"])).content == saved.encode()
     with closing(connect(tmp_path)) as db:
         writes = db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0]
-    assert writes == 1 and len(reads(tmp_path)) == 3
-    assert len(script.requests) == (4 if gap == "work_missing" else 3)
-    if gap == "work_missing":
+        (checkpoint,) = db.execute(
+            "SELECT checkpoint FROM runtime_calls WHERE step=?",
+            ("plan.1" if gap == "receipt_only" else "plan.2",),
+        ).fetchone()
+        steps = db.execute(
+            """SELECT step FROM runtime_call_attempts WHERE max_tokens>0
+               AND state='settled' ORDER BY rowid"""
+        ).fetchall()
+    assert writes == 1 and len(reads(tmp_path)) == (0 if gap == "receipt_only" else 3)
+    assert result.get("reason") == reason and len(script.requests) == calls
+    repairs = [
+        request
+        for (step,), request in zip(steps, script.requests, strict=True)
+        if step.startswith("answer.")
+    ]
+    assert len(repairs) == int(repair)
+    if repair:
+        (request,) = repairs
+        assert not request.get("tools")
+        assert [m["role"] for m in request["messages"]] == ["system", "user"]
+        assert "旧自评标记" not in str((script.requests, checkpoint, message))
+        assert "draft" not in json.loads(checkpoint)
+        packet = facts(request)
+        assert packet["current"] == prompt
+        assert (
+            not {"history", "memories", "previous_quotes", "tool_feedback", "tools"} & packet.keys()
+        )
+        assert [r["data"]["text"] for r in packet["tool_results"] if r["tool"] == "read_file"] == [
+            "复习图",
+            "复习树",
+            "复习堆",
+        ]
+        assert body not in json.dumps(packet, ensure_ascii=False).replace("\\n", "\n")
+        assert receipt["file_id"] not in str(packet)
+        assert [len(keys) for keys in charges(tmp_path)] == [1]
+    if reason is None:
+        assert text == "图、树、堆都是复习主题。"
+    if reason != "partial":
+        assert facts(script.requests[-1])["stage"] == "verify"
+    elif first_issue == "review_missing":
+        assert "尚未核实" in text and "文件" in text and "旧自评标记" not in text
+    elif gap == "work_missing":
         assert facts(script.requests[-1])["missing"] == ["解释联系"]
+    if not first_issue:
+        return
     issues = _delivery_issues(tmp_path, run)
-    issue = {"stage": "completion", "reason": gap, "used": 0}
-    assert issues[0] == ("plan.2", issue)
+    issue = {"stage": "completion", "reason": first_issue, "used": 0}
+    assert issues[0] == ("plan.1" if gap == "receipt_only" else "plan.2", issue)
     if gap == "work_missing":
         assert issues[1:] == [("plan.3", issue | {"used": 1})]
+    if gap in {"uncertain", "receipt_review"}:
+        assert issues[1:] == [("answer.3", issue | {"used": 1})]
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_completion_repair_declared_read(tmp_path, truncated):
+    from test_group_execution import batch
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "讲义.md", "树是一种图。")
+    other = seed(tmp_path, pid, "旁支.md", "不相关的证据")
+    items = [
+        dict(quote="讲义.md", kind="file_slice", check="讲义.md"),
+        dict(quote="解释联系", kind="answer", check="不要携带旧判断"),
+    ]
+    citations = [dict(file_id=fid, version=1, offset=0, quote="树是一种图")]
+    script = NativeScript(
+        [
+            batch(
+                call("declare", "declare_goal", items=items),
+                call("read", "read_file", file_id=fid, version=1, limit=5 if truncated else 10),
+                call("other", "read_file", file_id=other, version=1),
+            ),
+            answer(dict(text="旧自评标记", citations=citations)),
+            answer(
+                dict(
+                    text="树是一种图。",
+                    citations=citations,
+                    review=dict(
+                        items=[dict(quote=i["quote"], status="done") for i in items], missing=[]
+                    ),
+                )
+            ),
+            answer(
+                dict(
+                    answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0])]
+                )
+            ),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("declared", "读完讲义.md 并解释联系"))
+        result = observed(client, run, "completed")
+        if truncated:
+            assert result["reason"] == "partial" and len(script.requests) == 2
+        else:
+            assert not result.get("reason") and output(client, run)["text"] == "树是一种图。"
+            assert len(script.requests) == 4 and not script.requests[2].get("tools")
+            assert facts(script.requests[3])["stage"] == "verify"
+            for marker in ("不相关的证据", "旧自评标记", "不要携带旧判断"):
+                assert marker not in str(script.requests[2:])
 
 
 def test_web_failures_are_not_model_answers(tmp_path):

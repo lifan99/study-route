@@ -78,7 +78,8 @@ def items(plan: dict) -> tuple[dict, ...]:
             or type(plan["goal_revision"]) is not int
             or plan["goal_revision"] < 1
             or type(plan["source_required"]) is not bool
-            or plan["answer_error" if answer else "proposal_error"] != "format"
+            or plan["answer_error" if answer else "proposal_error"]
+            not in (("format", "completion") if answer else ("format",))
             or (
                 answer
                 and (

@@ -179,7 +179,15 @@ class ChatModelGateway(ModelGateway):
 
         features = NATIVE_COMPATIBILITY.get(key, ())
         instructions = _NATIVE_INSTRUCTIONS
-        if packet.get("repair_answer"):
+        if packet.get("completion"):
+            instructions += (
+                "只核对 current 中每项要求和本次已有依据。禁止执行任何动作或调用工具。"
+                "如有新建回执，系统已核实正文依次包含本次所列的完整原文。"
+                "仍须核对范围、顺序和交付方式是否符合用户要求，并回答所问。"
+                "只引用本次原文。缺项或不能确认时如实填写 review，不得仅凭回执宣告完成。"
+                "只按以下格式返回最终答复。"
+            )
+        elif packet.get("repair_answer"):
             instructions += (
                 "上次回答格式未通过检查。禁止调用工具，只用已有事实按以下 JSON 格式重新作答。"
             )

@@ -36,6 +36,23 @@ def _limited():
     )
 
 
+def _review_gap(window):
+    saved = any(
+        fact.kind == "effect"
+        and fact.status == "applied"
+        and fact.complete
+        and fact.data.get("area") == "file"
+        and fact.data.get("operation") == "create"
+        for fact in window.facts
+    )
+    text = (
+        "文件已保存。文件内容和答复是否满足全部要求尚未核实。"
+        if saved
+        else "回答是否满足全部要求尚未核实。"
+    )
+    return Outcome(reply=dict(kind="general", text=text, citations=[]), completion_reason="partial")
+
+
 class _Run:
     def __init__(self, execution, request, frozen):
         self.ex = execution
@@ -149,6 +166,20 @@ class _Run:
                 plan["issue"] = dict(
                     stage="completion", reason=decision.reason, used=self._completion_used(decision)
                 )
+            if decision.reason in {"review_missing", "review_invalid"}:
+                review = draft.get("review") or {}
+                if (
+                    not self.repairs.unread
+                    and not draft.get("partial")
+                    and review.get("revision", self.revision) == self.revision
+                    and not review.get("missing")
+                    and all(item["status"] == "done" for item in review.get("items", ()))
+                    and self.host.completion_window(window, self.results) is not None
+                ):
+                    # Retain only the request fingerprint. No draft or prior assessment
+                    # is needed to reconstruct this no-tool decision after a takeover.
+                    del plan["draft"]
+                    return plan | dict(answer_error="completion", window_digest=window.digest)
             if decision.state in {"continue", "wait"}:
                 # Record intent only. The next actual send consumes it, even
                 # across a pause, owner change or successor segment.
@@ -184,19 +215,39 @@ class _Run:
             if cid in self.seen:
                 raise Failure("model_output_invalid")
             self.seen.add(cid)
+        completion_repair = plan.get("answer_error") == "completion"
         if "answer_error" in plan:
             if plan["window_digest"] != window.digest:
                 raise Failure("scope_changed")
+            if completion_repair:
+                window = self.host.completion_window(window, self.results)
+                if window is None or self.repairs.unread:
+                    raise Failure("scope_changed")
             key = window.answer_key
-            if key in self.ex.spent_corrections():
-                return chat_turn.unverified("answer_shape")
             step = f"answer.{self.number}"
             self.number += 1
-            plan = self.host.repair_answer(window, step, key)
+            if key in self.ex.spent_corrections():
+                if not completion_repair:
+                    return chat_turn.unverified("answer_shape")
+                plan = self.ex.checkpoint(step, correction_key=key)
+                if plan is None:
+                    return _review_gap(window)
+            else:
+                try:
+                    plan = self.host.repair_answer(window, step, key, completion=completion_repair)
+                except Failure as exc:
+                    if not completion_repair or exc.reason != "budget_exhausted":
+                        raise
+                    self.ex.require_settled()
+                    return _review_gap(window)
             self.ex.require_settled()
             self.corrections.update(self.ex.spent_corrections())
             if "answer_error" in plan:
-                return chat_turn.unverified("answer_shape")
+                return (
+                    _review_gap(window)
+                    if completion_repair
+                    else chat_turn.unverified("answer_shape")
+                )
         if "draft" in plan:
             draft = plan["draft"]
             if review := draft.get("review"):
@@ -211,7 +262,16 @@ class _Run:
                             raise Failure("model_output_invalid")
                         item["quote"] = current[span[0] : span[1]]
             decision = self._assess(window, draft)
-            # A format correction can deliver a checked answer, never reopen
+            if (
+                completion_repair
+                and decision.state == "complete"
+                and not window.snapshot["items"]
+                and not any(i["quote"] == window.snapshot["current"] for i in review["items"])
+            ):
+                # Without declared items, only the entire current request is
+                # the review target. A save clause alone cannot cover it.
+                decision = completion.Decision("partial", reason="review_missing")
+            # A correction can deliver a checked answer, never reopen
             # planning or turn missing work into a tool proposal.
             repaired = step.startswith("answer.") and window.answer_key in self.corrections
             if decision.reason and "issue" not in plan:
@@ -219,6 +279,10 @@ class _Run:
                 self.ex.record_issue(step, "completion", decision.reason, used)
             if decision.reason == "effect_unproven":
                 return self.limited()
+            if decision.reason in {"review_missing", "review_invalid"} or (
+                completion_repair and decision.state != "complete"
+            ):
+                return self.limited() if self.repairs.unread else _review_gap(window)
             if (
                 not repaired
                 and decision.state == "continue"
@@ -331,6 +395,12 @@ class _Run:
                 raise Failure(reason)
             elif tail["state"] != "completed" or tail["invalidated"]:
                 raise Failure("scope_changed")
+            elif decision_items.read(history[-2]["checkpoint"])["answer_error"] == "completion":
+                # Rebuild the same restricted inputs even when only source verification
+                # remains. _accept can reuse only this settled, linked correction.
+                if task_inputs.key(self.ex.tid, tail["step"]) not in recovery.reused:
+                    raise Failure("scope_changed")
+                history = history[:-1]
         for i, row in enumerate(history):
             if i == len(history) - 1:
                 # Replay earlier progress in order. Only the latest decision

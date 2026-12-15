@@ -1040,3 +1040,104 @@ def test_direct_page_survives_review_budget_until_scope_changes(tmp_path, change
         )
         assert client.get(link, params=params).status_code == 404
         assert len(script.requests) == 3
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["prepared", "billed", "settled", "cancel", "revoke", "replace", "replace_output", "unknown"],
+)
+def test_completion_repair_takeover(tmp_path, monkeypatch, mode):
+    from test_agent_loop import facts, output
+    from test_group_execution import charges, reads
+    from test_native_acceptance import _completion_case
+    from test_tool_effects import choice
+    from test_workspace_files import base, seed, set_access
+
+    from study_route.runtime.contracts import Conflict
+    from study_route.runtime.gateway import Execution, Failure
+
+    pid, prompt, script, _ = _completion_case(tmp_path)
+    services = _capture_services(monkeypatch)
+    send, usage = Execution._send, Execution._usage
+
+    def interrupt(self, step, *args, **kwargs):
+        if step == "answer.3" and mode not in {"billed", "settled", "unknown"}:
+            raise Failure("external_result_unknown")
+        if step == "verify.answer.3" and mode == "settled":
+            raise Failure("external_result_unknown")
+        return send(self, step, *args, **kwargs)
+
+    def expire(self, step, counts, **kwargs):
+        if step == "answer.3" and mode == "unknown":
+            counts = {"prompt_tokens": 11}
+        usage(self, step, counts, **kwargs)
+        if step == "answer.3" and mode == "billed":
+            with self.write() as db:
+                db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (self.tid,))
+
+    with chat_client(tmp_path, base(pid), script=script, start_worker=False) as client:
+        run = submit(client, base(pid), spec("completion-takeover", prompt))
+        (service,) = services
+        owner = service.claim()
+        assert service.finish(owner, service.execute(owner))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        client.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        old = service.claim()
+        with monkeypatch.context() as patch:
+            patch.setattr(Execution, "_send", interrupt)
+            patch.setattr(Execution, "_usage", expire)
+            if mode == "billed":
+                with pytest.raises(Conflict):
+                    service.execute(old)
+            else:
+                assert service.execute(old).reason == "external_result_unknown"
+        with closing(connect(tmp_path)) as db:
+            (fid,) = db.execute(
+                "SELECT file_id FROM workspace_file_intents WHERE state='applied'"
+            ).fetchone()
+            checkpoint = db.execute(
+                "SELECT checkpoint FROM runtime_calls WHERE step='plan.2'"
+            ).fetchone()[0]
+            assert json.loads(checkpoint)["answer_error"] == "completion"
+            assert "旧自评标记" not in checkpoint
+        before = len(script.requests)
+        assert before == (4 if mode in {"billed", "settled", "unknown"} else 3)
+        if mode == "cancel":
+            client.post(run + "/cancel").raise_for_status()
+            assert service.claim() is None
+        elif mode == "unknown":
+            assert service.execute(old).reason == "external_result_unknown"
+        elif mode == "revoke":
+            current = _take_over(service, old)
+            set_access(client, pid, False)
+            with pytest.raises(Conflict):
+                service.execute(current)
+        else:
+            current = _take_over(service, old)
+            if mode in {"replace", "replace_output"}:
+                target = fid if mode == "replace_output" else reads(tmp_path)[0][1]
+                name = "复习.md" if mode == "replace_output" else "A.md"
+                seed(tmp_path, pid, name, "新版", version=2, file_id=target)
+            result = service.execute(current)
+            if mode in {"prepared", "settled"}:
+                assert result.reply["text"] == "图、树、堆都是复习主题。"
+                assert service.finish(current, result)
+                assert not observed(client, run, "completed").get("reason")
+                assert output(client, run)["text"] == result.reply["text"]
+                assert facts(script.requests[-1])["stage"] == "verify"
+            else:
+                assert result.reason in {"scope_changed", "egress_denied"}
+        sent = [
+            r for r in script.requests if not r.get("tools") and facts(r).get("stage") != "verify"
+        ]
+        assert len(sent) == int(mode in {"prepared", "billed", "settled", "unknown"})
+        assert "旧自评标记" not in str(script.requests)
+        if mode not in {"prepared", "settled"}:
+            assert len(script.requests) == before
+        assert len(charges(tmp_path)) == int(mode in {"prepared", "billed", "settled"})
+        assert len(reads(tmp_path)) == 3
+        with closing(connect(tmp_path)) as db:
+            assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM runtime_waits").fetchone()[0] == 1
+        saved = tmp_path / "workspace-files" / pid / f"{fid}.1"
+        assert saved.read_bytes() == card["preview"]["content"].encode()

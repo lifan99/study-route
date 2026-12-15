@@ -13,7 +13,7 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from study_route.agent import vision as page_vision
-from study_route.agent.completion import Review, receipt_text
+from study_route.agent.completion import Review, _file_complete, receipt_text
 from study_route.agent.native import unique_fields
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.agent.turn_gateway import ModelFailure
@@ -41,6 +41,7 @@ from study_route.tools import (
     TurnView,
 )
 from study_route.workspace_files import store as file_store
+from study_route.workspace_files import writes
 
 from . import chat_context, chat_evidence, chat_web, tool_scope, tool_steps
 from .chat_support import (
@@ -1314,6 +1315,7 @@ class NativeHost:
         *,
         correction_keys: tuple[str, ...] = (),
         repair: bool = False,
+        completion: bool = False,
     ):
         ex = self.execution
 
@@ -1342,6 +1344,7 @@ class NativeHost:
                     dict(
                         facts=window.packet,
                         repair_answer=repair,
+                        completion=completion,
                         tools=tools,
                         requires_tools=bool(tools),
                         seen=seen,
@@ -1397,7 +1400,111 @@ class NativeHost:
             correction_keys=correction_keys,
         )
 
-    def repair_answer(self, window: NativeWindow, step: str, key: str) -> dict:
+    def completion_window(self, window: NativeWindow, results) -> NativeWindow | None:
+        """Keep only complete, requested files or the originals of a proven delivery."""
+        goal = window.snapshot
+        items = goal["items"]
+        if (
+            not window.packet["review_required"]
+            or window.packet["source_required"]
+            or goal.get("declined")
+            or goal.get("needs_input")
+            or any(item["kind"] not in {"answer", "effect", "file_slice"} for item in items)
+        ):
+            return None
+        requested = [item for item in items if item["kind"] == "file_slice"]
+        paths = {item["quote"] for item in requested}
+        if not paths and not goal["effects"]:
+            return None
+        if any(not _file_complete(item, window.facts) for item in requested):
+            return None
+        sources = [
+            result
+            for result in window.packet["tool_results"]
+            if result["kind"] == "file_slice" and (not paths or result["data"].get("path") in paths)
+        ]
+        if not sources or any(not r["data"].get("text") for r in sources):
+            return None
+        packet = dict(
+            prompt=goal["current"],
+            current=goal["current"],
+            revision=goal["revision"],
+            items=[{"quote": item["quote"]} for item in items],
+            review_required=True,
+            source_required=False,
+            selected_passage=None,
+            passages=[],
+            tool_protocol=NATIVE_TOOL_PROTOCOL,
+            tool_results=sources,
+        )
+        if goal["effects"]:
+            delivery = self._confirmed_create(window, results, sources)
+            if delivery is None:
+                return None
+            packet["tool_results"] = delivery
+        return replace(window, packet=packet, permitted_feedback=(), feedback_keys=frozenset())
+
+    def _confirmed_create(self, window, results, sources):
+        """Compare the bound body locally. Its generated reference footer is never evidence."""
+        goal = window.snapshot
+        if len(goal["effects"]) != 1 or len(goal["required_effects"]) != 1:
+            return None
+        effect = goal["effects"][0]
+        eid = effect["effect_id"]
+        if (
+            effect["revision"] != goal["revision"]
+            or effect["area"] != "file"
+            or effect["operation"] != "create"
+            or goal["required_effects"][0]["candidates"] != [eid]
+        ):
+            return None
+        entry = next((r for r in results if r.fact.refs == ("effect:" + eid,)), None)
+        if not entry or entry.node not in window.parents or entry.bound.tool != "write_file":
+            return None
+        args = entry.bound.arguments
+        if args["operation"] != "create" or args["path"] != effect["target"]:
+            return None
+        # Require an exact copy of each complete input in citation order, allowing
+        # only its reference marker, separator and whitespace outside the originals.
+        citations = args["citations"]
+        if len(citations) != len(sources) or not chat_evidence.in_window(window.packet, citations):
+            return None
+        # Read order does not determine the order the user requested. Present
+        # the actual delivery order so the reviewer can compare it to the request.
+        originals = {(r["data"]["file_id"], r["data"]["version"]): r for r in sources}
+        ordered = []
+        body = args["content"].strip()
+        for i, citation in enumerate(citations, 1):
+            result = originals.pop((citation.get("file_id"), citation.get("version")), None)
+            if not result or not result["complete"] or result["data"]["offset"] != 0:
+                return None
+            text = result["data"]["text"]
+            if citation["quote"] != text or not body.startswith(text):
+                return None
+            ordered.append(result)
+            body = body[len(text) :].removeprefix(f"[{i}]").lstrip("。. \n\t\r")
+        if body:
+            return None
+        ex = self.execution
+        with closing(ex.open_db()) as db:
+            db.execute("BEGIN")
+            if ex.review_goal(db) != goal:
+                raise Failure("scope_changed")
+            proof = next((p for p in writes.committed(db, ex.tid) if p["effect_id"] == eid), None)
+            if (
+                not proof
+                or proof["project_id"] != ex.pid
+                or proof["operation"] != "create"
+                or proof["path"] != effect["target"]
+                or proof["version"] != effect["version"]
+            ):
+                return None
+            writes.check_published(db, proof)
+        return [*ordered, entry.observation]
+
+    def repair_answer(
+        self, window: NativeWindow, step: str, key: str, *, completion: bool = False
+    ) -> dict:
         """Rebuild only from the authorized facts. Never reuse a failed exchange."""
         return self.decide(
             step,
@@ -1411,6 +1518,7 @@ class NativeHost:
             window.verify,
             correction_keys=(key,),
             repair=True,
+            completion=completion,
         )
 
     def execute(self, bound, prompt, node):
