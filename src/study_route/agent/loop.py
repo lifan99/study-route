@@ -1,7 +1,6 @@
 """One decision at a time. The activity supplies windows, the runtime owns all effects."""
 
 import json
-import re
 from dataclasses import dataclass, replace
 from functools import partial
 
@@ -55,7 +54,7 @@ def _review_gap(window):
 
 
 def _work_gap(window, missing):
-    """Name only short, authorized request fragments. File details live on the receipt."""
+    """A saved reply can outlive today's permission to display a title."""
     goal = window.snapshot
     if not goal.get("original_allowed"):
         return _limited()
@@ -69,25 +68,23 @@ def _work_gap(window, missing):
             completion_reason="partial",
             declined=goal["declined"],
         )
-    # Do not persist a retired declaration or a model-selected filename fragment.
-    clauses = {c.strip() for c in re.split(r"[，。；、,;！!\n]", goal["current"])}
+    pending = set(missing)
+    if any(quote not in goal["current"] for quote in pending):
+        return _limited()
+    # The user sets the order. Neither model-selected fragments nor free-form
+    # declaration fields are safe labels for a persisted reply.
+    items = sorted(window.packet["items"], key=lambda i: goal["current"].find(i["quote"]))
+    categories = {"answer": "文字答复", "file_slice": "文件内容核对"}
     labels = []
-    for quote in missing:
-        if quote not in goal["current"]:
-            return _limited()
-        kind = next((i.get("kind") for i in window.packet["items"] if i["quote"] == quote), None)
-        if kind == "file_slice":
-            labels.append("文件内容核对")
-        elif (
-            kind == "answer"
-            and len(quote) <= 40
-            and quote.isalpha()
-            and all(c.isalpha() and c.endswith(quote) for c in clauses if quote in c)
-        ):
-            labels.append(f"「{quote}」")
-        else:
-            labels.append("所要求的交付项")
-    text = "尚未完成" + "、".join(dict.fromkeys(labels)) + "。"
+    for index, item in enumerate(items, 1):
+        if item["quote"] not in pending:
+            continue
+        pending.remove(item["quote"])
+        category = categories.get(item.get("kind"))
+        labels.append(f"第 {index} 项的{category}" if category else f"第 {index} 项要求")
+    if pending:
+        labels.append("其他交付要求" if labels else "所要求的交付项")
+    text = "尚未完成" + "、".join(labels) + "。"
     if goal["effects"]:
         text += "已生效的操作请查看回执。"
     text += "已停止重复尝试，当前无需你确认。"

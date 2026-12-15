@@ -1525,7 +1525,7 @@ def test_repair_only_unfinished_declined_creation_does_not_claim_an_original(tmp
     assert len(script.requests) == 2
 
 
-@pytest.mark.parametrize("declaration", ["untyped", "answer", "retired"])
+@pytest.mark.parametrize("declaration", ["untyped", "answer", "bare_answer", "retired"])
 def test_gap_hides_file_title_after_revocation(tmp_path, declaration):
     from test_agent_loop import append
     from test_workspace_files import set_access
@@ -1554,6 +1554,8 @@ def test_gap_hides_file_title_after_revocation(tmp_path, declaration):
         assert packet["missing"] == ["私有标题"]
         if declaration == "retired":
             assert packet["items"] == [dict(quote="私有标题")]
+        elif declaration in {"answer", "bare_answer"}:
+            assert packet["items"] == goals
         saved = output(client, run)["text"]
         set_access(client, pid, False)
         page = client.get(base(pid) + "/chats/private-chat").raise_for_status().json()

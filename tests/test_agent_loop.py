@@ -1463,7 +1463,7 @@ def test_required_delivery_survives_replanning(tmp_path, required):
     else:
         assert len(script.requests) == 5 and facts(script.requests[-1])["missing"] == [required]
         if kind == "answer":
-            assert required in text and "无需" in text
+            assert "第 2 项的文字答复" in text and required not in text and "无需" in text
         else:
             assert "文件" in text and required not in text
 
@@ -1499,7 +1499,7 @@ def test_repair_only_unfinished_item(tmp_path, settled):
     assert page.get("reason") == (None if settled else "partial")
     assert ("周二" in text) == settled
     if not settled:
-        assert "整理计划" in text and "回执" in text
+        assert "第 2 项的文字答复" in text and "整理计划" not in text and "回执" in text
     with closing(connect(tmp_path)) as db:
         assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == 1
 
@@ -1839,3 +1839,27 @@ def test_stalled_item_disabled_write_checks_remaining_area(tmp_path, quote, oper
     if other_tool:
         offered = {t["function"]["name"] for t in script.requests[-1]["tools"]}
         assert "write_file" not in offered and "write_memory" in offered
+
+
+def test_gap_labels_follow_user_order_without_copying_quotes(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    items = [
+        dict(quote="整理计划", kind="answer", check="安排"),
+        dict(quote="讲义.md", kind="file_slice", check="讲义.md"),
+        dict(quote="介绍", kind="answer", check="概况"),
+    ]
+    missing = ["整理计划", "讲义.md"]
+    script = NativeScript(
+        [
+            call("goals", "declare_goal", items=items),
+            review("介绍", missing=missing),
+            review("介绍", missing=missing),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("order", "先介绍，通读讲义.md，再整理计划"))
+        assert observed(client, run, "completed")["reason"] == "partial"
+        text = output(client, run)["text"]
+    assert len(script.requests) == 3 and facts(script.requests[-1])["missing"] == missing
+    assert "第 2 项的文件内容核对、第 3 项的文字答复" in text
+    assert not any(q in text for q in missing)
