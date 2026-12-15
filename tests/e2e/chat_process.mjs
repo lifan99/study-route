@@ -115,6 +115,7 @@ try {
   await tab.goto(url + path);
   await tab.getByRole('checkbox', {name: '规程.txt', exact: true}).check();
   await send('零命中');
+  await expect(article('零命中').locator('p.verbatim')).toBeVisible({timeout:14000});
   await expect(await process('零命中')).toContainText('首查 · 没有找到资料',{timeout:14000});
 
   await tab.getByRole('checkbox', {name: '规程.txt', exact: true}).check();
@@ -128,6 +129,7 @@ try {
   await expect(await process(question)).toContainText('首查 · 找到资料',{timeout:14000});
   await task(question).getByRole('textbox', {name: '补充回答'}).fill('沿用原问题，只问纸轮。');
   await task(question).getByRole('button', {name: '提交回答'}).click();
+  await expect(article(question).locator('p.verbatim')).toBeVisible({timeout:14000});
   await expect(await process(question)).toContainText('补查 · 没有找到资料',{timeout:14000});
   await expect(article(question).getByText(note, {exact: true}).first()).toBeVisible();
   await expect(article(question)).not.toContainText('赤九');
@@ -148,8 +150,74 @@ try {
 
   await tab.getByRole('checkbox', {name: '规程.txt', exact: true}).check();
   await send('沿用刚才核对过的出处');
+  await expect(article('沿用刚才核对过的出处').locator('p.verbatim')).toBeVisible({timeout:14000});
   const reused = await process('沿用刚才核对过的出处');
   await expect(reused).toContainText('复用已有出处 · 未重新检索',{timeout:14000});
+
+  // Exercise the library page reader separately from the manual material selection.
+  const prompt = '请直接核对第一段的纸轮记录';
+  const original = '原始核对记录写明：纸轮登记为青六。';
+  const api = '/api/projects/' + pid;
+  const libraries = url + '/api/source-libraries';
+  const {id:lid} = await (await tab.request.post(libraries, {data: {name:'直读验收'}})).json();
+  assert.ok(lid);
+  const [book] = await (await tab.request.post(libraries + '/' + lid + '/files', {
+    multipart: {files: {name: '规程.txt', mimeType: 'text/plain', buffer: Buffer.from(original)}, paths: '规程.txt'},
+  })).json();
+  assert.ok(book.material_id && book.version);
+  const access = await tab.request.put(url + api + '/library-access', {
+    data: {library_ids:[lid], default_library_ids:[]},
+  });
+  assert.ok(access.ok());
+  const {session_id:sid} = await (await tab.request.post(sessions)).json();
+  assert.ok(sid);
+  const select = api + '/chat-library-selection/' + sid;
+  const granted = await tab.request.put(url + select, {data:{mode:'selected', library_ids:[lid]}});
+  assert.ok(granted.ok());
+  await tab.goto(url + hash(pid, sid));
+  await expect(selected).toHaveValue('selected');
+  await send(prompt);
+  await expect(article(prompt).locator('aside[aria-label="核验提示"], p.verbatim')).toBeVisible({timeout:20000});
+  const checkRead = async () => {
+    await expect(article(prompt)).toContainText('回答未能通过核验');
+    await expect(article(prompt)).not.toContainText('PRIVATE');
+    const source = (await process(prompt)).getByRole('link', {name: /规程.txt/}).first();
+    await expect(source).toBeVisible();
+    await expect(await process(prompt)).toContainText('直接读取 · 找到资料');
+    const target = new URL(await source.getAttribute('href'), url);
+    assert.equal(target.pathname, api + '/materials/' + book.material_id + '/versions/' + book.version + '/units/1/view');
+    const passage = target.searchParams.get('passage_id');
+    assert.ok(passage);
+    assert.equal(target.hash, '#p-' + passage);
+    await source.click();
+    await expect(tab.getByRole('dialog', {name:'原文预览'})).toBeVisible();
+    await expect(tab.frameLocator('dialog iframe').locator(target.hash)).toContainText(original);
+    await button('关闭原文预览').click();
+    return target;
+  };
+  const target = await checkRead();
+  await tab.reload();
+  assert.equal((await checkRead()).href, target.href);
+  const historyPath = api + '/chats/' + sid;
+  const [fallback] = (await (await tab.request.get(url + historyPath)).json()).messages;
+  assert.equal(fallback.reason, 'unverified_evidence');
+  assert.deepEqual(fallback.sources, []);
+  assert.equal(target.searchParams.get('turn_id'), fallback.id);
+  const detailPath = api + '/activities/' + fallback.id;
+  const detail = await (await tab.request.get(url + detailPath)).json();
+  assert.deepEqual(detail.retrieval, fallback.retrieval);
+  assert.deepEqual(fallback.retrieval.steps.map(step => [step.kind, step.status]), [['read','found']]);
+  const [ref] = fallback.retrieval.steps[0].sources;
+  assert.deepEqual([ref.material_id, ref.version, ref.quote, ref.passage_id],
+    [book.material_id, book.version, original, target.searchParams.get('passage_id')]);
+  assert.ok(!JSON.stringify([fallback, detail]).includes('PRIVATE'));
+  const {calls} = await (await tab.request.get(
+    url + '/api/v2/projects/' + pid + '/turns/' + fallback.id + '/calls')).json();
+  assert.deepEqual(calls.filter(c => c.step.startsWith('verify.')).map(c => [c.step, c.attempts]),
+    [['verify.plan.2',1], ['verify.plan.2.repair',1]]);
+  const withdrawn = await tab.request.put(url + select, {data:{mode:'none', library_ids:[]}});
+  assert.ok(withdrawn.ok());
+  console.log('Verified: exhausted verification hides the draft, preserves the exact original and reopens the same anchor after reload.');
 
   await tab.goto(url + hash(pid, 'legacy-proof'));
   await expect(await process('旧版会话')).toContainText('无过程记录');
@@ -157,6 +225,21 @@ try {
 
   await active(); active = undefined;
   const restricted = await open(true);
+  await tab.goto(restricted.url + hash(pid, sid));
+  await expect(await process(prompt)).toContainText('原出处当前不可查看');
+  await expect((await process(prompt)).getByRole('link')).toHaveCount(0);
+  await expect(article(prompt)).not.toContainText(/规程\.txt|PRIVATE|青六/);
+  for (const endpoint of [historyPath, detailPath]) {
+    const result = await tab.request.get(restricted.url + endpoint);
+    assert.ok(result.ok());
+    const body = await result.json();
+    const record = endpoint === historyPath ? body.messages[0] : body;
+    assert.equal(record.id, fallback.id);
+    assert.deepEqual(record.retrieval, {status:'unavailable', steps:[]});
+    assert.doesNotMatch(JSON.stringify(record), /规程\.txt|PRIVATE|青六/);
+  }
+  assert.equal((await tab.request.get(restricted.url + target.pathname + target.search)).status(), 404);
+  console.log('Verified: withdrawal and restart remove the expired title, quote and link from chat, history and activity.');
   await tab.goto(restricted.url + path);
   await expect(await process(question)).toContainText('原出处当前不可查看');
   await expect(article(question)).not.toContainText(note);

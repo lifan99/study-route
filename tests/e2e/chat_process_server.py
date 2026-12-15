@@ -10,7 +10,7 @@ from migration_fixture import MigrationTutor
 from native_chat import NativeResponder, from_passage
 from test_activity_runs import observed, submit
 from test_agent_loop import call
-from test_chat_tool_planning import counting_gateway, loopback
+from test_chat_tool_planning import _verify_body, counting_gateway, loopback
 from test_chat_web_sources import spec
 from test_runtime_kernel import BASE
 
@@ -19,12 +19,20 @@ from study_route.app import create_app
 from study_route.db import connect
 
 NOTE = "月标规程记载：纸轮的部件号是青七。"
+DIRECT_READ = "请直接核对第一段的纸轮记录"
 FOREIGN = "月标规程记载：另一个项目的部件号是赤九。"
 
 
 def respond(packet):
     prompt = packet["prompt"]
     results = packet["tool_results"]
+    if prompt == DIRECT_READ:
+        if not results:
+            return call("list", "kb_files")
+        if len(results) == 1:
+            (book,) = results[0]["data"]["files"]
+            return call("read", "read_material_page", material_id=book["id"], page=1)
+        return from_passage(packet) | {"text": "PRIVATE 这份草稿不能发布。"}
     if "零命中" in prompt and not results:
         return call("miss", "search_materials", query="无对应术语")
     if "补查" in prompt:
@@ -150,8 +158,16 @@ if __name__ == "__main__":
     revoked = "--revoked" in sys.argv[2:]
     data = fixture(root)
     pid, doc = data["pid"], data["doc"]
+    invalid_reviews = iter([[], [dict(claim=0, verdict="supported", sources=[1])]])
+
+    def verify(packet):
+        if packet["prompt"] != DIRECT_READ:
+            return _verify_body(packet)
+        assert len(packet["citations"]) == 1 and "PRIVATE" in packet["claims"][0]
+        return dict(answers_question=True, checks=next(invalid_reviews))
+
     gate = counting_gateway(
-        pid, [] if revoked else [doc["id"]], NativeResponder(respond), {"local": 0}
+        pid, [] if revoked else [doc["id"]], NativeResponder(respond, verify=verify), {"local": 0}
     )
     with loopback(root, gate) as client:
         print(json.dumps(data | {"url": str(client.base_url)}), flush=True)

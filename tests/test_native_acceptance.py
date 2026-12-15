@@ -119,6 +119,87 @@ def test_delivery_from_activity(tmp_path: Path) -> None:
     assert "复习堆" in str(facts(script.requests[-2])["tool_results"][-1])
 
 
+def test_group_delivery_from_activity(tmp_path: Path) -> None:
+    from native_chat import NativeResponder
+    from test_group_execution import batch, plan, reads
+
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    prompt = "将 A、B、C 三份讲义的复习要点合并，保存为复习.md"
+    texts = ("复习图", "复习树", "复习堆")
+    docs = {
+        key: seed(tmp_path, pid, key + ".md", text) for key, text in zip("ABC", texts, strict=True)
+    }
+
+    def respond(packet):
+        results = packet["tool_results"]
+        if not results:
+            return batch(
+                *(call(key, "read_file", file_id=fid, version=1) for key, fid in docs.items())
+            )
+        citations = [
+            dict(file_id=d["file_id"], version=d["version"], offset=d["offset"], quote=d["text"])
+            for d in (r["data"] for r in results if r["tool"] == "read_file")
+        ]
+        if len(results) == 3:
+            return call(
+                "save",
+                "write_file",
+                operation="create",
+                path="复习.md",
+                content="\n".join(f"{c['quote']}[{i}]。" for i, c in enumerate(citations, 1)),
+                citations=citations,
+            )
+        return dict(text="、".join(c["quote"] for c in citations) + "。", citations=citations)
+
+    script = NativeResponder(
+        respond,
+        verify=lambda p: dict(
+            answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0, 1, 2])]
+        ),
+    )
+    gate = counting_gateway(pid, [], script, {"local": 0})
+    body = spec("group-delivery", prompt)
+    with loopback(tmp_path, gate) as client:
+        run = submit(client, url, body)
+        pending = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert pending["preview"]["operation"] == "create"
+        assert pending["preview"]["target"] == "复习.md"
+        assert not any("file_id" in effect for effect in listing(client, url)[0]["results"])
+        approval = choice(pending)
+        client.post(run + "/tool-response", json=approval).raise_for_status()
+        result = observed(client, run, "completed")
+        assert not result.get("reason"), result
+        (receipt,) = result["chat_runtime"]["effects"]
+        assert receipt["applied"] and receipt["can_open"] and receipt["target"] == "复习.md"
+        assert receipt["version"] == 1 and receipt["operation"] == "create"
+        file_id = receipt["file_id"]
+        assert output(client, run)["text"] == "复习图、复习树、复习堆。"
+        assert submit(client, url, body) == run
+
+    with loopback(tmp_path, gate) as client:
+        (message,) = client.get(url + "/chats/private-chat").raise_for_status().json()["messages"]
+        assert message["chat_runtime"]["effects"] == [receipt]
+        assert [ref["file_id"] for ref in message["file_sources"]] == list(docs.values())
+        saved_text = (tmp_path / "workspace-files" / pid / f"{file_id}.1").read_text()
+        assert client.get(item(pid, file_id)).raise_for_status().text == saved_text
+    with closing(connect(tmp_path)) as db:
+        writes = db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0]
+    assert all(x in saved_text for x in ("复习图", "复习树", "复习堆")) and writes == 1
+    assert script.stages == ["decide", "decide", "decide", "verify"]
+    assert [entry["native_id"] for entry in plan(tmp_path)["items"]] == list("ABC")
+    slots = ["read.1", "read.2", "read.3"]
+    assert reads(tmp_path) == list(zip(slots, docs.values(), strict=True))
+    proposal, *results = script.requests[1]["messages"][-4:]
+    assert proposal["role"] == "assistant"
+    assert [c["id"] for c in proposal["tool_calls"]] == list("ABC")
+    for key, slot, text, result in zip("ABC", slots, texts, results, strict=True):
+        assert result["role"] == "tool" and result["tool_call_id"] == key
+        value = json.loads(result["content"])
+        data = value["data"]
+        assert (value["slot"], data["file_id"], data["text"]) == (slot, docs[key], text)
+
+
 def test_web_failures_are_not_model_answers(tmp_path):
     from test_chat_tool_planning import set_web
     from test_chat_web_sources import PROMPT
