@@ -49,6 +49,12 @@ class ArgumentRepairs:
         self.exhausted: set[str] = set()
         self.ambiguous: set[str] = set()
 
+    @property
+    def unread(self):
+        # A successful directory listing (or another file) cannot stand in
+        # for a requested read, even without a formal goal declaration.
+        return any(self.unresolved.get(tool) for tool in ("read_file", "read_material_page"))
+
     def key(self, run, call, state):
         tool = call.name
         if target := run.host.resource(call, state):
@@ -84,13 +90,14 @@ class ArgumentRepairs:
             self.anonymous[tool] = key
         elif self.anonymous.get(tool) in active - self.exhausted:
             self._identify(tool, key)
+            unresolved.add(key)
             self.exhausted.add(key)
             return True
         unresolved.add(key)
         return False
 
     def completed(self, run, tool, fact):
-        active = (self.unresolved.get(tool, set()) & run.corrections) - self.exhausted
+        active = self.unresolved.get(tool, set()) - self.exhausted
         if not active or fact.status not in {"ok", "empty", "text", "found", "applied"}:
             return
         # Only the catalog's validated fact can resolve a target, never a
@@ -100,14 +107,22 @@ class ArgumentRepairs:
             exact = _key(run, tool, "file:" + fact.data["file_id"])
         elif fact.kind == "material_page" and "page_ref" in fact.data:
             exact = _key(run, tool, "material:" + fact.data["page_ref"]["material_id"])
-        if exact in active:
+        if exact in active and (exact in run.corrections or fact.complete):
             self._resolve(tool, exact)
-        elif self.anonymous.get(tool) in active and exact not in run.corrections:
+        elif self.anonymous.get(tool) in active & run.corrections and exact not in run.corrections:
             self._identify(tool, exact)
 
     def finish(self):
         self.exhausted.update(self.ambiguous)
         self.ambiguous.clear()
+
+
+def has_budget(definition, state):
+    if definition.channel == "external":
+        return bool(state.remaining_external)
+    if definition.channel == "local":
+        return bool(state.remaining_searches)
+    return True
 
 
 def _binding(run, call, item, state, host, after_read):
@@ -117,9 +132,7 @@ def _binding(run, call, item, state, host, after_read):
     definition = run.catalog.get(call.name)
     if item["ordinal"] in run.denied or call.name not in run.offered:
         return refused("tool_not_visible")
-    if not state.remaining_actions:
-        return refused("budget_exhausted")
-    if definition.channel == "local" and not state.remaining_searches:
+    if not state.remaining_actions or not has_budget(definition, state):
         return refused("budget_exhausted")
     if (
         not definition.visible(host.view)
@@ -158,11 +171,9 @@ def _binding(run, call, item, state, host, after_read):
     ):
         return refused("duplicate_plan", tool=bound.tool, replayable=True)
     if bound in run.prior:
-        return refused("duplicate_read", replayable=True)
+        return refused("duplicate_read", replayable=True, tool=bound.tool)
     if run._applied(bound):
-        return refused("already_applied")
-    if bound.channel == "external" and not state.remaining_external:
-        return refused("budget_exhausted")
+        return refused("already_applied", tool=bound.tool)
     return (
         item | bound.plan_fields() | dict(state="bound", binding_digest=bound.digest()),
         bound,
@@ -175,6 +186,7 @@ def blocked(run: _Run, node, item, *, step=None):
     reason = item["blocked"]
     feedback = dict(ordinal=item["ordinal"], status="not_executed", reason=reason)
     retry = False
+    key = None
     if reason == "invalid_arguments":
         used = False
         if "correction_key" in item:
@@ -191,15 +203,17 @@ def blocked(run: _Run, node, item, *, step=None):
             if used:
                 feedback["reason"] = "correction_exhausted"
         if not used:
-            retry = run._progress(reason, key=item.get("correction_key"))
+            key = item.get("correction_key")
+            retry = run._progress(reason, key=key, tool=item.get("tool"))
     elif reason == "duplicate_plan":
         run.paused_plans.add(item["tool"])
         retry = True
     elif reason == "duplicate_read" and run.problem and not run.compound:
-        run.feedback.append((node, feedback))
+        run.feedback.append((node, feedback, key))
         return run.limited(missing=True), feedback
     elif reason in {"duplicate_read", "already_applied"}:
-        retry = run._progress(reason)
+        key = run._correction_key(reason, ())
+        retry = run._progress(reason, key=key, tool=item.get("tool"))
     elif reason in {"needs_results", "budget_exhausted"}:
         retry = True
     elif reason not in {
@@ -209,8 +223,8 @@ def blocked(run: _Run, node, item, *, step=None):
         "correction_exhausted",
     }:
         raise Failure("model_output_invalid")
-    run.problem = reason
-    run.feedback.append((node, feedback))
+    run.problem = feedback["reason"]
+    run.feedback.append((node, feedback, key))
     safe_pair = reason in {
         "invalid_arguments",
         "duplicate_plan",

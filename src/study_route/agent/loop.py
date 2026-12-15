@@ -49,7 +49,7 @@ class _Run:
         self.problem = None
         self.corrections = set()
         self.pending_corrections = set()
-        self.tool_corrections = set()
+        self.tool_corrections = {}
         self.repairs = group_execution.ArgumentRepairs()
         self.disabled = set()
         self.plans = {}
@@ -72,15 +72,17 @@ class _Run:
         return corrections.key(self.task, self.revision, stage, target, family)
 
     def limited(self, *, missing=False):
+        if self.repairs.unread:
+            return chat_turn.unread()
         return chat_turn._gap() if missing and self.required else _limited()
 
-    def _progress(self, reason, missing=(), *, key=None):
+    def _progress(self, reason, missing=(), *, key=None, tool=None):
         key = key or self._correction_key(reason, missing)
         if key in self.corrections or key in self.pending_corrections:
             return False
         self.pending_corrections.add(key)
         if reason not in {"incomplete", "needs_input"}:
-            self.tool_corrections.add(key)
+            self.tool_corrections[key] = (tool, reason)
         self.problem = reason
         return True
 
@@ -211,9 +213,11 @@ class _Run:
                 # Waits require a validated interaction, never permission inferred
                 # from a textual review or a free-form follow-up.
                 return None if not repaired and self._progress("needs_input") else _limited()
+            if self.repairs.unread and not draft.get("citations"):
+                return self.limited()
             if decision.state != "complete" and not (draft.get("partial") and draft["citations"]):
-                return chat_turn._gap() if draft.get("kind") == "insufficient" else _limited()
-            return self.host.finish(window, draft, step)
+                return chat_turn._gap() if draft.get("kind") == "insufficient" else self.limited()
+            return self.host.finish(window, draft, step, unread=self.repairs.unread)
         if blocked := plan.get("blocked"):
             if blocked == "duplicate_plan":
                 self.paused_plans.add(plan["tool"])
@@ -276,7 +280,7 @@ class _Run:
             self.problem = fact.status
             return None if self.compound else _limited()
         if fact.status in {"empty", "unavailable"}:
-            if not self._progress(fact.kind + "_" + fact.status):
+            if not self._progress(fact.kind + "_" + fact.status, tool=bound.tool):
                 self.disabled.add(bound.tool)
                 self.problem = fact.kind + "_" + fact.status
                 if self.compound:
@@ -334,7 +338,7 @@ class _Run:
                 self.missing = ()
                 self.repairs.exhausted.update(answered)
                 if here and i == len(history) - 1 and not self.pending_corrections:
-                    return _limited()
+                    return self.limited()
             if row["state"] != "completed" or row.get("invalidated"):
                 continue
             plan = decision_items.read(row["checkpoint"])
@@ -404,6 +408,7 @@ class _Run:
                     (
                         node,
                         dict(ordinal=item["ordinal"], status="not_executed", reason="interrupted"),
+                        None,
                     )
                 )
             if live and item.get("state") == "blocked":
@@ -472,6 +477,38 @@ class _Run:
             self.sent_feedback,
         )
 
+    def _fit_corrections(self, state, window):
+        # Decide only after the final tool set and live input window are known.
+        # A cheaper sibling tool cannot make a removed read repairable.
+        unavailable = set()
+        for key in self.pending_corrections.intersection(self.tool_corrections):
+            tool, reason = self.tool_corrections[key]
+            if not self.offered or (tool and tool not in self.offered):
+                unavailable.add(key)
+            elif (
+                tool
+                and reason == "invalid_arguments"
+                and (
+                    key not in window.feedback_keys
+                    or key not in self.repairs.unresolved.get(tool, ())
+                )
+            ):
+                unavailable.add(key)
+        if not unavailable:
+            return window
+        self.pending_corrections.difference_update(unavailable)
+        self.feedback[self.sent_feedback :] = [
+            entry for entry in self.feedback[self.sent_feedback :] if entry[2] not in unavailable
+        ]
+        remaining = self.pending_corrections.intersection(self.tool_corrections)
+        if self.problem in {self.tool_corrections[k][1] for k in unavailable} and not any(
+            self.tool_corrections[k][1] == self.problem for k in remaining
+        ):
+            self.problem = None
+        # A group cannot be replayed with one of its corrections removed.
+        self.pairs = None
+        return self._window(state)
+
     def drive(self):
         goal, history, recovery = self.host.resume()
         self.task = goal["task_id"]
@@ -495,7 +532,9 @@ class _Run:
                 tuple(
                     t
                     for t in self.catalog.describe(window.host.view)
-                    if t.name not in self.disabled and t.name not in self.paused_plans
+                    if t.name not in self.disabled
+                    and t.name not in self.paused_plans
+                    and group_execution.has_budget(self.catalog.get(t.name), state)
                 )
                 if supported and state.remaining_actions
                 else ()
@@ -528,10 +567,8 @@ class _Run:
                     return _limited()
             step = ("plan." if tools else "answer.") + str(self.number)
             self.number += 1
-            if not tools:
-                # An answer-only request cannot ask to repair a tool action.
-                self.pending_corrections.difference_update(self.tool_corrections)
             self.offered = frozenset(t.name for t in tools)
+            window = self._fit_corrections(state, window)
             plan = self.host.decide(
                 step,
                 window,

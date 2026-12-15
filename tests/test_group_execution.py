@@ -758,3 +758,145 @@ def test_unsafe_arguments_drop_whole_group_but_keep_safe_feedback(tmp_path, bad)
         [] if "version" in bad else ["version"],
     ]
     assert len(charges(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("takeover", [False, True])
+@pytest.mark.parametrize("other_file", [False, True])
+def test_unresolved_read_survives_independent_receipt_and_answer(
+    tmp_path, monkeypatch, takeover, other_file
+):
+    from test_chat_support import _capture_services, _take_over
+
+    pid, _, _ = setup(tmp_path, None)
+    a, b = [seed(tmp_path, pid, k + ".md", "复习" + k) for k in "AB"]
+    replies = [
+        call("bad", "read_file", file_id=a),
+        batch(
+            call("again", "read_file", file_id=a, version=1, offset=-1),
+            call("ok", "read_file", file_id=b, version=1)
+            if other_file
+            else call("ok", "list_files"),
+        ),
+    ]
+    if other_file:
+        replies += [
+            answer(
+                dict(
+                    text="复习B。", citations=[dict(file_id=b, version=1, offset=0, quote="复习B")]
+                )
+            ),
+            answer(
+                dict(
+                    answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0])]
+                )
+            ),
+        ]
+    else:
+        replies.append(answer("核对完成。"))
+    script = NativeScript(replies)
+    services = _capture_services(monkeypatch)
+    with chat_client(tmp_path, base(pid), script=script, start_worker=False) as client:
+        prompt = "请读取 A.md 和 B.md" if other_file else "请读取 A.md"
+        run = submit(client, base(pid), spec("unresolved", prompt))
+        (service,) = services
+        owner = service.claim()
+        result = service.execute(owner)
+        if takeover:
+            owner = _take_over(service, owner)
+            result = service.execute(owner)
+        assert service.finish(owner, result)
+        page = observed(client, run, "completed")
+        saved = output(client, run)
+    assert reads(tmp_path) == [("read.1", b if other_file else None)]
+    assert len(script.requests) == len(replies) and len(charges(tmp_path)) == 1
+    assert page["reason"] == "partial"
+    assert (
+        "文件" in saved["text"] and "未能读取" in saved["text"] and "核对完成" not in saved["text"]
+    )
+    if other_file:
+        assert "复习B" in saved["text"] and [x["file_id"] for x in saved["file_sources"]] == [b]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_only_available_repairs_are_offered_and_charged(tmp_path, mixed):
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "A.md", "内容")
+    read = call("read", "read_file", file_id=fid)
+    script = NativeScript(
+        [
+            batch(read, call("search", "search_files")) if mixed else read,
+            call("directory", "list_files"),
+            answer("核对完成。"),
+        ]
+    )
+    with chat_client(
+        tmp_path, base(pid), script=script, gateway_options={"max_model_calls": 3}
+    ) as client:
+        run = submit(client, base(pid), spec("last-read", "请读取 A.md"))
+        page = observed(client, run, "completed")
+        saved = output(client, run)
+    retry = script.requests[1]
+    offered = {spec["function"]["name"] for spec in retry["tools"]}
+    assert "list_files" in offered and "read_file" not in offered
+    expected = [[plan(tmp_path)["items"][1]["correction_key"]]] if mixed else []
+    assert charges(tmp_path) == expected
+    assert len(retry["messages"]) == 2 and "read_file" not in str(retry["messages"])
+    assert [item.get("missing") for item in facts(retry).get("tool_feedback", [])] == (
+        [["query"]] if mixed else []
+    )
+    if not mixed:
+        assert facts(retry).get("blocked") != "invalid_arguments"
+    assert reads(tmp_path) == [("read.1", None)]
+    assert page["reason"] == "partial" and "未能读取" in saved["text"]
+
+
+def test_read_completed_in_same_group_needs_no_additional_repair(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "A.md", "复习A")
+    script = NativeScript(
+        [
+            batch(
+                call("missing", "read_file", file_id=fid),
+                call("matched", "read_file", file_id=fid, version=1),
+            ),
+            answer(
+                dict(
+                    text="复习A。",
+                    citations=[dict(file_id=fid, version=1, offset=0, quote="复习A")],
+                )
+            ),
+            answer(
+                dict(
+                    answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0])]
+                )
+            ),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("already-read", "请读取 A.md"))
+        page = observed(client, run, "completed")
+        saved = output(client, run)
+    assert reads(tmp_path) == [("read.1", fid)] and not charges(tmp_path)
+    assert page["reason"] is None and saved["text"] == "复习A。"
+    assert "tool_feedback" not in facts(script.requests[1])
+
+
+def test_file_correction_identity_observes_frozen_grant(tmp_path):
+    from study_route.activities import tool_scope
+    from study_route.workspace_files import store
+
+    pid, _, other = setup(tmp_path, None)
+    a = seed(tmp_path, pid, "A.md", "甲")
+    b = seed(tmp_path, other, "B.md", "乙")
+    with chat_client(tmp_path, base(pid), script=NativeScript([answer("你好")])) as client:
+        run = submit(client, base(pid), spec("grant", "你好"))
+        observed(client, run, "completed")
+        c = seed(tmp_path, pid, "C.md", "丙")
+        with closing(connect(tmp_path)) as db:
+            scope = tool_scope.stored_scope(db, run.rsplit("/", 1)[1])
+            assert store.scoped_file_id(db, scope, a) == a
+            assert store.scoped_file_id(db, scope, b) is None
+            assert store.scoped_file_id(db, scope, c) is None
+            set_access(client, pid, False)
+            with pytest.raises(gateway.Failure, match="scope_changed"):
+                store.scoped_file_id(db, scope, a)

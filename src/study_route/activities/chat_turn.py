@@ -40,6 +40,7 @@ from study_route.tools import (
     ToolConfigurationError,
     TurnView,
 )
+from study_route.workspace_files import store as file_store
 
 from . import chat_context, chat_evidence, chat_web, tool_scope, tool_steps
 from .chat_support import (
@@ -83,6 +84,7 @@ _UNSUPPORTED = "这份回答的引句或结论未能通过原文核对，暂时�
 _ANSWER_INVALID = "回答格式未通过检查，暂不展示结论。"
 _REVIEW_INVALID = "回答未能通过核验，暂不展示结论。"
 _PARTIAL = "其余部分在当前资料中缺少可核对的依据。"
+_UNREAD = "部分文件未能读取，相关内容尚未核实。"
 _WEB_PARTIAL = "其余部分在网页摘要中缺少可核对的依据。"
 _WEB_LIMITS = {
     "web_search_not_allowed": "这轮没有可用于网页检索的公开关键词。可以另发一条只包含公开信息的问题。",
@@ -454,6 +456,7 @@ class ChatGateway(TurnGateway):
         # passages. A model's uncited prose cannot take that path.
         if reply.get("kind") == "limitation" and reply["text"] in {
             _MISSING,
+            _UNREAD,
             _UNSUPPORTED,
             _ANSWER_INVALID,
             _REVIEW_INVALID,
@@ -475,6 +478,13 @@ def _gap(text: str = _MISSING) -> Outcome:
     return Outcome(
         reply={"kind": "limitation", "text": text, "citations": []},
         completion_reason="unverified_evidence" if text == _UNSUPPORTED else "missing_evidence",
+    )
+
+
+def unread() -> Outcome:
+    return Outcome(
+        reply=dict(kind="limitation", text=_UNREAD, citations=[]),
+        completion_reason="partial",
     )
 
 
@@ -960,6 +970,7 @@ class NativeWindow:
     parents: tuple[str, ...]
     trimmed: bool
     permitted_feedback: tuple[dict, ...] = ()
+    feedback_keys: frozenset[str] = frozenset()
 
     @property
     def digest(self):
@@ -1075,13 +1086,9 @@ class NativeHost:
             with closing(ex.open_db()) as db:
                 db.execute("BEGIN")
                 ex.review_goal(db)
-                row = db.execute(
-                    """SELECT file_id FROM workspace_files
-                       WHERE project_id=? AND seq<=? AND file_id=?""",
-                    (ex.pid, files["through"], fid),
-                ).fetchone()
-                if row:
-                    return "file:" + row[0]
+                grant = tool_scope.pin(db, ex.pid, ex.tid, self.model.route_id)
+                if target := file_store.scoped_file_id(db, grant, fid):
+                    return "file:" + target
         return None
 
     def tools(self, state, prior, results, required, prompt):
@@ -1171,10 +1178,12 @@ class NativeHost:
             packet["blocked"] = problem
         # Earlier feedback can still authorize a complete in-memory pair.
         # Only newly settled gaps belong in this decision's instructions.
-        allowed_feedback = tuple(item for node, item in feedback if node in recovery.reused)
-        fresh = [item for node, item in feedback[sent_feedback:] if node in recovery.reused]
+        allowed_feedback = tuple(item for node, item, _ in feedback if node in recovery.reused)
+        fresh = [
+            (item, key) for node, item, key in feedback[sent_feedback:] if node in recovery.reused
+        ]
         if fresh:
-            packet["tool_feedback"] = fresh
+            packet["tool_feedback"] = [item for item, _ in fresh]
 
         def review(facts):
             # Only validated declarations from live parent nodes can supply
@@ -1219,7 +1228,10 @@ class NativeHost:
             or len(allowed_feedback) != len(feedback)
             or any(result.get("truncated") for result in fitted["tool_results"])
         )
-        return NativeWindow(host, snapshot, fitted, facts, parents, trimmed, allowed_feedback)
+        feedback_keys = frozenset(key for _, key in fresh if key)
+        return NativeWindow(
+            host, snapshot, fitted, facts, parents, trimmed, allowed_feedback, feedback_keys
+        )
 
     def decide(
         self,
@@ -1348,7 +1360,7 @@ class NativeHost:
             result = replace(result, information=data)
         return result
 
-    def finish(self, window, draft, step):
+    def finish(self, window, draft, step, *, unread=False):
         try:
             outcome = _finish(
                 self.execution,
@@ -1360,6 +1372,13 @@ class NativeHost:
                 parent=step,
                 goal=window.snapshot,
             )
+            if unread and outcome.reply and outcome.reply.get("citations"):
+                # Retain only claims that passed the ordinary independent review.
+                outcome = replace(
+                    outcome,
+                    reply=outcome.reply | {"text": outcome.reply["text"] + "\n" + _UNREAD},
+                    completion_reason="partial",
+                )
             # Recheck declined originals inside the final publication transaction.
             return replace(
                 outcome, answer_step=step, declined=window.snapshot.get("declined") or None

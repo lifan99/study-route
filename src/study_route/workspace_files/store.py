@@ -84,6 +84,17 @@ def require_access(db, scope):
         raise Failure("scope_changed")
 
 
+def scoped_file_id(db, scope, file_id):
+    """Resolve a repair target within the frozen grant without opening the file."""
+    require_access(db, scope)
+    row = db.execute(
+        """SELECT file_id FROM workspace_files
+           WHERE project_id=? AND seq<=? AND file_id=?""",
+        (scope.pid, scope.files["through"], file_id),
+    ).fetchone()
+    return row[0] if row else None
+
+
 def _read(db, row):
     try:
         with paths.directory(db, row["project_id"]) as folder:
