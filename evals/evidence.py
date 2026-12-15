@@ -178,7 +178,7 @@ def _tools(app, calls, ledger, passages):
                 )
             )
         if call["state"] == "completed":
-            tool.update(_only(receipt, "effect_id", "listing_count"))
+            tool.update(_only(receipt, "effect_id", "listing_count", "file_has_text"))
             if "hits" in receipt:
                 hits = [_locator(app, h, passages) for h in receipt["hits"]]
                 if None in hits:

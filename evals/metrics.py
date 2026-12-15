@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from statistics import median
 from types import SimpleNamespace
 
-from .capabilities import child_records, executed, matching_action
+from .capabilities import child_records, executed, file_receipt_matches, matching_action
 from .cases import RESILIENCE, Key, Obj
 from .checks import _write
 from .grading import identity_conflict
@@ -177,7 +177,10 @@ def _tool_counts(facts):
                 # Old search reports stored only a hit list. A modern completion
                 # without both an independently identified start and a usable
                 # receipt remains unresolved, never successful or effective.
-                if indexed or tool.get("call_ref"):
+                file_read = tool.get("tool") == "read_file"
+                if file_read and not file_receipt_matches(tool):
+                    continue
+                if indexed or tool.get("call_ref") or file_read:
                     if (
                         f["product"].get("receipt_state") != "recorded"
                         or not executed(tool)

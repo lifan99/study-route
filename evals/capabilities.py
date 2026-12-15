@@ -139,6 +139,16 @@ def page_target(material_id, version, page):
     return _digest([material_id, version, page])
 
 
+def file_receipt_matches(tool):
+    """A legacy empty passage list can prove completion, never the presence of text."""
+    if tool.get("hits") != [] or "listing_count" in tool:
+        return False
+    if "file_has_text" not in tool:
+        return tool.get("status") == "empty"
+    present = tool["file_has_text"]
+    return type(present) is bool and tool.get("status") == ("found" if present else "empty")
+
+
 def _read_matches(action, tool, proposed):
     name = tool["tool"]
     if name not in ("read_file", "read_material_page"):
@@ -148,11 +158,11 @@ def _read_matches(action, tool, proposed):
         return False
     if tool.get("status") in ("unavailable", "denied"):
         return True
+    if name == "read_file":
+        return file_receipt_matches(tool)
     hits = tool.get("hits")
     if "listing_count" in tool or not isinstance(hits, list):
         return False
-    if name == "read_file":
-        return tool.get("status") == "empty" and not hits
     target = action.get("page_target")
     return (
         bool(target)
@@ -293,6 +303,9 @@ def receipt(f, effect: str, count: int | None) -> bool | None:
             hits = t.get("hits")
             if not isinstance(hits, list) or t.get("status") != ("found" if hits else "empty"):
                 return None
+        elif effect == "file_body":
+            if not file_receipt_matches(t):
+                return None
         elif effect == "web_body":
             if t.get("status") != "unavailable":
                 return None
@@ -305,6 +318,6 @@ def receipt(f, effect: str, count: int | None) -> bool | None:
             ):
                 return None
         elif t.get("status") != "empty" or t.get("hits") != []:
-            # File and directory reads return an explicit empty passage list.
+            # Legacy directory reads return an explicit empty passage list.
             return None
     return count is None or sum(t["attempts"] for t in rows) == count

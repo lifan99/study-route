@@ -19,6 +19,7 @@ from evals.chat import Chat
 from evals.checks import assess
 from evals.diagnosis import explain
 from evals.evidence import collect
+from evals.export import _timeline
 from evals.probes import search_pair
 from evals.sandbox import instance
 
@@ -311,7 +312,6 @@ def test_group_receipt_identity(root, case, repair):
     from evals import observations
     from evals.capabilities import receipt
     from evals.diagnosis import _linked
-    from evals.export import _timeline
     from evals.metrics import _tool_counts
 
     item = card(
@@ -362,6 +362,24 @@ def test_group_receipt_identity(root, case, repair):
             [0, 2] if repair else [0, 1, 2]
         )
         assert len(f.tools) == 3 and receipt(f, "file_body", 3) is True
+        assert all(t["status"] == "found" and t["hits"] == [] for t in f.tools)
+        reports = [s for s in _timeline(f, True) if s.startswith("工具回执")]
+        assert len(reports) == 3 and all("完成 命中" in s and "study-" not in s for s in reports)
+        assert _tool_counts([f.model_dump(mode="json")])["effective"] == 0
+        # The old empty passage list cannot establish whether a file slice had text.
+        historical = deepcopy(f)
+        for t in historical.tools:
+            t.pop("file_has_text", None)
+            t["status"] = "empty"
+        old = [s for s in _timeline(historical, True) if s.startswith("工具回执")]
+        assert len(old) == 3 and all("正文状态未知" in s for s in old)
+        assert receipt(historical, "file_body", 3) is True  # starts, not body proof
+        for change in (dict(status="empty"), dict(file_has_text=1), dict(hits=[dict(ref="x")])):
+            forged = deepcopy(f)
+            forged.tools[0].update(change)
+            assert receipt(forged, "file_body", 3) is None
+            assert _tool_counts([forged.model_dump(mode="json")])["execution"] == [2, 3]
+            assert sum("完成 命中" in s for s in _timeline(forged, True)) == 2
         assert (
             len(set(t["call_ref"] for t in f.tools)) == 3
             and "secret-id-" not in f.model_dump_json()
@@ -497,6 +515,20 @@ def test_group_search_recovers_only_the_selected_slot():
             original_search(db, "t", "plan.1", "search.2")
 
 
+@pytest.mark.parametrize(
+    "details", [dict(status="empty"), dict(status="found", file_has_text=True)]
+)
+def test_unbound_file_read_is_not_a_verified_success(case, details):
+    from evaluation.test_checks import turn
+
+    from evals.metrics import _tool_counts
+
+    row = dict(step="read.1", tool="read_file", attempts=1, state="completed", hits=[], **details)
+    f = turn(case, tools=(row,))
+    assert _tool_counts([f.model_dump(mode="json")])["execution"] == [0, 1]
+    assert any("正文状态未知" in line for line in _timeline(f, True))
+
+
 def test_group_file_receipts_cannot_swap_bodies():
     from evals.metrics import _tool_counts
     from evals.product_reader import read_steps
@@ -630,6 +662,10 @@ def test_group_read_target_matches_normalized_binding_and_legacy_is_single(case)
             [("plan.0", json.dumps(plan)), ("read.1", json.dumps(body))],
         )
         ledger = read_steps(db, "r", "visible")
+        body["information"]["text"] = ""
+        db.execute("UPDATE runtime_calls SET checkpoint=? WHERE step='read.1'", (json.dumps(body),))
+        blank = read_steps(db, "r", "visible")
+    assert blank["receipts"]["read.1"] == dict(state="empty", hits=[], file_has_text=False)
     assert "private" not in str(ledger) and args["file_id"] not in str(ledger)
     calls = [dict(step="read.1", attempts=1, state="completed")]
     tools = tuple(evidence._tools(None, calls, ledger, []))
@@ -658,6 +694,16 @@ def test_group_read_target_matches_normalized_binding_and_legacy_is_single(case)
         sent=(request,),
         responses=(reply,),
     )
+
+    empty = f.model_copy(
+        update=dict(
+            product=f.product | dict(calls=[dict(step="plan.0"), *calls]),
+            tools=tuple(evidence._tools(None, calls, blank, [])),
+        )
+    )
+    assert any("完成 空结果" in line for line in _timeline(empty, True))
+    assert receipt(empty, "file_body", 1) is True
+    assert _tool_counts([empty.model_dump(mode="json")])["execution"] == [1, 1]
     for omit in ((), ("offset",), ("limit",), ("offset", "limit")):
         f.responses[0]["arguments_digest"] = _digest(
             {k: v for k, v in args.items() if k not in omit}

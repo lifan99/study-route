@@ -178,6 +178,17 @@ def _timeline(turn, minimal):
             link += f" · 第 {row['ordinal'] + 1} 项"
         state = _ACTIONS.get(row.get("state"), "状态未知")
         status = _ACTIONS.get(row.get("status"), "")
+        if (
+            row.get("tool") == "read_file"
+            and row.get("status") in ("found", "empty")
+            and (
+                row.get("state") != "completed"
+                or not bound
+                or "ordinal" not in row
+                or "file_has_text" not in row
+            )
+        ):
+            status = "正文状态未知"
         if type(size := row.get("listing_count")) is int:
             status += f" · 目录 {size} 项"
         starts = row.get("attempts", "未知")

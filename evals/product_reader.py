@@ -347,7 +347,11 @@ def _read_receipt(decision, value, editions):
     if receipt["state"] in ("unavailable", "denied", "version_changed", "unrecorded"):
         return receipt
     if name == "read_file":
-        valid = receipt.get("hits") == [] and file_result_matches(args, info)
+        if receipt.get("hits") != [] or not file_result_matches(args, info):
+            return unsupported
+        # File slices never have material passage refs. Retain presence only.
+        present = bool(info["text"])
+        return dict(state="found" if present else "empty", hits=[], file_has_text=present)
     elif name == "read_material_page":
         valid = "hits" in receipt and page_result_matches(args, info, editions)
     elif name in ("list_files", "search_files"):
