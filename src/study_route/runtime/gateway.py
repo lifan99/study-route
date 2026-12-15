@@ -331,9 +331,7 @@ class Execution:
     def record_issue(self, step: str, stage: str, reason: str, used: int = 0) -> None:
         """Attach a post-response check to the decision or review it judged."""
         with self.write() as db:
-            # The current receipt could already belong to a replacement worker.
-            if store.owns(store.load(db, self.pid, self.tid), self.generation):
-                delivery_issue.mark(db, self.tid, step, stage, reason, used)
+            delivery_issue.mark(db, self.tid, step, stage, reason, used, generation=self.generation)
 
     def require_settled(self):
         """An adapter may accept late usage. A task cannot act on it until then."""
@@ -1029,7 +1027,9 @@ class Execution:
             return False
         if reason and result.answer_step and result.reply is not None:
             category = reason if reason in {"scope_changed", "egress_denied"} else "rejected"
-            delivery_issue.mark(db, self.tid, result.answer_step, "publish", category, 0)
+            delivery_issue.mark(
+                db, self.tid, result.answer_step, "publish", category, 0, generation=self.generation
+            )
         if card is not None:
             wait_id = interactions.park(db, self.tid, result.wait_step, card)
             store.transition(

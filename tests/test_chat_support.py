@@ -189,7 +189,7 @@ def _delivery_case(root, fault, state, requests):
     return _delivery_issues(root, run)
 
 
-def test_delivery_stage(tmp_path, monkeypatch):
+def _revoke_at_publish(monkeypatch):
     guard = ChatGateway.guard
 
     def revoke_at_publish(self, db, pid, tid, **kwargs):
@@ -197,6 +197,10 @@ def test_delivery_stage(tmp_path, monkeypatch):
             self = replace(self, model_materials={})
         return guard(self, db, pid, tid, **kwargs)
 
+    monkeypatch.setattr(ChatGateway, "guard", revoke_at_publish)
+
+
+def test_delivery_stage(tmp_path, monkeypatch):
     decisions = ["decide", "decide"]
     reviewed = [*decisions, "verify"]
     records = []
@@ -209,7 +213,7 @@ def test_delivery_stage(tmp_path, monkeypatch):
         ("revoked", "failed", reviewed),
     ]:
         if fault == "revoked":
-            monkeypatch.setattr(ChatGateway, "guard", revoke_at_publish)
+            _revoke_at_publish(monkeypatch)
         records.extend(_delivery_case(tmp_path / fault, fault, state, requests))
     stages = [issue["stage"] for _, issue in records]
     assert stages == [
@@ -317,12 +321,63 @@ def test_delivery_only_current_owner_can_annotate_a_settled_call(tmp_path):
     assert _delivery_issues(tmp_path, execution.tid) == []
 
 
+def _take_over(service, old):
+    with service._write() as db:
+        db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (old.turn_id,))
+    service.reap_expired()
+    current = service.claim()
+    assert current.turn_id == old.turn_id and current.generation == old.generation + 1
+    return current
+
+
+def test_delivery_takeover_annotates_original_candidate_at_publish(tmp_path, monkeypatch):
+    from study_route import app
+
+    url, quiz = prepare_chat(tmp_path)
+    make_service = app.TurnService
+    services = []
+
+    def capture(*args, **kwargs):
+        service = make_service(*args, **kwargs)
+        services.append(service)
+        return service
+
+    monkeypatch.setattr(app, "TurnService", capture)
+    _revoke_at_publish(monkeypatch)
+    mids = quiz["material_ids"]
+    script = ModelScript(search_index)
+    with chat_client(tmp_path, url, mids, script=script, start_worker=False) as c:
+        run = submit(c, url, spec("takeover", "index", material_ids=mids))
+        (service,) = services
+        old = service.claim()
+        candidate = service.execute(old)
+        assert candidate.answer_step == "plan.1" and candidate.reply["text"] == TEXT
+        current = _take_over(service, old)
+        service._gateway(old).record_issue("plan.1", "source", "missing")
+        assert not service.finish(old, candidate)
+        assert _delivery_issues(tmp_path, run) == []
+        restored = service.execute(current)
+        assert restored == candidate
+        assert service.finish(current, restored)
+        assert observed(c, run, "failed")["reason"] == "egress_denied"
+    assert script.stages == ["decide", "decide", "verify"]
+    with closing(connect(tmp_path)) as db:
+        original = db.execute(
+            "SELECT generation,attempts FROM runtime_calls WHERE turn_id=? AND step='plan.1'",
+            (old.turn_id,),
+        ).fetchone()
+        assert tuple(original) == (old.generation, 1)
+    assert _delivery_issues(tmp_path, run) == [
+        ("plan.1", {"stage": "publish", "reason": "egress_denied", "used": 0})
+    ]
+
+
 def test_delivery_never_restores_revoked_checkpoint(tmp_path):
     from test_task_budget import running
 
     from study_route.runtime.gateway import Failure
 
-    service, _, execution = running(tmp_path)
+    service, old, execution = running(tmp_path)
     allowed = True
 
     def revoked(_, before_send, on_usage, **kwargs):
@@ -335,6 +390,8 @@ def test_delivery_never_restores_revoked_checkpoint(tmp_path):
     with pytest.raises(Failure, match="stage_scope_changed"):
         execution.model("plan.0", revoked, authorized=lambda db: allowed)
     execution.record_issue("plan.0", "source", "unavailable")
+    current = _take_over(service, old)
+    service._gateway(current).record_issue("plan.0", "source", "unavailable")
     with service._write() as db:
         state, checkpoint = db.execute(
             "SELECT state,checkpoint FROM runtime_calls WHERE turn_id=? AND step='plan.0'",

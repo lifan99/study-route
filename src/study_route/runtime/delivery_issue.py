@@ -18,17 +18,29 @@ _REASONS = {
 }
 
 
-def mark(db: sqlite3.Connection, tid: str, step: str, stage: str, reason: str, used: int) -> None:
-    """Caller holds the writer. Diagnostics never restore a revoked response."""
+def mark(
+    db: sqlite3.Connection,
+    tid: str,
+    step: str,
+    stage: str,
+    reason: str,
+    used: int,
+    *,
+    generation: int | None = None,
+) -> None:
+    """Check the writer's lease independently of the original settled attempt."""
     if reason not in _REASONS.get(stage, ()) or type(used) is not int or used not in (0, 1):
         return
     if not step.startswith(("plan.", "answer.", "verify.")):
         return
-    call = ledger.call(db, tid, step)
-    if not call:
-        return
+    if generation is None:
+        # Only the original dispatch can fail while processing its own response.
+        call = ledger.call(db, tid, step)
+        if not call:
+            return
+        generation = call["generation"]
     try:
-        task = task_commands.boundary(db, tid, call["generation"])
+        task = task_commands.boundary(db, tid, generation)
     except Conflict:
         return
     if task_budget.billing(db, task["id"])[2]:
