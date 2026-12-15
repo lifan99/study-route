@@ -96,7 +96,13 @@ def _numbers(data, names):
 
 
 def _summary(data):
-    out = _numbers(data, ("elapsed_ms", "goal_revision"))
+    out = _numbers(data, ("elapsed_ms", "goal_revision", "call_count"))
+    if isinstance(data.get("call_refs"), list):
+        out["call_refs"] = [
+            ref
+            for ref in data["call_refs"]
+            if isinstance(ref, str) and re.fullmatch("[0-9a-f]{64}", ref)
+        ]
     if "call_ref" in data and re.fullmatch("[0-9a-f]{64}", data["call_ref"]):
         out["call_ref"] = data["call_ref"]
     if "pairs" in data:
@@ -192,6 +198,8 @@ def _request(data):
 def project_call(data: dict, *, detail: bool) -> dict:
     """Drop all fields on malformed input. Callers must independently prove access."""
     try:
+        if "call_count" in data or "call_refs" in data:
+            return _summary(_only(data, ("elapsed_ms", "usage", "call_count", "call_refs")))
         out = _summary(data)
         if (
             "pairs" in data

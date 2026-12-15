@@ -14,7 +14,7 @@ import httpx
 from study_route.activities.chat_settings import NATIVE_COMPATIBILITY
 from study_route.activities.chat_turn import ChatGateway, _model_passage
 from study_route.agent.chat_model import ChatModelGateway
-from study_route.agent.native import NativeCall, NativeExchange
+from study_route.agent.native import NativeBatch, NativeCall, NativeExchange
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.agent.vision import Vision
@@ -343,7 +343,7 @@ def _decide(model, packet, cap, scope):
         exchange.remember(
             (model.route_id, model.model, model.config_revision, packet["reasoning_effort"], scope),
             [],
-            pair[0],
+            NativeBatch((pair[0],), frozenset()),
             None,
         )
         packet = packet | dict(exchange=exchange, scope_revision=scope, seen={pair[0].call_id})

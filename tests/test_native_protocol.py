@@ -10,7 +10,7 @@ from study_route.agent.model import (
     _decode_reply,
     model_usage,
 )
-from study_route.agent.native import NativeCall, NativeText, decode
+from study_route.agent.native import NativeBatch, NativeCall, NativeText, decode
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.tools import ToolSpec
 
@@ -35,11 +35,13 @@ def choice(*calls, finish="tool_calls", content=None, **fields):
     return {"index": 0, "finish_reason": finish, "message": message}
 
 
-def test_one_call_only():
+def test_single_proposal_or_plain_text():
     call = choice(proposal(), content="This must never be the answer.")
     prose = '{"action":"use_tool","tool":"kb_files","arguments":{}}'
     text = choice(finish="stop", content=prose)
-    assert decode(call, specs, frozenset()) == NativeCall("c1", "kb_files", {})
+    assert decode(call, specs, frozenset()) == NativeBatch(
+        (NativeCall("c1", "kb_files", {}),), frozenset()
+    )
     assert decode(text, specs, frozenset()) == NativeText(prose)
     malformed = [
         choice(proposal(call_id="")),
@@ -54,7 +56,7 @@ def test_one_call_only():
         choice(proposal(call_id=" c1")),
         choice(proposal(call_id="c1\x00")),
         choice(proposal(), finish="function_call"),
-        choice(proposal(), proposal(call_id="c2")),
+        choice(proposal(), proposal(call_id="c1")),
         choice(proposal(kind="custom")),
         choice(proposal(), finish="stop", content="Not a fallback"),
         choice(proposal(), server_tool_calls=[{}]),
@@ -97,8 +99,8 @@ def test_strict_arguments_never_escape_in_errors(arguments):
 
 def test_tool_schema_is_left_to_binding():
     call = choice(proposal(arguments='{"other":[1.5,{"x":true}]}'))
-    assert decode(call, specs, frozenset()) == NativeCall(
-        "c1", "kb_files", {"other": [1.5, {"x": True}]}
+    assert decode(call, specs, frozenset()).calls == (
+        NativeCall("c1", "kb_files", {"other": [1.5, {"x": True}]}),
     )
 
 
@@ -109,7 +111,7 @@ def envelope(*choices):
 def test_native_and_structured_completions_stay_separate():
     raw = envelope(choice(proposal()))
     assert _decode_native_reply(200, raw, specs, frozenset()) == (
-        NativeCall("c1", "kb_files", {}),
+        NativeBatch((NativeCall("c1", "kb_files", {}),), frozenset()),
         {"total_tokens": 7},
     )
     with pytest.raises(ModelUnavailable) as failure:

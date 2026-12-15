@@ -175,12 +175,19 @@ def received(state: str, usage: dict[str, int], content: object = None) -> None:
         return
     call.response = data
     if call.native:
-        from study_route.agent.native import NativeCall, NativeText
+        from study_route.agent.native import NativeBatch, NativeText
 
-        if isinstance(content, NativeCall):
-            data.update(
-                action="use_tool", tool=content.name, call_ref=call_reference(content.call_id)
-            )
+        if isinstance(content, NativeBatch):
+            if len(content.calls) == 1 and not content.denied:
+                (item,) = content.calls
+                data.update(
+                    action="use_tool", tool=item.name, call_ref=call_reference(item.call_id)
+                )
+            else:
+                data.update(
+                    call_count=len(content.calls),
+                    call_refs=[call_reference(item.call_id) for item in content.calls],
+                )
         elif isinstance(content, NativeText):
             data["action"] = "answer"
         return

@@ -12,7 +12,7 @@ from pydantic.dataclasses import dataclass
 from study_route.activities import research, solve
 from study_route.activities.chat_turn import _validated
 from study_route.agent.model import _parse_envelope
-from study_route.agent.native import ModelFailure, NativeCall, decode
+from study_route.agent.native import ModelFailure, NativeBatch, decode
 from study_route.runtime.gateway import Failure
 from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 from study_route.tracing.calls import CallKey, call_reference
@@ -291,14 +291,17 @@ def native_events(packet: dict, reply: dict) -> tuple[dict, ...]:
         if isinstance(message, dict) and message.get("tool_calls"):
             return ({"kind": "proposal"}, rejected)
         return (rejected,)
-    if isinstance(proposal, NativeCall):
+    if isinstance(proposal, NativeBatch):
+        if len(proposal.calls) != 1 or proposal.denied:
+            return ({"kind": "proposal"}, rejected)
+        (call,) = proposal.calls
         return (
             dict(
                 kind="proposal",
-                tool=proposal.name,
-                call_ref=call_reference(proposal.call_id),
-                arguments_digest=_digest(_dump(proposal.arguments)),
-                output_digest=_digest(_dump([proposal.name, proposal.arguments])),
+                tool=call.name,
+                call_ref=call_reference(call.call_id),
+                arguments_digest=_digest(_dump(call.arguments)),
+                output_digest=_digest(_dump([call.name, call.arguments])),
             ),
         )
     return (dict(kind="text", output_digest=_digest(proposal.text)),)

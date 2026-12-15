@@ -206,17 +206,20 @@ def test_rebuild_from_authorized_facts(case):
     assert "secret" not in json.dumps(second)
 
 
-def test_rejected_multi_call_cannot_be_replayed():
+@pytest.mark.parametrize("second_id", ["c1", "c2"], ids=["unpairable", "legacy-host"])
+def test_rejected_multi_call_cannot_be_replayed(second_id):
     script = NativeScript(
         [
-            choice(proposal(), proposal(call_id="c2"), reasoning_content="secret"),
+            choice(proposal(), proposal(call_id=second_id), reasoning_content="secret"),
             choice(finish="stop", content="已保存。"),
         ]
     )
     model = route(script, True)
     packet = task()
-    with pytest.raises(ModelFailure):
-        ask(model, packet)
+    billed = []
+    with pytest.raises(ModelFailure, match="model_output_invalid"):
+        ask(model, packet, usage=billed.append)
+    assert [report["total_tokens"] for report in billed] == [18]
     packet["pair"] = (NativeCall("c1", "kb_files", {}), {"files": ["secret"]})
     assert ask(model, packet) == {"text": "已保存。"}
     assert len(script.requests[1]["messages"]) == 2

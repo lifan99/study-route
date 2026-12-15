@@ -15,7 +15,7 @@ from study_route.runtime.contracts import ReasoningEffort
 from study_route.tools import ToolSpec
 from study_route.tracing.calls import attempted, observe, received
 
-from .native import ModelFailure, NativeCall, NativeText, decode
+from .native import ModelFailure, NativeBatch, NativeText, decode
 
 # A synchronous model request can report tokens before validation or a competing cancellation.
 model_usage: ContextVar[Callable[[dict[str, int]], None] | None] = ContextVar(
@@ -41,10 +41,12 @@ class ModelUnavailable(Exception):
         message: str,
         *,
         reason: str = "model_unavailable",
+        issue: str | None = None,
         usage: dict[str, int] | None = None,
     ):
         super().__init__(message)
         self.reason = reason
+        self.issue = issue
         self.usage = usage or {}
 
 
@@ -337,18 +339,20 @@ def _decode_native_reply(
     visible: tuple[ToolSpec, ...],
     seen: frozenset[str],
     on_reasoning: Callable[[str], None] | None = None,
-) -> tuple[NativeCall | NativeText, dict[str, int]]:
+    *,
+    registered: frozenset[str] = frozenset(),
+) -> tuple[NativeBatch | NativeText, dict[str, int]]:
     choice, counts = _read_choice(status, raw, strict=True)
     try:
-        reply = decode(choice, visible, seen)
-        if isinstance(reply, NativeCall) and on_reasoning is not None:
+        reply = decode(choice, visible, seen, registered=registered)
+        if isinstance(reply, NativeBatch) and not reply.denied and on_reasoning is not None:
             thought = choice["message"].get("reasoning_content")
             if isinstance(thought, str):
                 on_reasoning(thought)
         return reply, counts
     except ModelFailure as exc:
         raise ModelUnavailable(
-            "模型未返回完整的判读，请重试。", reason=exc.reason, usage=counts
+            "模型未返回完整的判读，请重试。", reason=exc.reason, issue=exc.issue, usage=counts
         ) from None
 
 

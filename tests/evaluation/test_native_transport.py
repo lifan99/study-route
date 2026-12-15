@@ -10,7 +10,7 @@ from evaluation.test_transport import KEY, URL, envelope, observations, wrap
 from evaluation.test_transport import setup as setup
 
 from study_route.agent.chat_model import ChatModelGateway
-from study_route.agent.native import ModelFailure, NativeCall, NativeExchange
+from study_route.agent.native import ModelFailure, NativeBatch, NativeCall, NativeExchange
 from study_route.tools.searches import chat_tool_catalog
 
 CATALOG = chat_tool_catalog(None, None)
@@ -51,7 +51,7 @@ def native(env, reply, *, change=None, tools=(SEARCH,), status=200, facts=FACTS)
     )
     key = gateway.route_id, gateway.model, gateway.config_revision
     exchange = NativeExchange()
-    exchange.remember((*key, None, "scope"), [], CALL, None)
+    exchange.remember((*key, None, "scope"), [], NativeBatch((CALL,), frozenset()), None)
     return gateway.decide(
         dict(
             facts=facts,

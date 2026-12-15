@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 from study_route.activities.chat_settings import NATIVE_COMPATIBILITY
 from study_route.agent.chat_model import ChatModelGateway, native_dispatch
 from study_route.agent.model import ModelUnavailable, complete
-from study_route.agent.native import decode, tool_options
+from study_route.agent.native import NativeBatch, decode, tool_options
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.runtime.tool_budget import CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
 
@@ -130,13 +130,16 @@ def _native(body: _Body, packet: Obj) -> None:
         if not isinstance(assistant, _Assistant) or not isinstance(result, _Result):
             raise ValueError("unpaired result")
         try:
-            proposal = decode(
+            batch = decode(
                 {"finish_reason": "tool_calls", "message": assistant.model_dump()},
                 tuple(NATIVE_SPECS.values()),
                 frozenset(seen),
             )
         except ModelFailure:
             raise ValueError("invalid history") from None
+        if not isinstance(batch, NativeBatch) or len(batch.calls) != 1 or batch.denied:
+            raise ValueError("invalid pair")
+        (proposal,) = batch.calls
         observation = json.loads(result.content, object_pairs_hook=_object)
         if (
             result.tool_call_id != proposal.call_id

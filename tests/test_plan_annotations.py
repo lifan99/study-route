@@ -46,8 +46,8 @@ def annotated_search(annotation, query="connections", cid="search"):
 )
 def test_unusable_caption_is_never_surfaced_or_needed_for_a_tool(annotation):
     raw = annotated_search(annotation)
-    assert decode(raw, (SEARCH,), frozenset()) == NativeCall(
-        "search", "search_materials", {"query": "connections"}
+    assert decode(raw, (SEARCH,), frozenset()).calls == (
+        NativeCall("search", "search_materials", {"query": "connections"}),
     )
     assert json.loads(raw["message"]["content"]) == {"update_plan": annotation}
 
