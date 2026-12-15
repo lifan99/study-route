@@ -63,8 +63,7 @@ class _Run:
         self.corrections = set()
         self.pending_corrections = set()
         self.tool_corrections = set()
-        self.argument_keys = {}
-        self.exhausted_arguments = set()
+        self.repairs = group_execution.ArgumentRepairs()
         self.disabled = set()
         self.plans = {}
         self.paused_plans = set()
@@ -253,6 +252,8 @@ class _Run:
                 self.exchange.take(None, None)
         entry = Observation(bound, fact, node, revision or self.revision)
         self.results.append(entry)
+        if entry.revision == self.revision:
+            self.repairs.completed(self, bound.tool, fact)
         if fact.kind == "plan" and fact.complete:
             # One initial plan and one correction per interval of real progress.
             # Changing titles or expected outcomes cannot start another interval.
@@ -342,6 +343,7 @@ class _Run:
                     stop = outcome
                 else:
                     continued = True
+            self.repairs.finish()
             if latest and stop and not continued:
                 return stop
         if previous != self.ex.tid:

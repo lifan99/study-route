@@ -577,3 +577,144 @@ def test_correction_cannot_be_renewed_after_rearranging_the_group(tmp_path, seco
         assert len(script.requests) == 2 and not reads(tmp_path)
     else:
         assert reads(tmp_path) == [("read.1", None), ("read.2", b)]
+
+
+@pytest.mark.parametrize("unknown", [None, "f" * 32])
+def test_resolved_anonymous_read_does_not_spend_another_files_repair(tmp_path, unknown):
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    a, b = [seed(tmp_path, pid, k + ".md", "内容" + k) for k in "AB"]
+    initial = {"version": 1} if unknown is None else {"file_id": unknown}
+    script = NativeScript(
+        [
+            call("no-target", "read_file", **initial),
+            batch(
+                call("first", "read_file", file_id=a, version=1),
+                call("question", "ask_user", **ask()["arguments"]),
+            ),
+            call("second", "read_file", file_id=b),
+            call("second-fixed", "read_file", file_id=b, version=1),
+            answer("已查看。"),
+        ]
+    )
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("resolved", "先看第一份文件，问我后再看第二份"))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+    assert reads(tmp_path) == [("read.1", a)]
+    with chat_client(tmp_path, url, script=script) as client:
+        continue_after_restart(client, url, run=run)
+        client.post(run + "/tool-response", json=reply(card)).raise_for_status()
+        observed(client, run, "completed")
+    first, second = [plan(tmp_path, n)["items"][0]["correction_key"] for n in (0, 2)]
+    assert charges(tmp_path) == [[first], [second]] and first != second
+    assert reads(tmp_path) == [("read.1", a), ("read.2", b)]
+    assert len(script.requests) == 5
+    if unknown:
+        assert unknown not in str(plan(tmp_path))
+
+
+@pytest.mark.parametrize("anonymous_first", [False, True])
+def test_dropped_id_cannot_move_failure_to_a_repaired_file_on_takeover(tmp_path, anonymous_first):
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    a, b = [seed(tmp_path, pid, k + ".md", "内容" + k) for k in "AB"]
+    repair = [
+        call("done", "read_file", file_id=b, version=1),
+        call("dropped", "read_file", version=1),
+    ]
+    if anonymous_first:
+        repair.reverse()
+    script = NativeScript(
+        [
+            batch(call("one", "read_file", file_id=a), call("two", "read_file", file_id=b)),
+            batch(*repair, call("question", "ask_user", **ask()["arguments"])),
+            call("try-again", "read_file", file_id=a, version=1),
+            answer("不得再次执行。"),
+        ]
+    )
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("dropped", "核对两份文件后问我"))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+    assert reads(tmp_path) == [("read.1", b)]
+    with chat_client(tmp_path, url, script=script) as client:
+        continue_after_restart(client, url, run=run)
+        client.post(run + "/tool-response", json=reply(card)).raise_for_status()
+        page = observed(client, run, "completed")
+    one, two = [item["correction_key"] for item in plan(tmp_path)["items"]]
+    assert one != two and charges(tmp_path) == [sorted([one, two])]
+    assert reads(tmp_path) == [("read.1", b)]
+    assert plan(tmp_path, 2)["items"][0]["blocked"] == "correction_exhausted"
+    assert len(script.requests) == 3 and page["reason"] == "partial"
+
+
+def test_unverified_targets_share_only_their_original_action_and_omissions(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    script = NativeScript(
+        [
+            batch(call("no-id", "read_file", version=1), call("no-query", "search_files")),
+            batch(
+                call("guess", "read_file", file_id="e" * 32),
+                call("blank", "search_files", query=""),
+            ),
+            answer("不得继续。"),
+        ]
+    )
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("fallback", "查找并读取文件"))
+        observed(client, run, "completed")
+    first, second = [[it["correction_key"] for it in plan(tmp_path, n)["items"]] for n in (0, 1)]
+    assert len(set(first)) == 2 and first == second
+    assert charges(tmp_path) == [sorted(first)] and not reads(tmp_path)
+    assert len(script.requests) == 2
+
+
+def test_anonymous_repair_keeps_original_omissions_across_new_review_and_wait(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    script = NativeScript(
+        [
+            review("开始", missing=["整理计划"]),
+            call("no-id", "read_file", version=1),
+            review("开始", missing=["选择教材"]),
+            call("question", "ask_user", **ask()["arguments"]),
+            call("guess", "read_file", file_id="e" * 32),
+            answer("不得继续。"),
+        ]
+    )
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("original", "开始整理计划，再选择教材"))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+    with chat_client(tmp_path, url, script=script) as client:
+        continue_after_restart(client, url, run=run)
+        client.post(run + "/tool-response", json=reply(card)).raise_for_status()
+        observed(client, run, "completed")
+    assert len(script.requests) == 5 and not reads(tmp_path)
+    assert facts(script.requests[1])["missing"] == ["整理计划"]
+    assert facts(script.requests[4])["missing"] == ["选择教材"]
+    original = plan(tmp_path, 1)["items"][0]["correction_key"]
+    assert plan(tmp_path, 4)["items"][0]["correction_key"] == original
+    assert charges(tmp_path).count([original]) == 1
+
+
+def test_anonymous_failure_identified_on_repair_stops_only_that_file(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    a, b = [seed(tmp_path, pid, k + ".md", "内容" + k) for k in "AB"]
+    script = NativeScript(
+        [
+            call("no-id", "read_file", version=1),
+            batch(call("fail-again", "read_file", file_id=a), call("list", "list_files")),
+            batch(
+                call("exhausted", "read_file", file_id=a, version=1),
+                call("independent", "read_file", file_id=b, version=1),
+            ),
+            answer("只读到一份。"),
+        ]
+    )
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("identified", "看看两份文件"))
+        observed(client, run, "completed")
+    assert [len(keys) for keys in charges(tmp_path)] == [1]
+    assert reads(tmp_path) == [("read.1", None), ("read.2", b)]
+    assert plan(tmp_path, 2)["items"][0]["blocked"] == "correction_exhausted"

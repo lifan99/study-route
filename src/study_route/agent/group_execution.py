@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 from study_route.activities import task_inputs
@@ -30,17 +31,82 @@ def prepare(run: _Run, proposal, plan):
     return plan
 
 
-def _argument_key(run, call, state):
-    target = run.host.resource(call, state)
-    fallback = run._correction_key("invalid_arguments", ())
-    previous = run.argument_keys.get(call.name)
-    # Dropping an ID on the repair request cannot turn a known omission
-    # into a new anonymous one. Different verified targets stay independent.
-    if previous in run.corrections and (not target or previous == fallback):
-        return previous
-    if not target:
-        return fallback
-    return corrections.key(run.task, run.revision, "bind", call.name + ":" + target, "arguments")
+def _key(run, tool, target):
+    return corrections.key(run.task, run.revision, "bind", tool + ":" + target, "arguments")
+
+
+def _anonymous(run, tool):
+    return _key(run, tool, json.dumps(sorted(set(run.missing)), separators=(",", ":")))
+
+
+class ArgumentRepairs:
+    """Rebuild unresolved bindings in order from refusals and verified tool facts."""
+
+    def __init__(self):
+        self.unresolved: dict[str, set[str]] = {}
+        self.anonymous: dict[str, str] = {}
+        self.identified: set[str] = set()
+        self.exhausted: set[str] = set()
+        self.ambiguous: set[str] = set()
+
+    def key(self, run, call, state):
+        tool = call.name
+        if target := run.host.resource(call, state):
+            return _key(run, tool, target)
+        active = self.unresolved.get(tool, set()) & run.corrections
+        if self.anonymous.get(tool) in active:
+            return self.anonymous[tool]
+        if len(active) == 1:
+            return next(iter(active))
+        return _anonymous(run, tool)
+
+    def _identify(self, tool, exact):
+        original = self.anonymous.pop(tool)
+        self.unresolved[tool].remove(original)
+        if exact:
+            # This target spent its chance under the original omission key.
+            self.identified.add(exact)
+
+    def refused(self, run, tool, key):
+        unresolved = self.unresolved.setdefault(tool, set())
+        active = unresolved & run.corrections
+        if key in run.corrections or key in self.identified:
+            self.exhausted.add(key)
+            return True
+        if key == _anonymous(run, tool):
+            if len(active) > 1:
+                # The proposal lost its ID. Wait for all actual receipts in
+                # this decision before closing the remaining candidates.
+                self.ambiguous.update(active)
+                return True
+            self.anonymous[tool] = key
+        elif self.anonymous.get(tool) in active - self.exhausted:
+            self._identify(tool, key)
+            self.exhausted.add(key)
+            return True
+        unresolved.add(key)
+        return False
+
+    def completed(self, run, tool, fact):
+        active = (self.unresolved.get(tool, set()) & run.corrections) - self.exhausted
+        if not active or fact.status not in {"ok", "empty", "text", "found", "applied"}:
+            return
+        # Only the catalog's validated fact can resolve a target, never a
+        # guessed proposal ID or a successful receipt for a different file.
+        exact = None
+        if fact.kind == "file_slice":
+            exact = _key(run, tool, "file:" + fact.data["file_id"])
+        elif fact.kind == "material_page" and "page_ref" in fact.data:
+            exact = _key(run, tool, "material:" + fact.data["page_ref"]["material_id"])
+        if exact in active:
+            self.unresolved[tool].remove(exact)
+            self.ambiguous.discard(exact)
+        elif self.anonymous.get(tool) in active and exact not in run.corrections:
+            self._identify(tool, exact)
+
+    def finish(self):
+        self.exhausted.update(self.ambiguous)
+        self.ambiguous.clear()
 
 
 def _binding(run, call, item, state, host, after_read):
@@ -64,12 +130,11 @@ def _binding(run, call, item, state, host, after_read):
         # A draft proposed before any of these results was observed cannot
         # attest to the contents of this decision's reads.
         return refused("needs_results")
-    if (
-        run.exhausted_arguments
-        and call.name in run.argument_keys
-        and _argument_key(run, call, state) in run.exhausted_arguments
-    ):
-        return refused("correction_exhausted")
+    key = None
+    if run.repairs.exhausted and call.name in run.repairs.unresolved:
+        key = run.repairs.key(run, call, state)
+        if key in run.repairs.exhausted:
+            return refused("correction_exhausted")
     context = host.bind_context()
     try:
         bound = run.catalog.bind(definition, call.arguments, context)
@@ -77,7 +142,7 @@ def _binding(run, call, item, state, host, after_read):
         return refused(
             "invalid_arguments",
             tool=call.name,
-            correction_key=_argument_key(run, call, state),
+            correction_key=key or run.repairs.key(run, call, state),
             missing=list(exc.missing),
         )
     except ToolRejected as exc:
@@ -99,12 +164,13 @@ def _binding(run, call, item, state, host, after_read):
     return item | bound.plan_fields() | dict(state="bound", binding_digest=bound.digest()), bound
 
 
-def blocked(run: _Run, node, item):
+def blocked(run: _Run, node, item, *, step=None):
     """The same recorded rejection must make the same decision after a takeover."""
     reason = item["blocked"]
     feedback = dict(ordinal=item["ordinal"], status="not_executed", reason=reason)
     retry = False
     if reason == "invalid_arguments":
+        used = False
         if "correction_key" in item:
             definition = run.catalog.get(item["tool"])
             if (
@@ -113,12 +179,13 @@ def blocked(run: _Run, node, item):
             ):
                 raise Failure("model_output_invalid")
             feedback["missing"] = item["missing"]
-            key = item["correction_key"]
-            run.argument_keys[item["tool"]] = key
-            if key in run.corrections:
-                run.exhausted_arguments.add(key)
+            used = run.repairs.refused(run, item["tool"], item["correction_key"])
+            if step is not None:
+                run.ex.record_issue(step, "bind", reason, int(used))
+            if used:
                 feedback["reason"] = "correction_exhausted"
-        retry = run._progress(reason, key=item.get("correction_key"))
+        if not used:
+            retry = run._progress(reason, key=item.get("correction_key"))
     elif reason == "duplicate_plan":
         run.paused_plans.add(item["tool"])
         retry = True
@@ -169,12 +236,9 @@ def advance(run: _Run, plan: dict, step: str, window: NativeWindow) -> Outcome |
             after_read = True
         if bound is None:
             reason = child["blocked"]
-            if reason == "invalid_arguments":
-                used = child["correction_key"] in run.corrections
-                run.ex.record_issue(step, "bind", reason, int(used))
-            elif reason == "tool_not_visible":
+            if reason == "tool_not_visible":
                 run.ex.record_issue(step, "bind", "rejected")
-            outcome, feedback = blocked(run, node, child)
+            outcome, feedback = blocked(run, node, child, step=step)
             if feedback is not None:
                 pairs.append((call, feedback))
         else:
@@ -210,6 +274,7 @@ def advance(run: _Run, plan: dict, step: str, window: NativeWindow) -> Outcome |
             stop = outcome
         else:
             continued = True
+    run.repairs.finish()
     if len(pairs) == len(group):
         run.pairs = tuple(pairs)
     else:
