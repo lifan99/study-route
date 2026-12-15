@@ -111,8 +111,8 @@ class ArgumentRepairs:
 
 
 def _binding(run, call, item, state, host, after_read):
-    def refused(reason, **extra):
-        return item | dict(state="blocked", blocked=reason, **extra), None
+    def refused(reason, *, replayable=False, **extra):
+        return item | dict(state="blocked", blocked=reason, **extra), None, replayable
 
     definition = run.catalog.get(call.name)
     if item["ordinal"] in run.denied or call.name not in run.offered:
@@ -145,6 +145,7 @@ def _binding(run, call, item, state, host, after_read):
             tool=call.name,
             correction_key=key or run.repairs.key(run, call, state),
             missing=list(exc.missing),
+            replayable=exc.missing_only,
         )
     except ToolRejected as exc:
         bound = interaction_tools.clarification(run.catalog, context, exc.question)
@@ -155,14 +156,18 @@ def _binding(run, call, item, state, host, after_read):
         bound.tool in run.plans
         and interaction_tools.plan_content(bound.arguments) in run.plans[bound.tool]
     ):
-        return refused("duplicate_plan", tool=bound.tool)
+        return refused("duplicate_plan", tool=bound.tool, replayable=True)
     if bound in run.prior:
-        return refused("duplicate_read")
+        return refused("duplicate_read", replayable=True)
     if run._applied(bound):
         return refused("already_applied")
     if bound.channel == "external" and not state.remaining_external:
         return refused("budget_exhausted")
-    return item | bound.plan_fields() | dict(state="bound", binding_digest=bound.digest()), bound
+    return (
+        item | bound.plan_fields() | dict(state="bound", binding_digest=bound.digest()),
+        bound,
+        True,
+    )
 
 
 def blocked(run: _Run, node, item, *, step=None):
@@ -229,7 +234,7 @@ def advance(run: _Run, plan: dict, step: str, window: NativeWindow) -> Outcome |
         host = run.host.tools(state, run.prior, run.results, run.required, run.prompt)
         if window.host.web_authorized and not host.web_authorized:
             raise Failure("scope_changed")
-        child, bound = _binding(run, call, item, state, host, after_read)
+        child, bound, replayable = _binding(run, call, item, state, host, after_read)
         run.ex.bind_item(step, item["ordinal"], child)
         # A failed or disabled read is not evidence either. The model must
         # see what happened before asking to publish a dependent draft.
@@ -240,7 +245,9 @@ def advance(run: _Run, plan: dict, step: str, window: NativeWindow) -> Outcome |
             if reason == "tool_not_visible":
                 run.ex.record_issue(step, "bind", "rejected")
             outcome, feedback = blocked(run, node, child, step=step)
-            if feedback is not None:
+            # A safe feedback object does not attest to the original arguments.
+            # Without proof for every child, discard the entire native exchange.
+            if feedback is not None and replayable:
                 pairs.append((call, feedback))
         else:
             if "rejected" in child:

@@ -7,10 +7,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .capabilities import TOOLS as TOOLS
-from .capabilities import selected
+from .capabilities import matching_action, selected
 from .cases import Key, Obj, _dump
 from .evidence import Facts
 from .grading import identity_conflict, review_scope
+from .observations import proposals
 from .policy import Grant, grant_for
 from .profile import Manifest, Profile, _digest
 from .review import _attempts, _safe_import, verdicts
@@ -40,6 +41,8 @@ _ACTIONS = dict(
     use_tool="调用工具",
     answer="回答",
     blocked="拦截",
+    skipped="跳过",
+    pending="未执行",
     ask_user="追问",
     update_plan="更新计划",
     approve="同意",
@@ -140,12 +143,22 @@ def _timeline(turn, minimal):
         if row.get("action"):
             step = row.get("step_id")
             action = _ACTIONS.get(row["action"], "其他动作")
-            lines[step].append(f"模型提出　{action} {row.get('tool') or ''} · {step or '步骤未知'}")
+            items = proposals(row)
+            for item in items or (row,):
+                suffix = f" · 第 {item['ordinal'] + 1} 项" if len(items) > 1 else ""
+                lines[step].append(
+                    f"模型提出　{action} {item.get('tool') or ''} · {step or '步骤未知'}{suffix}"
+                )
     actions = turn.product.get("actions", [])
+    children = Counter(a.get("step") for a in actions)
     for row in actions:
         step = row.get("step")
         action = _ACTIONS.get(row.get("action"), "其他动作")
-        lines[step].append(f"产品处理　{action} {row.get('tool') or ''} · {step or '步骤未知'}")
+        ordinal = row.get("ordinal")
+        suffix = f" · 第 {ordinal + 1} 项" if type(ordinal) is int and children[step] > 1 else ""
+        lines[step].append(
+            f"产品处理　{action} {row.get('tool') or ''} · {step or '步骤未知'}{suffix}"
+        )
     for row in turn.tools:
         if not row.get("tool") and not row.get("attempts"):
             continue
@@ -158,8 +171,11 @@ def _timeline(turn, minimal):
             and counts[plan] == 1
             and counts[step] == 1
             and calls.index(plan) < calls.index(step)
+            and ("ordinal" not in row or matching_action(turn, row))
         )
         link = f"关联 {plan}" if bound else "对应动作未知"
+        if bound and "ordinal" in row:
+            link += f" · 第 {row['ordinal'] + 1} 项"
         state = _ACTIONS.get(row.get("state"), "状态未知")
         status = _ACTIONS.get(row.get("status"), "")
         if type(size := row.get("listing_count")) is int:

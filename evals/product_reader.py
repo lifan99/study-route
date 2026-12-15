@@ -1,9 +1,10 @@
 """Read only public product receipt fields in the caller's isolated transaction."""
 
 import json
+import re
 import sqlite3
 
-from study_route.runtime import decision_items, interactions
+from study_route.runtime import decision_items, delivery_issue, interactions
 from study_route.runtime.contracts import ToolResponse, WaitCard
 from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 from study_route.tools import BoundTool, ToolResult
@@ -234,16 +235,87 @@ def _decode(channel, value):
     return {"state": "unsupported"}
 
 
-def _single_decision(plan):
-    """Legacy and one-child decisions share validation. Never select a group prefix."""
+def _children(plan):
+    """Consume the whole checkpoint, never an individually recoverable prefix."""
     if not isinstance(plan, dict) or plan.get("tool_protocol") != NATIVE_TOOL_PROTOCOL:
-        return None
+        return ()
     clean = {k: v for k, v in plan.items() if k not in {"issue", "attempt", "correction_keys"}}
     try:
-        (item,) = decision_items.items(clean)
+        items = decision_items.items(clean)
     except (ValueError, TypeError, RecursionError):
-        return None
-    return item | {"goal_revision": plan.get("goal_revision")}
+        return ()
+    return tuple(
+        item | {"ordinal": i, "goal_revision": plan.get("goal_revision")}
+        for i, item in enumerate(items)
+    )
+
+
+def issue(step, value):
+    """Only the runtime's closed vocabulary may leave a failed checkpoint."""
+    if (
+        isinstance(step, str)
+        and re.fullmatch(r"(?:verify\.)?(?:plan|answer)\.[0-9]+(?:\.repair)?", step)
+        and _strings(value, "stage", "reason")
+        and value.keys() == {"stage", "reason", "used"}
+        and value["reason"] in delivery_issue._REASONS.get(value["stage"], ())
+        and type(value["used"]) is int
+        and value["used"] in (0, 1)
+    ):
+        return dict(step=step, **value)
+    return None
+
+
+def _decisions(turn, step, value, decisions):
+    decision = dict(
+        turn_id=turn,
+        step=step,
+        protocol=NATIVE_TOOL_PROTOCOL,
+        goal_revision=value.get("goal_revision"),
+        slot=None,
+        tool=None,
+        reason=None,
+    )
+    if "draft" in value or "answer_error" in value:
+        yield decision | dict(
+            action="answer", correction="correction" in value or "answer_error" in value
+        )
+        return
+    for item in _children(value):
+        if not _strings(item, "native_id"):
+            continue
+        ref = call_reference(item["native_id"])
+        row = decision | dict(ordinal=item["ordinal"])
+        if _strings(item, "rejected"):
+            row.update(rejected_ref=ref, reason=item["rejected"])
+        else:
+            row.update(call_ref=ref)
+        if _strings(item, "blocked"):
+            yield row | dict(action="blocked", reason=item["blocked"])
+        elif item.get("state") in ("pending", "skipped"):
+            yield row | dict(action=item["state"])
+        elif _strings(item, "slot", "tool", "tool_version") and item["tool"] in NATIVE_SPECS:
+            slot = item["slot"]
+            if slot.startswith("interaction.") or item["tool"] == "read_file":
+                plan_step = f"{step}.{item['ordinal']}" if "items" in value else step
+                decisions[slot] = (plan_step, item) if slot not in decisions else None
+            yield row | dict(
+                action="use_tool", slot=slot, tool=item["tool"], version=item["tool_version"]
+            )
+
+
+def _file_matches(decision, value):
+    """An empty refs list alone cannot attribute a file body to a particular read."""
+    _, item = decision
+    info = value.get("information", {})
+    args = item["arguments"]
+    return (
+        info.get("kind") == "file"
+        and isinstance(info.get("text"), str)
+        and type(info.get("version")) is int
+        and type(info.get("offset")) is int
+        and _strings(info, "file_id")
+        and all(info[k] == args.get(k) for k in ("file_id", "version", "offset"))
+    )
 
 
 def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
@@ -256,7 +328,7 @@ def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
     result["state"] = "unrecorded"
     rows = db.execute(
         """SELECT step, state, checkpoint FROM runtime_calls WHERE turn_id=?
-           AND (step GLOB 'plan.*' OR step GLOB 'answer.*' OR step GLOB 'interaction.*' OR step GLOB 'search.*' OR step='search'
+           AND (step GLOB 'plan.*' OR step GLOB 'answer.*' OR step GLOB 'verify.*' OR step GLOB 'interaction.*' OR step GLOB 'search.*' OR step='search'
            OR step GLOB 'read.*' OR step GLOB 'external.*' OR step GLOB 'write.*')
            ORDER BY rowid""",
         (turn,),
@@ -264,52 +336,18 @@ def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
     for step, state, raw in rows:
         result["state"] = "recorded"
         channel = step.partition(".")[0]
-        if state != "completed" or raw is None:
-            if channel not in ("plan", "answer"):
-                receipts[step] = {"state": "unrecorded"}
-            continue
         try:
-            value = json.loads(raw, object_pairs_hook=_object)
-        except (TypeError, ValueError):
+            value = json.loads(raw, object_pairs_hook=_object) if raw is not None else None
+        except (TypeError, ValueError, RecursionError):
             value = None
-        if channel in ("plan", "answer"):
+        if channel in ("plan", "answer", "verify"):
+            if state in ("completed", "failed") and isinstance(value, dict):
+                if diagnostic := issue(step, value.get("issue")):
+                    result.setdefault("issues", []).append(diagnostic)
+            if channel == "verify" or state != "completed":
+                continue
             if isinstance(value, dict) and value.get("tool_protocol") == NATIVE_TOOL_PROTOCOL:
-                decision = dict(
-                    step=step,
-                    protocol=NATIVE_TOOL_PROTOCOL,
-                    goal_revision=value.get("goal_revision"),
-                    slot=None,
-                    tool=None,
-                    reason=None,
-                )
-                if "draft" in value:
-                    actions.append(
-                        decision | dict(action="answer", correction="correction" in value)
-                    )
-                elif _strings(value := _single_decision(value), "native_id"):
-                    if _strings(value, "rejected"):
-                        decision["rejected_ref"] = call_reference(value["native_id"])
-                        decision["reason"] = value["rejected"]
-                    else:
-                        decision["call_ref"] = call_reference(value["native_id"])
-                    if _strings(value, "blocked"):
-                        actions.append(decision | dict(action="blocked", reason=value["blocked"]))
-                    elif (
-                        _strings(value, "slot", "tool", "tool_version")
-                        and value["tool"] in NATIVE_SPECS
-                    ):
-                        slot = value["slot"]
-                        if slot.startswith("interaction."):
-                            decisions[slot] = (step, value) if slot not in decisions else None
-                        actions.append(
-                            decision
-                            | dict(
-                                action="use_tool",
-                                slot=value["slot"],
-                                tool=value["tool"],
-                                version=value["tool_version"],
-                            )
-                        )
+                actions.extend(_decisions(turn, step, value, decisions))
             elif _strings(value, "action"):
                 actions.append(
                     dict(
@@ -321,10 +359,20 @@ def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
                         protocol=value.get("tool_protocol"),
                     )
                 )
+        elif state != "completed" or raw is None:
+            receipts[step] = {"state": "unrecorded"}
         elif channel == "interaction":
             results[step] = value
         else:
-            receipts[step] = _decode(channel, value)
+            receipt = _decode(channel, value)
+            if (
+                channel == "read"
+                and step in decisions
+                and receipt["state"] == "empty"
+                and (not decisions[step] or not _file_matches(decisions[step], value))
+            ):
+                receipt = {"state": "unsupported"}
+            receipts[step] = receipt
     for slot, value in results.items():
         receipts[slot] = {"state": _interaction(db, turn, decisions.get(slot), value)}
     return result
@@ -353,8 +401,10 @@ def original_search(db, run, plan_step, slot):
         (run, plan_step),
     ).fetchone()
     if row and row[0]:
-        plan = _single_decision(json.loads(row[0], object_pairs_hook=_object))
-        if plan and plan.get("tool") == "search_materials" and plan.get("slot") == slot:
+        children = _children(json.loads(row[0], object_pairs_hook=_object))
+        matches = [c for c in children if c.get("slot") == slot]
+        if len(matches) == 1 and matches[0].get("tool") == "search_materials":
+            plan = matches[0]
             query = plan["arguments"].get("query")
             cid = plan.get("native_id")
             if all(isinstance(v, str) and v.strip() for v in (query, cid)):

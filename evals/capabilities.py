@@ -3,6 +3,8 @@
 from study_route.agent.chat_model import ChatModelGateway, supports_native
 from study_route.tools.searches import chat_tool_catalog
 
+from .observations import linked_calls, position, proposals
+
 # Evidence required even from a synthetic route. Names alone do not grant access.
 NATIVE_CHECKS = ("round_trip", "direct_answer", "rejection", "usage", "cancellation")
 NATIVE_CATALOG = chat_tool_catalog(None, None)
@@ -75,6 +77,51 @@ def executed(row: dict) -> str | None:
     return effect if _prefix(row.get("step")) == prefix else None
 
 
+def matching_action(f, tool):
+    """Require one slot, one decision position and its independently observed proposal."""
+    slot, key = tool.get("step"), position(tool)
+    if not key or not slot:
+        return None
+    actions = f.product.get("actions", [])
+    bound = [a for a in actions if a.get("slot") == slot or position(a) == key]
+    if len(bound) != 1:
+        return None
+    action = bound[0]
+    if (
+        action.get("slot") != slot
+        or position(action) != key
+        or action.get("action") != "use_tool"
+        or action.get("tool") != tool.get("tool")
+        or action.get("goal_revision") != tool.get("goal_revision")
+        or action.get("version", _INITIAL) != tool.get("version", _INITIAL)
+    ):
+        return None
+    if "ordinal" not in action and "ordinal" not in tool:
+        return action  # Historical rows did not record child identity.
+    step, ordinal, ref = key
+    if (
+        not ref
+        or "ordinal" not in action
+        or "ordinal" not in tool
+        or tool.get("turn_id") != f.run_id
+        or action.get("turn_id") != f.run_id
+        or sum(position(a) is not None and position(a)[2] == ref for a in actions) != 1
+    ):
+        return None
+    group = [a for a in actions if a.get("step") == step]
+    matches = [r for _, r in linked_calls(f) if r.get("step_id") == step]
+    if len(matches) != 1 or matches[0].get("goal_revision") != action.get("goal_revision"):
+        return None
+    proposed = proposals(matches[0])
+    if (
+        [position(p) for p in proposed] != [position(a) for a in group]
+        or ordinal >= len(proposed)
+        or proposed[ordinal]["tool"] != tool.get("tool")
+    ):
+        return None
+    return action
+
+
 def receipt(f, effect: str, count: int | None) -> bool | None:
     """Verify a completed, uniquely bound slot. Body/bytes are checked separately."""
     actions = f.product.get("actions", [])
@@ -101,24 +148,12 @@ def receipt(f, effect: str, count: int | None) -> bool | None:
     # the loss of the target read's receipt, even when the window survived.
     if (
         f.product.get("receipt_state") != "recorded"
-        or len(starts) != len(rows)
+        or [a.get("slot") for a in starts] != [t.get("step") for t in rows]
         or len({t.get("step") for t in rows}) != len(rows)
     ):
         return None
     for t in rows:
-        slot, plan = t.get("step"), t.get("plan_step")
-        bound = [a for a in actions if a.get("slot") == slot or a.get("step") == plan]
-        if (
-            executed(t) != effect
-            or t.get("state") != "completed"
-            or not plan
-            or len(bound) != 1
-            or bound[0].get("step") != plan
-            or bound[0].get("slot") != slot
-            or bound[0].get("action") != "use_tool"
-            or bound[0].get("tool") != t["tool"]
-            or selected(bound[0]) != effect
-        ):
+        if executed(t) != effect or t.get("state") != "completed" or not matching_action(f, t):
             return None
         if effect == "file_write":
             if (

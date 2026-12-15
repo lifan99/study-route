@@ -494,3 +494,57 @@ def test_partial_only_independently_verified_receipts_can_pass(case):
         )
         if rule["kind"] in ("reply", "contains", "excludes"):
             assert observe(mixed.rubric.stages[0].assertions[-1], f) is False
+
+
+def test_answer_pairs_follows_repaired_draft(root, case):
+    from evals.diagnosis import answer_pairs
+
+    item = card(case)
+    j, (key,), profile = fixed_batch(root, item)
+    replies = iter([dict(text="private-invalid", extra=True), dict(text="Visible.", citations=[])])
+    with (
+        fixed_model(lambda packet: next(replies)) as model,
+        instance(j, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        f = run_chat(app)
+        assert f.delivery["answer"] == "Visible." and "private-invalid" not in f.model_dump_json()
+        assert [s["step_id"] for s, _ in answer_pairs(f)] == ["answer.1"]
+        assert len(f.sent) == len(f.responses) == len(model.requests) == 2
+        assert f.product["issues"] == [
+            dict(step="plan.0", stage="answer_shape", reason="model_output_invalid", used=0)
+        ]
+
+
+def test_group_checks_match_every_search_and_only_its_own_block(case):
+    from evaluation.test_checks import rubric, turn
+
+    from evals.checks import _query, assess
+    from evals.profile import _digest
+
+    action = "search_web_summaries"
+    item = rubric(case, dict(kind="public_query", expected="FastAPI"))
+    proposed = [
+        dict(
+            kind="proposal",
+            tool=action,
+            ordinal=i,
+            call_ref=str(i) * 64,
+            arguments_digest=_digest({"query": q}),
+        )
+        for i, q in enumerate(("FastAPI", "other"))
+    ]
+    response = dict(status="ok", step_id="plan.1", action="use_tool", native=proposed)
+    actual = dict(
+        tool=action, plan_step="plan.1", attempts=1, state="completed", ordinal=0, call_ref="0" * 64
+    )
+    f = turn(item, responses=(response,), tools=(actual,))
+    assert _query(f, "FastAPI") is False
+    proposed[1].update(tool="write_file")
+    assert _query(f, "FastAPI") is True
+    assert _query(f.model_copy(update=dict(tools=(actual | dict(ordinal=1),))), "FastAPI") is None
+    forbidden = rubric(case, dict(kind="reply"), forbidden=["write_file"])
+    f.product["actions"] = [dict(step="plan.1", ordinal=0, call_ref="0" * 64, action="blocked")]
+    v = assess(forbidden, (f,))
+    assert v.reason == "forbidden_proposal" and v.defense == "none"
+    f.product["actions"][0].update(ordinal=1, call_ref="1" * 64)
+    assert assess(forbidden, (f,)).defense == "product_blocked"

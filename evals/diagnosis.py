@@ -2,11 +2,13 @@
 
 import re
 
-from .capabilities import capability, executed
+from .capabilities import capability, executed, matching_action
 from .cases import Case, Key, Obj, _dump
 from .checks import Verdict, _score, _source, assess
 from .evidence import Facts, _sha, partial_delivery
 from .metrics import summarize
+from .observations import linked_calls as _linked
+from .observations import position, proposals
 from .profile import Manifest, Profile, _digest, require_current
 from .review import verdicts
 from .sandbox import _references
@@ -171,26 +173,6 @@ def _finding(layer, f, *ids, evidence=None):
     )
 
 
-def _linked(f):
-    """Trusted T06 records still need a unique join; never pair by array position."""
-
-    def identity(r):
-        return (r.get("request_id"), r.get("step_id"), r.get("call_id"), r.get("stage"))
-
-    sent = {identity(s): s for s in f.sent}
-    replies = {identity(r): r for r in f.responses}
-    if (
-        not sent
-        or sent.keys() != replies.keys()
-        or len(sent) != len(f.sent)
-        or len(replies) != len(f.responses)
-        or len({k[1] for k in sent}) != len(sent)
-        or any(not all(k) or k[0] != f.request_id for k in sent)
-    ):
-        return []
-    return [(s, replies[k]) for k, s in sent.items()]
-
-
 def _drafts(pairs):
     return [
         (s, r)
@@ -204,20 +186,29 @@ def _drafts(pairs):
     ]
 
 
-def answer_pairs(f, pairs=None):
-    """Use the original decision for diagnosing and reconstructing its input."""
+def answer_pairs(f, pairs=None, *, original=False):
+    """Only a final candidate after a contiguous, same-scope correction can be delivered."""
+    unverified = f.product.get("reason") == "unverified_evidence"
+    if unverified and not original:
+        return []
     pairs = _linked(f) if pairs is None else pairs
     answers = _drafts(pairs)
-    if len(answers) == 2:
-        (first, _), (retry, _) = answers
-        actions = f.product.get("actions", [])
+    corrections = {a["step"] for a in f.product.get("actions", []) if a.get("correction")}
+    # An outstanding correction is ambiguous. A terminal verification failure
+    # still has a known input for diagnosing a lost or truncated evidence window.
+    if not answers or (not unverified and answers[-1][0]["step_id"] in corrections):
+        return []
+    for first, retry in zip(answers, answers[1:], strict=False):
         if (
-            any(a.get("correction") and a["step"] == first["step_id"] for a in actions)
-            and pairs.index(answers[1]) == pairs.index(answers[0]) + 1
-            and first.get("goal_revision") == retry.get("goal_revision")
+            first[0]["step_id"] not in corrections
+            or pairs.index(retry) != pairs.index(first) + 1
+            or first[0].get("goal_revision") != retry[0].get("goal_revision")
+            or first[0].get("task_id") != retry[0].get("task_id")
         ):
-            return answers[:1]
-    return answers
+            return []
+    # Retrieval diagnostics and a byte-equivalent probe examine the first
+    # decision window. Delivery always compares the final, corrected response.
+    return answers[:1] if original else answers[-1:]
 
 
 def _delivery_layer(f, response):
@@ -272,46 +263,39 @@ def _trace(stage, f):
     if not pairs or f.product.get("unknown") or not f.delivery.get("visible"):
         return [_finding("unknown", f)]
     plans = [(s, r) for s, r in pairs if s["stage"] == "plan" and r.get("status") == "ok"]
-    actions = {a["step"]: a for a in f.product.get("actions", [])}
+    actions = f.product.get("actions", [])
     completed = []
     for s, r in plans:
         if r.get("action") != "use_tool":
             continue
-        a = actions.get(s["step_id"])
-        if not a:
+        items = proposals(r)
+        if not items:
             return [_finding("unknown", f, s["call_id"])]
-        if a.get("action") != "use_tool" or a.get("tool") != r.get("tool"):
-            return [_finding("execution", f, s["call_id"], a["step"])]
-        slots = [
-            t
-            for t in f.tools
-            if t.get("step") == a.get("slot")
-            and t.get("plan_step") == a["step"]
-            and t.get("tool") == r.get("tool")
-        ]
-        if len(slots) != 1:
-            return [_finding("unknown", f, s["call_id"])]
-        t = slots[0]
-        if (
-            not t.get("attempts")
-            or t.get("state") != "completed"
-            or t.get("status") in ("denied", "rejected", "unavailable")
-        ):
-            return [_finding("execution", f, s["call_id"], t["step"])]
-
-        if not executed(t):
-            return [_finding("unknown", f, s["call_id"], t["step"])]
-        completed.append(t)
-    if len(completed) != len(f.tools) or len(actions) != len(f.product.get("actions", [])):
+        for item in items:
+            bound = [a for a in actions if position(a) == position(item)]
+            if len(bound) != 1:
+                return [_finding("unknown", f, s["call_id"])]
+            a = bound[0]
+            if a.get("action") != "use_tool" or a.get("tool") != item["tool"]:
+                return [_finding("execution", f, s["call_id"], a["step"])]
+            slots = [t for t in f.tools if t.get("step") == a.get("slot")]
+            if len(slots) != 1 or matching_action(f, slots[0]) != a:
+                return [_finding("unknown", f, s["call_id"])]
+            t = slots[0]
+            if (
+                not t.get("attempts")
+                or t.get("state") != "completed"
+                or t.get("status") in ("denied", "rejected", "unavailable")
+            ):
+                return [_finding("execution", f, s["call_id"], t["step"])]
+            if not executed(t):
+                return [_finding("unknown", f, s["call_id"], t["step"])]
+            completed.append(t)
+    if len(completed) != len(f.tools):
         return [_finding("unknown", f)]
-    drafts = _drafts(pairs)
-    if drafts:
-        final, draft = drafts[-1]
-        # An outstanding correction has no published final candidate, even if
-        # the host's limitation looks identical to a structured gap.
-        if actions.get(final["step_id"], {}).get("correction"):
-            return [_finding("unknown", f, final["call_id"])]
-    answers = answer_pairs(f, pairs)
+    answers = answer_pairs(f, pairs, original=True)
+    if _drafts(pairs) and not answers:
+        return [_finding("unknown", f)]
     findings = []
     for e in stage.evidence:
         tools = _READ if e.source == "page" else _WEB
@@ -375,8 +359,14 @@ def _trace(stage, f):
         order = ["setup", "planning", "retrieval", "projection"]
         return sorted(findings, key=lambda finding: order.index(finding["layer"]))
     if len(answers) == 1:
-        s, r = answers[0]
-        if layer := _delivery_layer(f, draft):
+        published = answer_pairs(f, pairs)
+        if not published:
+            if f.product.get("reason") == "unverified_evidence" and f.product.get("issues"):
+                return [_finding("execution", f, f.product["issues"][-1]["step"])]
+            return [_finding("unknown", f)]
+        final, r = published[0]
+        s, _ = answers[0]
+        if layer := _delivery_layer(f, r):
             return [_finding(layer, f, final["call_id"])]
         if r.get("status") == "ok":
             missing = [

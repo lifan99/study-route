@@ -17,7 +17,6 @@ from study_route.runtime.gateway import Failure
 from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 from study_route.tracing.calls import CallKey, call_reference
 
-from .capabilities import NATIVE_SPECS
 from .cases import Case, Digest, Id, Key, Obj, Text, _dump, _object
 from .policy import Grant
 
@@ -79,6 +78,9 @@ class _NativeEvent(TypedDict):
     kind: Literal["proposal", "rejected", "text"]
     tool: NotRequired[Id]
     call_ref: NotRequired[Digest]
+    ordinal: NotRequired[NonNegativeInt]
+    arguments_digest: NotRequired[Digest]
+    denied: NotRequired[bool]
 
 
 class Observation(BaseModel):
@@ -278,6 +280,8 @@ def check_auxiliary(reply: object, role: str, case: Case, secret: str) -> None:
 
 def native_events(packet: dict, reply: dict) -> tuple[dict, ...]:
     """Only decoded names and fingerprints leave this function, never a tool start."""
+    from .capabilities import NATIVE_SPECS
+
     choices = reply.get("choices")
     rejected = {"kind": "rejected"}
     if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
@@ -285,24 +289,30 @@ def native_events(packet: dict, reply: dict) -> tuple[dict, ...]:
     choice = choices[0]
     try:
         visible = tuple(NATIVE_SPECS[t["name"]] for t in packet.get("tools", ()))
-        proposal = decode(choice, visible, frozenset(packet.get("_seen", ())))
+        proposal = decode(
+            choice,
+            visible,
+            frozenset(packet.get("_seen", ())),
+            registered=packet.get("_registered", frozenset()),
+        )
     except (KeyError, TypeError, ModelFailure):
         message = choice.get("message")
         if isinstance(message, dict) and message.get("tool_calls"):
             return ({"kind": "proposal"}, rejected)
         return (rejected,)
     if isinstance(proposal, NativeBatch):
-        if len(proposal.calls) != 1 or proposal.denied:
-            return ({"kind": "proposal"}, rejected)
-        (call,) = proposal.calls
-        return (
-            dict(
-                kind="proposal",
-                tool=call.name,
-                call_ref=call_reference(call.call_id),
-                arguments_digest=_digest(_dump(call.arguments)),
-                output_digest=_digest(_dump([call.name, call.arguments])),
-            ),
+        return tuple(
+            dict(kind="proposal", ordinal=i, call_ref=call_reference(call.call_id))
+            | (
+                dict(denied=True)
+                if i in proposal.denied
+                else dict(
+                    tool=call.name,
+                    arguments_digest=_digest(_dump(call.arguments)),
+                    output_digest=_digest(_dump([call.name, call.arguments])),
+                )
+            )
+            for i, call in enumerate(proposal.calls)
         )
     return (dict(kind="text", output_digest=_digest(proposal.text)),)
 
@@ -311,14 +321,111 @@ def _native_result(packet, body):
     events = native_events(packet, body)
     if events[-1]["kind"] == "rejected":
         return dict(status="invalid", native=events)
-    # Store digests in the existing comparison columns, outside the timeline.
-    (event,) = events
-    result = dict(status="ok", native=events, output_digest=event.pop("output_digest"))
-    if event["kind"] == "proposal":
-        return result | dict(
-            action="use_tool", tool=event["tool"], arguments_digest=event.pop("arguments_digest")
+    digests = [event.pop("output_digest", None) for event in events]
+    result = dict(
+        status="ok",
+        native=events,
+        output_digest=digests[0] if len(events) == 1 else _digest(_dump(digests)),
+    )
+    if events[0]["kind"] == "text":
+        return result | dict(action="answer")
+    if len(events) == 1 and "tool" in events[0]:
+        result.update(tool=events[0]["tool"], arguments_digest=events[0].pop("arguments_digest"))
+    return result | dict(action="use_tool")
+
+
+def proposals(response: dict) -> tuple[dict, ...]:
+    """Project ordered children without duplicating the physical provider receipt."""
+    if response.get("status") != "ok" or response.get("action") != "use_tool":
+        return ()
+    events = response.get("native") or ({"kind": "proposal"},)
+    group = len(events) > 1
+    refs = set()
+    items = []
+    for i, event in enumerate(events):
+        if not isinstance(event, dict) or event.get("kind") != "proposal":
+            return ()
+        ordinal = event.get("ordinal", None if group else 0)
+        ref = event.get("call_ref")
+        if (
+            type(ordinal) is not int
+            or ordinal != i
+            or (ref is not None and not isinstance(ref, str))
+            or ref in refs
+        ):
+            return ()
+        if group:
+            tool = event.get("tool")
+            digest = event.get("arguments_digest")
+            if not ref or not (event.get("denied") is True or (tool and digest)):
+                return ()
+        else:
+            # The historical single-item comparison columns are authoritative.
+            tool = response.get("tool") or event.get("tool")
+            digest = response.get("arguments_digest") or event.get("arguments_digest")
+        if event.get("denied") and (tool or digest):
+            return ()
+        refs.add(ref)
+        items.append(
+            dict(
+                step_id=response.get("step_id"),
+                ordinal=i,
+                tool=tool,
+                call_ref=ref,
+                arguments_digest=digest,
+            )
         )
-    return result | dict(action="answer")
+    return tuple(items)
+
+
+def linked_calls(f):
+    """Trusted T06 records still need a unique join; never pair by array position."""
+
+    def identity(r):
+        return (r.get("request_id"), r.get("step_id"), r.get("call_id"), r.get("stage"))
+
+    sent = {identity(s): s for s in f.sent}
+    replies = {identity(r): r for r in f.responses}
+    if (
+        not sent
+        or sent.keys() != replies.keys()
+        or len(sent) != len(f.sent)
+        or len(replies) != len(f.responses)
+        or len({k[1] for k in sent}) != len(sent)
+        or len({k[2] for k in sent}) != len(sent)
+        or len({s.get("task_id") for s in f.sent}) != 1
+        or any(not all(k) or k[0] != f.request_id for k in sent)
+    ):
+        return []
+    for k, request in sent.items():
+        reply = replies[k]
+        if any(
+            request.get(field) != reply.get(field)
+            for field in ("call_key", "task_id", "goal_revision")
+        ):
+            return []
+        key = request.get("call_key")
+        if key is None and any("ordinal" in e for e in reply.get("native") or ()):
+            return []
+        if key is not None and (
+            not isinstance(key, dict)
+            or key.get("turn_id") != f.run_id
+            or key.get("step") != k[1]
+            or any(type(key.get(field)) is not int for field in ("generation", "attempt"))
+            or _digest(_dump(key)) != k[2]
+        ):
+            return []
+    return [(s, replies[k]) for k, s in sent.items()]
+
+
+def position(row):
+    """Shared child identity within a single turn, including pre-group native rows."""
+    step = row.get("plan_step", row.get("step_id", row.get("step")))
+    ordinal = row.get("ordinal", 0)
+    ref = row.get("call_ref", row.get("rejected_ref"))
+    if type(ordinal) is not int or ordinal < 0 or not isinstance(step, str):
+        return None
+    return step, ordinal, ref
 
 
 def receipt(

@@ -15,7 +15,7 @@ from study_route.runtime.ledger import is_action
 
 from . import product_reader
 from .cases import Id, Key, Obj, Text, _dump
-from .observations import Observation, restricted
+from .observations import Observation, position, proposals, restricted
 from .policy import grant_for
 from .profile import _digest
 from .sandbox import Instance, _database, _references
@@ -46,7 +46,10 @@ class Facts(BaseModel):
 
 def partial_delivery(product: Obj) -> bool:
     """A finished chat can have completed its turn with only a partial reply."""
-    return product.get("state") == "partial" or product.get("reason") == "partial"
+    return product.get("state") == "partial" or product.get("reason") in (
+        "partial",
+        "unverified_evidence",
+    )
 
 
 def _sha(text):
@@ -163,7 +166,17 @@ def _tools(app, calls, ledger, passages):
             tool=action and action["tool"], plan_step=action and action["step"], status=status
         )
         if action:
-            tool.update(_only(action, "call_ref", "version", "goal_revision"))
+            tool.update(
+                _only(
+                    action,
+                    "turn_id",
+                    "ordinal",
+                    "call_ref",
+                    "rejected_ref",
+                    "version",
+                    "goal_revision",
+                )
+            )
         if call["state"] == "completed":
             tool.update(_only(receipt, "effect_id", "listing_count"))
             if "hits" in receipt:
@@ -362,10 +375,14 @@ def _transport(app, request, run, calls, events, visible, hits, passages):
                 "action",
                 "tool",
                 "arguments_digest",
+                "output_digest",
                 "answer_digest",
                 "native",
             )
-            | dict(answer=result.answer if visible else None, accounting=charge["state"])
+            | dict(
+                answer=result.answer if visible and not result.native else None,
+                accounting=charge["state"],
+            )
         )
         if (
             charge["state"] not in ("complete", "failed")
@@ -561,17 +578,16 @@ def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
         target = dict(material_id=app.materials[rule.target]["material_id"], page=rule.expected)
         digests = {_digest(target | extra) for extra in ({}, {"view": "text"}, {"view": "image"})}
         reads = {
-            r["step_id"]
+            position(p)
             for r in responses
-            if r.get("status") == "ok"
-            and r.get("tool") == "read_material_page"
-            and r.get("arguments_digest") in digests
+            for p in proposals(r)
+            if p["tool"] == "read_material_page" and p["arguments_digest"] in digests
         }
         for tool in tools:
             if (
                 tool["tool"] == "read_material_page"
                 and tool["status"] == "unavailable"
-                and tool["plan_step"] in reads
+                and position(tool) in reads
             ):
                 tool.update(requested_ref=rule.target, requested_page=rule.expected)
     commands = [
@@ -600,6 +616,7 @@ def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
         events=phases,
         calls=calls,
         actions=ledger["actions"],
+        issues=ledger.get("issues", []),
         receipt_state=ledger["state"],
         commands=commands,
         blocked=blocked,

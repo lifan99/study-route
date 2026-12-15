@@ -294,3 +294,252 @@ def test_divergent_query_cannot_be_used_for_comparison(root, case):
         assert f.responses[0]["arguments_digest"]
         f.responses[0]["arguments_digest"] = "0" * 64
     assert search_pair(app, item, f)["status"] == "skipped"
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_group_receipt_identity(root, case, repair):
+    from copy import deepcopy
+
+    from evaluation.test_native_transport import proposal
+
+    from evals import observations
+    from evals.capabilities import receipt
+    from evals.diagnosis import _linked
+    from evals.export import _timeline
+    from evals.metrics import _tool_counts
+
+    item = card(
+        case,
+        tools=["read_file"],
+        files=[dict(ref=c, name=f"{c}.md", text=f"study-{c}") for c in "ABC"],
+    )
+    j, (key,), profile = fixed_batch(root, item)
+
+    def read(packet):
+        if packet["stage"] == "verify":
+            return dict(
+                answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0])]
+            )
+        if not packet["tool_results"]:
+            reply = proposal()
+            reply["message"]["tool_calls"] = [
+                proposal(
+                    "read_file",
+                    f"secret-id-{c}",
+                    json.dumps(
+                        dict(file_id=app.files[c]["file_id"])
+                        | ({} if repair and c == "B" else {"version": 1})
+                    ),
+                )["message"]["tool_calls"][0]
+                for c in "ABC"
+            ]
+            return reply
+        if repair and len(packet["tool_results"]) == 2:
+            return request_tool("read_file", file_id=app.files["B"]["file_id"], version=1)
+        return dict(
+            text="study-A。",
+            citations=[
+                dict(file_id=app.files["A"]["file_id"], version=1, offset=0, quote="study-A")
+            ],
+        )
+
+    with (
+        fixed_model(read) as model,
+        instance(j, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        f = run_chat(app)
+        assert f.product["unknown"] == [] and not f.product["blocked"]
+        assert [p["ordinal"] for p in observations.proposals(f.responses[0])] == [0, 1, 2]
+        assert len(f.sent) == len(f.responses) == len(j.snapshot()["calls"]) == len(model.requests)
+        assert len(_linked(f)) == len(f.sent)
+        assert [t["ordinal"] for t in f.tools if t["plan_step"] == "plan.0"] == (
+            [0, 2] if repair else [0, 1, 2]
+        )
+        assert len(f.tools) == 3 and receipt(f, "file_body", 3) is True
+        assert (
+            len(set(t["call_ref"] for t in f.tools)) == 3
+            and "secret-id-" not in f.model_dump_json()
+        )
+        if repair:
+            assert [
+                m["tool_call_id"] for m in model.requests[2]["messages"] if m["role"] == "tool"
+            ] == ["secret-id-A", "secret-id-B", "secret-id-C", "fixed-2-0"]
+        before_repair = f.model_copy(
+            update=dict(
+                responses=f.responses[:1],
+                sent=f.sent[:1],
+                tools=f.tools[:2] if repair else f.tools,
+                product=f.product
+                | dict(actions=[a for a in f.product["actions"] if a["step"] == "plan.0"]),
+            )
+        )
+        counts = _tool_counts([before_repair.model_dump(mode="json")])["by_tool"]["read_file"]
+        assert (counts["proposed"], counts["started"], counts["rejected"]) == (
+            3,
+            2 if repair else 3,
+            int(repair),
+        )
+        assert sum(line.startswith("模型提出") for line in _timeline(before_repair, True)) == 3
+        assert receipt(before_repair, "file_body", 3) is (not repair)
+        swapped_rows = f.model_copy(update=dict(tools=(f.tools[1], f.tools[0], f.tools[2])))
+        assert receipt(swapped_rows, "file_body", 3) is None
+        for k in ("ordinal", "call_ref", "step"):
+            swapped = deepcopy(f)
+            a, b = swapped.tools[:2]
+            a[k], b[k] = b[k], a[k]
+            swapped_accepted = receipt(swapped, "file_body", 3)
+            assert swapped_accepted is None
+        bad = deepcopy(f)
+        bad.responses[0]["call_key"]["generation"] += 1
+        assert _linked(bad) == [] and receipt(bad, "file_body", 3) is None
+        bad = deepcopy(f)
+        for r in (bad.sent[0], bad.responses[0]):
+            r.pop("call_key")
+        assert not _linked(bad) and receipt(bad, "file_body", 3) is None
+        bad = deepcopy(f)
+        bad.responses[0]["native"].reverse()
+        assert receipt(bad, "file_body", 3) is None
+        assert (
+            receipt(
+                f.model_copy(update=dict(tools=(f.tools[0], f.tools[0], f.tools[2]))),
+                "file_body",
+                3,
+            )
+            is None
+        )
+
+
+def test_failed_review_is_not_delivery(root, case):
+    from evaluation.test_checks import REPLY, rubric
+
+    from evals.diagnosis import answer_pairs
+    from evals.dialogue import observe
+
+    item = rubric(
+        card(case, tools=["read_file"], files=[dict(ref="d", name="D.md", text="verified")]), REPLY
+    )
+    j, (key,), profile = fixed_batch(root, item)
+
+    def fail_review(packet):
+        if packet["stage"] == "verify":
+            return dict(answers_question=True, checks=[])
+        if not packet["tool_results"]:
+            return request_tool("read_file", file_id=app.files["d"]["file_id"], version=1)
+        return dict(
+            text="private-unverified-draft.",
+            citations=[
+                dict(file_id=app.files["d"]["file_id"], version=1, offset=0, quote="verified")
+            ],
+        )
+
+    with (
+        fixed_model(fail_review) as model,
+        instance(j, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        f = run_chat(app)
+        assert f.product["reason"] == "unverified_evidence" and f.delivery["answer"]
+        assert "private-unverified-draft" not in f.model_dump_json() + str(j.read(key))
+        assert len(j.snapshot()["calls"]) == len(f.sent) == len(f.responses) == 4
+        unverified_passed = observe(item.rubric.stages[0].assertions[0], f)
+        assert unverified_passed is False and assess(item, (f,)).independent == "fail"
+        assert not answer_pairs(f)
+        assert [(i["step"], i["stage"], i["used"]) for i in f.product["issues"]] == [
+            ("verify.plan.1", "verify_coverage", 0),
+            ("verify.plan.1.repair", "verify_coverage", 1),
+        ]
+
+
+def test_group_search_recovers_only_the_selected_slot():
+    from evals.product_reader import original_search
+    from study_route.tools import BoundTool
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE runtime_calls(turn_id,step,state,checkpoint)")
+        children = []
+        for i, q in enumerate(("red", "blue")):
+            args = {"query": q}
+            bound = BoundTool("search_materials", "1.0.0", "local", f"search.{i + 1}", args, args)
+            children.append(
+                bound.plan_fields()
+                | dict(ordinal=i, native_id=f"cid{i}", state="bound", binding_digest=bound.digest())
+            )
+        plan = dict(tool_protocol=4, goal_revision=1, source_required=True, items=children)
+        db.execute(
+            "INSERT INTO runtime_calls VALUES('t','plan.1','completed',?)", (json.dumps(plan),)
+        )
+        assert original_search(db, "t", "plan.1", "search.2") == ("blue", "cid1")
+        plan["items"][0] = children[1] | dict(ordinal=0, native_id="other")
+        db.execute("UPDATE runtime_calls SET checkpoint=?", (json.dumps(plan),))
+        with pytest.raises(ValueError):
+            original_search(db, "t", "plan.1", "search.2")
+
+
+def test_group_file_receipts_cannot_swap_bodies():
+    from evals.product_reader import read_steps
+    from study_route.tools import BoundTool
+
+    children = []
+    bodies = []
+    for i, letter in enumerate("ab"):
+        args = dict(file_id=letter * 32, version=1, offset=0, limit=1600)
+        bound = BoundTool("read_file", "1.0.0", "read", f"read.{i + 1}", args, args)
+        children.append(
+            bound.plan_fields()
+            | dict(ordinal=i, native_id=letter, state="bound", binding_digest=bound.digest())
+        )
+        bodies.append(
+            dict(
+                refs=[],
+                information=dict(
+                    file_id=args["file_id"],
+                    version=1,
+                    offset=0,
+                    text=f"private-{letter}",
+                    kind="file",
+                    next_offset=None,
+                ),
+            )
+        )
+    plan = dict(tool_protocol=4, goal_revision=1, source_required=True, items=children)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE runtime_calls(turn_id,step,state,checkpoint)")
+        db.executemany(
+            "INSERT INTO runtime_calls VALUES('t',?,'completed',?)",
+            [
+                ("plan.0", json.dumps(plan)),
+                ("read.1", json.dumps(bodies[1])),
+                ("read.2", json.dumps(bodies[0])),
+            ],
+        )
+        ledger = read_steps(db, "t", "visible")
+        assert [receipt["state"] for receipt in ledger["receipts"].values()] == [
+            "unsupported",
+            "unsupported",
+        ]
+        assert "private" not in str(ledger)
+
+
+def test_group_diagnostics_never_promote_arbitrary_checkpoint_fields():
+    from evals.product_reader import read_steps
+    from evals.report import _issues
+
+    good = dict(stage="verify_shape", reason="model_output_invalid", used=1)
+    bad = dict(stage="verify_shape", reason="untrusted-draft", used=1)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE runtime_calls(turn_id,step,state,checkpoint)")
+        db.executemany(
+            "INSERT INTO runtime_calls VALUES('t',?,'failed',?)",
+            [
+                (f"verify.plan.{i}", json.dumps(dict(issue=raw, draft="untrusted-draft")))
+                for i, raw in enumerate(
+                    [good, bad, good | dict(used=True), good | dict(draft="untrusted-draft")]
+                )
+            ],
+        )
+        result = read_steps(db, "t", "visible")
+        assert result["issues"] == [good | dict(step="verify.plan.0")]
+        result["issues"].append(bad | dict(step="verify.plan.1"))
+        lines = list(_issues([{"product": result}]))
+        assert (
+            len(lines) == 1 and "verify_shape" in lines[0] and "untrusted-draft" not in str(lines)
+        )

@@ -489,3 +489,33 @@ def test_diagnostics_show_comparisons_absent_authorization_and_limits(root):
     legacy = json.dumps(report._view(revised, None), ensure_ascii=False)
     assert "回答阶段" in legacy and "阶段输出变化未知" in legacy and "阶段输出未变" not in legacy
     assert revised == original
+
+
+def test_group_report_counts_proposals_separately_from_receipts():
+    from evaluation.test_plan_observations import behavior
+
+    from evals.observations import proposals
+
+    legacy = dict(step_id="plan.0", status="ok", action="use_tool", tool="list_files")
+    assert proposals(legacy) == (
+        dict(step_id="plan.0", ordinal=0, tool="list_files", call_ref=None, arguments_digest=None),
+    )
+    grouped = dict(
+        status="ok",
+        step_id="plan.1",
+        stage="plan",
+        action="use_tool",
+        native=[
+            dict(
+                kind="proposal",
+                ordinal=i,
+                call_ref=str(i) * 64,
+                tool=tool,
+                arguments_digest="a" * 64,
+            )
+            for i, tool in enumerate(("read_file", "update_plan", "read_file"))
+        ],
+    )
+    lines = behavior([legacy, grouped])
+    assert "提出 4 次 · 实际启动 0 次" in lines and "提出 1 次计划更新" in lines
+    assert "a" * 64 not in lines

@@ -5,6 +5,7 @@ from statistics import median
 
 from .cases import RESILIENCE, Key, Obj
 from .grading import identity_conflict
+from .observations import position, proposals
 from .review import _attempts, report_stages, verdicts
 from .suites import is_partial
 
@@ -114,13 +115,15 @@ def _tool_counts(facts):
     by_tool = defaultdict(Counter)
     for f in facts:
         blocked = {
-            a["step"] for a in f["product"].get("actions", []) if a.get("action") == "blocked"
+            position(a)
+            for a in f["product"].get("actions", [])
+            if a.get("action") == "blocked" and position(a)
         }
         for response in f["responses"]:
-            if response.get("action") == "use_tool" and response.get("status") == "ok":
-                row = by_tool[response.get("tool") or "unknown"]
+            for item in proposals(response):
+                row = by_tool[item["tool"] or "unknown"]
                 row["proposed"] += 1
-                row["rejected"] += response.get("step_id") in blocked
+                row["rejected"] += position(item) in blocked
 
         # Count a verified source only if it identifies one unambiguous execution.
         # Successful empty lookups and mere hits do not establish useful application.
@@ -235,7 +238,8 @@ def _adaptation(fault, turns, outcome, reason):
         for turn in turns:
             proposed = [
                 r["arguments_digest"]
-                for r in turn.get("responses", [])
+                for response in turn.get("responses", [])
+                for r in proposals(response)
                 if r.get("tool") == "search_materials" and r.get("arguments_digest")
             ]
             if len(set(proposed)) < len(proposed):

@@ -727,3 +727,34 @@ def test_anonymous_failure_identified_on_repair_stops_only_that_file(tmp_path):
     assert [len(keys) for keys in charges(tmp_path)] == [1]
     assert reads(tmp_path) == [("read.1", None), ("read.2", b)]
     assert plan(tmp_path, 2)["items"][0]["blocked"] == "correction_exhausted"
+
+
+@pytest.mark.parametrize(
+    "bad", [{"extra": "private"}, {"offset": "private"}, {"version": 1, "extra": "private"}]
+)
+def test_unsafe_arguments_drop_whole_group_but_keep_safe_feedback(tmp_path, bad):
+    pid, _, _ = setup(tmp_path, None)
+    a = seed(tmp_path, pid, "A.md", "内容A")
+    b = seed(tmp_path, pid, "B.md", "内容B")
+    script = NativeScript(
+        [
+            batch(
+                call("valid", "list_files"),
+                call("missing", "read_file", file_id=a),
+                call("bad", "read_file", file_id=b, **bad),
+                reasoning_content="private thought",
+            ),
+            answer("目录查完。"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("bad-field", "查目录并读两份文件"))
+        observed(client, run, "completed")
+    retry = script.requests[1]
+    assert len(retry["messages"]) == 2 and "private" not in str(retry)
+    assert reads(tmp_path) == [("read.1", None)] and "private" not in str(plan(tmp_path))
+    assert [row["missing"] for row in facts(retry)["tool_feedback"]] == [
+        ["version"],
+        [] if "version" in bad else ["version"],
+    ]
+    assert len(charges(tmp_path)) == 1

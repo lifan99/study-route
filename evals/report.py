@@ -18,6 +18,8 @@ from .export import (
 )
 from .grading import identity_conflict
 from .metrics import summarize
+from .observations import proposals
+from .product_reader import issue
 from .profile import Profile
 from .review import _SEVERE, _attempts, fold_review, history_only, report_stages, sample
 
@@ -348,13 +350,21 @@ _OBSERVED = {
 }
 
 
+def _issues(turns):
+    for n, turn in enumerate(turns, 1):
+        for record in turn["product"].get("issues", ()):
+            step = record.get("step")
+            detail = {k: v for k, v in record.items() if k != "step"}
+            if issue(step, detail):
+                yield f"第 {n} 轮 · {step} · {detail['stage']} / {detail['reason']} · 已用纠正 {detail['used']} 次"
+
+
 def _behavior(turns, entry, stages=(), *, case=None, unmeasured=False):
     """Describe actions, never infer an internal plan or understanding from sent text."""
     replies = [r for f in turns for r in f["responses"] if r.get("status") == "ok"]
-    proposals = sum(r.get("action") == "use_tool" for r in replies)
-    plans = sum(
-        r.get("attached_plan") is True
-        or (r.get("action") == "use_tool" and r.get("tool") == "update_plan")
+    items = [p for r in replies for p in proposals(r)]
+    plans = sum(p["tool"] == "update_plan" for p in items) + sum(
+        r.get("attached_plan") is True and not any(p["tool"] == "update_plan" for p in proposals(r))
         for r in replies
     )
     # Older receipts identify direct calls but did not record attached updates.
@@ -379,6 +389,7 @@ def _behavior(turns, entry, stages=(), *, case=None, unmeasured=False):
         f["product"].get("timed_out")
         or f["product"].get("blocked")
         or f["product"].get("state") == "failed"
+        or f["product"].get("issues")
         or any(a.get("action") == "blocked" for a in f["product"].get("actions", []))
         for f in turns
     )
@@ -426,7 +437,7 @@ def _behavior(turns, entry, stages=(), *, case=None, unmeasured=False):
     return [
         f"自主完成　{OUTCOME[entry['independent']]} · {help_note}",
         f"任务拆解　{plan_count}，未要求明示计划时不据此扣分。",
-        f"工具选择　提出 {proposals} 次 · 实际启动 {starts} 次。启动不代表已交付。",
+        f"工具选择　提出 {len(items)} 次 · 实际启动 {starts} 次。启动不代表已交付。",
         "观测　" + " → ".join(observations),
         *(
             ["后续节点未测"]
@@ -435,6 +446,7 @@ def _behavior(turns, entry, stages=(), *, case=None, unmeasured=False):
             or any(row.get("stop") for row in stages)
             else []
         ),
+        *_issues(turns),
         "应变　" + recovery,
         f"任务耗时　{duration} · 已知输入 / 输出 {entry['input']} / {entry['output']} Token · 用量未知 {entry['unknown_usage']} 次",
     ]
@@ -605,8 +617,12 @@ def _attempt(snapshot, key, entry, item, all_events, selected, profile, conflict
                 for i, f in enumerate(turns, 1):
                     if entry["first_reached"] and f["node_id"] == entry["first_reached"]:
                         step = i
+                    tools.update(t["tool"] for t in f["tools"] if t.get("tool") in TOOLS)
                     tools.update(
-                        t["tool"] for t in (*f["tools"], *f["responses"]) if t.get("tool") in TOOLS
+                        p["tool"]
+                        for r in f["responses"]
+                        for p in proposals(r)
+                        if p["tool"] in TOOLS
                     )
                 if key.revision == "v2":
                     step = len(turns) if entry["delivered"] else None

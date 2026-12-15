@@ -4,13 +4,14 @@ import json
 import os
 import re
 import time
+from collections import Counter
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
 
 from study_route.activities.chat_settings import NATIVE_COMPATIBILITY
 from study_route.agent.chat_model import ChatModelGateway, native_dispatch
@@ -19,7 +20,7 @@ from study_route.agent.native import NativeBatch, decode, tool_options
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.runtime.tool_budget import CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
 
-from .capabilities import NATIVE_CHECKS, NATIVE_SPECS
+from .capabilities import NATIVE_CATALOG, NATIVE_CHECKS, NATIVE_SPECS
 from .cases import Case, Obj, _dump, _object
 from .cost import actual_cost, dispatch_quote
 from .journal import Journal
@@ -96,6 +97,108 @@ class _Body(_Strict):
     reasoning_effort: str | None = None
 
 
+def _missing_arguments(call):
+    """Independently check the registered schema before accepting prior arguments."""
+    schema = NATIVE_CATALOG.get(call.name).parameters
+    try:
+        schema.model_validate(call.arguments, strict=True)
+    except ValidationError as exc:
+        missing = [
+            k
+            for k, field in schema.model_fields.items()
+            if field.is_required() and k not in call.arguments
+        ]
+        if not missing or any(
+            error["type"] != "missing" or len(error["loc"]) != 1 or error["loc"][0] not in missing
+            for error in exc.errors(include_input=False, include_url=False, include_context=False)
+        ):
+            raise ValueError("unsafe prior arguments") from None
+        return missing
+    return []
+
+
+def _feedback(value, ordinal, missing):
+    """A no-slot response carries only a program reason and registered missing keys."""
+    if (
+        type(value.get("ordinal")) is not int
+        or value["ordinal"] != ordinal
+        or value.get("status") != "not_executed"
+        or value.keys() - {"ordinal", "status", "reason", "missing"}
+    ):
+        return False
+    if value.get("reason") in {"invalid_arguments", "correction_exhausted"}:
+        return bool(missing) and value.get("missing") == missing
+    return (
+        not missing
+        and "missing" not in value
+        and value.get("reason")
+        in {
+            "duplicate_plan",
+            "duplicate_read",
+            "budget_exhausted",
+        }
+    )
+
+
+def _history(body, packet, scope, thinking):
+    """Consume each complete decision, preserving multiplicity and result order."""
+    results = packet.get("tool_results", ())
+    approved = scope.permitted_results if scope.permitted_results is not None else results
+    allowed = Counter(_dump(item) for item in approved)
+    # The window can include older results omitted from history, never a different
+    # result, a reordered pair of same-name reads, or a reused slot.
+    current = iter(_dump(item) for item in results)
+    history = iter(body.messages[2:])
+    seen = set()
+    slots = set()
+    for assistant in history:
+        if not isinstance(assistant, _Assistant) or (
+            thinking != ("reasoning_content" in assistant.model_fields_set)
+            or thinking
+            and not isinstance(assistant.reasoning_content, str)
+        ):
+            raise ValueError("invalid assistant history")
+        try:
+            batch = decode(
+                {"finish_reason": "tool_calls", "message": assistant.model_dump()},
+                tuple(NATIVE_SPECS.values()),
+                frozenset(seen),
+            )
+        except ModelFailure:
+            raise ValueError("invalid history") from None
+        if not isinstance(batch, NativeBatch) or batch.denied:
+            raise ValueError("invalid group")
+        for ordinal, call in enumerate(batch.calls):
+            result = next(history, None)
+            if not isinstance(result, _Result) or result.tool_call_id != call.call_id:
+                raise ValueError("unpaired result")
+            value = json.loads(result.content, object_pairs_hook=_object)
+            key = _dump(value)
+            if not isinstance(value, dict) or not allowed[key]:
+                raise ValueError("unauthorized result")
+            allowed[key] -= 1
+            missing = _missing_arguments(call)
+            if "slot" in value:
+                slot = value["slot"]
+                if (
+                    missing
+                    or value.get("tool") != call.name
+                    or not isinstance(slot, str)
+                    or not slot
+                    or slot in slots
+                    or not isinstance(value.get("status"), str)
+                    or not isinstance(value.get("data"), dict)
+                    or type(value.get("complete", True)) is not bool
+                    or key not in current
+                ):
+                    raise ValueError("unmatched result")
+                slots.add(slot)
+            elif scope.permitted_results is None or not _feedback(value, ordinal, missing):
+                raise ValueError("invalid feedback")
+            seen.add(call.call_id)
+    return seen
+
+
 def _native(body: _Body, packet: Obj) -> None:
     """Check the wire independently, then match the host's exact authorized window."""
     scope = native_dispatch.get()
@@ -122,34 +225,10 @@ def _native(body: _Body, packet: Obj) -> None:
         or _dump(definitions) != _dump(options)
     ):
         raise ValueError("unauthorized definitions")
-    seen = set()
     thinking = "reasoning_content" in features and body.thinking != {"type": "disabled"}
-    history = body.messages[2:]
-    current_results = {_dump(item) for item in packet.get("tool_results", ())}
-    for assistant, result in zip(history[::2], history[1::2], strict=True):
-        if not isinstance(assistant, _Assistant) or not isinstance(result, _Result):
-            raise ValueError("unpaired result")
-        try:
-            batch = decode(
-                {"finish_reason": "tool_calls", "message": assistant.model_dump()},
-                tuple(NATIVE_SPECS.values()),
-                frozenset(seen),
-            )
-        except ModelFailure:
-            raise ValueError("invalid history") from None
-        if not isinstance(batch, NativeBatch) or len(batch.calls) != 1 or batch.denied:
-            raise ValueError("invalid pair")
-        (proposal,) = batch.calls
-        observation = json.loads(result.content, object_pairs_hook=_object)
-        if (
-            result.tool_call_id != proposal.call_id
-            or not isinstance(observation, dict)
-            or observation.get("tool") != proposal.name
-            or _dump(observation) not in current_results
-            or thinking != isinstance(assistant.reasoning_content, str)
-        ):
-            raise ValueError("invalid pair")
-        seen.add(proposal.call_id)
+    seen = _history(body, packet, scope, thinking)
+    if not scope.registered <= NATIVE_SPECS.keys():
+        raise ValueError("unknown tool catalog")
     if _dump(sent["messages"]) != _dump(scope.messages):
         raise ValueError("changed native window")
     packet.update(
@@ -157,6 +236,7 @@ def _native(body: _Body, packet: Obj) -> None:
         tools=[{"name": name} for name in names],
         _native=True,
         _seen=scope.seen | seen,
+        _registered=scope.registered,
     )
 
 
@@ -166,7 +246,7 @@ def _decode(request: httpx.Request, route: Route, entry: str) -> tuple[_Body, Ob
     if system.role != "system" or user.role != "user":
         raise ValueError("unexpected roles")
     packet = json.loads(user.content, object_pairs_hook=_object)
-    if not isinstance(packet, dict) or packet.keys() & {"_native", "_seen"}:
+    if not isinstance(packet, dict) or packet.keys() & {"_native", "_seen", "_registered"}:
         raise ValueError("missing packet")
     workflow = body.response_format if isinstance(body.response_format, _WorkflowFormat) else None
     if "response_format" not in body.model_fields_set:
@@ -220,10 +300,10 @@ def _request_text(body: _Body, packet: Obj) -> str:
     for item in data["messages"][2:]:
         if item["role"] == "assistant":
             extra.append(item.pop("reasoning_content", ""))
-            raw = item["tool_calls"][0]["function"]["arguments"]
+            for call in item["tool_calls"]:
+                extra.append(json.loads(call["function"]["arguments"], object_pairs_hook=_object))
         else:
-            raw = item["content"]
-        extra.append(json.loads(raw, object_pairs_hook=_object))
+            extra.append(json.loads(item["content"], object_pairs_hook=_object))
     return "\n".join(decoded_strings([data, packet, extra]))
 
 

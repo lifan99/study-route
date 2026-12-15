@@ -56,6 +56,8 @@ class NativeDispatch:
     seen: frozenset[str]
     messages: list[dict]
     max_tokens: int
+    permitted_results: tuple[dict, ...] | None = None
+    registered: frozenset[str] = frozenset()
 
 
 native_dispatch: ContextVar[NativeDispatch | None] = ContextVar("native_dispatch", default=None)
@@ -185,7 +187,17 @@ class ChatModelGateway(ModelGateway):
         }
         thinking = "reasoning_content" in features and effort != "off"
         thoughts = []
-        dispatch = native_dispatch.set(NativeDispatch(key, visible, seen, messages, max_tokens))
+        dispatch = native_dispatch.set(
+            NativeDispatch(
+                key,
+                visible,
+                seen,
+                messages,
+                max_tokens,
+                packet.get("permitted_results", ()) if grouped else None,
+                registered if compatible else frozenset(),
+            )
+        )
         guard = before_model_call.set(before_send)
         receipt = model_usage.set(on_usage)
         try:

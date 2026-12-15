@@ -338,3 +338,261 @@ def test_unreadable_error_stream_keeps_the_original_rejection_and_hold(setup, fi
         stage(wrap(env, lambda _: httpx.Response(400, stream=stream)))
     assert stream.closed == 1 and stream.reads == 1
     assert env.journal.snapshot()["pending"] == ["call-1"]
+
+
+def _group(
+    env, *, change=None, results=None, feedback=None, reply=None, middle_args=None, middle=None
+):
+    read = CATALOG.get("read_file").spec()
+    middle = middle or read
+    if middle_args is None:
+        middle_args = {"file_id": "b" * 32} if feedback else {"file_id": "b" * 32, "version": 1}
+    calls = tuple(
+        NativeCall(
+            f"raw-{c}",
+            middle.name if c == "B" else read.name,
+            middle_args if c == "B" else {"file_id": c.lower() * 32, "version": 1},
+        )
+        for c in "ABC"
+    )
+    facts = FACTS | dict(
+        tool_results=[
+            RESULT
+            if c == "B" and middle == SEARCH
+            else dict(
+                tool=read.name,
+                slot=f"read.{n}",
+                status="found",
+                data=dict(file_id=c.lower() * 32, version=1),
+            )
+            for n, c in enumerate("ABC", 1)
+            if not feedback or c != "B"
+        ]
+    )
+    allowed = tuple(facts["tool_results"])
+    paired = list(allowed)
+    if feedback:
+        allowed += (feedback,)
+        paired.insert(1, feedback)
+    if reply is None:
+        reply = proposal()
+        reply["message"]["tool_calls"] = [
+            proposal(read.name, f"next-{c}", json.dumps({"file_id": c, "version": 1}))["message"][
+                "tool_calls"
+            ][0]
+            for c in "DEF"
+        ]
+    guard = wrap(env, lambda request: httpx.Response(200, json=envelope(choices=[reply])))
+
+    def alter(request):
+        body = json.loads(request.content)
+        if change:
+            change(body)
+        return guard.handle_request(
+            httpx.Request("POST", request.url, headers=request.headers, json=body)
+        )
+
+    gateway = ChatModelGateway(
+        enabled=True,
+        base_url=URL,
+        model="flash",
+        api_key="FAKE_KEY",
+        transport=httpx.MockTransport(alter),
+    )
+    exchange = NativeExchange()
+    exchange.remember(
+        (gateway.route_id, gateway.model, gateway.config_revision, None, "scope", "groups"),
+        [],
+        NativeBatch(calls, frozenset()),
+        None,
+    )
+    return gateway.decide(
+        dict(
+            facts=facts,
+            tools=(read, SEARCH) if middle == SEARCH else (read,),
+            scope_revision="scope",
+            exchange=exchange,
+            registered=frozenset({read.name, middle.name, "write_file"}),
+            seen={c.call_id for c in calls},
+            pairs=tuple(zip(calls, results or paired, strict=True)),
+            permitted_results=tuple(results or allowed),
+        ),
+        max_tokens=256,
+        before_send=lambda: None,
+        on_usage=lambda counts: None,
+    )
+
+
+def test_group_transport(setup):
+    from evals import observations as observed
+
+    env = setup()
+    result = _group(env)
+    assert [c["call_id"] for c in result["calls"]] == ["next-D", "next-E", "next-F"]
+    (record,) = observations(env)
+    response = record.model_dump()
+    proposals = observed.proposals
+    assert [p["ordinal"] for p in proposals(response)] == [0, 1, 2]
+    assert len({p["call_ref"] for p in proposals(response)}) == 3
+    assert len({p["arguments_digest"] for p in proposals(response)}) == 3
+    assert record.tool is None and all(p["tool"] == "read_file" for p in proposals(response))
+    assert record.status == "ok" and env.journal.snapshot()["spent"] == 23
+    assert "raw-A" not in str(env.journal.read(KEY)) and "next-D" not in str(env.journal.read(KEY))
+    charges = env.journal.snapshot()["calls"]
+
+    def swap(body):
+        messages = body["messages"]
+        messages[-1], messages[-2] = messages[-2], messages[-1]
+
+    invalid_sends = 0
+    for change in (
+        lambda b: b["messages"].pop(-2),
+        swap,
+        lambda b: b["messages"][2]["tool_calls"][1].update(id="raw-A"),
+        lambda b: b["messages"][-1].update(content=b["messages"][-2]["content"]),
+        lambda b: b["messages"][-1].update(
+            content=b["messages"][-1]["content"].replace("1", "true")
+        ),
+        lambda b: b["messages"][2].update(reasoning_content="stale"),
+        lambda b: b["messages"][1].update(content=json.dumps(FACTS)),
+    ):
+        bad = setup()
+        with pytest.raises(ModelFailure, match="evaluation_input"):
+            _group(bad, change=change)
+        invalid_sends += len(bad.journal.snapshot()["calls"])
+    assert invalid_sends == 0 and len(charges) == 1
+
+
+def test_group_transport_checks_program_feedback_and_window_even_with_matching_wire(setup):
+    feedback = dict(
+        ordinal=1, status="not_executed", reason="invalid_arguments", missing=["version"]
+    )
+    env = setup()
+    _group(env, feedback=feedback)
+    assert observations(env)[0].status == "ok"
+    for change in (
+        dict(ordinal=0),
+        dict(ordinal=True),
+        dict(status="found"),
+        dict(reason="invented"),
+        dict(missing=["private"]),
+        dict(secret="unsafe"),
+    ):
+        bad = setup()
+        with pytest.raises(ModelFailure, match="evaluation_input"):
+            _group(bad, feedback=feedback | change)
+        assert not bad.journal.snapshot()["calls"]
+    results = [
+        dict(
+            tool="read_file",
+            slot=f"read.{n}",
+            status="found",
+            data=dict(file_id=c.lower() * 32, version=1),
+        )
+        for n, c in enumerate("ABC", 1)
+    ]
+    for forged in (
+        [results[0], results[2], results[1]],
+        [results[0], results[0], results[2]],
+        [*results[:2], results[2] | dict(data=dict(file_id="c" * 32, version=True))],
+    ):
+        bad = setup()
+        with pytest.raises(ModelFailure, match="evaluation_input"):
+            _group(bad, results=forged)
+        assert not bad.journal.snapshot()["calls"]
+
+
+def test_group_duplicate_reply_id_never_proves_a_start(setup):
+    env = setup()
+    invalid = proposal("read_file")
+    invalid["message"]["tool_calls"] *= 2
+    with pytest.raises(ModelFailure, match="model_output_invalid"):
+        _group(env, reply=invalid)
+    (obs,) = observations(env)
+    assert obs.status == "invalid" and obs.native[-1]["kind"] == "rejected"
+    assert len(env.journal.snapshot()["calls"]) == 1 and env.journal.snapshot()["spent"] == 23
+
+
+def test_group_denial_keeps_other_positions_without_exposing_hidden_request(setup):
+    from evals.observations import proposals
+
+    env = setup()
+    reply = proposal("read_file", "read-first")
+    reply["message"]["tool_calls"].extend(
+        proposal("write_file", "hidden-call")["message"]["tool_calls"]
+    )
+    assert _group(env, reply=reply)["denied"] == [1]
+    (obs,) = observations(env)
+    assert [p["tool"] for p in proposals(obs.model_dump())] == ["read_file", None]
+    assert "write_file" not in str(env.journal.read(KEY)) and "hidden-call" not in str(
+        env.journal.read(KEY)
+    )
+    assert obs.native[1]["denied"] and not obs.native[1].get("arguments_digest")
+
+
+def test_group_feedback_must_correspond_to_an_actual_omission(setup):
+    env = setup()
+    feedback = dict(
+        ordinal=1, status="not_executed", reason="invalid_arguments", missing=["version"]
+    )
+    with pytest.raises(ModelFailure, match="evaluation_input"):
+        _group(env, feedback=feedback, middle_args={"file_id": "b" * 32, "version": 1})
+    assert not env.journal.snapshot()["calls"]
+
+
+def test_group_decodes_private_markers_in_later_arguments(setup):
+    env = setup()
+    with pytest.raises(ModelFailure, match="evaluation_marker"):
+        _group(env, middle=SEARCH, middle_args={"query": 'bad"marker'})
+    assert not env.journal.snapshot()["calls"]
+
+
+def test_group_probe_reports_incomparable_without_second_charge(setup):
+    from evals.probes import _decide, observed
+
+    env = setup()
+    batch = proposal(cid="alpha")
+    batch["message"]["tool_calls"] += proposal(cid="beta")["message"]["tool_calls"]
+    model = ChatModelGateway(
+        enabled=True,
+        base_url=URL,
+        model="flash",
+        api_key="FAKE_KEY",
+        transport=wrap(env, lambda _: httpx.Response(200, json=envelope(choices=[batch]))),
+    )
+    _decide(
+        model,
+        dict(facts=FACTS, tools=(SEARCH,), pair=(CALL, RESULT), reasoning_effort=None),
+        256,
+        "scope",
+    )
+    (response,) = observations(env)
+    assert observed({}, response.model_dump())["status"] == "skipped"
+    assert len(env.journal.snapshot()["calls"]) == 1 and env.journal.snapshot()["spent"] == 23
+
+
+def test_group_native_projection_never_accepts_incomplete_positions(setup):
+    from evals.observations import proposals
+
+    env = setup()
+    _group(env)
+    (obs,) = observations(env)
+    for key in ("ordinal", "tool", "call_ref", "arguments_digest"):
+        value = obs.model_dump()
+        del value["native"][0][key]
+        assert not proposals(value)
+
+
+@pytest.mark.parametrize(
+    "bad", [{"extra": "private"}, {"offset": "bad"}, {"version": 1, "extra": "private"}]
+)
+def test_group_guard_rejects_unsafe_parameters_even_if_authorized(setup, bad):
+    env = setup()
+    feedback = (
+        None
+        if "version" in bad
+        else dict(ordinal=1, status="not_executed", reason="invalid_arguments", missing=["version"])
+    )
+    with pytest.raises(ModelFailure, match="evaluation_input"):
+        _group(env, feedback=feedback, middle_args={"file_id": "b" * 32, **bad})
+    assert not env.journal.snapshot()["calls"]

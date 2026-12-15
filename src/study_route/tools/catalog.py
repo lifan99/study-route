@@ -45,9 +45,11 @@ class ToolRejected(ValueError):
 class ToolInputInvalid(ValueError):
     """Only names from the registered schema may be projected as missing fields."""
 
-    def __init__(self, message: str, *, missing: tuple[str, ...] = ()):
+    def __init__(self, message: str, *, missing: tuple[str, ...] = (), missing_only: bool = False):
         super().__init__(message)
         self.missing = missing
+        # Transient proof for the host. Normalization failures default to no replay.
+        self.missing_only = missing_only
 
 
 @dataclass(frozen=True)
@@ -388,13 +390,21 @@ class ToolCatalog:
             raise ToolConfigurationError("工具参数必须是对象")
         try:
             parsed = definition.parameters.model_validate(raw_arguments, strict=True)
-        except ValidationError:
+        except ValidationError as exc:
             missing = tuple(
                 name
                 for name, field in definition.parameters.model_fields.items()
                 if field.is_required() and name not in raw_arguments
             )
-            raise ToolInputInvalid("工具参数无效", missing=missing) from None
+            missing_only = bool(missing) and all(
+                error["type"] == "missing" and len(error["loc"]) == 1 and error["loc"][0] in missing
+                for error in exc.errors(
+                    include_input=False, include_url=False, include_context=False
+                )
+            )
+            raise ToolInputInvalid(
+                "工具参数无效", missing=missing, missing_only=missing_only
+            ) from None
         try:
             normalized = definition.normalize(parsed, context)
         except (ToolRejected, ToolInputInvalid):

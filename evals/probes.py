@@ -27,7 +27,7 @@ from . import product_reader, web_snapshot
 from .cases import Case, Key, Obj
 from .diagnosis import answer_pairs, failure_evidence, permission_blocked
 from .evidence import Facts, verified_observation
-from .observations import CallContext
+from .observations import CallContext, linked_calls, position, proposals
 from .policy import allowed, grant_for
 from .profile import _digest
 from .review import verdicts
@@ -163,17 +163,16 @@ def _original(db, f):
     identity = product_reader.call_keys(db, f.run_id).get(slot["plan_step"])
     if not identity:
         raise _Skip("unmatched_original_query")
-    proposals = [
-        r
-        for r in f.responses
-        if r.get("request_id") == f.request_id
-        and r.get("step_id") == slot["plan_step"]
+    matched = [
+        p
+        for _, r in linked_calls(f)
+        if r.get("call_key") == identity
         and r.get("call_id") == _digest(identity)
-        and r.get("tool") == slot["tool"]
-        and r.get("action") == "use_tool"
-        and r.get("status") == "ok"
+        and len(proposals(r)) == 1
+        for p in proposals(r)
+        if position(p) == position(slot) and p["tool"] == slot["tool"]
     ]
-    if len(proposals) != 1 or proposals[0].get("arguments_digest") != _digest({"query": query}):
+    if len(matched) != 1 or matched[0]["arguments_digest"] != _digest({"query": query}):
         raise _Skip("unmatched_original_query")
     return query, native_id
 
@@ -225,14 +224,16 @@ def _rebuild(app, f, db, gateway, editions):
     case = app.case
     if f.node_id != case.user.nodes[0].node_id or case.scene.web_enabled:
         raise _Skip("unsupported_history_or_web")
-    if f.tools and (len(f.tools) != 1 or f.tools[0].get("tool") != "search_materials"):
+    if any(len(proposals(r)) > 1 for r in f.responses) or (
+        f.tools and (len(f.tools) != 1 or f.tools[0].get("tool") != "search_materials")
+    ):
         raise _Skip("unsupported_tool_history")
     # An empty first search is a query comparison. With hits, compare the actual
     # decision that consumed them, even if it still offered native tools.
     with_search = bool(f.tools and f.tools[0].get("hits"))
     step = "plan.0"
     if with_search:
-        answers = [s["step_id"] for s, _ in answer_pairs(f)]
+        answers = [s["step_id"] for s, _ in answer_pairs(f, original=True)]
         if len(answers) != 1:
             raise _Skip("ambiguous_stage")
         step = answers[0]
@@ -337,11 +338,24 @@ def _route(app, model):
 
 
 def _decide(model, packet, cap, scope):
-    pair = packet["pair"]
+    packet = packet.copy()
+    pair = packet.pop("pair")
+    packet.update(
+        pairs=(pair,) if pair else None,
+        registered=frozenset(t.name for t in packet["tools"]),
+        permitted_results=tuple(packet["facts"]["tool_results"]),
+    )
     if pair:
         exchange = NativeExchange()
         exchange.remember(
-            (model.route_id, model.model, model.config_revision, packet["reasoning_effort"], scope),
+            (
+                model.route_id,
+                model.model,
+                model.config_revision,
+                packet["reasoning_effort"],
+                scope,
+                "groups",
+            ),
             [],
             NativeBatch((pair[0],), frozenset()),
             None,
@@ -505,6 +519,8 @@ class ProbeSender:
 
 
 def observed(plan, obs):
+    if len(proposals(obs)) > 1:
+        return dict(status="skipped", reason="unsupported_tool_history")
     return plan | dict(
         status="observed",
         after=obs["fingerprint"],
