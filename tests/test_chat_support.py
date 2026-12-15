@@ -1106,7 +1106,18 @@ def test_completion_repair_takeover(tmp_path, monkeypatch, mode):
             client.post(run + "/cancel").raise_for_status()
             assert service.claim() is None
         elif mode == "unknown":
-            assert service.execute(old).reason == "external_result_unknown"
+            with service._write() as db:
+                db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (old.turn_id,))
+            service.reap_expired()
+            assert service.claim() is None
+            with closing(connect(tmp_path)) as db:
+                record = db.execute(
+                    """SELECT t.phase, t.reason, a.state FROM runtime_turns t
+                       JOIN runtime_call_attempts a ON a.turn_id=t.id
+                       WHERE t.id=? AND a.step='answer.3'""",
+                    (old.turn_id,),
+                ).fetchone()
+                assert tuple(record) == ("interrupted", "worker_lost", "held")
         elif mode == "revoke":
             current = _take_over(service, old)
             set_access(client, pid, False)

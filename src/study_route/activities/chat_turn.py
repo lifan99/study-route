@@ -1438,10 +1438,19 @@ class NativeHost:
             tool_results=sources,
         )
         if goal["effects"]:
+            # A declaration can cover only the save clause. Ask for the current
+            # request as well, without changing the user's registered obligations.
+            whole = {"quote": goal["current"]}
+            if whole not in packet["items"]:
+                if len(items) == 24:  # No free item in Review.
+                    return None
+                packet["items"].append(whole)
             delivery = self._confirmed_create(window, results, sources)
             if delivery is None:
                 return None
             packet["tool_results"] = delivery
+            if len(encode_context(packet)) > MAX_CONTEXT_CHARS:
+                return None
         return replace(window, packet=packet, permitted_feedback=(), feedback_keys=frozenset())
 
     def _confirmed_create(self, window, results, sources):

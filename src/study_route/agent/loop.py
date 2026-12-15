@@ -265,11 +265,10 @@ class _Run:
             if (
                 completion_repair
                 and decision.state == "complete"
-                and not window.snapshot["items"]
+                and window.snapshot["effects"]
                 and not any(i["quote"] == window.snapshot["current"] for i in review["items"])
             ):
-                # Without declared items, only the entire current request is
-                # the review target. A save clause alone cannot cover it.
+                # A declared save clause cannot narrow the user's request.
                 decision = completion.Decision("partial", reason="review_missing")
             # A correction can deliver a checked answer, never reopen
             # planning or turn missing work into a tool proposal.
@@ -279,8 +278,16 @@ class _Run:
                 self.ex.record_issue(step, "completion", decision.reason, used)
             if decision.reason == "effect_unproven":
                 return self.limited()
-            if decision.reason in {"review_missing", "review_invalid"} or (
-                completion_repair and decision.state != "complete"
+            # Keep independently verifiable partial claims, never a stale
+            # revision or an unproven effect. The ordinary source check still runs.
+            cited_partial = (
+                draft.get("partial")
+                and draft.get("citations")
+                and (not review or review["revision"] == window.snapshot["revision"])
+            )
+            if not cited_partial and (
+                decision.reason in {"review_missing", "review_invalid"}
+                or (completion_repair and decision.state != "complete")
             ):
                 return self.limited() if self.repairs.unread else _review_gap(window)
             if (
@@ -296,7 +303,7 @@ class _Run:
                 return None if not repaired and self._progress("needs_input") else _limited()
             if self.repairs.unread and not draft.get("citations"):
                 return self.limited()
-            if decision.state != "complete" and not (draft.get("partial") and draft["citations"]):
+            if decision.state != "complete" and not cited_partial:
                 return chat_turn._gap() if draft.get("kind") == "insufficient" else self.limited()
             return self.host.finish(window, draft, step, unread=self.repairs.unread)
         if blocked := plan.get("blocked"):
