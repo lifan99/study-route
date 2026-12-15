@@ -98,7 +98,9 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
       {c.question && <p>{c.question}</p>}<p>我的补充 · {c.answer}</p>
     </div>)}
     {item.notice && <p>{item.notice}</p>}
-    {item.text && <p className="verbatim">{item.text}</p>}
+    {item.text && (item.reason === 'unverified_evidence'
+      ? <aside aria-label="核验提示"><p>{item.text}</p></aside>
+      : <p className="verbatim">{item.text}</p>)}
     {item.learning_handoff && handoffHref && <aside aria-label="学习建议">
       <strong>{item.learning_handoff.mode === 'resume' ? '继续待答会话' : '在已有路径开始新一轮'}</strong>
       <p>{item.learning_handoff.path_name} · {item.learning_handoff.goal}</p>

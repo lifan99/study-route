@@ -101,6 +101,7 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                     project_id,
                     row["id"],
                     state=job["workflow_state"],
+                    reason=row["reason"],
                     visible=read.scope,
                     gateway=gateway,
                     engine=row["engine_version"],
@@ -121,6 +122,7 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                         db,
                         runtime_store.load(db, project_id, row["id"]),
                         visible=show_status,
+                        runtime=runtime,
                         output=output,
                     )
                     # Keep safe controls (including cancel) without reviving earlier answers.
@@ -159,6 +161,7 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                         "engine": row["engine_version"],
                         "can_link": visible
                         and job["state"] == "completed"
+                        and output.get("kind") == "answer"
                         and not (
                             job["attachment_ids"]
                             or job["import_id"]

@@ -2,10 +2,11 @@
 
 from threading import Event
 
+import pytest
 from chat_activity_client import chat_client
 from native_chat import NativeScript
 from test_activity_runs import observed, submit
-from test_agent_loop import answer, append, call, review
+from test_agent_loop import answer, append, call, facts, review
 from test_chat_tool_planning import setup
 from test_chat_web_sources import spec
 from test_tool_effects import choice
@@ -359,7 +360,8 @@ def test_selection_is_local_to_one_task_and_cannot_bypass_a_revocation(tmp_path)
         assert facts(script.requests[-1])["selected_materials"] == 1
 
 
-def test_old_tool_id_is_spent_even_for_new_recipient(tmp_path):
+@pytest.mark.parametrize("repeat", [True, False])
+def test_old_tool_id_is_spent_even_for_new_recipient(tmp_path, repeat):
     from test_native_gateway import route
     from test_tool_waits import ask
 
@@ -370,7 +372,7 @@ def test_old_tool_id_is_spent_even_for_new_recipient(tmp_path):
         [
             call("taken", "ask_user", **ask()["arguments"]),
             append("taken"),
-            review("请追加到笔记.md"),
+            append("taken") if repeat else review("请追加到笔记.md"),
         ]
     )
     with chat_client(tmp_path, url, script=script) as c:
@@ -396,10 +398,17 @@ def test_old_tool_id_is_spent_even_for_new_recipient(tmp_path):
             .raise_for_status()
             .json()
         )
-        latest = observed(c, url + "/runs/activity/" + granted["current_turn_id"], "failed")
-        assert latest["reason"] == "model_output_invalid"
-        assert len(script.requests) == 2 and c.get(item(pid, fid, 2)).status_code == 404
-        assert listing(c, url)[0]["budget"]["remaining"]["max_model_calls"] == 6
+        latest = observed(c, url + "/runs/activity/" + granted["current_turn_id"], "completed")
+        assert latest["reason"] == "partial"
+        # A spent ID gets one format correction, never the previous question or an approval.
+        assert len(script.requests) == 3
+        assert facts(script.requests[-1])["blocked"] == "proposal_format"
+        assert all(len(r["messages"]) == 2 and "taken" not in str(r) for r in script.requests[1:])
+        assert c.get(item(pid, fid, 2)).status_code == 404
+        (final,) = listing(c, url)
+        assert not final["results"] and not final["pending"]
+        remaining = final["budget"]["remaining"]
+        assert remaining["max_model_calls"] == 5 and remaining["max_actions"] == 11
 
 
 def test_rebinding_drops_private_question_but_keeps_verified_effect(tmp_path):
@@ -538,6 +547,9 @@ def test_unauthorized_older_effect_remains_local_after_recipient_change(tmp_path
         assert latest["reason"] == "partial" and len(script.requests) == 2
         (final,) = listing(c, url)
         assert "笔记.md" not in str(final) and "笔记.md" not in str(latest)
+        assert final["budget"]["remaining"]["max_model_calls"] == 6
+        assert final["budget"]["remaining"]["max_actions"] == 10
+        assert c.get(item(pid, fid, 2)).text == "开始增加"
         (result,) = final["results"]
         assert result["applied"] and not result["can_open"] and result["version"] == 2
         assert c.get(item(pid, fid, 3)).status_code == 404

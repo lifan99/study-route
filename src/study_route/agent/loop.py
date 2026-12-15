@@ -362,6 +362,10 @@ class _Run:
             stop = None
             continued = False
             for child in row["children"]:
+                # A committed effect that lost authority stops the whole recovery,
+                # even if it belongs to an older turn or has independent siblings.
+                if child.get("effect_id") in recovery.needs_revision:
+                    return _limited()
                 outcome = self._restore_item(
                     row, child, node, live, recovery, plan["goal_revision"], latest=latest
                 )
@@ -407,8 +411,6 @@ class _Run:
                     self._progress(item["blocked"])
             return
         effect = item["effect_id"]
-        if effect in recovery.needs_revision:
-            return _limited()
         if row["before_consent"] and item["channel"] != "write":
             return
         if not item["action_state"]:

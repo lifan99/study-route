@@ -145,26 +145,38 @@ def call(db: sqlite3.Connection, tid: str, step: str) -> sqlite3.Row | None:
     ).fetchone()
 
 
-def search_rows(db: sqlite3.Connection, tid: str) -> list[sqlite3.Row]:
+def evidence_rows(db: sqlite3.Connection, tid: str, *, include_reads=True) -> list[sqlite3.Row]:
+    """Search attempts and successful passage reads, in their actual execution order."""
+    # Skip only proven empty reads (e.g. a directory listing). A broken receipt
+    # must reach the same decoder as other evidence and fail the projection.
     return db.execute(
         """SELECT step,state,attempts,checkpoint FROM runtime_calls WHERE turn_id=?
-           AND (step='search' OR step GLOB 'search.*') ORDER BY rowid""",
-        (tid,),
+           AND (step='search' OR step GLOB 'search.*'
+                OR (? AND step GLOB 'read.*' AND state='completed'
+                    AND CASE WHEN json_valid(checkpoint)
+                             THEN json_type(checkpoint,'$.refs') IS NOT 'array'
+                                  OR json_array_length(checkpoint,'$.refs')>0
+                             ELSE 1 END))
+           ORDER BY rowid""",
+        (tid, include_reads),
     ).fetchall()
+
+
+def evidence_refs(row: sqlite3.Row) -> list[dict]:
+    if row["state"] != "completed":
+        return []
+    result = json.loads(row["checkpoint"])
+    refs = result["refs"] if row["step"].startswith("read.") else result
+    if not isinstance(refs, list) or not all(isinstance(ref, dict) for ref in refs):
+        raise ValueError("无效的资料读取记录")
+    return refs
 
 
 def evidence(db: sqlite3.Connection, tid: str) -> list[dict]:
     """Keep the first position of each verified hit, including a pinned source or follow-up."""
     ordered = {}
-    rows = db.execute(
-        """SELECT step,checkpoint FROM runtime_calls WHERE turn_id=? AND state='completed'
-           AND (step='search' OR step GLOB 'search.*' OR step GLOB 'read.*') ORDER BY rowid""",
-        (tid,),
-    )
-    for row in rows:
-        result = json.loads(row["checkpoint"])
-        refs = result["refs"] if row["step"].startswith("read.") else result
-        for ref in refs:
+    for row in evidence_rows(db, tid):
+        for ref in evidence_refs(row):
             key = (ref["material_id"], ref["version"], ref["passage_id"])
             ordered.setdefault(key, ref)
     return list(ordered.values())

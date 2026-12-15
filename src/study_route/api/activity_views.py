@@ -9,7 +9,7 @@ from uuid import NAMESPACE_URL, uuid5
 from fastapi import APIRouter, File, HTTPException, Path, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 
-from study_route.activities import editions, jobs, lessons, progress
+from study_route.activities import chat_trace, editions, jobs, lessons, progress
 from study_route.activities.runtime_bridge import from_legacy
 from study_route.runtime.contracts import ReasoningEffort, ToolResponse
 from study_route.runtime.native import ActivityCapability
@@ -324,23 +324,30 @@ def activity_routes(
         dispatch(project_id, page)
         return page
 
-    def visible_activity(db, project_id, job, engine):
-        # Older activities retain their saved answer and broken old-version backlink;
-        # 6A-02 adds revocable receipts only for the new chat path.
-        if (
-            engine == 2
-            and job["activity"] == "chat"
-            and job["output"]
-            and not runtime.saved_visibility(
-                db, project_id, job["id"], job["output"].get("sources", []), output=job["output"]
-            ).answer_visible
-        ):
-            return job | {
-                "output": {
-                    "kind": "insufficient_evidence",
-                    "text": "本轮资料权限或版本已变更，原答复暂不可展示。",
-                    "sources": [],
-                }
+    def visible_activity(db, project_id, job, engine, *, reason=None):
+        if engine != 2 or job["activity"] != "chat" or not job["output"]:
+            return job
+        output = job["output"]
+        read = runtime.saved_visibility(
+            db, project_id, job["id"], output.get("sources", []), output=output
+        )
+        if reason == "unverified_evidence":
+            job["reason"] = reason
+            job["retrieval"] = chat_trace.process(
+                db,
+                project_id,
+                job["id"],
+                state=job["workflow_state"],
+                visible=read.scope,
+                gateway=gateway,
+                engine=engine,
+                reason=reason,
+            )
+        if not read.answer_visible:
+            job["output"] = {
+                "kind": "insufficient_evidence",
+                "text": "本轮资料权限或版本已变更，原答复暂不可展示。",
+                "sources": [],
             }
         return job
 
@@ -367,6 +374,7 @@ def activity_routes(
                 project_id,
                 editions.read(db, project_id, run_id, revision),
                 row["engine_version"],
+                reason=row["reason"],
             )
 
     @r.get("/activities/{run_id}/download")

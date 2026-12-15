@@ -699,3 +699,159 @@ def test_revoking_sibling_after_commit_fences_the_next_request(tmp_path, monkeyp
         assert "同目录.md" not in str(page)
         assert client.get(item(pid, fid, 2)).text == "已完成第二项"
     assert len(script.requests) == 2 and sibling in str(script.requests[-1])
+
+
+def test_failed_review_keeps_independent_write_before_stale_read(tmp_path):
+    from test_chat_tool_planning import ModelScript
+
+    from study_route.materials.editions import put
+
+    pid, lid, doc = setup_library(tmp_path)
+    url = base(pid)
+    fid = seed(tmp_path, pid, "笔记.md", "开始")
+    actions = iter(
+        [
+            call("write", "write_file", path="笔记.md", operation="append", content="增加"),
+            call("page", "read_material_page", material_id=doc.material_id, page=1),
+            None,
+        ]
+    )
+    script = ModelScript(
+        lambda *_: next(actions), verify=lambda _: {"answers_question": True, "checks": []}
+    )
+    with chat_client(tmp_path, url, script=script) as c:
+        run = submit(c, url, spec("review", "请追加到笔记.md"))
+        page = observed(c, run, "completed")
+        assert page["reason"] == "unverified_evidence"
+        assert script.stages[-2:] == ["verify", "verify"]
+
+        def receipt():
+            (task,) = listing(c, url)
+            results = task["results"]
+            applied_count = sum(bool(x.get("applied")) for x in results)
+            assert applied_count == 1 and not any(x.get("kind") == "answer" for x in results)
+            (result,) = results
+            (msg,) = c.get(url + "/chats/private-chat").raise_for_status().json()["messages"]
+            # Only the task projection adds a revision recommendation.
+            revision = result.pop("needs_revision", False)
+            assert revision is (not result["visible"])
+            assert msg["chat_runtime"]["effects"] == [result]
+            assert c.get(run).raise_for_status().json()["chat_runtime"]["effects"] == [result]
+            return result
+
+        initial = receipt()
+        assert initial["can_open"] and initial["target"] == "笔记.md"
+        with closing(connect(tmp_path)) as db, db:
+            updated = put(db, tmp_path, lid, "private33.txt", b"Replacement")
+            assert updated.material_id == doc.material_id and updated.version != doc.version
+        assert receipt() == initial
+        assert c.get(item(pid, fid, 2)).raise_for_status().text == "开始增加"
+        path = url + "/chat-library-selection/private-chat"
+        for mode, ids in (("none", []), ("selected", [lid])):
+            c.put(path, json={"mode": mode, "library_ids": ids}).raise_for_status()
+            masked = receipt()
+            assert masked["effect_id"] == initial["effect_id"]
+            assert not masked["can_open"] and "target" not in masked
+        with closing(connect(tmp_path)) as db:
+            assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == 1
+
+
+def test_failed_review_shows_only_verified_web_snapshots(tmp_path):
+    from test_mixed_evidence import RELATED, history, mixed
+
+    with mixed(tmp_path, verify=lambda _: {"answers_question": True, "checks": []}) as (
+        c,
+        url,
+        snap,
+        _,
+        script,
+    ):
+        assert script.stages[-2:] == ["verify", "verify"]
+        saved = history(c, url)
+        assert saved["reason"] == "unverified_evidence" and saved["web_sources"] == []
+        assert [r["kind"] for r in saved["retrieval"]["web_sources"]] == ["summary", "page"]
+        assert saved["retrieval"]["web_sources"][1]["url"] == RELATED
+        assert "citation_index" not in str(saved["retrieval"]) and "其他未获核实" not in str(saved)
+        with closing(connect(tmp_path)) as db, db:
+            db.execute(
+                """UPDATE runtime_calls SET checkpoint=json_set(checkpoint,'$.hits[0].url','https://forged.example/')
+                   WHERE turn_id=? AND step GLOB 'external.*'""",
+                (snap.split("/")[-1],),
+            )
+        hidden = history(c, url)
+        assert all(
+            value not in str(hidden)
+            for value in (RELATED, "forged.example", "Use a connection pool")
+        )
+
+
+@pytest.mark.parametrize("change", ["replace", "revoke"])
+def test_failed_review_rechecks_exact_workspace_file(tmp_path, change):
+    from test_workspace_files import set_access
+
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    fid = seed(tmp_path, pid, "原始文件.md", "原件文字")
+    script = NativeScript(
+        [
+            call("read", "read_file", file_id=fid, version=1),
+            answer(
+                dict(
+                    text="未核验草稿。",
+                    citations=[dict(file_id=fid, version=1, offset=0, quote="原件文字")],
+                )
+            ),
+            answer(dict(answers_question=True, checks=[])),
+            answer(dict(answers_question=True, checks=[])),
+            answer("新答复。"),
+        ]
+    )
+    with chat_client(tmp_path, url, script=script) as c:
+        run = submit(c, url, spec("failed", "读取文件"))
+        assert observed(c, run, "completed")["reason"] == "unverified_evidence"
+
+        def history():
+            return c.get(url + "/chats/private-chat").raise_for_status().json()["messages"][0]
+
+        saved = history()
+        assert not saved["file_sources"] and "未核验草稿" not in str(saved)
+        assert saved["retrieval"]["file_sources"] == [
+            dict(file_id=fid, path="原始文件.md", version=1, offset=0)
+        ]
+        assert c.get(item(pid, fid, 1)).raise_for_status().text == "原件文字"
+        follow = submit(c, url, spec("follow", "你好"))
+        observed(c, follow, "completed")
+        packet = facts(script.requests[-1])
+        assert all(x not in str(packet) for x in ("原始文件.md", "原件文字", "未核验草稿", fid))
+        if change == "replace":
+            seed(tmp_path, pid, "原始文件.md", "新文字", version=2, file_id=fid)
+        else:
+            set_access(c, pid, False)
+            set_access(c, pid, True)
+        assert "原始文件.md" not in str(history()) and fid not in str(history())
+
+
+def test_failed_review_without_commit_proof_cannot_display_a_filename(tmp_path):
+    from test_agent_loop import append
+
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    seed(tmp_path, pid, "笔记.md", "开始")
+    script = NativeScript([append("write"), answer(dict(text=7)), answer(dict(text=7))])
+    with chat_client(tmp_path, url, script=script) as c:
+        run = submit(c, url, spec("write", "请追加到笔记.md"))
+        done = observed(c, run, "completed")
+        assert (
+            done["reason"] == "unverified_evidence"
+            and done["chat_runtime"]["effects"][0]["can_open"]
+        )
+        with closing(connect(tmp_path)) as db, db:
+            db.execute(
+                """UPDATE runtime_calls SET checkpoint=json_set(checkpoint,'$.receipt.target','FORGED.md')
+                   WHERE turn_id=? AND step GLOB 'write.*'""",
+                (done["run_id"],),
+            )
+        saved = c.get(url + "/chats/private-chat").raise_for_status().json()["messages"][0]
+        page = c.get(run).raise_for_status().json()
+        assert "FORGED" not in str((saved, page, listing(c, url)))
+        assert not saved["chat_runtime"].get("effects") and not page["chat_runtime"].get("effects")

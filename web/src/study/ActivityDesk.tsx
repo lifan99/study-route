@@ -3,6 +3,7 @@ import { ApiError, message, post, projectUrl, request } from '../api/client';
 import type { components } from '../api/generated';
 import type { ActivityDraft, Citation, Material, Snapshot } from '../api/client';
 import { DeliveryMark, Sources } from './Feedback';
+import { ChatRetrieval, type RetrievalTrace } from './ChatRetrieval';
 import { ChatFileSources, ChatWebSources, type ChatFileSource, type ChatWebSource } from './ChatWebSources';
 import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningChoice, type ReasoningEffort } from './ChatReasoningChoice';
 import { useVisibleReceipt } from './useVisibleReceipt';
@@ -77,6 +78,8 @@ type Job = {
   activity: string;
   state: string;
   workflow_state?: RunPage['state'];
+  reason?: string | null;
+  retrieval?: RetrievalTrace;
   output: Output;
   material_ids: string[];
   editions: Record<string, string>;
@@ -821,6 +824,12 @@ export function ActivityDesk({
                 : undefined} />
             {isChat && <ToolProgress key={job.id} base={endpoint} runId={job.id} status={progress?.has_more ? null : controls}
               ready={!!actionsReady && !busy && !canceling} refresh={reconnect} />}
+            {isChat && job.retrieval && <ChatRetrieval key={'retrieval-' + job.id} project={projectId}
+              turnId={job.id} trace={job.retrieval} state={job.workflow_state ?? 'completed'} reason={job.reason}
+              editions={job.editions} onOpen={() => void run(async () => {
+                reconnect();
+                await open(job.id, selectionRef.current?.revision);
+              })} />}
             {isChat && progress?.state === 'canceled' && (
               <p>取消后不会显示迟到的回答。已发出的模型请求仍可能产生用量，可刷新进度核对回执。</p>
             )}

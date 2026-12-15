@@ -46,6 +46,17 @@ def serve(root, pid, mids, pipe, stop, scenario, starts, provider):
         packet = json.loads(request["messages"][1]["content"])
         action = "answer"
         decide = packet.get("stage") != "verify"
+        if scenario == "review":
+            from test_agent_loop import call
+
+            if not decide:
+                return fixed_response({"answers_question": True, "checks": []})
+            if not packet["tool_results"]:
+                page = call("read", "read_material_page", material_id=mids[0], page=2)
+                return fixed_response(page["message"])
+            body = fixed_body(packet, "answer")
+            body["text"] = "DRAFT 不可发布。"
+            return fixed_response(body)
         if decide and scenario != "direct":
             if not packet["searches"]:
                 action = "search:月标"
@@ -224,6 +235,133 @@ def test_chat_process_distinguishes_evidence_review_and_service_errors(
                 "plan.1",
                 "answer.2",
             ]
+
+
+@pytest.fixture
+def reviewed_page(tmp_path):
+    from test_library_revocation import setup_library
+    from test_materials import pdf_bytes
+
+    from study_route.materials.editions import put
+
+    pid, lid, _ = setup_library(tmp_path)
+    with closing(connect(tmp_path)) as db, db:
+        result = put(db, tmp_path, lid, "original.pdf", pdf_bytes("Neighbor", "PRIVATE page two"))
+    doc = {"id": result.material_id, "version": result.version}
+    old, new = urls(pid)
+    with worker(tmp_path, pid, [doc["id"]], "review") as (api, _):
+        tid = submit(api, pid)
+        url = new + "/turns/" + tid
+        result = observed(api, url, "completed")
+        assert result["reason"] == "unverified_evidence"
+        steps = [c["step"] for c in calls(api, url)["calls"]]
+        assert [s for s in steps if s.startswith("verify.")] == [
+            "verify.plan.1",
+            "verify.plan.1.repair",
+        ]
+        assert not any(s.startswith("search") for s in steps)
+    with worker(tmp_path, pid, [doc["id"]], "review") as (api, _):
+        (saved,) = api.get(old + "/chats/session").raise_for_status().json()["messages"]
+        yield api, pid, lid, tid, doc, saved
+
+
+def test_read_receipt_without_valid_answer(reviewed_page):
+    api, pid, _, tid, doc, saved = reviewed_page
+    old, _ = urls(pid)
+    assert (
+        saved["sources"] == []
+        and saved["retrieval"]["steps"][0]["sources"][0]["version"] == doc["version"]
+    )
+    (step,) = saved["retrieval"]["steps"]
+    (ref,) = step["sources"]
+    assert (step["kind"], ref["name"], ref["page"]) == ("read", "original.pdf", 2)
+    assert "PRIVATE" in ref["quote"] and "citation_index" not in ref
+    assert "核验" in saved["text"] and not saved["can_link"]
+    detail = api.get(old + "/activities/" + tid).raise_for_status().json()
+    assert detail["retrieval"] == saved["retrieval"]
+    assert detail["output"]["kind"] == "insufficient_evidence" and not detail["output"]["sources"]
+    assert "DRAFT" not in str((detail, saved))
+    link = old + f"/materials/{ref['material_id']}/versions/{ref['version']}/units/2/view"
+    page = api.get(link, params={"turn_id": tid, "passage_id": ref["passage_id"]})
+    assert "PRIVATE" in page.raise_for_status().text
+    assert api.get(old + "/activities/" + tid + "/download").status_code == 422
+
+
+@pytest.mark.parametrize("change", ["replace", "revoke"])
+def test_revoke_after_failed_review(tmp_path, reviewed_page, change):
+    from test_materials import pdf_bytes
+
+    from study_route.materials.editions import put
+
+    api, pid, lid, tid, doc, saved = reviewed_page
+    old, _ = urls(pid)
+    old_title = "original.pdf"
+    old_link = old + f"/materials/{doc['id']}/versions/{doc['version']}/units/2/view?turn_id={tid}"
+    assert "PRIVATE" in str(saved["retrieval"]) and api.get(old_link).status_code == 200
+    if change == "replace":
+        with closing(connect(tmp_path)) as db, db:
+            updated = put(db, tmp_path, lid, old_title, pdf_bytes("Neighbor", "Replacement"))
+            assert updated.material_id == doc["id"] and updated.version != doc["version"]
+    else:
+        selection = old + "/chat-library-selection/session"
+        for mode, ids in (("none", []), ("selected", [lid])):
+            api.put(selection, json={"mode": mode, "library_ids": ids}).raise_for_status()
+    (reopened,) = api.get(old + "/chats/session").raise_for_status().json()["messages"]
+    detail = api.get(old + "/activities/" + tid).raise_for_status().json()
+    assert all(x not in str(reopened) for x in ("PRIVATE", old_title, old_link))
+    assert all(
+        x not in str((detail, reopened)) for x in ("DRAFT", "Replacement", old_title, "PRIVATE")
+    )
+    assert detail["retrieval"] == reopened["retrieval"] and not reopened["retrieval"]["steps"]
+    assert api.get(old_link).status_code == 404
+
+
+@pytest.mark.parametrize("damaged", ["broken", '{"refs":{}}'])
+def test_failed_review_corrupted_read_hides_the_unproven_source(tmp_path, reviewed_page, damaged):
+    api, pid, _, tid, _, saved = reviewed_page
+    old, _ = urls(pid)
+    assert "PRIVATE" in str(saved["retrieval"])
+    with closing(connect(tmp_path)) as db, db:
+        db.execute(
+            "UPDATE runtime_calls SET checkpoint=? WHERE turn_id=? AND step GLOB 'read.*'",
+            (damaged, tid),
+        )
+    (reopened,) = api.get(old + "/chats/session").raise_for_status().json()["messages"]
+    detail = api.get(old + "/activities/" + tid).raise_for_status().json()
+    assert detail["retrieval"] == reopened["retrieval"] == {"status": "unavailable", "steps": []}
+    (task,) = api.get(old + "/chats/session/tasks").raise_for_status().json()["tasks"]
+    assert not task["results"]
+    assert "PRIVATE" not in str((detail, reopened, task))
+
+
+def test_failed_review_preserves_search_order_after_direct_reads(tmp_path):
+    from test_agent_loop import call
+    from test_library_revocation import setup_library
+
+    pid, _, doc = setup_library(tmp_path)
+    steps = iter(
+        [
+            call("list", "kb_files"),
+            call("direct", "read_material_page", material_id=doc.material_id, page=1),
+            call("again", "search_materials", query="quartzsignal"),
+            call("empty", "search_materials", query="nothinghere"),
+            None,
+        ]
+    )
+    script = ModelScript(
+        lambda *_: next(steps), verify=lambda _: {"answers_question": True, "checks": []}
+    )
+    counts = {"local": 0}
+    with loopback(tmp_path, counting_gateway(pid, [], script, counts)) as api:
+        tid = submit(api, pid)
+        old, new = urls(pid)
+        result = observed(api, new + "/turns/" + tid, "completed")
+        assert result["reason"] == "unverified_evidence"
+        (saved,) = api.get(old + "/chats/session").raise_for_status().json()["messages"]
+        assert counts["local"] == 2
+        assert [
+            (r["kind"], r["status"], len(r["sources"])) for r in saved["retrieval"]["steps"]
+        ] == [("read", "found", 1), ("initial", "repeated", 0), ("followup", "empty", 0)]
 
 
 @pytest.mark.parametrize("change", ["unchanged", "new_edition", "revoked"])

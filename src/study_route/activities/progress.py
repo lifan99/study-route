@@ -105,11 +105,39 @@ def interaction_visible(db, runtime, pid, tid, *, read=None) -> bool:
     return True
 
 
-def chat_status(db, turn, *, visible: bool, output: dict | None = None) -> ChatRuntimeStatus:
+def _independent_viewer(db, turn, runtime):
+    """A later invalid input need not revoke an already published independent file."""
+    from study_route.workspace_files import store as file_store
+
+    from . import tool_scope
+
+    if (
+        not runtime
+        or turn["reason"] != "unverified_evidence"
+        or not runtime.can_resume_chat(db, turn)
+    ):
+        return None
+    gateway = runtime.capabilities["chat"].ports
+    pid = turn["project_id"]
+    if not gateway.model or gateway.dispatch_blocker(pid, {}):
+        return None
+    try:
+        scope = tool_scope.pin(db, pid, turn["id"], gateway.model.route_id)
+        file_store.require_access(db, scope)
+        return scope
+    except Failure:
+        return None
+
+
+def chat_status(
+    db, turn, *, visible: bool, output: dict | None = None, runtime=None
+) -> ChatRuntimeStatus:
     from . import effect_visibility, memory
 
     snapshot = runtime_store.snapshot(turn)
     receipts = effects.receipts(db, snapshot.turn_id, local_only=not visible)
+    viewer = _independent_viewer(db, turn, runtime) if receipts and not visible else None
+    projected = []
     for receipt in receipts or ():
         if "file_id" in receipt:
             view = effect_visibility.project(
@@ -117,13 +145,17 @@ def chat_status(db, turn, *, visible: bool, output: dict | None = None) -> ChatR
                 turn["project_id"],
                 snapshot.turn_id,
                 receipt["effect_id"],
-                allow_details=visible,
+                allow_details=visible or viewer is not None,
+                viewer=viewer,
             )
-            if view["applied"]:
-                receipt.pop("target", None)
-                receipt.update(view)
+            if not view["applied"]:
+                # A checkpoint without a matching commit cannot authorize a file link.
+                continue
+            receipt.pop("target", None)
+            receipt.update(view)
         if "memory_id" in receipt:
             receipt["can_undo"] = memory.can_undo(db, turn["project_id"], receipt)
+        projected.append(receipt)
     return ChatRuntimeStatus(
         phase=snapshot.phase,
         allowed_actions=[
@@ -135,7 +167,7 @@ def chat_status(db, turn, *, visible: bool, output: dict | None = None) -> ChatR
         if visible
         else None,
         pending=interactions.pending(db, snapshot) if visible else None,
-        effects=receipts,
+        effects=projected or None,
     )
 
 
@@ -183,7 +215,7 @@ def page(db: sqlite3.Connection, row: sqlite3.Row, after: int, *, runtime=None) 
             visible = interactions.present(db, run_id) and interaction_visible(
                 db, runtime, row["project_id"], run_id
             )
-            chat_runtime = chat_status(db, turn, visible=visible, output=output)
+            chat_runtime = chat_status(db, turn, visible=visible, output=output, runtime=runtime)
             if (
                 runtime is not None
                 and chat_runtime.allowed_actions
@@ -307,7 +339,7 @@ def _task_details(db, runtime, task, turn, view):
     except (Failure, Conflict):
         recovery = None
         visible = False
-    status = chat_status(db, turn, visible=visible)
+    status = chat_status(db, turn, visible=visible, runtime=runtime)
     view.results = status.effects or []
     if recovery is not None:
         for result in view.results:
@@ -336,7 +368,8 @@ def _task_details(db, runtime, task, turn, view):
     if view.state == "partial":
         correction = db.execute(
             """SELECT json_extract(checkpoint,'$.correction.missing') FROM runtime_calls
-               WHERE turn_id=? AND state='completed' AND json_extract(checkpoint,'$.goal_revision')=?
+               WHERE turn_id=? AND state='completed' AND json_valid(checkpoint)
+               AND json_extract(checkpoint,'$.goal_revision')=?
                AND json_type(checkpoint,'$.correction')='object' ORDER BY rowid DESC LIMIT 1""",
             (tid, task["goal_revision"]),
         ).fetchone()

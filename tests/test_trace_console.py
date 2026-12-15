@@ -10,6 +10,7 @@ from chat_activity_client import chat_client
 from fastapi.testclient import TestClient
 from test_chat_tool_planning import ModelScript, answer_plan, counting_gateway, setup
 from test_library_revocation import search, setup_library
+from test_native_protocol import choice as native_choice
 from test_runtime_kernel import BASE
 from test_source_library_workflow import finish, submit
 from test_source_library_workflow import model as local_model  # noqa: F401
@@ -107,24 +108,35 @@ def test_late_answer_does_not_inherit_new_permission(tmp_path, switch):
 
 
 @pytest.mark.parametrize("selected", [True, False])
-def test_actual_file_version_separate_from_failed_chat(tmp_path, selected):
+@pytest.mark.parametrize("truncated", [True, False])
+def test_actual_file_version_separate_from_failed_chat(tmp_path, selected, truncated):
     root = tmp_path / "workspace"
     pid, _, _ = setup(root, None)
-    script = plans(write(), answer=lambda _: {"text": 7, "citations": []})
+
+    def response(_):
+        if truncated:
+            return native_choice(finish="length", content="PRIVATE_DRAFT")
+        return {"text": 7, "citations": ["PRIVATE_DRAFT"]}
+
+    script = plans(write(), answer=response)
     trace = TraceConsole(TraceStore(root))
     with chat_client(root, base(pid), script=script, local_trace=trace) as c:
         if selected:
             trace.handle(f"on {pid} s")
         tid = submit(c, base(pid), "file", session_id="s", prompt="创建" + NAME)
-        finish(c, base(pid), tid, "failed")
+        phase = "failed" if truncated else "completed"
+        finish(c, base(pid), tid, phase)
         for _ in range(2):
             result = trace.handle(f"show {pid} s {tid}")
-            assert "failed" in result and "write_file" in result
+            assert phase in result and "write_file" in result
+            assert "PRIVATE_DRAFT" not in result
+            if not truncated:
+                assert "unverified_evidence" in result
             assert '"version": 1' in result
         files = c.get(endpoint(pid)).raise_for_status().json()["files"]
         assert len(files) == 1 and files[0]["version"] == 1
         assert files[0]["file_id"] in result
-        assert script.stages == ["decide", "decide"]
+        assert script.stages == ["decide"] * (2 if truncated else 3)
 
 
 def test_terminal_filters_and_revocation(tmp_path):
