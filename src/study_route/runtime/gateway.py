@@ -48,10 +48,11 @@ def verified_editions(db, cap, pid, tid, pinned, *, action="read"):
 class Failure(ValueError):
     """A stable, non-sensitive domain reason safe for the public progress view."""
 
-    def __init__(self, reason: str, *, stage: str | None = None):
+    def __init__(self, reason: str, *, stage: str | None = None, used: int = 0):
         super().__init__(reason)
         self.reason = reason
         self.stage = stage
+        self.used = used
 
 
 def validate_native_slots(history, actions):
@@ -369,15 +370,28 @@ class Execution:
                 remaining_actions=max(0, limits.max_actions - actions),
             )
 
-    def checkpoint(self, step: str) -> dict | None:
-        """A completed plan is a receipt, never a reason to ask the model again."""
+    def checkpoint(self, step: str, *, correction_key: str | None = None) -> dict | None:
+        """Return a completed receipt, or restore a matching correction's failure."""
         with closing(self.open_db()) as db:
             db.execute("BEGIN")
             self._owned(db)
             row = ledger.call(db, self.tid, step)
-            if row is None or row["state"] != "completed" or row["checkpoint"] is None:
+            if row is None or row["invalidated"] or row["checkpoint"] is None:
                 return None
-            return json.loads(row["checkpoint"])
+            if correction_key is None:
+                return json.loads(row["checkpoint"]) if row["state"] == "completed" else None
+            # The caller already checked the settled attempt ledger. A charge
+            # from a different step or segment is not this step's failure.
+            receipt = json.loads(row["checkpoint"])
+            if receipt.get("correction_keys") != [correction_key]:
+                return None
+            if row["state"] == "failed":
+                issue = receipt.get("issue")
+                reason = issue.get("reason") if isinstance(issue, dict) else None
+                if reason not in ("model_refused", "model_output_truncated"):
+                    reason = "model_output_invalid"
+                raise Failure(reason)
+            return receipt if row["state"] == "completed" else None
 
     def call_state(self, step: str) -> dict | None:
         """Distinguish an existing receipt from permission to start a new operation."""
@@ -1050,7 +1064,7 @@ class Execution:
                             (self.tid, step, self.generation, key.attempt),
                         )
                         if failed.rowcount and isinstance(exc, Failure) and exc.stage:
-                            delivery_issue.mark(db, self.tid, step, exc.stage, exc.reason, 0)
+                            delivery_issue.mark(db, self.tid, step, exc.stage, exc.reason, exc.used)
                 raise
             if self._task and not checkpoint:
                 # A lost owner may settle usage but never return a publishable payload.

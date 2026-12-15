@@ -890,3 +890,71 @@ def test_repair_rechecks_egress_before_send(tmp_path, monkeypatch, step):
                 "SELECT 1 FROM runtime_call_attempts WHERE turn_id=? AND step=?",
                 (run.rsplit("/", 1)[1], step),
             ).fetchone()
+
+
+@pytest.mark.parametrize("whitespace", [" ", "\n\t"])
+def test_spaced_answer_with_invalid_json_never_reaches_chat(tmp_path, whitespace):
+    from native_chat import NativeScript
+    from test_agent_loop import answer, output
+
+    url, _ = prepare_chat(tmp_path)
+    malformed = "{" + whitespace + '"text":"PRIVATE", "citations":[], }'
+    example = "{" + whitespace + '"action":"use_tool", "tool":"write_file"}'
+    script = NativeScript([answer(malformed), answer(malformed), answer(example)])
+    with chat_client(tmp_path, url, script=script) as c:
+        run = submit(c, url, spec("invalid-format", "你好"))
+        page = observed(c, run, "completed")
+        result = output(c, run)
+        reopened = c.get(url + "/chats/private-chat").raise_for_status().json()
+        assert "PRIVATE" not in str((result, page, reopened))
+        assert page["reason"] == "unverified_evidence"
+        assert result["text"] == "回答格式未通过检查，暂不展示结论。" and not result["sources"]
+        assert len(script.requests) == 2 and "tools" not in script.requests[1]
+        followup = submit(c, url, spec("example", "举例"))
+        observed(c, followup, "completed")
+        assert output(c, followup)["text"] == example
+        assert len(script.requests) == 3 and "PRIVATE" not in str(script.requests)
+    with closing(connect(tmp_path)) as db:
+        assert not db.execute(
+            "SELECT 1 FROM runtime_calls WHERE checkpoint LIKE '%PRIVATE%' OR max_tokens=0"
+        ).fetchone()
+
+
+@pytest.mark.parametrize(
+    "finish,reason", [("length", "model_output_truncated"), ("content_filter", "model_refused")]
+)
+def test_takeover_review_refusal_preserves_the_settled_failure(
+    tmp_path, monkeypatch, finish, reason
+):
+    import httpx
+
+    class RefusedRepair(ModelScript):
+        def __call__(self, request):
+            response = super().__call__(request)
+            if self.stages.count("verify") != 2:
+                return response
+            envelope = response.json()
+            envelope["choices"][0]["finish_reason"] = finish
+            envelope["choices"][0]["message"]["content"] = "PRIVATE"
+            return httpx.Response(200, json=envelope)
+
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+    services = _capture_services(monkeypatch)
+    script = RefusedRepair(search_index, verify=lambda _: dict(answers_question=True, checks=[]))
+    with chat_client(tmp_path, url, mids, script=script, start_worker=False) as c:
+        run = submit(c, url, spec("review-stop", "index", material_ids=mids))
+        (service,) = services
+        old = service.claim()
+        assert service.execute(old).reason == reason
+        current = _take_over(service, old)
+        restored = service.execute(current)
+        assert restored.reason == reason and service.finish(current, restored)
+        page = observed(c, run, "failed")
+        assert page["reason"] == reason and page["usage"]["total_tokens"] == 72
+        assert script.stages == ["decide", "decide", "verify", "verify"]
+        assert "PRIVATE" not in str((page, script.requests))
+        assert _delivery_issues(tmp_path, run)[-1] == (
+            "verify.plan.1.repair",
+            dict(stage="verify_shape", reason=reason, used=1),
+        )

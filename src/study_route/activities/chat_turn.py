@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
@@ -701,6 +702,12 @@ def _stage(
         except ModelFailure as exc:
             if exc.issue == "json/shape" and exc.reason == "model_output_invalid":
                 return invalid("verify_shape", exc.reason)
+            if repair is not None and exc.reason in {
+                "model_refused",
+                "model_output_truncated",
+                "model_output_invalid",
+            }:
+                raise Failure(exc.reason, stage="verify_shape", used=1) from None
             raise Failure(
                 "external_result_unknown" if exc.reason == "model_result_unknown" else exc.reason,
                 stage="verify_shape" if exc.reason == "model_output_invalid" else None,
@@ -883,8 +890,7 @@ def _finish(
         if key in execution.spent_corrections():
             # A completed repair can be read again only from its own linked
             # receipt. A key spent in another segment grants no further send.
-            receipt = execution.checkpoint(review_step)
-            if not receipt or receipt.get("correction_keys") != [key]:
+            if not execution.checkpoint(review_step, correction_key=key):
                 return unverified("verify")
         decision = check(review_step, repair=decision, correction_keys=(key,))
         used_repair = 1
@@ -1002,7 +1008,7 @@ def _draft(window: NativeWindow, text: str, *, repair: bool = False) -> dict:
         )
     except json.JSONDecodeError:
         parsed = None
-        structured = text.lstrip().startswith('{"')
+        structured = re.match(r'^\s*\{\s*"', text) is not None
     except (ValueError, RecursionError):
         raise Failure("model_output_invalid", stage="native") from None
     if not repair and not structured:
