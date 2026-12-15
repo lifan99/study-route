@@ -7,7 +7,7 @@ from hashlib import sha256
 
 from study_route.runtime import effects
 from study_route.runtime.contracts import Conflict
-from study_route.runtime.gateway import Failure
+from study_route.runtime.gateway import Failure, native_records
 from study_route.workspace_files import writes
 
 from . import chat_context, chat_web, tool_scope
@@ -204,23 +204,21 @@ def check_decision(db, viewer, tid, step):
 
 def reusable_passages(db, task, editions):
     """Do not seed a new segment from searches derived from a retired window."""
-    from study_route.runtime import tasks
-
     _, live, _ = _scan(db, task["id"], set(), live=True)
-    rows = db.execute(
-        """SELECT a.turn_id,p.step,c.checkpoint FROM agent_task_turns a
-           JOIN runtime_calls p USING(turn_id)
-           JOIN runtime_calls c ON c.turn_id=p.turn_id AND c.step=json_extract(p.checkpoint,'$.slot')
-           WHERE a.task_id=? AND a.rowid >= (SELECT rowid FROM agent_task_turns WHERE turn_id=?)
-           AND p.state='completed' AND c.state='completed'
-           AND (c.step GLOB 'search.*' OR c.step GLOB 'read.*')""",
-        (task["id"], tasks.authorized_start(db, task)),
-    )
     keep = set()
-    for tid, step, raw in rows:
-        if key(tid, step) in live and current_result(result := json.loads(raw), editions):
-            refs = result if isinstance(result, list) else result["refs"]
-            keep.update(r["passage_id"] for r in refs)
+    for row in native_records(db, task):
+        if row["before_consent"] or key(row["turn_id"], row["step"]) not in live:
+            continue
+        for child in row["children"]:
+            if (
+                child.get("channel") not in ("local", "read")
+                or child["action_state"] != "completed"
+            ):
+                continue
+            result = json.loads(child["result"])
+            if current_result(result, editions):
+                refs = result if isinstance(result, list) else result["refs"]
+                keep.update(r["passage_id"] for r in refs)
     return keep
 
 

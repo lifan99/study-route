@@ -3,7 +3,7 @@
 import hashlib
 import json
 
-from . import ledger
+from . import decision_items, ledger
 from .contracts import Conflict, PlanProgress, Snapshot, ToolResponse, WaitCard
 
 
@@ -52,23 +52,26 @@ def plan_details(db, tid, revision):
 
 
 def plan_revision(db, tid, slot):
-    # Interaction slots count actions. The decision that created the plan can
-    # be much later, after other tools and rejected proposals.
-    decision = db.execute(
-        """SELECT step FROM runtime_calls WHERE turn_id=? AND step GLOB 'plan.*'
-        AND state='completed' AND json_extract(checkpoint,'$.slot')=? ORDER BY rowid DESC LIMIT 1""",
-        (tid, slot),
-    ).fetchone()
+    # Steps and ordinals identify a proposal, not the displayed plan revision.
+    decision = decision_items.by_slot(db, tid, slot)
     if not decision:
         return int(slot.split(".")[1])
-    return int(decision[0].split(".")[1]) + 1
+    step, ordinal, item = decision
+    number = int(step.split(".")[1])
+    return (number, ordinal) if "ordinal" in item else number + 1
 
 
-def set_plan(db, tid: str, steps: list[str], revision: int, *, reason=None, details=None) -> int:
-    """A decision may be replayed many times but can publish at most one plan."""
-    step = f"plan.{revision - 1}"
+def set_plan(
+    db, tid: str, steps: list[str], revision: int | tuple[int, int], *, reason=None, details=None
+) -> int:
+    """A child may be replayed many times but can publish at most one plan."""
+    if isinstance(revision, tuple):
+        step = f"plan.{revision[0]}.{revision[1]}"
+    else:
+        step = f"plan.{revision - 1}"
     if details is None:
-        details = [{"id": f"{revision}-{i}", "expected": text} for i, text in enumerate(steps)]
+        prefix = step.replace(".", "-") if isinstance(revision, tuple) else revision
+        details = [{"id": f"{prefix}-{i}", "expected": text} for i, text in enumerate(steps)]
     saved = db.execute(
         "SELECT revision,steps,reason,details FROM runtime_plans WHERE turn_id=? AND step=?",
         (tid, step),
@@ -316,15 +319,12 @@ def progress(db, snapshot: Snapshot, *, learning_published: bool = False) -> Pla
         return None
     labels = json.loads(plan["steps"])
     statuses = [None] * len(labels)
-    for step, checkpoint in db.execute(
-        """SELECT step,checkpoint FROM runtime_calls
-        WHERE turn_id=? AND (step GLOB 'plan.*' OR step GLOB 'answer.*')
-        AND state='completed' AND checkpoint IS NOT NULL ORDER BY rowid""",
-        (tid,),
-    ):
-        if int(step.split(".")[1]) < int(plan["step"].split(".")[1]):
+    start = tuple(map(int, plan["step"].split(".")[1:]))
+    for step, ordinal, action, grouped in decision_items.positions(db, tid):
+        if (int(step.split(".")[1]), ordinal) < start:
             continue
-        action = json.loads(checkpoint)
+        if grouped and "slot" not in action:
+            continue
         if "native_id" in action or "draft" in action:
             if action.get("blocked"):
                 continue

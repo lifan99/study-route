@@ -11,6 +11,7 @@ from uuid import uuid4
 from study_route.tracing.calls import CallKey, TraceSink, bind_call, confirm_attempt
 
 from . import (
+    decision_items,
     delivery_issue,
     effects,
     interactions,
@@ -53,37 +54,117 @@ class Failure(ValueError):
 
 
 def validate_native_slots(history, actions):
-    """Every physical tool action must belong to exactly one durable decision."""
-    bindings = set()
-    next_step = {}
+    """Correlate the entire task before recovery executes even its first tool."""
+    # The two-column validator also accepts legacy cursors without action details.
+    if not isinstance(actions, dict):
+        actions = dict.fromkeys((tid, step) for tid, step in actions)
     physical = {
         (tid, step) for tid, step in actions if ledger.is_action(step) and step != "search.seed"
     }
+    seen = set()
+    next_step, starts = {}, {}
     for index, row in enumerate(history):
         tid = row["turn_id"]
         number = next_step.get(tid, 0)
         if row["step"] not in (f"plan.{number}", f"answer.{number}"):
             raise Failure("model_output_invalid")
         next_step[tid] = number + 1
+        row["children"] = []
         if row["state"] != "completed" or not row["checkpoint"]:
             continue
-        slot = json.loads(row["checkpoint"]).get("slot")
-        if slot is None:
-            continue
-        key = row["turn_id"], slot
-        if not isinstance(slot, str) or not ledger.is_action(slot) or key in bindings:
+        plan = decision_items.read(row["checkpoint"])
+        group = decision_items.items(plan)
+        if group and row["step"].startswith("answer."):
             raise Failure("model_output_invalid")
-        # A worker may have stopped between the last decision and its action.
-        # A later decision in that same turn proves the action already ran.
-        if (
-            index + 1 < len(history)
-            and history[index + 1]["turn_id"] == tid
-            and key not in physical
-        ):
+        unfinished = False
+        for item in group:
+            cid = item.get("native_id")
+            if not isinstance(cid, str) or not cid or cid in seen:
+                raise Failure("model_output_invalid")
+            seen.add(cid)
+            if unfinished and item.get("state") != "pending":
+                raise Failure("model_output_invalid")
+            slot = item.get("slot")
+            key = tid, slot
+            if slot:
+                channel = "search" if item["channel"] == "local" else item["channel"]
+                count = starts.get((tid, channel), 0) + 1
+                if slot != f"{channel}.{count}":
+                    raise Failure("model_output_invalid")
+                starts[tid, channel] = count
+            action = actions.get(key)
+            child = item | dict(action_state=None, result=None, binding=None, effect_id=None)
+            if action:
+                child.update(action)
+            row["children"].append(child)
+            if not slot:
+                unfinished |= item.get("state") == "pending"
+                continue
+            state = child["action_state"]
+            if state == "completed" and not child["result"]:
+                raise Failure("external_result_unknown")
+            if child["effect_id"] and (
+                item["channel"] != "write" or child["binding"] != item["binding_digest"]
+            ):
+                raise Failure("external_result_unknown")
+            if state and item["channel"] == "write" and not child["effect_id"]:
+                raise Failure("external_result_unknown")
+            if item.get("state") == "completed" and state != "completed":
+                raise Failure("external_result_unknown")
+            if item.get("state") == "waiting" and state not in (
+                "prepared",
+                "completed",
+                "canceled",
+            ):
+                raise Failure("external_result_unknown")
+            if state == "completed" and "items" in plan:
+                child["state"] = "completed"
+            if state == "prepared" and index != len(history) - 1:
+                raise Failure("model_output_invalid")
+            unfinished = key not in physical or state == "prepared"
+            physical.discard(key)
+        if unfinished and index + 1 < len(history) and history[index + 1]["turn_id"] == tid:
             raise Failure("model_output_invalid")
-        bindings.add(key)
-    if physical - bindings:
+    if physical:
         raise Failure("model_output_invalid")
+
+
+def native_records(db, task):
+    """One verified ledger view for both recovery and reusable passage selection."""
+    task_id = task["id"]
+    history = [
+        dict(row)
+        for row in db.execute(
+            """SELECT p.turn_id,p.step,p.state,p.checkpoint,
+            a.rowid < (SELECT rowid FROM agent_task_turns WHERE turn_id=?) AS before_consent
+            FROM agent_task_turns a JOIN runtime_calls p USING(turn_id)
+            WHERE a.task_id=? AND (p.step GLOB 'plan.*' OR p.step GLOB 'answer.*')
+            ORDER BY a.rowid,p.rowid""",
+            (tasks.authorized_start(db, task), task_id),
+        )
+    ]
+    actions = {
+        (tid, slot): dict(action_state=state, result=result, binding=binding, effect_id=eid)
+        for tid, slot, state, result, binding, eid in db.execute(
+            """SELECT c.turn_id,c.step,c.state,c.checkpoint,e.binding,e.effect_id
+               FROM runtime_calls c JOIN agent_task_turns t USING(turn_id)
+               LEFT JOIN runtime_effects e USING(turn_id,step)
+               WHERE t.task_id=?""",
+            (task_id,),
+        )
+        if ledger.is_action(slot)
+    }
+    validate_native_slots(history, actions)
+    # A charged action with a lost call row can never become a fresh slot.
+    missing = db.execute(
+        """SELECT a.step FROM runtime_call_attempts a JOIN agent_task_turns t USING(turn_id)
+           LEFT JOIN runtime_calls c USING(turn_id,step)
+           WHERE t.task_id=? AND c.step IS NULL AND a.state<>'unsent'""",
+        (task_id,),
+    )
+    if any(ledger.is_action(step) and step != "search.seed" for (step,) in missing):
+        raise Failure("external_result_unknown")
+    return history
 
 
 class Ports(Protocol):
@@ -286,29 +367,20 @@ class Execution:
             ).fetchone()
         ):
             raise Failure("external_result_unknown")
-        history = [
-            dict(row)
-            for row in db.execute(
-                """SELECT p.turn_id,p.step,p.state,p.checkpoint,c.state AS action_state,
-                c.checkpoint AS result,e.binding,e.effect_id,
-                a.rowid < (SELECT rowid FROM agent_task_turns WHERE turn_id=?) AS before_consent
-                FROM agent_task_turns a JOIN runtime_calls p USING(turn_id)
-                LEFT JOIN runtime_calls c ON c.turn_id=p.turn_id
-                    AND c.step=json_extract(p.checkpoint,'$.slot')
-                LEFT JOIN runtime_effects e ON e.turn_id=c.turn_id AND e.step=c.step
-                WHERE a.task_id=? AND (p.step GLOB 'plan.*' OR p.step GLOB 'answer.*')
-                ORDER BY a.rowid,p.rowid""",
-                (tasks.authorized_start(db, task), task_id),
-            )
-        ]
+        return native_records(db, task)
 
-        actions = db.execute(
-            """SELECT c.turn_id,c.step FROM runtime_calls c
-               JOIN agent_task_turns t USING(turn_id) WHERE t.task_id=?""",
-            (task_id,),
-        )
-        validate_native_slots(history, actions)
-        return history
+    def bind_item(self, step: str, ordinal: int, item: dict) -> None:
+        """Persist one host binding under the task fence, before any action debit."""
+        with self.write() as db:
+            task = task_commands.boundary(db, self.tid, self.generation)
+            self._scope(db)
+            if not step.startswith("plan."):
+                raise Failure("model_output_invalid")
+            decision_items.bind(db, self.tid, task["goal_revision"], step, ordinal, item)
+            # Validate the updated links before committing any new position.
+            history = self.native_history(db, task["id"])
+            if not history or (history[-1]["turn_id"], history[-1]["step"]) != (self.tid, step):
+                raise Failure("model_output_invalid")
 
     def prior_goal(self, revision):
         """Re-open an old binding under its own user text, never as a new instruction."""

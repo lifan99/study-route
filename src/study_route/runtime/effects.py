@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import interactions, ledger, store
+from . import decision_items, interactions, ledger, store
 from .contracts import Conflict, EffectPreview, ToolResponse
 
 
@@ -355,21 +355,29 @@ def propose(db, scope: ToolScope, change: Change) -> Decision:
 
 def discard(db, tid, step=None):
     """Drop candidate copies together. Never rewrite an applied receipt or its binding."""
-    plans = db.execute(
-        """SELECT p.step, json_extract(p.checkpoint,'$.slot') AS slot, e.draft
-           FROM runtime_calls p LEFT JOIN runtime_effects e
-             ON e.turn_id=p.turn_id AND e.step=json_extract(p.checkpoint,'$.slot')
-           LEFT JOIN runtime_calls c ON c.turn_id=e.turn_id AND c.step=e.step
-           WHERE p.turn_id=? AND p.step GLOB 'plan.*' AND p.state='completed'
-           AND json_extract(p.checkpoint,'$.channel')='write'
-           AND (? IS NULL OR e.step=?)
-           AND coalesce(json_extract(c.checkpoint,'$.status'),'')!='applied'
-           AND coalesce(e.kind,'')!='discarded'""",
-        (tid, step, step),
-    ).fetchall()
-    for plan, slot, raw in plans:
-        if raw:
-            draft = json.loads(raw)
+    for plan, ordinal, item, grouped in decision_items.positions(db, tid):
+        slot = item.get("slot")
+        if (
+            item.get("channel") != "write"
+            or not isinstance(slot, str)
+            or not slot.startswith("write.")
+            or (step is not None and slot != step)
+        ):
+            continue
+        call = ledger.call(db, tid, slot)
+        if (
+            call
+            and call["checkpoint"]
+            and json.loads(call["checkpoint"]).get("status") == "applied"
+        ):
+            continue
+        effect = db.execute(
+            "SELECT kind,draft FROM runtime_effects WHERE turn_id=? AND step=?", (tid, slot)
+        ).fetchone()
+        if effect and effect["kind"] == "discarded":
+            continue
+        if effect:
+            draft = json.loads(effect["draft"])
             keep = {
                 k: draft[k]
                 for k in (
@@ -394,11 +402,11 @@ def discard(db, tid, step=None):
                WHERE turn_id=? AND step=?""",
             (tid, slot),
         )
+        path = f"$.items[{ordinal}].arguments" if grouped else "$.arguments"
         db.execute(
-            """UPDATE runtime_calls SET checkpoint=json_set(checkpoint,'$.arguments',
-               json_object('$discarded',json_extract(checkpoint,'$.binding_digest')))
-               WHERE turn_id=? AND step=?""",
-            (tid, plan),
+            """UPDATE runtime_calls SET checkpoint=json_set(checkpoint,?,
+               json_object('$discarded',?)) WHERE turn_id=? AND step=?""",
+            (path, item.get("binding_digest"), tid, plan),
         )
 
 

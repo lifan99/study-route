@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from functools import partial
 
 from study_route.activities import chat_turn, task_inputs, tool_steps
+from study_route.runtime import decision_items
 from study_route.runtime.contracts import StepInput
 from study_route.runtime.gateway import Execution, Failure, Outcome
 from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL, stage_cap
@@ -307,75 +308,81 @@ class _Run:
                 self.number += 1
             if row["state"] != "completed" or not row["checkpoint"]:
                 continue
-            plan = json.loads(row["checkpoint"])
-            plan.pop("issue", None)
+            plan = decision_items.read(row["checkpoint"])
             if plan.get("tool_protocol") != NATIVE_TOOL_PROTOCOL or not plan.get("goal_revision"):
                 raise Failure("model_output_invalid")
-            if cid := plan.get("native_id"):
-                if cid in self.seen:
-                    raise Failure("model_output_invalid")
-                self.seen.add(cid)
-            # Consumed IDs span the task. Only verified effects may cross a user
-            # reauthorization. Earlier prompts, proposals and corrections stay local.
-            retired = row.get("before_consent", False)
-            if retired and plan.get("channel") != "write":
-                continue
-            if retired and row["effect_id"] in recovery.needs_revision:
-                return _limited()
+            # IDs include unexecuted proposals and older grants. Facts do not.
+            self.seen.update(child["native_id"] for child in row["children"])
             node = task_inputs.key(tid, step)
             live = (
-                not retired and node in recovery.reused and plan["goal_revision"] == self.revision
+                not row["before_consent"]
+                and node in recovery.reused
+                and plan["goal_revision"] == self.revision
             )
-            if "slot" not in plan:
-                if live and "draft" in plan:
-                    if here and i == len(history) - 1:
-                        return self._accept(plan, step, self._window(self.ex.plan_state()))
-                    if correction := plan.get("correction"):
-                        self.missing = tuple(correction["missing"])
-                        self._progress(correction["reason"], self.missing)
-                elif live and plan.get("blocked"):
-                    if plan["blocked"] == "duplicate_plan":
-                        self.paused_plans.add(plan["tool"])
-                        self.problem = plan["blocked"]
-                    else:
-                        self._progress(plan["blocked"])
-                continue
-            if not cid:
-                raise Failure("model_output_invalid")
-            if not row["action_state"] and not live:
-                continue
-            host = self.host.tools(
-                self.ex.plan_state(),
-                self.prior,
-                self.results,
-                self.required,
-                self.prompt
-                if plan["goal_revision"] == self.revision
-                else self.ex.prior_goal(plan["goal_revision"]),
-            )
-            bound = self._bind(plan, host)
-            self.prior += (bound,)
-            if row["action_state"] == "canceled":
-                continue
-            if row["binding"] and row["binding"] != bound.digest():
-                raise Failure("external_result_unknown")
-            if not live and row["effect_id"] not in recovery.applied:
-                continue
-            if row["effect_id"] in recovery.needs_revision:
-                return _limited()
-            result = None
-            if not here or row["effect_id"] in recovery.applied:
-                if row["action_state"] != "completed":
-                    raise Failure("external_result_unknown")
-                result = self.host.historical(row, bound)
-                if result is None:
-                    continue
-            outcome = self._act(bound, node, historical=result, revision=plan["goal_revision"])
-            if outcome:
-                return outcome
+            if live and "draft" in plan:
+                if here and i == len(history) - 1:
+                    return self._accept(plan, step, self._window(self.ex.plan_state()))
+                if correction := plan.get("correction"):
+                    self.missing = tuple(correction["missing"])
+                    self._progress(correction["reason"], self.missing)
+            for child in row["children"]:
+                outcome = self._restore_item(
+                    row, child, node, live, recovery, plan["goal_revision"]
+                )
+                if outcome:
+                    return outcome
         if previous != self.ex.tid:
             self.prior = ()
         self.pair = None
+
+    def _restore_item(self, row, item, node, live, recovery, revision):
+        if "slot" not in item:
+            if (
+                item.get("state") == "pending"
+                and row["turn_id"] == self.ex.tid
+                and revision == self.revision
+            ):
+                # Unbound arguments were deliberately never stored. Close the tail
+                # without fabricating receipts or asking a tool to replay a proposal.
+                skipped = {k: item[k] for k in ("ordinal", "native_id", "tool") if k in item}
+                self.ex.bind_item(row["step"], item["ordinal"], skipped | {"state": "skipped"})
+            if live and item.get("blocked"):
+                if item["blocked"] == "duplicate_plan":
+                    self.paused_plans.add(item["tool"])
+                    self.problem = item["blocked"]
+                else:
+                    self._progress(item["blocked"])
+            return
+        effect = item["effect_id"]
+        if effect in recovery.needs_revision:
+            return _limited()
+        if row["before_consent"] and item["channel"] != "write":
+            return
+        if not item["action_state"]:
+            # A missing last receipt is not proof that the tool never started.
+            if live:
+                raise Failure("external_result_unknown")
+            return
+        host = self.host.tools(
+            self.ex.plan_state(),
+            self.prior,
+            self.results,
+            self.required,
+            self.prompt if revision == self.revision else self.ex.prior_goal(revision),
+        )
+        bound = self._bind(item, host)
+        self.prior += (bound,)
+        if item["action_state"] == "canceled" or (not live and effect not in recovery.applied):
+            return
+        result = None
+        if row["turn_id"] != self.ex.tid or effect in recovery.applied:
+            if item["action_state"] != "completed":
+                raise Failure("external_result_unknown")
+            receipt = {k: item[k] for k in ("action_state", "result", "binding", "effect_id")}
+            result = self.host.historical(row | receipt, bound)
+            if result is None:
+                return
+        return self._act(bound, node, historical=result, revision=revision)
 
     def _window(self, state):
         return self.host.window(
