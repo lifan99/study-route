@@ -783,6 +783,14 @@ def task_effects(db, task_id: str) -> tuple[set[str], set[str]]:
     return done, pending
 
 
+def _applied_receipt(checkpoint, effect_id):
+    """Only a receipt bound to its own completed (turn, step) may identify an effect."""
+    call = json.loads(checkpoint or "{}")
+    receipt = call.get("receipt", {})
+    if call.get("status") == "applied" and receipt.get("effect_id") == effect_id:
+        return receipt
+
+
 def applied(db, tid: str, *, tool: str):
     """Only the exact completed action and its checkpoint prove a commit.
 
@@ -798,9 +806,7 @@ def applied(db, tid: str, *, tool: str):
         (tool, tid, tid),
     )
     for owner, eid, checkpoint in rows:
-        call = json.loads(checkpoint or "{}")
-        receipt = call.get("receipt", {})
-        if call.get("status") == "applied" and receipt.get("effect_id") == eid:
+        if receipt := _applied_receipt(checkpoint, eid):
             yield owner, receipt
 
 
@@ -939,16 +945,23 @@ def obligations(db, task_id, revision, prompt):
 
 
 def receipts(db, tid, *, local_only=False):
+    # A completed slot has one effect and each effect ID is unique. A copied
+    # checkpoint cannot borrow a sibling's proof, even across task segments.
     rows = db.execute(
-        """SELECT checkpoint FROM runtime_calls WHERE turn_id IN (
+        """SELECT c.checkpoint,e.effect_id,e.tool FROM runtime_calls c
+        JOIN runtime_effects e USING(turn_id,step)
+        WHERE c.turn_id IN (
             SELECT ? UNION SELECT b.turn_id FROM agent_task_turns a
             JOIN agent_task_turns b USING(task_id) WHERE a.turn_id=? AND b.rowid<=a.rowid
-        ) AND step GLOB 'write.*'
-        AND state='completed' ORDER BY rowid""",
+        ) AND c.step GLOB 'write.*'
+        AND c.state='completed' ORDER BY c.rowid""",
         (tid, tid),
     )
-    calls = (json.loads(data) for (data,) in rows)
-    items = [call["receipt"] for call in calls if call["status"] == "applied"]
+    items = []
+    for checkpoint, eid, tool in rows:
+        receipt = _applied_receipt(checkpoint, eid)
+        if receipt and (tool == "write_file") == ("file_id" in receipt):
+            items.append(receipt)
     if local_only:
         # A user retains their local copy even when the original inputs may no
         # longer enter a model request. No names, draft contents or source IDs.

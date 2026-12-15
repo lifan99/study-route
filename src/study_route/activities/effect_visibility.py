@@ -22,7 +22,15 @@ def project(db, pid: str, tid: str, effect_id: str, *, allow_details=True, viewe
     if proof is None:
         return hidden
     version = proof["version"]
-    result = hidden | dict(applied=True, version=version, summary="文件操作已生效")
+    result = hidden | dict(
+        area="file",
+        effect_id=proof["effect_id"],
+        file_id=proof["file_id"],
+        operation=proof["operation"],
+        applied=True,
+        version=version,
+        summary="文件操作已生效",
+    )
     if not allow_details:
         return result
     try:

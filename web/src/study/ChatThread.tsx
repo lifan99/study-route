@@ -160,13 +160,15 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     // A late history read must not replace a newer redaction or a resolved decision.
     const ticket = Symbol();
     refreshes.current.set(id, ticket);
-    const page = await request<History>(chatHistoryUrl(project,session,{through:id}), {signal});
-    if (refreshes.current.get(id) !== ticket) return;
+    const page = await request<History>(chatHistoryUrl(project,session,{through:id}), {signal, cache:'no-store'});
+    if (refreshes.current.get(id) !== ticket) return false;
     refreshes.current.delete(id);
     const item = page.messages.at(-1);
-    if (item?.id === id && !signal.aborted) setHistory(old => old && ({
+    if (item?.id !== id || signal.aborted) return false;
+    setHistory(old => old && ({
       ...old, messages: old.messages.map(m => m.id === id ? item : m),
     }));
+    return true;
   }, [project, session, view]);
 
   async function earlier() {

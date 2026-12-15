@@ -855,3 +855,60 @@ def test_failed_review_without_commit_proof_cannot_display_a_filename(tmp_path):
         page = c.get(run).raise_for_status().json()
         assert "FORGED" not in str((saved, page, listing(c, url)))
         assert not saved["chat_runtime"].get("effects") and not page["chat_runtime"].get("effects")
+
+
+@pytest.mark.parametrize("copy_receipt", [False, True])
+def test_failed_review_cannot_pair_one_commit_with_another_action(tmp_path, copy_receipt):
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    fid = seed(tmp_path, pid, "乙.md", "原文")
+    script = NativeScript(
+        [
+            call("first", "write_file", path="甲.md", operation="create", content="第一份"),
+            call("second", "write_file", path="乙.md", operation="append", content="补充"),
+            answer(dict(text=7)),
+            answer(dict(text=7)),
+        ]
+    )
+    with chat_client(tmp_path, url, script=script) as c:
+        run = submit(c, url, spec("two", "请创建甲.md，再追加到乙.md"))
+        for command_id in ("create", "append"):
+            pending = observed(c, run, "waiting")["chat_runtime"]["pending"]
+            approval = choice(pending) | {"command_id": command_id}
+            c.post(run + "/tool-response", json=approval).raise_for_status()
+        done = observed(c, run, "completed")
+        assert done["reason"] == "unverified_evidence"
+        first, second = done["chat_runtime"]["effects"]
+        assert (first["target"], first["version"]) == ("甲.md", 1)
+        assert (second["file_id"], second["target"], second["version"]) == (fid, "乙.md", 2)
+        assert c.get(item(pid, fid, 2)).raise_for_status().text == "原文补充"
+        with closing(connect(tmp_path)) as db, db:
+            first_row, second_row = db.execute(
+                """SELECT rowid,checkpoint FROM runtime_calls
+                   WHERE turn_id=? AND step GLOB 'write.*' ORDER BY rowid""",
+                (done["run_id"],),
+            )
+            bad = json.loads(first_row["checkpoint"])
+            if copy_receipt:
+                bad["receipt"] = json.loads(second_row["checkpoint"])["receipt"]
+            else:
+                bad["receipt"]["effect_id"] = second["effect_id"]
+            db.execute(
+                "UPDATE runtime_calls SET checkpoint=? WHERE rowid=?",
+                (json.dumps(bad), first_row["rowid"]),
+            )
+        (saved,) = c.get(url + "/chats/private-chat").raise_for_status().json()["messages"]
+        page = c.get(run).raise_for_status().json()
+        (task,) = listing(c, url)
+        for receipts in (
+            page["chat_runtime"]["effects"],
+            saved["chat_runtime"]["effects"],
+            task["results"],
+        ):
+            (valid,) = receipts
+            assert valid["effect_id"] == second["effect_id"]
+            assert valid["target"] == "乙.md" and valid["visible"] and valid["can_open"]
+            assert (
+                valid["file_id"] == fid and valid["operation"] == "append" and valid["version"] == 2
+            )
+            assert first["file_id"] not in str(valid)

@@ -155,3 +155,89 @@ test('聊天把核验提示、空检索和文件或网页回执分开显示', as
   await expect(process).not.toContainText('本轮没有检索资料');
   await expect(row.locator(':scope > .sources')).toHaveCount(0);
 });
+
+for (const view of ['活动', '历史']) {
+  test(view + '重开查证过程时慢请求和失败都不能显示旧来源', async ({page}) => {
+    const ref = {material_id:'m', version:'v', page:2, passage_id:'p2', name:'旧标题.pdf', quote:'旧摘要'};
+    let visible = true;
+    await activityPage(page, () => true, false, {
+      effects:[],
+      retrieval:() => visible ? {status:'recorded', steps:[{kind:'read',status:'found',attempts:1,sources:[ref]}]}
+        : {status:'unavailable', steps:[]},
+    });
+    if (view === '历史') await page.goto('/#/projects/p/chat?session=s');
+    const trace = page.locator('details.chat-retrieval');
+    const summary = trace.locator('summary').first();
+    await summary.click();
+    await expect(trace.getByRole('link', {name:/旧标题/})).toBeVisible();
+    await summary.click();
+    visible = false;
+
+    const endpoint = view === '历史' ? '**/chats/s?through=chat-1' : '**/activities/chat-1';
+    let resume!: () => void;
+    const blocked = new Promise<void>(resolve => { resume = resolve; });
+    await page.route(endpoint, async route => {
+      await blocked;
+      await route.fulfill({status:500, json:{detail:'模拟读取失败'}});
+    });
+    const request = page.waitForRequest(endpoint);
+    await summary.click();
+    await request;
+    try {
+      await expect(trace).not.toContainText(/旧标题|旧摘要/, {timeout:1500});
+      await expect(trace.locator('a')).toHaveCount(0);
+    } finally {
+      resume();
+    }
+    await expect(trace).toContainText('暂时无法核对出处');
+    await page.unroute(endpoint);
+    await expect(trace).not.toContainText(/旧标题|旧摘要/);
+    await expect(trace.locator('a')).toHaveCount(0);
+    await summary.click();
+    await summary.click();
+    await expect(trace).toContainText('原出处当前不可查看');
+    await expect(trace.locator('a')).toHaveCount(0);
+  });
+}
+
+test('重开查证过程时较早的成功响应不能覆盖撤权结果', async ({page}) => {
+  const ref = {material_id:'m', version:'v', page:2, passage_id:'p2', name:'旧标题.pdf', quote:'旧摘要'};
+  let visible = true;
+  await activityPage(page, () => true, false, {
+    effects:[],
+    retrieval:() => visible ? {status:'recorded', steps:[{kind:'read',status:'found',attempts:1,sources:[ref]}]}
+      : {status:'unavailable', steps:[]},
+  });
+  await page.goto('/#/projects/p/chat?session=s');
+  const trace = page.locator('details.chat-retrieval');
+  const summary = trace.locator('summary').first();
+  const endpoint = '**/chats/s?through=chat-1';
+  const initial = page.waitForResponse(endpoint);
+  await summary.click();
+  const previous = await (await initial).json();
+  await expect(trace.getByRole('link', {name:/旧标题/})).toBeVisible();
+  await summary.click();
+
+  let resume!: () => void;
+  const blocked = new Promise<void>(resolve => { resume = resolve; });
+  await page.route(endpoint, async route => {
+    await blocked;
+    await route.fulfill({json:previous});
+  }, {times:1});
+  const earlier = page.waitForRequest(endpoint);
+  await summary.click();
+  const old = await earlier;
+  const completed = page.waitForResponse(response => response.request() === old);
+  try {
+    visible = false;
+    await summary.click();
+    await summary.click();
+    await expect(trace).toContainText('原出处当前不可查看');
+  } finally {
+    resume();
+  }
+  await (await completed).finished();
+  await expect(trace).toContainText('原出处当前不可查看');
+  await expect(trace).not.toContainText(/旧标题|旧摘要/);
+  await expect(trace.locator('a')).toHaveCount(0);
+});

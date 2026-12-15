@@ -32,7 +32,7 @@ function interactionVersion(status?: ChatRuntimeStatus | null) {
 
 export function ChatMessage({project, item, refresh, learnHref, handoffHref, isOrigin, taskSettled}: {
   taskSettled?: boolean;
-  handoffHref?: string; isOrigin: boolean; learnHref: string; project: string; item: SavedChat; refresh: (id: string) => Promise<void>;
+  handoffHref?: string; isOrigin: boolean; learnHref: string; project: string; item: SavedChat; refresh: (id: string) => Promise<boolean>;
 }) {
   const base = projectUrl(project);
   // Current task controls live only in the session queue, including when the
@@ -110,7 +110,7 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
       {historyError} <button type="button" onClick={() => setHistoryAttempt(n => n + 1)}>重试读取本轮</button>
     </p>}
     <ToolProgress base={base} runId={item.id} status={synced ? controls : null} ready={terminal || (ready && synced)}
-      refresh={() => terminal ? refresh(item.id) : reconnect()} />
+      refresh={async () => { if (terminal) await refresh(item.id); else reconnect(); }} />
     <Sources projectId={project} turnId={item.id} sources={item.sources} />
     {item.visual_sources?.map((ref, i) => <SourceLink key={i} title={'图像解读 · 第 ' + ref.page + ' 页'}
       href={editionUrl(project, ref) + '/pages/' + ref.page + '/image?turn_id=' + encodeURIComponent(item.id)}>
@@ -119,7 +119,7 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
     <ChatWebSources sources={item.web_sources} />
     <ChatFileSources base={base} sources={item.file_sources} />
     <ChatRetrieval turnId={item.id} project={project} trace={item.retrieval} state={item.state} reason={item.reason}
-      editions={item.editions} onOpen={() => void refresh(item.id).catch(e => setProblem(message(e)))} />
+      editions={item.editions} onOpen={() => refresh(item.id)} />
     {page ? <RunStatus page={page} events={events} error={error}
       stateText={unknown ? '结果待核对，系统不会自动重发' : undefined} />
       : !item.task_id && <small>{error || runLabel(item.state,item.reason)}</small>}

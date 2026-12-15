@@ -442,8 +442,8 @@ export function ActivityDesk({
       }
       selectionRef.current={id,revision};
       const base = endpoint + '/activities/' + id;
-      const found = await request<Job>(revision ? base+'?revision='+revision : base, { signal });
-      if(ticket!==openGeneration.current)return;
+      const found = await request<Job>(revision ? base+'?revision='+revision : base, {signal, cache:'no-store'});
+      if (ticket !== openGeneration.current || found.id !== id || signal.aborted) return;
       if (!rememberActivity(projectId, {id, revision}, signal)) return;
       setJob(found);
       // 查看历史版本时，不用该版本的状态覆盖活动列表中的当前状态。
@@ -826,10 +826,12 @@ export function ActivityDesk({
               ready={!!actionsReady && !busy && !canceling} refresh={reconnect} />}
             {isChat && job.retrieval && <ChatRetrieval key={'retrieval-' + job.id} project={projectId}
               turnId={job.id} trace={job.retrieval} state={job.workflow_state ?? 'completed'} reason={job.reason}
-              editions={job.editions} onOpen={() => void run(async () => {
-                reconnect();
-                await open(job.id, selectionRef.current?.revision);
-              })} />}
+              editions={job.editions} onOpen={async () => {
+                if (selectionRef.current?.id !== job.id) return;
+                const fresh = await open(job.id, selectionRef.current.revision);
+                if (fresh) reconnect();
+                return fresh;
+              }} />}
             {isChat && progress?.state === 'canceled' && (
               <p>取消后不会显示迟到的回答。已发出的模型请求仍可能产生用量，可刷新进度核对回执。</p>
             )}

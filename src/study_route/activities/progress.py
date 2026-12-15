@@ -151,9 +151,8 @@ def chat_status(
             if not view["applied"]:
                 # A checkpoint without a matching commit cannot authorize a file link.
                 continue
-            receipt.pop("target", None)
-            receipt.update(view)
-        if "memory_id" in receipt:
+            receipt = view
+        elif "memory_id" in receipt:
             receipt["can_undo"] = memory.can_undo(db, turn["project_id"], receipt)
         projected.append(receipt)
     return ChatRuntimeStatus(
