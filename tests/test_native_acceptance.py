@@ -1312,3 +1312,214 @@ def test_failed_review_cannot_pair_one_commit_with_another_action(tmp_path, copy
                 valid["file_id"] == fid and valid["operation"] == "append" and valid["version"] == 2
             )
             assert first["file_id"] not in str(valid)
+
+
+@pytest.mark.parametrize(
+    "failure,review_first", [("read_file", False), ("search_files", False), ("read_file", True)]
+)
+def test_stalled_item_keeps_independent_delivery(tmp_path, failure, review_first):
+    from test_agent_loop import append, resume
+    from test_goal_delivery import APPEND
+    from test_group_execution import batch, charges, reads
+    from test_tool_waits import ask
+
+    pid, _, _ = setup(tmp_path, None)
+    progress = seed(tmp_path, pid, "笔记.md", "起点")
+    a, b = [seed(tmp_path, pid, name + ".md", "复习" + name) for name in "AB"]
+    goals = [
+        APPEND,
+        dict(quote="A.md", kind="file_slice", check="A.md"),
+        dict(quote="B.md", kind="file_slice", check="B.md"),
+    ]
+    bad, again = (
+        (dict(file_id=a), dict(file_id=a, version=1, offset=-1))
+        if failure == "read_file"
+        else ({}, dict(query=""))
+    )
+    script = NativeScript(
+        [
+            batch(call("declare", "declare_goal", items=goals), append("save")),
+            *([review("追加一行", missing=["A.md", "B.md"])] if review_first else []),
+            batch(call("list", "list_files"), call("bad", failure, **bad))
+            if review_first
+            else call("bad", failure, **bad),
+            call("ask", "ask_user", **ask()["arguments"]),
+            call("other-id", failure, **again),
+            call("independent", "read_file", file_id=b, version=1),
+            answer(
+                dict(
+                    text="复习B。",
+                    partial=True,
+                    citations=[dict(file_id=b, version=1, offset=0, quote="复习B")],
+                    review=dict(
+                        items=[
+                            dict(quote="追加一行", status="done"),
+                            dict(quote="B.md", status="done"),
+                            dict(
+                                quote="A.md",
+                                status="missing" if failure == "read_file" else "partial",
+                            ),
+                        ],
+                        missing=[],
+                    ),
+                )
+            ),
+            answer(
+                dict(
+                    answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0])]
+                )
+            ),
+        ]
+    )
+    url = base(pid)
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("stalled", "追加一行，问我选教材，核对 A.md 和 B.md"))
+        preview = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        client.post(run + "/tool-response", json=choice(preview)).raise_for_status()
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        spent = charges(tmp_path)
+        assert card["kind"] == "answer"
+        assert [len(keys) for keys in spent] == ([1, 1] if review_first else [1])
+    with chat_client(tmp_path, url, script=script) as client:
+        resume(tmp_path, pid)
+        client.post(run + "/tool-response", json=reply(card)).raise_for_status()
+        page = observed(client, run, "completed")
+        result = output(client, run)
+        assert page["reason"] == "partial" and "复习B" in result["text"]
+        assert [file["file_id"] for file in result["file_sources"]] == [b]
+        (receipt,) = page["chat_runtime"]["effects"]
+        assert receipt["file_id"] == progress and receipt["can_open"]
+        assert client.get(item(pid, progress, 2)).raise_for_status().text == "起点增加"
+    assert charges(tmp_path) == spent
+    expected = [("read.1", None), ("read.2", b)] if review_first else [("read.1", b)]
+    assert reads(tmp_path) == expected
+    assert len(script.requests) == (8 if review_first else 7)
+    assert facts(script.requests[-1])["stage"] == "verify"
+    independent = script.requests[-3]
+    if review_first:
+        assert facts(independent)["missing"] == ["B.md"]
+    assert facts(independent)["tool_feedback"][0]["reason"] == "correction_exhausted"
+    if failure == "search_files":
+        assert "search_files" not in {t["function"]["name"] for t in independent["tools"]}
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == 1
+
+
+def test_correctable_gap_before_question(tmp_path):
+    from test_group_execution import charges, reads
+    from test_tool_waits import ask
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "教材.md", "甲版")
+    prompt = "先核对教材.md，再问我选教材，按选择修改"
+    script = NativeScript(
+        [
+            call("list", "list_files"),
+            call("bad", "read_file", file_id=fid),
+            call("fixed", "read_file", file_id=fid, version=1),
+            answer(
+                dict(
+                    text="请先选择。",
+                    citations=[],
+                    review=dict(items=[dict(quote="选教材", status="wait")], missing=[]),
+                )
+            ),
+            call("question", "ask_user", **ask()["arguments"]),
+            call("edit", "write_file", path="教材.md", operation="overwrite", content="乙版"),
+            review("核对", missing=["修改"]),
+            call("repeat", "write_file", path="教材.md", operation="overwrite", content="乙版"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("decision", prompt))
+        question = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert len(script.requests) == 5 and question["kind"] == "answer"
+        assert facts(script.requests[2])["tool_feedback"][0]["missing"] == ["version"]
+        assert reads(tmp_path) == [("read.1", None), ("read.2", fid)]
+        assert facts(script.requests[4])["blocked"] == "needs_input"
+        client.post(
+            run + "/tool-response", json=reply(question, options=("b",), text="")
+        ).raise_for_status()
+        preview = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert preview["preview"]["operation"] == "overwrite"
+        assert preview["preview"]["content"] == "乙版"
+        assert client.get(item(pid, fid)).text == "甲版"
+        client.post(run + "/tool-response", json=choice(preview, "reject")).raise_for_status()
+        page = observed(client, run, "completed")
+        assert client.get(item(pid, fid)).text == "甲版"
+        assert page["reason"] == "partial" and not page["chat_runtime"].get("effects")
+    assert len(script.requests) == 7 and len(charges(tmp_path)) == 2
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM runtime_waits").fetchone()[0] == 2
+
+
+def test_repair_only_unfinished_file_requires_fresh_approval(tmp_path):
+    from test_agent_loop import append
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "笔记.md", "原文")
+    script = NativeScript(
+        [
+            append("first"),
+            review("追加一行", missing=["补上日期"]),
+            call(
+                "edit", "write_file", path="笔记.md", operation="overwrite", content="原文增加日期"
+            ),
+            call("check", "read_file", file_id=fid, version=2),
+            call(
+                "revise",
+                "write_file",
+                path="笔记.md",
+                operation="overwrite",
+                content="原文增加日期",
+            ),
+            review("补上日期", missing=["修改"]),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("two-drafts", "追加一行，再补上日期"))
+        first = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        approval = choice(first)
+        client.post(run + "/tool-response", json=approval).raise_for_status()
+        # The version just created is outside this turn's frozen read grant.
+        stopped = observed(client, run, "failed")
+        assert stopped["reason"] == "scope_changed"
+        assert len(stopped["chat_runtime"]["effects"]) == 1
+        assert facts(script.requests[2])["missing"] == ["补上日期"]
+        assert len(script.requests) == 3
+        run = submit(client, base(pid), spec("revision", "修改笔记.md，补上日期"))
+        second = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert facts(script.requests[4])["tool_results"][-1]["data"]["text"] == "原文增加"
+        assert client.post(run + "/tool-response", json=approval).status_code == 409
+        assert first["wait_id"] != second["wait_id"]
+        assert second["preview"]["operation"] == "overwrite"
+        assert second["preview"]["content"] == "原文增加日期"
+        assert client.get(item(pid, fid, 2)).raise_for_status().text == "原文增加"
+        reject = choice(second, "reject") | {"command_id": "reject-edit"}
+        client.post(run + "/tool-response", json=reject).raise_for_status()
+        page = observed(client, run, "completed")
+        assert page["reason"] == "partial" and not page["chat_runtime"].get("effects")
+        assert client.get(item(pid, fid, 2)).raise_for_status().text == "原文增加"
+    assert len(script.requests) == 6
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == 1
+
+
+def test_repair_only_unfinished_declined_creation_does_not_claim_an_original(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    script = NativeScript(
+        [
+            call("save", "write_file", path="新文件.md", operation="create", content="候选"),
+            review("计划", missing=["修改"]),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("decline-create", "修改计划并提供草稿"))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["operation"] == "create"
+        client.post(run + "/tool-response", json=choice(card, "reject")).raise_for_status()
+        page = observed(client, run, "completed")
+        assert page["reason"] == "partial" and not page["chat_runtime"].get("effects")
+        assert "原文件" not in output(client, run)["text"]
+    assert len(script.requests) == 2

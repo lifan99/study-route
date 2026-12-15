@@ -18,6 +18,10 @@ if TYPE_CHECKING:
     from .loop import _Run
 
 
+# Only these reads have host-verified resource identities for independent repairs.
+TARGET_READS = {"read_file": "file_slice", "read_material_page": "material_page"}
+
+
 def prepare(run: _Run, proposal, plan):
     """Only IDs and positions can survive an interruption before binding."""
     run.calls = tuple(NativeCall(**item) for item in proposal["calls"])
@@ -55,7 +59,30 @@ class ArgumentRepairs:
     def unread(self):
         # A successful directory listing (or another file) cannot stand in
         # for a requested read, even without a formal goal declaration.
-        return any(self.unresolved.get(tool) for tool in ("read_file", "read_material_page"))
+        return any(self.unresolved.get(tool) for tool in TARGET_READS)
+
+    def stalled(self, run, tool, targets, facts):
+        """Match charged identities to live read targets, never to sibling positions."""
+        exhausted = self.unresolved.get(tool, set()) & self.exhausted
+        if not exhausted or not targets:
+            return set()
+        known = {}
+        for fact in facts:
+            if tool == "read_file" and fact.kind in {"file_slice", "file_list"}:
+                for f in fact.data.get("files", (fact.data,)):
+                    if f.get("path") and f.get("file_id"):
+                        known[f["path"]] = _key(run, tool, "file:" + f["file_id"])
+            elif tool == "read_material_page" and fact.kind == "material_page":
+                if page := fact.data.get("page_ref"):
+                    for ref in fact.refs:
+                        known[ref] = _key(run, tool, "material:" + page["material_id"])
+        closed = {q for q, target in targets.items() if known.get(target) in exhausted}
+        unknown = {q for q, target in targets.items() if target not in known}
+        # An opaque refusal may not identify a name in this window. Until
+        # every remaining target has stalled, leave the tool available.
+        if len(exhausted - set(known.values())) >= len(unknown):
+            closed.update(unknown)
+        return closed
 
     def key(self, run, call, state):
         tool = call.name
@@ -273,6 +300,10 @@ def blocked(run: _Run, node, item, *, step=None):
                 run.ex.record_issue(step, "bind", reason, int(used))
             if used:
                 feedback["reason"] = "correction_exhausted"
+                if run.compound and item["tool"] not in TARGET_READS:
+                    # Reads with identified targets stay available to siblings.
+                    # Their exhausted targets are fenced individually in _binding.
+                    run.disabled.add(item["tool"])
         if not used:
             key = item.get("correction_key")
             retry = run._progress(reason, key=key, tool=item.get("tool"))
@@ -285,6 +316,11 @@ def blocked(run: _Run, node, item, *, step=None):
     elif reason in {"duplicate_read", "already_applied"}:
         key = run._correction_key(reason, ())
         retry = run._progress(reason, key=key, tool=item.get("tool"))
+        if run.compound and key in run.corrections and key not in run.reported_limits:
+            # One limit notice may accompany the next independent decision.
+            # A further duplicate cannot keep that decision open indefinitely.
+            run.reported_limits.add(key)
+            feedback["reason"] = "correction_exhausted"
     elif reason == "budget_exhausted" and "tool" in item:
         # Give each tool one limit notice, independent of sibling refusals.
         # Replaying the blocked item rebuilds this guard without a correction debit.
@@ -383,5 +419,6 @@ def advance(run: _Run, plan: dict, step: str, window: NativeWindow) -> Outcome |
     if not continued:
         if hidden == len(group):
             raise Failure("model_output_invalid", stage="native")
-        return stop
+        if not run.independent(node):
+            return stop
     return None

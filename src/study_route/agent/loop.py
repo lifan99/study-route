@@ -53,6 +53,39 @@ def _review_gap(window):
     return Outcome(reply=dict(kind="general", text=text, citations=[]), completion_reason="partial")
 
 
+def _work_gap(window, missing):
+    """Name only short, authorized request fragments. File details live on the receipt."""
+    goal = window.snapshot
+    if not goal.get("original_allowed"):
+        return _limited()
+    if goal.get("declined"):
+        return Outcome(
+            reply=dict(
+                kind="general",
+                text="未执行你拒绝的操作，无需再次确认。",
+                citations=[],
+            ),
+            completion_reason="partial",
+            declined=goal["declined"],
+        )
+    labels = []
+    for quote in missing:
+        if quote not in goal["current"]:
+            return _limited()
+        kind = next((i.get("kind") for i in window.packet["items"] if i["quote"] == quote), None)
+        if kind == "file_slice":
+            labels.append("文件内容核对")
+        elif kind in (None, "answer") and len(quote) <= 40 and quote.isalpha():
+            labels.append(f"「{quote}」")
+        else:
+            labels.append("所要求的交付项")
+    text = "尚未完成" + "、".join(dict.fromkeys(labels)) + "。"
+    if goal["effects"]:
+        text += "已生效的操作请查看回执。"
+    text += "已停止重复尝试，当前无需你确认。"
+    return Outcome(reply=dict(kind="general", text=text, citations=[]), completion_reason="partial")
+
+
 class _Run:
     def __init__(self, execution, request, frozen):
         self.ex = execution
@@ -67,6 +100,8 @@ class _Run:
         self.corrections = set()
         self.pending_corrections = set()
         self.tool_corrections = {}
+        # Recover the original request fragments behind each charged group.
+        self.omissions = {}
         self.repairs = group_execution.ArgumentRepairs()
         self.disabled = set()
         self.reported_limits = set()
@@ -94,11 +129,44 @@ class _Run:
             return chat_turn.unread()
         return chat_turn._gap() if missing and self.required else _limited()
 
+    def independent(self, node):
+        """Check the whole group after reconciling all of its reads, also on replay."""
+        if not self.compound or not any(
+            parent == node
+            and feedback["reason"] == "correction_exhausted"
+            and ("missing" in feedback or key in self.corrections)
+            for parent, feedback, key in self.feedback[self.sent_feedback :]
+        ):
+            return False
+        window = self._window(self.ex.plan_state())
+        goal = window.snapshot
+        if goal.get("declined") is None:
+            return False
+        # Each user instruction has its own host-matched receipt candidates.
+        # Completing one append says nothing about another file's append.
+        declined = {i for indices in goal["declined"].values() for i in indices}
+        if any(
+            not request["candidates"] and i not in declined
+            for i, request in enumerate(goal["required_effects"])
+        ):
+            return True
+        pending = tuple(
+            i["quote"]
+            for i in goal["items"]
+            if i["kind"] != "effect" and not completion._observed(i, window.facts)
+        )
+        # A prior correction of the group does not prove that every member
+        # ran. This continuation is for an independent action, not a new debit.
+        return bool(self._actionable(window, pending))
+
     def _progress(self, reason, missing=(), *, key=None, tool=None):
         key = key or self._correction_key(reason, missing)
         if key in self.corrections or key in self.pending_corrections:
             return False
         self.pending_corrections.add(key)
+        if reason == "incomplete" and missing:
+            self.omissions[key] = missing
+            self.missing = missing
         if reason not in {"incomplete", "needs_input"}:
             self.tool_corrections[key] = (tool, reason)
         self.problem = reason
@@ -125,20 +193,67 @@ class _Run:
                 return True
         return False
 
-    @staticmethod
-    def _assess(window, draft):
+    def _excerpt(self, short, long):
+        return short in long and self.prompt.find(short) == self.prompt.rfind(short)
+
+    def _tried(self, quote):
+        # The same exact fragment or a unique excerpt of it is still one
+        # omission. A repeated word may belong to another independent clause.
+        # Normalization is inside the current dispatch. Its keys settle
+        # immediately afterwards and must yield the same checkpoint on replay.
+        for key in self.omissions.keys() & (self.corrections | self.pending_corrections):
+            for prior in self.omissions[key]:
+                if quote == prior:
+                    return True
+                if self._excerpt(quote, prior) or self._excerpt(prior, quote):
+                    return True
+        return False
+
+    def _actionable(self, window, missing):
+        goal = window.snapshot
+        closed = set()
+        if goal.get("declined"):
+            # A refusal is final. Continue only distinct, declared non-write work.
+            allowed = {i["quote"] for i in goal["items"] if i["kind"] != "effect"}
+            closed.update(set(missing) - allowed)
+        if self.repairs.unread:
+            for tool, kind in group_execution.TARGET_READS.items():
+                targets = {
+                    i["quote"]: i["check"]
+                    for i in goal["items"]
+                    if i["kind"] == kind and not completion._observed(i, window.facts)
+                }
+                closed.update(self.repairs.stalled(self, tool, targets, window.facts))
+        return tuple(q for q in missing if q not in closed)
+
+    def _assess(self, window, draft):
         goal = window.snapshot | dict(
             answer=draft.get("text", ""),
             partial=draft.get("partial", False),
             insufficient=draft.get("kind") == "insufficient",
         )
-        return completion.assess(goal, window.facts, draft.get("review"))
+        decision = completion.assess(goal, window.facts, draft.get("review"))
+        if decision.reason == "work_missing" and decision.state == "continue":
+            declared = {i["quote"] for i in goal["items"]} & set(decision.missing)
+            missing = tuple(
+                q
+                for q in decision.missing
+                if q in declared or not any(self._excerpt(q, original) for original in declared)
+            )
+            fresh = tuple(q for q in self._actionable(window, missing) if not self._tried(q))
+            if fresh:
+                return replace(decision, missing=fresh)
+            return replace(decision, state="partial", missing=missing)
+        return decision
 
     def _completion_used(self, decision):
         return int(
             decision.reason == "work_missing"
-            and self._correction_key("incomplete", decision.missing)
-            in self.corrections | self.pending_corrections
+            and (
+                all(self._tried(q) for q in decision.missing)
+                or self._correction_key("incomplete", decision.missing)
+                in self.corrections | self.pending_corrections
+            )
         )
 
     def _normalize(self, proposal, window):
@@ -295,7 +410,6 @@ class _Run:
                 and decision.state == "continue"
                 and self._progress("incomplete", decision.missing)
             ):
-                self.missing = decision.missing or self.missing
                 return None
             if decision.state == "wait":
                 # Waits require a validated interaction, never permission inferred
@@ -303,6 +417,8 @@ class _Run:
                 return None if not repaired and self._progress("needs_input") else _limited()
             if self.repairs.unread and not draft.get("citations"):
                 return self.limited()
+            if decision.reason == "work_missing" and not cited_partial:
+                return _work_gap(window, decision.missing)
             if decision.state != "complete" and not cited_partial:
                 return chat_turn._gap() if draft.get("kind") == "insufficient" else self.limited()
             return self.host.finish(window, draft, step, unread=self.repairs.unread)
@@ -322,6 +438,22 @@ class _Run:
             return _limited()
         # Completed legacy single actions are read only through _restore_item.
         raise Failure("model_output_invalid")
+
+    def _relevant(self, fact):
+        """A new ID alone is not evidence for a different declared target."""
+        if fact.kind == "effect" or not self.items:
+            return True
+        for item in self.items:
+            kind, check = item["kind"], item["check"]
+            if kind == "file_slice" and fact.kind in {"file_slice", "file_list"}:
+                if any(f.get("path") == check for f in fact.data.get("files", (fact.data,))):
+                    return True
+            elif kind == fact.kind:
+                if kind == "directory" and check == (fact.data.get("name") or "*"):
+                    return True
+                if check in fact.refs or kind == "learning":
+                    return True
+        return False
 
     def _act(self, bound, node, *, historical=None, revision=None):
         result = historical or self.host.execute(bound, self.prompt, node)
@@ -345,6 +477,8 @@ class _Run:
                 self.exchange.take(None, None)
         entry = Observation(bound, fact, node, revision or self.revision)
         self.results.append(entry)
+        unresolved = self.repairs.unresolved.get(bound.tool, set())
+        before = len(unresolved)
         if entry.revision == self.revision:
             self.repairs.completed(self, bound.tool, fact)
         if fact.kind == "plan" and fact.complete:
@@ -355,14 +489,17 @@ class _Run:
             if len(plans) >= 2:
                 self.paused_plans.add(bound.tool)
                 self.problem = self.problem or "plan_needs_progress"
-        elif fact.status in {"found", "ok", "applied", "text"} and (
-            set(fact.refs) - self.confirmed or (fact.kind == "question" and fact.complete)
+        elif len(unresolved) < before or (
+            fact.status in {"found", "ok", "applied", "text"}
+            and set(fact.refs) - self.confirmed
+            and self._relevant(fact)
         ):
             self.confirmed.update(fact.refs)
             self.plans.clear()
             self.paused_plans.clear()
-        if fact.kind == "goal":
-            self.compound = fact.data.get("count", 0) > 1
+        if fact.kind == "goal" and fact.complete and entry.revision == self.revision:
+            self.items = bound.arguments["items"]
+            self.compound = len(self.items) > 1
         if fact.status in {"revoked", "denied", "invalid"}:
             self.disabled.add(bound.tool)
             self.problem = fact.status
@@ -485,7 +622,7 @@ class _Run:
                 else:
                     continued = True
             self.repairs.finish(self)
-            if latest and stop and not continued:
+            if latest and stop and not continued and not self.independent(node):
                 return stop
         if previous != self.ex.tid:
             self.prior = ()
@@ -575,6 +712,12 @@ class _Run:
             self.feedback,
             self.sent_feedback,
         )
+        if self.missing:
+            # Keep the original correction identity for replay. Only the live
+            # subset of that request can guide the next independent action.
+            active = self._actionable(window, self.missing)
+            if active != self.missing:
+                window = replace(window, packet=window.packet | {"missing": list(active)})
         materials = self.repairs.repair_materials(self, state.editions, window.feedback_keys)
         return replace(window, repair_materials=materials) if materials else window
 
@@ -620,7 +763,8 @@ class _Run:
         self.task = goal["task_id"]
         self.revision = goal["revision"]
         self.prompt = goal["current"]
-        self.compound = len(goal["items"]) > 1
+        self.items = goal["items"]
+        self.compound = len(self.items) > 1
         model = self.host.model
         supported = supports_native(model.route_id, model.model, model.config_revision)
         if history:
