@@ -12,9 +12,9 @@ from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL, stage_cap
 from study_route.tools import BoundTool, ToolInputInvalid, ToolRejected, interaction_tools
 from study_route.tools.catalog import ToolFact
 
-from . import completion
+from . import completion, group_execution
 from .chat_model import supports_native
-from .native import NativeCall, NativeExchange, unique_fields
+from .native import NativeExchange, unique_fields
 
 
 @dataclass(frozen=True)
@@ -62,13 +62,18 @@ class _Run:
         self.problem = None
         self.corrections = set()
         self.pending_corrections = set()
+        self.tool_corrections = set()
+        self.argument_keys = {}
+        self.exhausted_arguments = set()
         self.disabled = set()
         self.plans = {}
         self.paused_plans = set()
         self.confirmed = set()
         self.seen = set()
         self.exchange = NativeExchange()
-        self.pair = None
+        self.pairs = None
+        self.feedback = []
+        self.sent_feedback = 0
         self.number = 0
 
     def _correction_key(self, reason, missing):
@@ -80,11 +85,16 @@ class _Run:
         )
         return corrections.key(self.task, self.revision, stage, target, family)
 
-    def _progress(self, reason, missing=()):
-        key = self._correction_key(reason, missing)
+    def limited(self, *, missing=False):
+        return chat_turn._gap() if missing and self.required else _limited()
+
+    def _progress(self, reason, missing=(), *, key=None):
+        key = key or self._correction_key(reason, missing)
         if key in self.corrections or key in self.pending_corrections:
             return False
         self.pending_corrections.add(key)
+        if reason not in {"incomplete", "needs_input"}:
+            self.tool_corrections.add(key)
         self.problem = reason
         return True
 
@@ -124,6 +134,15 @@ class _Run:
             goal_revision=self.revision,
             source_required=self.required,
         )
+        if proposal.get("proposal_error") == "format":
+            return plan | dict(
+                proposal_error="format",
+                issue=dict(
+                    stage="native",
+                    reason="model_output_invalid",
+                    used=int(self._format_key() in self.corrections | self.pending_corrections),
+                ),
+            )
         if "text" in proposal:
             draft = _draft(proposal["text"])
             decision = self._assess(window, draft)
@@ -147,47 +166,10 @@ class _Run:
                     if start >= 0:
                         item["quote"] = [start, start + len(quote)]
             return plan | {"draft": draft}
-        call = NativeCall(**proposal["call"])
-        self.last_call = call
-        plan["native_id"] = call.call_id
-        definition = self.catalog.get(call.name)
-        if definition is None:
-            raise Failure("model_output_invalid")
-        context = window.host.bind_context()
-        try:
-            bound = self.catalog.bind(definition, call.arguments, context)
-        except ToolInputInvalid:
-            return plan | {"blocked": "invalid_arguments"}
-        except ToolRejected as exc:
-            # The adapter may ask a question. Its answer is never a result for
-            # the provider's rejected proposal, even when the host has a receipt.
-            self.last_call = None
-            self.exchange.take(None, None)
-            bound = interaction_tools.clarification(self.catalog, context, exc.question)
-            if bound is None:
-                return plan | {"blocked": exc.reason}
-            plan["rejected"] = exc.reason
-        if bound.tool == "ask_user" and context.view.neutral_question:
-            # Discard the original provider proposal as well as its raw options.
-            self.last_call = None
-            self.exchange.take(None, None)
-        if (
-            bound.tool in self.plans
-            and interaction_tools.plan_content(bound.arguments) in self.plans[bound.tool]
-        ):
-            return plan | {"blocked": "duplicate_plan", "tool": bound.tool}
-        if bound in self.prior:
-            return plan | {"blocked": "duplicate_read"}
-        if self._applied(bound):
-            return plan | {"blocked": "already_applied"}
-        return (
-            plan
-            | bound.plan_fields()
-            | dict(
-                binding_digest=bound.digest(),
-                source_required=self.required or bound.channel == "local",
-            )
-        )
+        return group_execution.prepare(self, proposal, plan)
+
+    def _format_key(self):
+        return corrections.key(self.task, self.revision, "proposal", "", "format")
 
     def _bind(self, plan, host):
         try:
@@ -199,7 +181,11 @@ class _Run:
         return bound
 
     def _accept(self, plan, step, window):
-        self.pair = None
+        self.pairs = None
+        if "proposal_error" in plan:
+            return None if self._progress("proposal_format", key=self._format_key()) else _limited()
+        if "items" in plan:
+            return group_execution.advance(self, plan, step, window)
         if cid := plan.get("native_id"):
             if cid in self.seen:
                 raise Failure("model_output_invalid")
@@ -242,11 +228,8 @@ class _Run:
             } and self._progress(blocked):
                 return None
             return _limited()
-        if not plan.get("native_id"):
-            raise Failure("model_output_invalid")
-        bound = self._bind(plan, window.host)
-        self.prior += (bound,)
-        return self._act(bound, task_inputs.key(self.ex.tid, step))
+        # Completed legacy single actions are read only through _restore_item.
+        raise Failure("model_output_invalid")
 
     def _act(self, bound, node, *, historical=None, revision=None):
         result = historical or self.host.execute(bound, self.prompt, node)
@@ -267,7 +250,7 @@ class _Run:
                 "delete",
             }:
                 self.results = self.host.retire(self.results, receipt)
-                self.last_call = None
+                self.exchange.take(None, None)
         entry = Observation(bound, fact, node, revision or self.revision)
         self.results.append(entry)
         if fact.kind == "plan" and fact.complete:
@@ -290,8 +273,6 @@ class _Run:
             self.disabled.add(bound.tool)
             self.problem = fact.status
             return None if self.compound else _limited()
-        if self.last_call is not None and fact.status != "rejected" and bound.channel != "write":
-            self.pair = (self.last_call, entry.observation)
         if fact.status in {"empty", "unavailable"}:
             if not self._progress(fact.kind + "_" + fact.status):
                 self.disabled.add(bound.tool)
@@ -303,7 +284,6 @@ class _Run:
             self.problem = None
 
     def _restore(self, history, recovery):
-        self.last_call = None
         previous = None
         charged = self.ex.spent_corrections()
         for i, row in enumerate(history):
@@ -321,7 +301,14 @@ class _Run:
                 self.number += 1
             if row["state"] != "completed" or row.get("invalidated"):
                 continue
+            self.sent_feedback = len(self.feedback)
             plan = decision_items.read(row["checkpoint"])
+            if i < len(history) - 1 and charged:
+                # Reconstruct the boundary at which a previous refusal used its
+                # single repair, even when a later independent action waited.
+                consumed = json.loads(row["checkpoint"]).get("correction_keys", ())
+                self.corrections.update(charged.intersection(consumed))
+                self.pending_corrections.difference_update(self.corrections)
             if plan.get("tool_protocol") != NATIVE_TOOL_PROTOCOL or not plan.get("goal_revision"):
                 raise Failure("model_output_invalid")
             node = task_inputs.key(tid, step)
@@ -332,23 +319,34 @@ class _Run:
             )
             # Re-evaluate a final single-item rejection exactly as before a
             # takeover. _accept records its ID and enforces the spent limit.
-            if live and here and i == len(history) - 1 and ("draft" in plan or plan.get("blocked")):
+            latest = live and here and i == len(history) - 1
+            if latest and ("draft" in plan or plan.get("blocked") or "proposal_error" in plan):
                 return self._accept(plan, step, self._window(self.ex.plan_state()))
             # IDs include unexecuted proposals and older grants. Facts do not.
             self.seen.update(child["native_id"] for child in row["children"])
+            if live and "proposal_error" in plan:
+                self._progress("proposal_format", key=self._format_key())
             if live and "draft" in plan:
                 if correction := plan.get("correction"):
                     self.missing = tuple(correction["missing"])
                     self._progress(correction["reason"], self.missing)
+            stop = None
+            continued = False
             for child in row["children"]:
                 outcome = self._restore_item(
                     row, child, node, live, recovery, plan["goal_revision"]
                 )
-                if outcome:
+                if outcome and outcome.wait is not None:
                     return outcome
+                if outcome:
+                    stop = outcome
+                else:
+                    continued = True
+            if latest and stop and not continued:
+                return stop
         if previous != self.ex.tid:
             self.prior = ()
-        self.pair = None
+        self.pairs = None
 
     def _restore_item(self, row, item, node, live, recovery, revision):
         if "slot" not in item:
@@ -361,6 +359,16 @@ class _Run:
                 # without fabricating receipts or asking a tool to replay a proposal.
                 skipped = {k: item[k] for k in ("ordinal", "native_id", "tool") if k in item}
                 self.ex.bind_item(row["step"], item["ordinal"], skipped | {"state": "skipped"})
+            if live and item.get("state") in ("pending", "skipped"):
+                self.feedback.append(
+                    (
+                        node,
+                        dict(ordinal=item["ordinal"], status="not_executed", reason="interrupted"),
+                    )
+                )
+            if live and item.get("state") == "blocked":
+                outcome, _ = group_execution.blocked(self, node, item)
+                return outcome
             if live and item.get("state", "blocked") == "blocked" and item.get("blocked"):
                 if item["blocked"] == "duplicate_plan":
                     self.paused_plans.add(item["tool"])
@@ -394,24 +402,40 @@ class _Run:
         ):
             return
         result = None
-        if row["turn_id"] != self.ex.tid or effect in recovery.applied:
+        if (
+            item["action_state"] == "completed"
+            or row["turn_id"] != self.ex.tid
+            or effect in recovery.applied
+        ):
             if item["action_state"] != "completed":
                 raise Failure("external_result_unknown")
             receipt = {k: item[k] for k in ("action_state", "result", "binding", "effect_id")}
             result = self.host.historical(row | receipt, bound)
             if result is None:
                 return
+            if result.wait is not None:
+                # Accepting the selection settles the question, not the handoff.
+                # Resume the existing slot under the original binding.
+                result = None
         return self._act(bound, node, historical=result, revision=revision)
 
     def _window(self, state):
         return self.host.window(
-            state, self.prior, self.results, self.required, self.missing, self.problem
+            state,
+            self.prior,
+            self.results,
+            self.required,
+            self.missing,
+            self.problem,
+            self.feedback,
+            self.sent_feedback,
         )
 
     def drive(self):
         goal, history, recovery = self.host.resume()
         self.task = goal["task_id"]
         self.revision = goal["revision"]
+        self.prompt = goal["current"]
         self.compound = len(goal["items"]) > 1
         model = self.host.model
         supported = supports_native(model.route_id, model.model, model.config_revision)
@@ -463,28 +487,27 @@ class _Run:
                     return _limited()
             step = ("plan." if tools else "answer.") + str(self.number)
             self.number += 1
-            self.last_call = None
+            if not tools:
+                # An answer-only request cannot ask to repair a tool action.
+                self.pending_corrections.difference_update(self.tool_corrections)
+            self.offered = frozenset(t.name for t in tools)
             plan = self.host.decide(
                 step,
                 window,
                 tools,
                 self.seen,
                 self.exchange,
-                self.pair,
+                self.pairs,
                 partial(self._normalize, window=window),
                 cap,
                 verify,
                 correction_keys=tuple(sorted(self.pending_corrections)),
             )
             self.ex.require_settled()
+            self.sent_feedback = len(self.feedback)
             if self.pending_corrections:
                 self.corrections.update(self.ex.spent_corrections())
                 self.pending_corrections.difference_update(self.corrections)
-            if plan.get("blocked") == "invalid_arguments":
-                used = self._correction_key("invalid_arguments", ()) in self.corrections
-                self.ex.record_issue(step, "bind", "invalid_arguments", int(used))
-            elif plan.get("rejected"):
-                self.ex.record_issue(step, "bind", "rejected")
             outcome = self._accept(plan, step, window)
             if outcome:
                 return outcome

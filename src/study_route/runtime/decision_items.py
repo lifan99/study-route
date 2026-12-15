@@ -69,6 +69,17 @@ def items(plan: dict) -> tuple[dict, ...]:
     """A legacy native call is its own item. Answers have no action positions."""
     if not isinstance(plan, dict):
         _invalid()
+    if "proposal_error" in plan:
+        if (
+            plan.keys() != {"tool_protocol", "goal_revision", "source_required", "proposal_error"}
+            or plan["tool_protocol"] != NATIVE_TOOL_PROTOCOL
+            or type(plan["goal_revision"]) is not int
+            or plan["goal_revision"] < 1
+            or type(plan["source_required"]) is not bool
+            or plan["proposal_error"] != "format"
+        ):
+            _invalid()
+        return ()
     if "items" not in plan:
         if "draft" in plan or plan.get("action") in ("answer", "clarify", "recommend_learning"):
             if {"slot", "native_id"} & plan.keys():
@@ -87,8 +98,7 @@ def items(plan: dict) -> tuple[dict, ...]:
     if (
         not isinstance(group, list)
         or not group
-        or {"draft", "slot", "blocked", "native_id", "channel", "arguments", "binding_digest"}
-        & plan.keys()
+        or plan.keys() - {"tool_protocol", "goal_revision", "source_required", "items"}
         or plan.get("tool_protocol") != NATIVE_TOOL_PROTOCOL
         or type(plan.get("goal_revision")) is not int
         or plan["goal_revision"] < 1
@@ -121,9 +131,20 @@ def items(plan: dict) -> tuple[dict, ...]:
                 _invalid()
             _binding(item)
         elif state == "blocked":
-            if item.keys() - _IDENTITY - {"blocked"}:
+            if item.keys() - _IDENTITY - {"blocked", "correction_key", "missing"}:
                 _invalid()
             _blocked(item)
+            if {"correction_key", "missing"} & item.keys():
+                key, missing = item.get("correction_key"), item.get("missing")
+                if (
+                    item["blocked"] != "invalid_arguments"
+                    or "tool" not in item
+                    or not isinstance(key, str)
+                    or not re.fullmatch("[0-9a-f]{64}", key)
+                    or not isinstance(missing, list)
+                    or not all(isinstance(f, str) and f for f in missing)
+                ):
+                    _invalid()
         elif state not in ("pending", "skipped") or item.keys() - _IDENTITY:
             _invalid()
     return tuple(group)

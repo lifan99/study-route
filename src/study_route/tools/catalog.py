@@ -43,7 +43,11 @@ class ToolRejected(ValueError):
 
 
 class ToolInputInvalid(ValueError):
-    """The model's tool name or arguments do not match the fixed definition."""
+    """Only names from the registered schema may be projected as missing fields."""
+
+    def __init__(self, message: str, *, missing: tuple[str, ...] = ()):
+        super().__init__(message)
+        self.missing = missing
 
 
 @dataclass(frozen=True)
@@ -385,7 +389,12 @@ class ToolCatalog:
         try:
             parsed = definition.parameters.model_validate(raw_arguments, strict=True)
         except ValidationError:
-            raise ToolInputInvalid("工具参数无效") from None
+            missing = tuple(
+                name
+                for name, field in definition.parameters.model_fields.items()
+                if field.is_required() and name not in raw_arguments
+            )
+            raise ToolInputInvalid("工具参数无效", missing=missing) from None
         try:
             normalized = definition.normalize(parsed, context)
         except (ToolRejected, ToolInputInvalid):

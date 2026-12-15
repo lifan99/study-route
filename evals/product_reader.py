@@ -3,7 +3,7 @@
 import json
 import sqlite3
 
-from study_route.runtime import interactions
+from study_route.runtime import decision_items, interactions
 from study_route.runtime.contracts import ToolResponse, WaitCard
 from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 from study_route.tools import BoundTool, ToolResult
@@ -234,6 +234,18 @@ def _decode(channel, value):
     return {"state": "unsupported"}
 
 
+def _single_decision(plan):
+    """Legacy and one-child decisions share validation. Never select a group prefix."""
+    if not isinstance(plan, dict) or plan.get("tool_protocol") != NATIVE_TOOL_PROTOCOL:
+        return None
+    clean = {k: v for k, v in plan.items() if k not in {"issue", "attempt", "correction_keys"}}
+    try:
+        (item,) = decision_items.items(clean)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return item | {"goal_revision": plan.get("goal_revision")}
+
+
 def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
     """Never open checkpoints after withdrawal. Only completed slots prove results."""
     actions, receipts = [], {}
@@ -274,7 +286,7 @@ def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
                     actions.append(
                         decision | dict(action="answer", correction="correction" in value)
                     )
-                elif _strings(value, "native_id"):
+                elif _strings(value := _single_decision(value), "native_id"):
                     if _strings(value, "rejected"):
                         decision["rejected_ref"] = call_reference(value["native_id"])
                         decision["reason"] = value["rejected"]
@@ -337,14 +349,17 @@ def quote_matches(db, editions, quote):
 def original_search(db, run, plan_step, slot):
     """Keep both fields bound to the same physical search checkpoint."""
     row = db.execute(
-        """SELECT checkpoint ->> '$.arguments.query', checkpoint ->> '$.native_id'
-        FROM runtime_calls WHERE turn_id=? AND step=? AND state='completed'
-        AND checkpoint ->> '$.tool'='search_materials' AND checkpoint ->> '$.slot'=?""",
-        (run, plan_step, slot),
+        """SELECT checkpoint FROM runtime_calls WHERE turn_id=? AND step=? AND state='completed'""",
+        (run, plan_step),
     ).fetchone()
-    if not row or not all(isinstance(v, str) and v.strip() for v in row):
-        raise ValueError("unavailable search checkpoint")
-    return tuple(row)
+    if row and row[0]:
+        plan = _single_decision(json.loads(row[0], object_pairs_hook=_object))
+        if plan and plan.get("tool") == "search_materials" and plan.get("slot") == slot:
+            query = plan["arguments"].get("query")
+            cid = plan.get("native_id")
+            if all(isinstance(v, str) and v.strip() for v in (query, cid)):
+                return query, cid
+    raise ValueError("unavailable search checkpoint")
 
 
 def call_keys(db, turn):

@@ -105,7 +105,7 @@ def test_delivery_from_activity(tmp_path: Path) -> None:
         repeated_writes = (
             db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] - actual_writes
         )
-        steps = db.execute("""SELECT json_extract(checkpoint,'$.native_id') AS cid,
+        steps = db.execute("""SELECT json_extract(checkpoint,'$.items[0].native_id') AS cid,
                               json_type(checkpoint,'$.draft') AS merged
                               FROM runtime_calls WHERE max_tokens>0 AND state='completed'
                               ORDER BY rowid""").fetchall()

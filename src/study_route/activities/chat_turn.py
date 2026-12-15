@@ -878,6 +878,7 @@ class NativeWindow:
     facts: tuple
     parents: tuple[str, ...]
     trimmed: bool
+    permitted_feedback: tuple[dict, ...] = ()
 
     @property
     def verify(self):
@@ -921,6 +922,27 @@ class NativeHost:
         ]
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
+    def resource(self, call, state):
+        """Identify a correction by an in-scope server ID, never by arbitrary model text."""
+        mid = call.arguments.get("material_id")
+        if call.name == "read_material_page" and isinstance(mid, str) and mid in state.editions:
+            return "material:" + mid
+        fid = call.arguments.get("file_id")
+        files = (self.frozen.get("tool_scope") or {}).get("files")
+        if call.name == "read_file" and files and isinstance(fid, str):
+            ex = self.execution
+            with closing(ex.open_db()) as db:
+                db.execute("BEGIN")
+                ex.review_goal(db)
+                row = db.execute(
+                    """SELECT file_id FROM workspace_files
+                       WHERE project_id=? AND seq<=? AND file_id=?""",
+                    (ex.pid, files["through"], fid),
+                ).fetchone()
+                if row:
+                    return "file:" + row[0]
+        return None
+
     def tools(self, state, prior, results, required, prompt):
         web = bool(self.frozen.get("web")) and _web_authorized_now(self.execution)
         public = self.ports.public_web(self.frozen)
@@ -948,7 +970,9 @@ class NativeHost:
             ),
         )
 
-    def window(self, state, prior, results, required, missing, problem):
+    def window(
+        self, state, prior, results, required, missing, problem, feedback=(), sent_feedback=0
+    ):
         from study_route.agent.completion import review_input
 
         from . import task_inputs
@@ -962,6 +986,7 @@ class NativeHost:
                 raise Failure("scope_changed")
         # A retired file can invalidate a search phrase, a summary or an earlier
         # question. Rebuild from live inputs, preserving only verified effects.
+        original_count = len(results)
         results = [
             r
             for r in results
@@ -1003,6 +1028,12 @@ class NativeHost:
         )
         if problem:
             packet["blocked"] = problem
+        # Earlier feedback can still authorize a complete in-memory pair.
+        # Only newly settled gaps belong in this decision's instructions.
+        allowed_feedback = tuple(item for node, item in feedback if node in recovery.reused)
+        fresh = [item for node, item in feedback[sent_feedback:] if node in recovery.reused]
+        if fresh:
+            packet["tool_feedback"] = fresh
 
         def review(facts):
             # Only validated declarations from live parent nodes can supply
@@ -1041,9 +1072,13 @@ class NativeHost:
         if len(encode_context(fitted)) > MAX_CONTEXT_CHARS:
             raise Failure("model_input_budget_exhausted")
         parents = tuple(r.node for r in results if r.node in recovery.reused)
-        return NativeWindow(
-            host, snapshot, fitted, facts, parents, fitted != packet or len(parents) != len(results)
+        trimmed = (
+            fitted != packet
+            or len(parents) != original_count
+            or len(allowed_feedback) != len(feedback)
+            or any(result.get("truncated") for result in fitted["tool_results"])
         )
+        return NativeWindow(host, snapshot, fitted, facts, parents, trimmed, allowed_feedback)
 
     def decide(
         self,
@@ -1052,7 +1087,7 @@ class NativeHost:
         tools,
         seen,
         exchange,
-        pair,
+        pairs,
         normalize,
         cap,
         verify,
@@ -1074,7 +1109,14 @@ class NativeHost:
                         seen=seen,
                         scope_revision=self.scope_revision(window.snapshot),
                         exchange=exchange,
-                        pair=None if window.trimmed else pair,
+                        registered=frozenset(t.name for t in self.catalog.definitions)
+                        if tools
+                        else frozenset(),
+                        pairs=None if window.trimmed else pairs,
+                        permitted_results=(
+                            *window.packet["tool_results"],
+                            *window.permitted_feedback,
+                        ),
                         reasoning_effort=self.frozen.get("reasoning_effort"),
                     ),
                     max_tokens=max_tokens,
@@ -1082,12 +1124,18 @@ class NativeHost:
                     on_usage=on_usage,
                 )
             except ModelFailure as exc:
+                if tools and exc.issue == "proposal/format":
+                    # Only the gateway can settle this attempt. The loop requires
+                    # that settlement before offering a fresh decision.
+                    return normalize({"proposal_error": "format"})
                 raise Failure(
                     "external_result_unknown"
                     if exc.reason == "model_result_unknown"
                     else exc.reason,
                     stage="native",
                 ) from None
+            if not tools and "text" not in proposal:
+                raise Failure("model_output_invalid", stage="native")
             if proposal.get("state") == "waiting_model":
                 raise Failure("model_configuration")
             return normalize(proposal)
@@ -1159,7 +1207,7 @@ class NativeHost:
         ]
 
     def historical(self, row, bound):
-        """Read a previous segment's receipt. No replay of a tool or earlier approval."""
+        """Read a completed receipt. No replay of a tool or earlier approval."""
         from study_route.runtime import interactions
         from study_route.tools import ToolResult
 
@@ -1202,7 +1250,13 @@ class NativeHost:
                 ):
                     raise Failure("scope_changed")
                 return ToolResult(
-                    "write", status=raw["status"], receipt=receipt, effect_id=row["effect_id"]
+                    "write",
+                    status=raw["status"],
+                    receipt=receipt,
+                    effect_id=row["effect_id"],
+                    refs=("declined:" + row["effect_id"],)
+                    if raw.get("declined") and raw["status"] == "rejected"
+                    else (),
                 )
             if bound.channel == "interaction":
                 if "handoff" in raw:
@@ -1212,6 +1266,10 @@ class NativeHost:
                         != json.loads(row["checkpoint"])["goal_revision"]
                     ):
                         raise Failure("model_output_invalid")
+                    if wait := raw["handoff"].get("wait"):
+                        if tid != ex.tid or bound.tool != "resume_learning":
+                            raise Failure("model_output_invalid")
+                        return ToolResult("interaction", wait=wait)
                     return ToolResult("interaction", information=raw["handoff"])
                 if raw.get("binding"):
                     args = bound.plan_arguments
@@ -1236,6 +1294,17 @@ class NativeHost:
                         },
                     )
                 return None
+            if bound.channel == "external":
+                if tid != ex.tid:
+                    return None
+                if not self.ports.web_authorized(db, ex.pid, tid):
+                    raise Failure("scope_changed")
+                return ToolResult(
+                    "external",
+                    receipt=raw,
+                    status=raw["status"],
+                    information={"reason": raw["reason"]} if "reason" in raw else {},
+                )
             if bound.channel == "local":
                 return ToolResult(
                     "local",

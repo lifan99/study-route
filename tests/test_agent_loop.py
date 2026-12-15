@@ -261,12 +261,18 @@ def test_call_id_reused_across_turns(tmp_path):
     pid, _, _ = setup(tmp_path, None)
     fid = seed(tmp_path, pid, "笔记.md", "内容")
     script = NativeScript(
-        [call("id", "list_files"), call("id", "write_file", operation="delete", path="笔记.md")]
+        [
+            call("id", "list_files"),
+            call("id", "write_file", operation="delete", path="笔记.md"),
+            answer("只有一份文件。"),
+        ]
     )
     with chat_client(tmp_path, base(pid), script=script) as client:
         run = submit(client, base(pid), spec("reuse", "列出文件"))
-        page = observed(client, run, "failed")
-        assert page["usage"]["total_tokens"] == 36
+        page = observed(client, run, "completed")
+        assert page["usage"]["total_tokens"] == 54
+        assert facts(script.requests[-1])["blocked"] == "proposal_format"
+        assert len(script.requests[-1]["messages"]) == 2
         assert client.get(item(pid, fid)).text == "内容"
     with closing(connect(tmp_path)) as db:
         assert (
@@ -619,6 +625,7 @@ def test_reused_id_after_reopening_never_pairs_an_approval(tmp_path):
         [
             call("id", "ask_user", **ask()["arguments"]),
             call("id", "write_file", operation="create", path="笔记.md", content="不能执行"),
+            call("id", "write_file", operation="create", path="笔记.md", content="也不能执行"),
         ]
     )
     with chat_client(tmp_path, base(pid), script=script) as client:
@@ -627,8 +634,9 @@ def test_reused_id_after_reopening_never_pairs_an_approval(tmp_path):
     with chat_client(tmp_path, base(pid), script=script) as client:
         resume(tmp_path, pid)
         client.post(run + "/tool-response", json=reply(card)).raise_for_status()
-        page = observed(client, run, "failed")
-        assert page["usage"]["total_tokens"] == 36
+        page = observed(client, run, "completed")
+        assert page["reason"] == "partial" and page["usage"]["total_tokens"] == 54
+        assert facts(script.requests[-1])["blocked"] == "proposal_format"
     assert len(script.requests[-1]["messages"]) == 2
     with closing(connect(tmp_path)) as db:
         assert db.execute("select count(*) from runtime_effects").fetchone()[0] == 0
@@ -1364,7 +1372,7 @@ def test_rejected_search_asks_once_and_only_uses_the_confirmed_terms(tmp_path):
     assert again["messages"][-1]["tool_call_id"] == "yes"
     with closing(connect(tmp_path)) as db:
         row = db.execute("SELECT checkpoint FROM runtime_calls WHERE step='plan.0'").fetchone()
-        assert json.loads(row[0])["rejected"] == "web_search_not_allowed"
+        assert json.loads(row[0])["items"][0]["rejected"] == "web_search_not_allowed"
         assert "PrivateMarker" not in row[0]
         assert db.execute("SELECT count(*) FROM runtime_waits").fetchone()[0] == 1
 

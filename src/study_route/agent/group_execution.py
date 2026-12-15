@@ -1,0 +1,221 @@
+"""Advance one provider decision. Only the host binds slots or supplies feedback."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from study_route.activities import task_inputs
+from study_route.runtime import corrections, decision_items
+from study_route.runtime.gateway import Failure, Outcome
+from study_route.tools import ToolInputInvalid, ToolRejected, interaction_tools
+
+from .native import NativeCall
+
+if TYPE_CHECKING:
+    from study_route.activities.chat_turn import NativeWindow
+
+    from .loop import _Run
+
+
+def prepare(run: _Run, proposal, plan):
+    """Only IDs and positions can survive an interruption before binding."""
+    run.calls = tuple(NativeCall(**item) for item in proposal["calls"])
+    run.denied = frozenset(proposal["denied"])
+    plan["items"] = [
+        dict(ordinal=i, native_id=call.call_id, state="pending") for i, call in enumerate(run.calls)
+    ]
+    decision_items.items(plan)
+    if any(call.call_id in run.seen or not run.catalog.get(call.name) for call in run.calls):
+        raise Failure("model_output_invalid")
+    return plan
+
+
+def _argument_key(run, call, state):
+    target = run.host.resource(call, state)
+    fallback = run._correction_key("invalid_arguments", ())
+    previous = run.argument_keys.get(call.name)
+    # Dropping an ID on the repair request cannot turn a known omission
+    # into a new anonymous one. Different verified targets stay independent.
+    if previous in run.corrections and (not target or previous == fallback):
+        return previous
+    if not target:
+        return fallback
+    return corrections.key(run.task, run.revision, "bind", call.name + ":" + target, "arguments")
+
+
+def _binding(run, call, item, state, host, after_read):
+    def refused(reason, **extra):
+        return item | dict(state="blocked", blocked=reason, **extra), None
+
+    definition = run.catalog.get(call.name)
+    if item["ordinal"] in run.denied or call.name not in run.offered:
+        return refused("tool_not_visible")
+    if not state.remaining_actions:
+        return refused("budget_exhausted")
+    if definition.channel == "local" and not state.remaining_searches:
+        return refused("budget_exhausted")
+    if (
+        not definition.visible(host.view)
+        or call.name in run.disabled
+        or call.name in run.paused_plans
+    ):
+        return refused("tool_not_visible")
+    if after_read and definition.channel == "write":
+        # A draft proposed before any of these results was observed cannot
+        # attest to the contents of this decision's reads.
+        return refused("needs_results")
+    if (
+        run.exhausted_arguments
+        and call.name in run.argument_keys
+        and _argument_key(run, call, state) in run.exhausted_arguments
+    ):
+        return refused("correction_exhausted")
+    context = host.bind_context()
+    try:
+        bound = run.catalog.bind(definition, call.arguments, context)
+    except ToolInputInvalid as exc:
+        return refused(
+            "invalid_arguments",
+            tool=call.name,
+            correction_key=_argument_key(run, call, state),
+            missing=list(exc.missing),
+        )
+    except ToolRejected as exc:
+        bound = interaction_tools.clarification(run.catalog, context, exc.question)
+        if bound is None or bound.tool not in run.offered:
+            return refused(exc.reason)
+        item = item | {"rejected": exc.reason}
+    if (
+        bound.tool in run.plans
+        and interaction_tools.plan_content(bound.arguments) in run.plans[bound.tool]
+    ):
+        return refused("duplicate_plan", tool=bound.tool)
+    if bound in run.prior:
+        return refused("duplicate_read")
+    if run._applied(bound):
+        return refused("already_applied")
+    if bound.channel == "external" and not state.remaining_external:
+        return refused("budget_exhausted")
+    return item | bound.plan_fields() | dict(state="bound", binding_digest=bound.digest()), bound
+
+
+def blocked(run: _Run, node, item):
+    """The same recorded rejection must make the same decision after a takeover."""
+    reason = item["blocked"]
+    feedback = dict(ordinal=item["ordinal"], status="not_executed", reason=reason)
+    retry = False
+    if reason == "invalid_arguments":
+        if "correction_key" in item:
+            definition = run.catalog.get(item["tool"])
+            if (
+                not definition
+                or not set(item["missing"]) <= definition.parameters.model_fields.keys()
+            ):
+                raise Failure("model_output_invalid")
+            feedback["missing"] = item["missing"]
+            key = item["correction_key"]
+            run.argument_keys[item["tool"]] = key
+            if key in run.corrections:
+                run.exhausted_arguments.add(key)
+                feedback["reason"] = "correction_exhausted"
+        retry = run._progress(reason, key=item.get("correction_key"))
+    elif reason == "duplicate_plan":
+        run.paused_plans.add(item["tool"])
+        retry = True
+    elif reason == "duplicate_read" and run.problem and not run.compound:
+        run.feedback.append((node, feedback))
+        return run.limited(missing=True), feedback
+    elif reason in {"duplicate_read", "already_applied"}:
+        retry = run._progress(reason)
+    elif reason in {"needs_results", "budget_exhausted"}:
+        retry = True
+    elif reason not in {
+        "tool_not_visible",
+        "web_search_not_allowed",
+        "local_search_not_allowed",
+        "correction_exhausted",
+    }:
+        raise Failure("model_output_invalid")
+    run.problem = reason
+    run.feedback.append((node, feedback))
+    safe_pair = reason in {
+        "invalid_arguments",
+        "duplicate_plan",
+        "duplicate_read",
+        "budget_exhausted",
+    }
+    return (None if retry else run.limited()), (feedback if safe_pair else None)
+
+
+def advance(run: _Run, plan: dict, step: str, window: NativeWindow) -> Outcome | None:
+    """Bind, authorize and account for each position before inspecting the next one."""
+    group = decision_items.items(plan)
+    node = task_inputs.key(run.ex.tid, step)
+    run.seen.update(item["native_id"] for item in group)
+    pairs = []
+    stop = None
+    continued = False
+    after_read = False
+    for call, item in zip(run.calls, group, strict=True):
+        state = run.ex.plan_state()
+        host = run.host.tools(state, run.prior, run.results, run.required, run.prompt)
+        if window.host.web_authorized and not host.web_authorized:
+            raise Failure("scope_changed")
+        child, bound = _binding(run, call, item, state, host, after_read)
+        run.ex.bind_item(step, item["ordinal"], child)
+        # A failed or disabled read is not evidence either. The model must
+        # see what happened before asking to publish a dependent draft.
+        if run.catalog.get(call.name).channel in {"read", "local", "external"}:
+            after_read = True
+        if bound is None:
+            reason = child["blocked"]
+            if reason == "invalid_arguments":
+                used = child["correction_key"] in run.corrections
+                run.ex.record_issue(step, "bind", reason, int(used))
+            elif reason == "tool_not_visible":
+                run.ex.record_issue(step, "bind", "rejected")
+            outcome, feedback = blocked(run, node, child)
+            if feedback is not None:
+                pairs.append((call, feedback))
+        else:
+            if "rejected" in child:
+                run.ex.record_issue(step, "bind", "rejected")
+            run.prior += (bound,)
+            outcome = run._act(bound, node)
+            if outcome and outcome.wait is not None:
+                # The waiting operation keeps its binding. The raw tail and
+                # any provider history disappear with this execution.
+                run.ex.bind_item(step, item["ordinal"], child | {"state": "waiting"})
+                return outcome
+            entry = run.results[-1]
+            if entry.node != node or entry.bound.slot != child["slot"]:
+                raise Failure("external_result_unknown")
+            if entry.fact.kind == "goal" and entry.fact.complete:
+                # A declaration may add requirements but cannot replace the user's revision.
+                snapshot = run._window(run.ex.plan_state()).snapshot
+                if snapshot["revision"] != run.revision:
+                    raise Failure("scope_changed")
+                run.prompt = snapshot["current"]
+                run.compound = len(snapshot["items"]) > 1
+            if entry.fact.status == "revoked":
+                raise Failure("scope_changed")
+            if (
+                bound.channel != "write"
+                and "rejected" not in child
+                and entry.fact.status not in {"invalid", "denied", "rejected"}
+                and not (bound.tool == "ask_user" and host.view.neutral_question)
+            ):
+                pairs.append((call, entry.observation))
+        if outcome:
+            stop = outcome
+        else:
+            continued = True
+    if len(pairs) == len(group):
+        run.pairs = tuple(pairs)
+    else:
+        run.exchange.take(None, None)
+    if not continued:
+        if all(i in run.denied for i in range(len(group))):
+            raise Failure("model_output_invalid", stage="native")
+        return stop
+    return None

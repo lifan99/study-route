@@ -259,17 +259,39 @@ def test_delivery_native_and_binding_are_distinct(tmp_path):
         [
             call("ok", "search_materials", unexpected="PRIVATE"),
             call("", "search_materials", query="PRIVATE"),
+            # The first ID remains consumed even though its parameters failed.
+            call("ok", "search_materials", query="PRIVATE"),
         ]
     )
     with chat_client(tmp_path, url, mids, script=script) as c:
         run = submit(c, url, spec("invalid", "index", material_ids=mids))
-        page = observed(c, run, "failed")
-        assert page["reason"] == "model_output_invalid" and len(script.requests) == 2
+        page = observed(c, run, "completed")
+        detail = c.get(run.replace("/runs/activity/", "/activities/")).raise_for_status().json()
+        assert page["reason"] == "partial" and len(script.requests) == 3
+        assert page["usage"]["total_tokens"] == 54
+        assert len(script.requests[-1]["messages"]) == 2
+        assert "PRIVATE" not in str((page, detail, script.requests[-1]))
+    with closing(connect(tmp_path)) as db:
+        tid = run.rsplit("/", 1)[1]
+        assert not db.execute(
+            "SELECT 1 FROM runtime_calls WHERE turn_id=? AND step GLOB 'search.*'", (tid,)
+        ).fetchone()
+        charges = [
+            json.loads(keys)
+            for (keys,) in db.execute(
+                """SELECT correction_keys FROM runtime_call_attempts
+                   WHERE turn_id=? AND state='settled' ORDER BY rowid""",
+                (tid,),
+            )
+        ]
+        assert [len(keys) for keys in charges] == [0, 1, 1] and charges[1] != charges[2]
     records = _delivery_issues(tmp_path, run)
     assert [(step, issue["stage"]) for step, issue in records] == [
         ("plan.0", "bind"),
         ("plan.1", "native"),
+        ("plan.2", "native"),
     ]
+    assert [issue["used"] for _, issue in records] == [0, 0, 1]
     assert "PRIVATE" not in str(records)
 
 
