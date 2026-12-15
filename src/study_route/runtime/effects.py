@@ -910,7 +910,10 @@ def declined_files(db, pid, tid, revision, ports) -> dict[str, list[int]] | None
 def obligations(db, task_id, revision, prompt):
     """Return private receipt links. Only live ToolFacts can redeem these links."""
     requests = _requirements(prompt)
-    required = [dict(quote=r["quote"], operation=r["operation"], candidates=[]) for r in requests]
+    required = [
+        dict(quote=r["quote"], area=r["area"], operation=r["operation"], candidates=[])
+        for r in requests
+    ]
     rows = db.execute(
         """SELECT e.*,c.checkpoint,u.answer FROM agent_task_turns a JOIN runtime_effects e USING(turn_id)
            JOIN runtime_calls c USING(turn_id,step)

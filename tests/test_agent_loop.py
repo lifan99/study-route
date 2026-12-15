@@ -1674,7 +1674,7 @@ def test_stalled_item_same_operation_on_another_file_is_still_pending(tmp_path):
     assert len(script.requests) == 5 and len(charges(tmp_path)) == 1
 
 
-@pytest.mark.parametrize("repeat", ["same_read", "invalid_arguments", "stuck"])
+@pytest.mark.parametrize("repeat", ["same_read", "invalid_arguments", "unrelated_file", "stuck"])
 def test_stalled_item_completed_file_never_blocks_its_sibling(tmp_path, repeat):
     from test_group_execution import batch, charges, reads
     from test_workspace_files import seed
@@ -1682,15 +1682,16 @@ def test_stalled_item_completed_file_never_blocks_its_sibling(tmp_path, repeat):
     pid, _, _ = setup(tmp_path, None)
     a, b = [seed(tmp_path, pid, k + ".md", "内容" + k) for k in "AB"]
     goals = [dict(quote=q, kind="file_slice", check=q) for q in ("A.md", "B.md")]
-    args = {} if repeat == "invalid_arguments" else {"version": 1}
+    target = seed(tmp_path, pid, "C.md", "丙") if repeat == "unrelated_file" else a
+    args = {} if repeat in {"invalid_arguments", "unrelated_file"} else {"version": 1}
     script = NativeScript(
         [
             batch(
                 call("declare", "declare_goal", items=goals),
                 call("a", "read_file", file_id=a, version=1),
             ),
-            call("a2", "read_file", file_id=a, **args),
-            call("a3", "read_file", file_id=a, **args),
+            call("a2", "read_file", file_id=target, **args),
+            call("a3", "read_file", file_id=target, **args),
             *([call("a4", "read_file", file_id=a, **args)] if repeat == "stuck" else []),
             call("b", "read_file", file_id=b, version=1),
             review("A.md", "B.md"),
@@ -1700,6 +1701,9 @@ def test_stalled_item_completed_file_never_blocks_its_sibling(tmp_path, repeat):
         run = submit(client, base(pid), spec("remaining", "读 A.md 和 B.md"))
         observed(client, run, "completed")
     assert [len(group) for group in charges(tmp_path)] == [1]
+    if repeat == "unrelated_file":
+        # Resolving B privately is not permission to disclose its identity.
+        assert b not in json.dumps(script.requests[3])
     if repeat == "stuck":
         assert len(script.requests) == 4 and reads(tmp_path) == [("read.1", a)]
     else:
@@ -1733,3 +1737,105 @@ def test_stalled_item_overlapping_missing_sets_restore_only_the_last_charge(tmp_
         assert observed(client, run, "completed")["reason"] == "partial"
     assert charges(tmp_path) == before and len(script.requests) == 4
     assert facts(script.requests[-1])["missing"] == ["选择教材"]
+
+
+@pytest.mark.parametrize("independent", [False, True])
+def test_stalled_item_excerpt_positions_after_takeover(tmp_path, independent):
+    from test_group_execution import charges
+    from test_tool_waits import ask, reply
+
+    pid, _, _ = setup(tmp_path, None)
+    prompt = "开始整理甲计划，整理乙计划" + ("，再列计划" if independent else "")
+    script = NativeScript(
+        [
+            review("开始", missing=["整理甲计划", "整理乙计划"]),
+            call("ask", "ask_user", **ask()["arguments"]),
+            review("开始", missing=["计划"]),
+            review("开始", "计划"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("positions", prompt))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        spent = charges(tmp_path)
+        assert [len(group) for group in spent] == [1]
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        resume(tmp_path, pid)
+        client.post(run + "/tool-response", json=reply(card)).raise_for_status()
+        page = observed(client, run, "completed")
+    if independent:
+        assert len(script.requests) == 4 and len(charges(tmp_path)) == 2
+        assert facts(script.requests[-1])["missing"] == ["计划"]
+    else:
+        assert len(script.requests) == 3 and charges(tmp_path) == spent
+        assert page["reason"] == "partial"
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_repair_only_unfinished_reads(tmp_path, complete):
+    from test_group_execution import charges, reads
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    a, b = [seed(tmp_path, pid, k + ".md", "内容" + k) for k in "AB"]
+    paths = ["A.md", "B.md"]
+    goals = [dict(quote=q, kind="file_slice", check=q) for q in paths]
+    script = NativeScript(
+        [
+            call("declare", "declare_goal", items=goals),
+            review(missing=paths),
+            call("a", "read_file", file_id=a, version=1, limit=10 if complete else 1),
+            call("b", "read_file", file_id=b, version=1),
+            review(*paths),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("pending-reads", "通读 A.md 和 B.md"))
+        observed(client, run, "completed")
+    assert facts(script.requests[2])["missing"] == paths
+    assert facts(script.requests[3])["missing"] == (["B.md"] if complete else paths)
+    assert reads(tmp_path) == [("read.1", a), ("read.2", b)]
+    assert [len(group) for group in charges(tmp_path)] == [1]
+
+
+@pytest.mark.parametrize(
+    "quote,operation,other_tool",
+    [
+        ("追加到B.md", "append", False),
+        ("删除文件B.md", "delete", False),
+        ("删除记忆B.md", "delete", True),
+    ],
+)
+def test_stalled_item_disabled_write_checks_remaining_area(tmp_path, quote, operation, other_tool):
+    from test_group_execution import batch, charges, reads
+    from test_workspace_files import item, seed
+
+    pid, _, _ = setup(tmp_path, None)
+    a, b = [seed(tmp_path, pid, k + ".md", "内容" + k) for k in "AB"]
+    goals = [
+        dict(quote="A.md", kind="file_slice", check="A.md"),
+        dict(quote=quote, kind="effect", check=operation),
+    ]
+    script = NativeScript(
+        [
+            batch(
+                call("declare", "declare_goal", items=goals),
+                call("done", "read_file", file_id=a, version=1),
+            ),
+            call("bad", "write_file", operation="append", path="B.md"),
+            call("again", "write_file", path="B.md", content="乙"),
+            answer("暂未完成"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("write-disabled", "通读 A.md，" + quote, memory=True))
+        page = observed(client, run, "completed")
+        assert client.get(item(pid, b)).raise_for_status().text == "内容B"
+        assert page["reason"] == "partial" and not page["chat_runtime"].get("effects")
+    assert reads(tmp_path) == [("read.1", a)]
+    assert len(script.requests) == (4 if other_tool else 3)
+    assert len(charges(tmp_path)) == 1
+    assert all("required_effects" not in facts(request) for request in script.requests)
+    if other_tool:
+        offered = {t["function"]["name"] for t in script.requests[-1]["tools"]}
+        assert "write_file" not in offered and "write_memory" in offered

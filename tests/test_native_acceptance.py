@@ -1523,3 +1523,40 @@ def test_repair_only_unfinished_declined_creation_does_not_claim_an_original(tmp
         assert page["reason"] == "partial" and not page["chat_runtime"].get("effects")
         assert "原文件" not in output(client, run)["text"]
     assert len(script.requests) == 2
+
+
+@pytest.mark.parametrize("declaration", ["untyped", "answer", "retired"])
+def test_gap_hides_file_title_after_revocation(tmp_path, declaration):
+    from test_agent_loop import append
+    from test_workspace_files import set_access
+
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid, "私有标题.md", "内部")
+    prompt = "查阅私有标题.md，整理计划" if declaration == "answer" else "私有标题，整理计划"
+    actions = []
+    if declaration == "retired":
+        fid = seed(tmp_path, pid, "笔记.md", "起点")
+        prompt = "请追加到笔记.md，" + prompt
+        actions.append(call("read", "read_file", file_id=fid, version=1))
+    if declaration != "untyped":
+        goals = [dict(quote="私有标题", kind="answer", check="标题")]
+        actions.append(call("declare", "declare_goal", items=goals))
+    if declaration == "retired":
+        actions.append(append("save"))
+    script = NativeScript(actions + [review("整理计划", missing=["私有标题"])] * 2)
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("private-gap", prompt))
+        if declaration == "retired":
+            card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+            client.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        assert observed(client, run, "completed")["reason"] == "partial"
+        packet = facts(script.requests[-1])
+        assert packet["missing"] == ["私有标题"]
+        if declaration == "retired":
+            assert packet["items"] == [dict(quote="私有标题")]
+        saved = output(client, run)["text"]
+        set_access(client, pid, False)
+        page = client.get(base(pid) + "/chats/private-chat").raise_for_status().json()
+        shown = page["messages"][0]["text"]
+        assert shown is None or "私有标题" not in shown
+        assert "私有标题" not in saved

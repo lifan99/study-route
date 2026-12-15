@@ -61,28 +61,26 @@ class ArgumentRepairs:
         # for a requested read, even without a formal goal declaration.
         return any(self.unresolved.get(tool) for tool in TARGET_READS)
 
-    def stalled(self, run, tool, targets, facts):
-        """Match charged identities to live read targets, never to sibling positions."""
+    def stalled(self, run, tool, targets, window):
+        """One exhausted identity cannot close an unidentified sibling."""
         exhausted = self.unresolved.get(tool, set()) & self.exhausted
         if not exhausted or not targets:
             return set()
-        known = {}
-        for fact in facts:
-            if tool == "read_file" and fact.kind in {"file_slice", "file_list"}:
-                for f in fact.data.get("files", (fact.data,)):
-                    if f.get("path") and f.get("file_id"):
-                        known[f["path"]] = _key(run, tool, "file:" + f["file_id"])
-            elif tool == "read_material_page" and fact.kind == "material_page":
-                if page := fact.data.get("page_ref"):
+        if tool == "read_file":
+            known = {path: "file:" + fid for path, fid in window.file_targets.items()}
+        else:
+            # A material ID can match the original scoped rejection directly.
+            # A passage reference needs a live page fact linking it to that ID.
+            known = {ref: ref for ref in targets.values() if ref.startswith("material:")}
+            for fact in window.facts:
+                if fact.kind == "material_page" and (page := fact.data.get("page_ref")):
                     for ref in fact.refs:
-                        known[ref] = _key(run, tool, "material:" + page["material_id"])
-        closed = {q for q, target in targets.items() if known.get(target) in exhausted}
-        unknown = {q for q, target in targets.items() if target not in known}
-        # An opaque refusal may not identify a name in this window. Until
-        # every remaining target has stalled, leave the tool available.
-        if len(exhausted - set(known.values())) >= len(unknown):
-            closed.update(unknown)
-        return closed
+                        known[ref] = "material:" + page["material_id"]
+        return {
+            q
+            for q, target in targets.items()
+            if target in known and _key(run, tool, known[target]) in exhausted
+        }
 
     def key(self, run, call, state):
         tool = call.name

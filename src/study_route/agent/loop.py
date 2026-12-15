@@ -1,6 +1,7 @@
 """One decision at a time. The activity supplies windows, the runtime owns all effects."""
 
 import json
+import re
 from dataclasses import dataclass, replace
 from functools import partial
 
@@ -68,6 +69,8 @@ def _work_gap(window, missing):
             completion_reason="partial",
             declined=goal["declined"],
         )
+    # Do not persist a retired declaration or a model-selected filename fragment.
+    clauses = {c.strip() for c in re.split(r"[，。；、,;！!\n]", goal["current"])}
     labels = []
     for quote in missing:
         if quote not in goal["current"]:
@@ -75,7 +78,12 @@ def _work_gap(window, missing):
         kind = next((i.get("kind") for i in window.packet["items"] if i["quote"] == quote), None)
         if kind == "file_slice":
             labels.append("文件内容核对")
-        elif kind in (None, "answer") and len(quote) <= 40 and quote.isalpha():
+        elif (
+            kind == "answer"
+            and len(quote) <= 40
+            and quote.isalpha()
+            and all(c.isalpha() and c.endswith(quote) for c in clauses if quote in c)
+        ):
             labels.append(f"「{quote}」")
         else:
             labels.append("所要求的交付项")
@@ -138,22 +146,28 @@ class _Run:
             for parent, feedback, key in self.feedback[self.sent_feedback :]
         ):
             return False
-        window = self._window(self.ex.plan_state())
+        state = self.ex.plan_state()
+        window = self._window(state)
         goal = window.snapshot
         if goal.get("declined") is None:
             return False
         # Each user instruction has its own host-matched receipt candidates.
         # Completing one append says nothing about another file's append.
         declined = {i for indices in goal["declined"].values() for i in indices}
-        if any(
-            not request["candidates"] and i not in declined
-            for i, request in enumerate(goal["required_effects"])
-        ):
-            return True
+        available = {t.name for t in self._tools(state, window)}
+        for i, request in enumerate(goal["required_effects"]):
+            tool = "write_file" if request["area"] == "file" else "write_memory"
+            if tool in available and not request["candidates"] and i not in declined:
+                return True
+        unavailable = {
+            kind for name, kind in group_execution.TARGET_READS.items() if name not in available
+        }
         pending = tuple(
             i["quote"]
             for i in goal["items"]
-            if i["kind"] != "effect" and not completion._observed(i, window.facts)
+            if i["kind"] != "effect"
+            and i["kind"] not in unavailable
+            and not completion._observed(i, window.facts)
         )
         # A prior correction of the group does not prove that every member
         # ran. This continuation is for an independent action, not a new debit.
@@ -193,21 +207,35 @@ class _Run:
                 return True
         return False
 
-    def _excerpt(self, short, long):
-        return short in long and self.prompt.find(short) == self.prompt.rfind(short)
+    def _covered(self, quote, clauses):
+        """Every occurrence must be contained in an already identified clause."""
+        if quote in clauses:
+            return True
+        longer = [c for c in clauses if quote in c]
+        start = self.prompt.find(quote)
+        if not longer or start < 0:
+            return False
+        while start >= 0:
+            end = start + len(quote)
+            # A containing clause starts no later than start and ends no earlier
+            # than end. Include overlapping occurrences of the same fragment.
+            if not any(
+                self.prompt.find(c, max(0, end - len(c)), start + len(c)) >= 0 for c in longer
+            ):
+                return False
+            start = self.prompt.find(quote, start + 1)
+        return True
 
     def _tried(self, quote):
-        # The same exact fragment or a unique excerpt of it is still one
-        # omission. A repeated word may belong to another independent clause.
-        # Normalization is inside the current dispatch. Its keys settle
-        # immediately afterwards and must yield the same checkpoint on replay.
-        for key in self.omissions.keys() & (self.corrections | self.pending_corrections):
-            for prior in self.omissions[key]:
-                if quote == prior:
-                    return True
-                if self._excerpt(quote, prior) or self._excerpt(prior, quote):
-                    return True
-        return False
+        # Include the current dispatch so normalization and replay agree.
+        attempted = {
+            prior
+            for key in self.omissions.keys() & (self.corrections | self.pending_corrections)
+            for prior in self.omissions[key]
+        }
+        return self._covered(quote, attempted) or any(
+            self._covered(prior, (quote,)) for prior in attempted if prior in quote
+        )
 
     def _actionable(self, window, missing):
         goal = window.snapshot
@@ -223,7 +251,7 @@ class _Run:
                     for i in goal["items"]
                     if i["kind"] == kind and not completion._observed(i, window.facts)
                 }
-                closed.update(self.repairs.stalled(self, tool, targets, window.facts))
+                closed.update(self.repairs.stalled(self, tool, targets, window))
         return tuple(q for q in missing if q not in closed)
 
     def _assess(self, window, draft):
@@ -236,9 +264,7 @@ class _Run:
         if decision.reason == "work_missing" and decision.state == "continue":
             declared = {i["quote"] for i in goal["items"]} & set(decision.missing)
             missing = tuple(
-                q
-                for q in decision.missing
-                if q in declared or not any(self._excerpt(q, original) for original in declared)
+                q for q in decision.missing if q in declared or not self._covered(q, declared)
             )
             fresh = tuple(q for q in self._actionable(window, missing) if not self._tried(q))
             if fresh:
@@ -711,11 +737,20 @@ class _Run:
             self.problem,
             self.feedback,
             self.sent_feedback,
+            resolve_files=not self.repairs.exhausted.isdisjoint(
+                self.repairs.unresolved.get("read_file", ())
+            ),
         )
         if self.missing:
             # Keep the original correction identity for replay. Only the live
             # subset of that request can guide the next independent action.
-            active = self._actionable(window, self.missing)
+            completed = {
+                i["quote"]
+                for i in window.snapshot["items"]
+                if i["quote"] in self.missing and completion._observed(i, window.facts)
+            }
+            pending = tuple(q for q in self.missing if q not in completed)
+            active = self._actionable(window, pending)
             if active != self.missing:
                 window = replace(window, packet=window.packet | {"missing": list(active)})
         materials = self.repairs.repair_materials(self, state.editions, window.feedback_keys)
@@ -758,6 +793,22 @@ class _Run:
         # A group cannot be replayed with one of its corrections removed.
         self.pairs = None
 
+    def _tools(self, state, window):
+        """Share the same live tool and evidence budget filters with continuation."""
+        if not state.remaining_actions:
+            return ()
+        can_verify = stage_cap(
+            state.limits, state.model_calls, state.reserved_tokens, "decide", verify=True
+        )
+        return tuple(
+            t
+            for t in self.catalog.describe(window.host.view)
+            if t.name not in self.disabled
+            and t.name not in self.paused_plans
+            and group_execution.has_budget(self.catalog.get(t.name), state)
+            and (can_verify or not self.catalog.get(t.name).produces_evidence)
+        )
+
     def drive(self):
         goal, history, recovery = self.host.resume()
         self.task = goal["task_id"]
@@ -778,25 +829,9 @@ class _Run:
                 self.required or window.snapshot["required_effects"] or self.results
             ):
                 return Outcome(reason="waiting_model")
-            tools = (
-                tuple(
-                    t
-                    for t in self.catalog.describe(window.host.view)
-                    if t.name not in self.disabled
-                    and t.name not in self.paused_plans
-                    and group_execution.has_budget(self.catalog.get(t.name), state)
-                )
-                if supported and state.remaining_actions
-                else ()
-            )
+            tools = self._tools(state, window) if supported else ()
             limits = (state.limits, state.model_calls, state.reserved_tokens)
-            # A successful read can make a separate evidence review mandatory.
-            # When it cannot fit, keep affordable independent work available.
-            evidence = {t.name for t in tools if self.catalog.get(t.name).produces_evidence}
-            if evidence and not stage_cap(*limits, "decide", verify=True):
-                tools = tuple(t for t in tools if t.name not in evidence)
-                evidence.clear()
-            verify = window.verify or bool(evidence)
+            verify = window.verify or any(self.catalog.get(t.name).produces_evidence for t in tools)
             cap = stage_cap(*limits, "decide", verify=verify) if tools else 0
             if tools and not cap and not any(r.bound.channel == "external" for r in self.results):
                 receipts = [

@@ -973,6 +973,7 @@ class NativeWindow:
     permitted_feedback: tuple[dict, ...] = ()
     feedback_keys: frozenset[str] = frozenset()
     repair_materials: frozenset[str] = frozenset()
+    file_targets: dict[str, str] = field(default_factory=dict)
 
     @property
     def digest(self):
@@ -1187,7 +1188,17 @@ class NativeHost:
         )
 
     def window(
-        self, state, prior, results, required, missing, problem, feedback=(), sent_feedback=0
+        self,
+        state,
+        prior,
+        results,
+        required,
+        missing,
+        problem,
+        feedback=(),
+        sent_feedback=0,
+        *,
+        resolve_files=False,
     ):
         from study_route.agent.completion import review_input
 
@@ -1200,6 +1211,18 @@ class NativeHost:
             recovery = task_inputs.recover(db, snapshot["task_id"])
             if recovery.pending or recovery.needs_revision:
                 raise Failure("scope_changed")
+            # Only an exhausted read needs this private identity map. Never include
+            # it in the model packet or persist it across authorization changes.
+            file_targets = {}
+            if resolve_files and (self.frozen.get("tool_scope") or {}).get("files"):
+                paths = {
+                    i["check"]
+                    for i in snapshot["items"]
+                    if i["kind"] == "file_slice" and i["check"] == i["quote"]
+                }
+                if paths:
+                    grant = tool_scope.pin(db, ex.pid, ex.tid, self.model.route_id)
+                    file_targets = file_store.scoped_file_ids(db, grant, paths)
         # A retired file can invalidate a search phrase, a summary or an earlier
         # question. Rebuild from live inputs, preserving only verified effects.
         original_count = len(results)
@@ -1298,7 +1321,15 @@ class NativeHost:
         )
         feedback_keys = frozenset(key for _, key in fresh if key)
         return NativeWindow(
-            host, snapshot, fitted, facts, parents, trimmed, allowed_feedback, feedback_keys
+            host,
+            snapshot,
+            fitted,
+            facts,
+            parents,
+            trimmed,
+            allowed_feedback,
+            feedback_keys,
+            file_targets=file_targets,
         )
 
     def decide(
