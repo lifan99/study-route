@@ -164,8 +164,16 @@ class ChatModelGateway(ModelGateway):
             return {"state": "waiting_model"}
 
         features = NATIVE_COMPATIBILITY.get(key, ())
+        instructions = _NATIVE_INSTRUCTIONS
+        if packet.get("repair_answer"):
+            instructions += (
+                "上次回答格式未通过检查。本次只能依据已有事实重新组织回答，不能提出行动。"
+                "只返回一个 JSON 对象，必填 text（1 至 2000 字）和 citations（最多 5 条）。"
+                "可选 kind 为 answer、partial 为布尔值，需核对目标时附 review，不得添加其他字段。"
+                '没有依据时只返回 {"kind":"insufficient"}。'
+            )
         messages = [
-            {"role": "system", "content": _NATIVE_INSTRUCTIONS},
+            {"role": "system", "content": instructions},
             {
                 "role": "user",
                 "content": json.dumps(packet["facts"], ensure_ascii=False, allow_nan=False),
@@ -243,6 +251,19 @@ class ChatModelGateway(ModelGateway):
             "同一句话可能来自不同来源，每个断言按实际来源和证据等级独立核验。"
             "引用按 citations 数组从零开始编号，核验期间不改变顺序或编号。"
         )
+        if "repair_review" in packet:
+            packet = packet.copy()
+            error = packet.pop("repair_review")
+            instructions += (
+                (
+                    "上次核验未完整覆盖断言或引用编号有误。"
+                    if error == "verify_coverage"
+                    else "上次核验返回的 JSON 结构不正确。"
+                )
+                + "仅重做本次核验，不改动断言和证据。answers_question 必须为布尔值。"
+                "checks 对每个 claim 恰好列一项，sources 只能填本次 citations 中从零开始的序号。"
+                "不能确认就如实标注 unknown，不要为了通过检查改判为支持。"
+            )
         return self.request_json(
             _COMMON + instructions,
             packet | {"stage": stage},

@@ -13,9 +13,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from study_route.agent import vision as page_vision
 from study_route.agent.completion import Review
+from study_route.agent.native import unique_fields
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.materials import library, turn_evidence
+from study_route.runtime import corrections
 from study_route.runtime.contracts import (
     Conflict,
     Denied,
@@ -77,6 +79,8 @@ _PAGE_MISSING = "无法读取指定页。请核对文件和页码，或在资料
 _PAGE_NO_TEXT = "指定页没有可核对的文字。可以尝试看图或在资料库中打开原件。"
 _MISSING = "当前可核对的依据不足，无法确认所问内容。可以补充原文或缩小问题范围。"
 _UNSUPPORTED = "这份回答的引句或结论未能通过原文核对，暂时无法确认。"
+_ANSWER_INVALID = "回答格式未通过检查，暂不展示结论。"
+_REVIEW_INVALID = "回答未能通过核验，暂不展示结论。"
 _PARTIAL = "其余部分在当前资料中缺少可核对的依据。"
 _WEB_PARTIAL = "其余部分在网页摘要中缺少可核对的依据。"
 _WEB_LIMITS = {
@@ -445,11 +449,13 @@ class ChatGateway(TurnGateway):
         return Publication(*self.result(reply, passages))
 
     def result(self, reply: dict, passages: list[dict]) -> tuple[str, list[dict]]:
-        # These two server-authored limitations may be published even when a search returned
+        # These server-authored limitations may be published even when a search returned
         # passages. A model's uncited prose cannot take that path.
         if reply.get("kind") == "limitation" and reply["text"] in {
             _MISSING,
             _UNSUPPORTED,
+            _ANSWER_INVALID,
+            _REVIEW_INVALID,
             *_WEB_LIMITS.values(),
             page_vision.UNAVAILABLE,
             _PAGE_MISSING,
@@ -469,6 +475,20 @@ def _gap(text: str = _MISSING) -> Outcome:
         reply={"kind": "limitation", "text": text, "citations": []},
         completion_reason="unverified_evidence" if text == _UNSUPPORTED else "missing_evidence",
     )
+
+
+def unverified(reason: str) -> Outcome:
+    """Only a server-selected limitation can end a failed delivery."""
+    text = _ANSWER_INVALID if reason == "answer_shape" else _REVIEW_INVALID
+    return Outcome(
+        reply=dict(kind="limitation", text=text, citations=[]),
+        completion_reason="unverified_evidence",
+    )
+
+
+def _digest(packet: dict) -> str:
+    # Canonical object keys, but preserve all ordered claims, citations and evidence.
+    return hashlib.sha256(json.dumps(packet, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def _web_gap(reason: str) -> Outcome:
@@ -622,17 +642,12 @@ def _stage(
     reasoning_effort: ReasoningEffort | None,
     parents: tuple[str, ...],
     goal: dict,
+    repair: dict | None = None,
+    correction_keys: tuple[str, ...] = (),
 ) -> dict:
-    def invoke(
-        passages: list[dict],
-        *,
-        max_tokens: int,
-        before_send: Callable[[], None],
-        on_usage: Callable[[dict[str, int]], None],
-    ) -> dict:
-        model = execution.ports.model
-        if model is None:
-            raise Failure("model_disabled")
+    sent_digest = None
+
+    def review_packet(passages):
         # Send bounded original text, its identity and, for a table, the sheet name.
         # Review sees the same authorized window as the writer, in first-hit order.
         shown = _eligible_passages(passages, context)
@@ -648,35 +663,79 @@ def _stage(
         if not chat_evidence.in_window(packet, packet["citations"]):
             raise Failure("uncited_answer")
 
+        if len(encode_context(packet)) > MAX_CONTEXT_CHARS:
+            raise Failure("model_input_budget_exhausted")
+        return packet
+
+    def invoke(passages, *, max_tokens, before_send, on_usage):
+        nonlocal sent_digest
+        model = execution.ports.model
+        if model is None:
+            raise Failure("model_disabled")
+        packet = review_packet(passages)
+        sent_digest = _digest(packet)
+        if repair is not None and repair["review_digest"] != sent_digest:
+            raise Failure("scope_changed")
+
         def record(db):
             tool_steps.record_inputs(db, execution.tid, step, packet, parents=parents)
 
-        before_send = partial(before_send, record=record)
-        if len(encode_context(packet)) > MAX_CONTEXT_CHARS:
-            raise Failure("model_input_budget_exhausted")
+        def invalid(stage, reason):
+            # No unchecked verdicts survive. Coverage and syntax are the same
+            # single opportunity for this answer, even after process recovery.
+            return dict(
+                review_error=stage,
+                review_digest=sent_digest,
+                issue=dict(stage=stage, reason=reason, used=int(repair is not None)),
+            )
+
         try:
             reply = model.stage(
                 stage,
-                packet,
+                packet if repair is None else packet | {"repair_review": repair["review_error"]},
                 max_tokens=max_tokens,
-                before_send=before_send,
+                before_send=partial(before_send, record=record),
                 on_usage=on_usage,
                 **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}),
             )
         except ModelFailure as exc:
+            if exc.issue == "json/shape" and exc.reason == "model_output_invalid":
+                return invalid("verify_shape", exc.reason)
             raise Failure(
                 "external_result_unknown" if exc.reason == "model_result_unknown" else exc.reason,
-                stage="verify_shape",
+                stage="verify_shape" if exc.reason == "model_output_invalid" else None,
             ) from None
-        # A sent call's complete checkpoint contains only the bounded, validated domain response.
-        return _validated(stage, reply, packet)
+        try:
+            result = _validated(stage, reply, packet)
+        except Failure as exc:
+            if exc.stage != "verify_shape":
+                raise
+            return invalid("verify_shape", exc.reason)
+        review = SupportReview.model_validate(result)
+        if not review.covers(len(packet["claims"]), len(packet["citations"])):
+            return invalid("verify_coverage", "incomplete")
+        return result | {"review_digest": sent_digest}
 
-    return execution.model(
+    result = execution.model(
         step,
         invoke,
         max_tokens=max_tokens,
         authorized=lambda db: execution.review_goal(db) == goal,
+        correction_keys=correction_keys,
     )
+    execution.require_settled()
+    if "review_error" in result and (
+        result["review_error"] not in ("verify_shape", "verify_coverage")
+        or result.keys() - {"issue"} != {"review_error", "review_digest"}
+    ):
+        raise Failure("model_output_invalid")
+    if sent_digest is None and "review_digest" in result:
+        # A completed slot bypasses invoke. Validate its original inputs before
+        # reusing either the verdict or a saved correction request.
+        sent_digest = _digest(review_packet(execution.passages(for_model=True)))
+        if sent_digest != result["review_digest"]:
+            raise Failure("scope_changed")
+    return result
 
 
 def _file_evidence(packet):
@@ -806,22 +865,38 @@ def _finish(
         execution.record_issue(parent, "answer_shape", "claim_count")
         return _gap(_UNSUPPORTED)
     review_step = "verify." + parent
-    decision = _stage(
+    check = partial(
+        _stage,
         execution,
-        review_step,
-        "verify",
-        packet | {"claims": claims, "citations": citations},
+        stage="verify",
+        context=packet | {"claims": claims, "citations": citations},
         parents=(parent,),
         goal=goal,
         max_tokens=output_cap,
         reasoning_effort=reasoning_effort,
     )
-    execution.require_settled()
+    decision = check(review_step)
+    used_repair = 0
+    if "review_error" in decision:
+        key = corrections.key(goal["task_id"], goal["revision"], "verify", "", "invalid")
+        review_step += ".repair"
+        if key in execution.spent_corrections():
+            # A completed repair can be read again only from its own linked
+            # receipt. A key spent in another segment grants no further send.
+            receipt = execution.checkpoint(review_step)
+            if not receipt or receipt.get("correction_keys") != [key]:
+                return unverified("verify")
+        decision = check(review_step, repair=decision, correction_keys=(key,))
+        used_repair = 1
+        if "review_error" in decision:
+            return unverified("verify")
+    decision.pop("review_digest", None)
     review = SupportReview.model_validate(decision)
     if not review.covers(len(claims), len(citations)):
-        # A received but unusable review is not evidence that the claim was unsupported.
-        execution.record_issue(review_step, "verify_coverage", "incomplete")
-        raise Failure("model_output_invalid")
+        # An older checkpoint lacks a fingerprint. Never send a replacement
+        # review without proof that it would see precisely the original input.
+        execution.record_issue(review_step, "verify_coverage", "incomplete", used_repair)
+        return unverified("verify")
     supported = supported_claims(review, len(claims), len(citations))
     levels = checked.levels()
     supported = {
@@ -831,29 +906,29 @@ def _finish(
     }
     if not supported:
         verdict = "unsupported" if review.answers_question else "off_topic"
-        execution.record_issue(review_step, "verdict", verdict)
+        execution.record_issue(review_step, "verdict", verdict, used_repair)
         return _gap(_UNSUPPORTED)
     used = {i for indices in supported.values() for i in indices}
     if material_required and not any(levels[n] == "material" for n in used):
-        execution.record_issue(review_step, "verdict", "unsupported")
+        execution.record_issue(review_step, "verdict", "unsupported", used_repair)
         return _gap(_UNSUPPORTED)
-    partial = draft["partial"] or web_gap
+    is_partial = draft["partial"] or web_gap
     web_only = public_hits and not material_required and not file_evidence
     limitation = _WEB_NO_EVIDENCE if web_gap else _WEB_PARTIAL if web_only else _PARTIAL
     if len(supported) < len(claims):
-        execution.record_issue(review_step, "verdict", "partial")
+        execution.record_issue(review_step, "verdict", "partial", used_repair)
         text = "\n".join(claim for i, claim in enumerate(claims) if i in supported)
-        partial = True
+        is_partial = True
     return Outcome(
         reply={
             "text": ("当前无法看图，以下仅根据可读文字作答。\n" if text_only else "")
             + text
-            + ("\n" + limitation if partial else ""),
+            + ("\n" + limitation if is_partial else ""),
             "citations": [citation for i, citation in enumerate(citations) if i in used],
             "indices": sorted(used),
             "material_required": material_required,
         },
-        completion_reason="partial" if partial else None,
+        completion_reason="partial" if is_partial else None,
     )
 
 
@@ -881,12 +956,72 @@ class NativeWindow:
     permitted_feedback: tuple[dict, ...] = ()
 
     @property
+    def digest(self):
+        return _digest(self.packet)
+
+    @property
+    def answer_key(self):
+        return corrections.key(
+            self.snapshot["task_id"], self.snapshot["revision"], "answer", "", "shape"
+        )
+
+    @property
     def verify(self):
         return bool(
             self.packet["source_required"]
             or _file_evidence(self.packet)
             or any(chat_web.observations(self.packet))
         )
+
+
+def _draft(window: NativeWindow, text: str, *, repair: bool = False) -> dict:
+    """Keep plain chat as prose. The correction must be a strict final answer."""
+    plan = dict(
+        tool_protocol=NATIVE_TOOL_PROTOCOL,
+        goal_revision=window.snapshot["revision"],
+        source_required=window.packet["source_required"],
+    )
+    duplicate = False
+
+    def fields(pairs):
+        nonlocal duplicate
+        try:
+            return unique_fields(pairs)
+        except ValueError:
+            # An example of an action in ordinary prose remains inert text.
+            # Never use this lossy parse as an answer or a correction.
+            duplicate = True
+            return dict(pairs)
+
+    try:
+        parsed = json.loads(text, object_pairs_hook=fields)
+        structured = isinstance(parsed, dict) and (
+            parsed.get("kind") in ("answer", "insufficient")
+            or "text" in parsed
+            or "citations" in parsed
+        )
+    except json.JSONDecodeError:
+        parsed = None
+        structured = text.lstrip().startswith('{"')
+    except (ValueError, RecursionError):
+        raise Failure("model_output_invalid", stage="native") from None
+    if not repair and not structured:
+        parsed = {"text": text, "citations": []}
+    elif duplicate:
+        raise Failure("model_output_invalid", stage="native")
+    try:
+        draft = _validated("answer", parsed, plan)
+    except Failure as exc:
+        if exc.stage != "answer_shape":
+            raise
+        # Same atomic receipt as other normalized proposals, with no failed
+        # draft, validation details or arbitrary model text.
+        return plan | dict(
+            answer_error="format",
+            window_digest=window.digest,
+            issue=dict(stage=exc.stage, reason=exc.reason, used=int(repair)),
+        )
+    return plan | {"draft": draft}
 
 
 class NativeHost:
@@ -1093,10 +1228,21 @@ class NativeHost:
         verify,
         *,
         correction_keys: tuple[str, ...] = (),
+        repair: bool = False,
     ):
         ex = self.execution
 
         def invoke(passages, *, max_tokens, before_send, on_usage):
+            if repair:
+                live = [_model_passage(p) for p in _eligible_passages(passages, window.packet)]
+                expected = window.packet["passages"]
+                # A library dispatch may additionally resolve model-only locators.
+                if len(live) != len(expected) or any(
+                    not original.items() <= current.items()
+                    for original, current in zip(expected, live, strict=True)
+                ):
+                    raise Failure("scope_changed")
+
             def record(db):
                 tool_steps.record_inputs(db, ex.tid, step, window.packet, parents=window.parents)
 
@@ -1104,6 +1250,7 @@ class NativeHost:
                 proposal = self.model.decide(
                     dict(
                         facts=window.packet,
+                        repair_answer=repair,
                         tools=tools,
                         requires_tools=bool(tools),
                         seen=seen,
@@ -1138,7 +1285,17 @@ class NativeHost:
                 raise Failure("model_output_invalid", stage="native")
             if proposal.get("state") == "waiting_model":
                 raise Failure("model_configuration")
-            return normalize(proposal)
+            plan = normalize(proposal)
+            # Keep a reference to the goal instead of a second copy of its
+            # original text in both first drafts and corrected answers.
+            if review := plan.get("draft", {}).get("review"):
+                current = window.snapshot["current"]
+                for item in review["items"]:
+                    quote = item["quote"]
+                    start = current.find(quote)
+                    if start >= 0:
+                        item["quote"] = [start, start + len(quote)]
+            return plan
 
         return ex.model(
             step,
@@ -1147,6 +1304,22 @@ class NativeHost:
             verify=verify,
             authorized=lambda db: ex.review_goal(db) == window.snapshot,
             correction_keys=correction_keys,
+        )
+
+    def repair_answer(self, window: NativeWindow, step: str, key: str) -> dict:
+        """Rebuild only from the authorized facts. Never reuse a failed exchange."""
+        return self.decide(
+            step,
+            window,
+            (),
+            frozenset(),
+            None,
+            None,
+            lambda proposal: _draft(window, proposal["text"], repair=True),
+            self.frozen["stage_output_cap"],
+            window.verify,
+            correction_keys=(key,),
+            repair=True,
         )
 
     def execute(self, bound, prompt, node):

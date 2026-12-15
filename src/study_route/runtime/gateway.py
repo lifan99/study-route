@@ -341,12 +341,12 @@ class Execution:
             db, self.pid, editions, ledger.evidence(db, self.tid), for_model=for_model
         )
 
-    def passages(self) -> list[dict]:
+    def passages(self, *, for_model: bool = False) -> list[dict]:
         """Return authorized originals in immutable checkpoint order, without reranking."""
         with closing(self.open_db()) as db:
             db.execute("BEGIN")
             self._owned(db)
-            return self._passages(db, for_model=False)
+            return self._passages(db, for_model=for_model)
 
     def plan_state(self) -> PlanState:
         """Read the current limits and saved evidence without opening a write transaction."""
@@ -506,6 +506,25 @@ class Execution:
                 return current
             if saved and saved["state"] in {"sent", "unknown"}:
                 raise Failure("external_result_unknown")
+            # A failed local query can start again only on the user's accepted
+            # retry of the latest failure. A new lease alone grants no retry.
+            if (
+                self._task
+                and saved
+                and saved["state"] == "failed"
+                and not db.execute(
+                    """SELECT 1 FROM runtime_commands r
+                   WHERE r.turn_id=? AND json_extract(r.request,'$.action')='retry'
+                     AND json_extract(r.receipt,'$.phase')='queued'
+                     AND json_extract(r.request,'$.expected_revision')=(
+                         SELECT max(revision) FROM runtime_events
+                         WHERE turn_id=r.turn_id AND phase='failed')
+                     AND json_extract(r.receipt,'$.revision')=
+                         json_extract(r.request,'$.expected_revision')+1""",
+                    (self.tid,),
+                ).fetchone()
+            ):
+                raise Failure("execution_failed")
             starts, _, _ = ledger.spent(db, self.tid)
             if self._task or not saved or not saved["attempts"]:
                 self.check_action_budget(db, limits, step)
@@ -1052,6 +1071,12 @@ class Execution:
                         payload = reply | corrections.confirmed_link(
                             db, self.tid, step, key.attempt, correction_keys
                         )
+                    # Structured failures share the same lease, settlement and
+                    # allowlist as exceptions. An unknown bill is not a diagnosis.
+                    issue = None
+                    if self._task and not revoked and "issue" in payload:
+                        payload = payload.copy()
+                        issue = payload.pop("issue")
                     saved = db.execute(
                         """UPDATE runtime_calls SET state='completed',checkpoint=?,invalidated=? WHERE
                            turn_id=? AND step=? AND generation=? AND attempts=? AND state='sent'""",
@@ -1066,6 +1091,16 @@ class Execution:
                     )
                     if saved.rowcount != 1:
                         raise Failure("model_dispatch_unverified")
+                    if isinstance(issue, dict):
+                        delivery_issue.mark(
+                            db,
+                            self.tid,
+                            step,
+                            issue.get("stage"),
+                            issue.get("reason"),
+                            issue.get("used"),
+                            generation=self.generation,
+                        )
                 if revoked:
                     # Retain the accepted dispatch/usage but never its now-revoked payload.
                     raise Failure(STAGE_SCOPE_CHANGED)

@@ -200,7 +200,7 @@ def test_ordinary_chat_decisions_and_verbatim_source(tmp_path, scope, scenario, 
     ("scenario", "phase", "reason", "step_status"),
     [
         ("invalid_cite", "completed", "unverified_evidence", "found"),
-        ("invalid_model", "failed", "model_output_invalid", "found"),
+        ("invalid_model", "completed", "unverified_evidence", "found"),
         ("search_error", "failed", "execution_failed", "failed"),
     ],
 )
@@ -216,6 +216,14 @@ def test_chat_process_distinguishes_evidence_review_and_service_errors(
         saved = api.get(old + "/chats/session").raise_for_status().json()["messages"][0]
         assert saved["reason"] == reason
         assert saved["retrieval"]["steps"][0]["status"] == step_status
+        if scenario == "invalid_model":
+            assert "回答格式未通过检查" in saved["text"]
+            ledger = calls(api, new + "/turns/" + tid)
+            assert [r["step"] for r in ledger["calls"] if r["max_tokens"]] == [
+                "plan.0",
+                "plan.1",
+                "answer.2",
+            ]
 
 
 @pytest.mark.parametrize("change", ["unchanged", "new_edition", "revoked"])

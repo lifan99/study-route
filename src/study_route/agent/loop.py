@@ -14,7 +14,7 @@ from study_route.tools.catalog import ToolFact
 
 from . import completion, group_execution
 from .chat_model import supports_native
-from .native import NativeExchange, unique_fields
+from .native import NativeExchange
 
 
 @dataclass(frozen=True)
@@ -27,19 +27,6 @@ class Observation:
     @property
     def observation(self):
         return tool_steps.fact_observation(self.bound, self.fact)
-
-
-def _draft(text):
-    try:
-        parsed = json.loads(text, object_pairs_hook=unique_fields)
-    except (ValueError, RecursionError):
-        parsed = None
-    # Only a final answer has a textual schema. Prose never becomes a proposal.
-    if not isinstance(parsed, dict) or not (
-        "text" in parsed or parsed.get("kind") == "insufficient"
-    ):
-        parsed = {"text": text, "citations": []}
-    return chat_turn._validated("answer", parsed, {"tool_protocol": NATIVE_TOOL_PROTOCOL})
 
 
 def _limited():
@@ -143,7 +130,10 @@ class _Run:
                 ),
             )
         if "text" in proposal:
-            draft = _draft(proposal["text"])
+            plan = chat_turn._draft(window, proposal["text"])
+            if "answer_error" in plan:
+                return plan
+            draft = plan["draft"]
             decision = self._assess(window, draft)
             if decision.state in {"continue", "wait"}:
                 # Record intent only. The next actual send consumes it, even
@@ -155,16 +145,7 @@ class _Run:
                     plan["correction"] = dict(
                         reason=reason, missing=list(decision.missing or self.missing)
                     )
-            # A conclusion points into this exact revision. Keep the reference,
-            # not a second copy of the user's preference in a call checkpoint.
-            if review := draft.get("review"):
-                current = window.snapshot["current"]
-                for item in review["items"]:
-                    quote = item["quote"]
-                    start = current.find(quote)
-                    if start >= 0:
-                        item["quote"] = [start, start + len(quote)]
-            return plan | {"draft": draft}
+            return plan
         return group_execution.prepare(self, proposal, plan)
 
     def _format_key(self):
@@ -189,6 +170,19 @@ class _Run:
             if cid in self.seen:
                 raise Failure("model_output_invalid")
             self.seen.add(cid)
+        if "answer_error" in plan:
+            if plan["window_digest"] != window.digest:
+                raise Failure("scope_changed")
+            key = window.answer_key
+            if key in self.ex.spent_corrections():
+                return chat_turn.unverified("answer_shape")
+            step = f"answer.{self.number}"
+            self.number += 1
+            plan = self.host.repair_answer(window, step, key)
+            self.ex.require_settled()
+            self.corrections.update(self.ex.spent_corrections())
+            if "answer_error" in plan:
+                return chat_turn.unverified("answer_shape")
         if "draft" in plan:
             draft = plan["draft"]
             if review := draft.get("review"):
@@ -203,13 +197,20 @@ class _Run:
                             raise Failure("model_output_invalid")
                         item["quote"] = current[span[0] : span[1]]
             decision = self._assess(window, draft)
-            if decision.state == "continue" and self._progress("incomplete", decision.missing):
+            # A format correction can deliver a checked answer, never reopen
+            # planning or turn missing work into a tool proposal.
+            repaired = step.startswith("answer.") and window.answer_key in self.corrections
+            if (
+                not repaired
+                and decision.state == "continue"
+                and self._progress("incomplete", decision.missing)
+            ):
                 self.missing = decision.missing or self.missing
                 return None
             if decision.state == "wait":
                 # Waits require a validated interaction, never permission inferred
                 # from a textual review or a free-form follow-up.
-                return None if self._progress("needs_input") else _limited()
+                return None if not repaired and self._progress("needs_input") else _limited()
             if decision.state != "complete" and not (draft.get("partial") and draft["citations"]):
                 return chat_turn._gap() if draft.get("kind") == "insufficient" else _limited()
             return self.host.finish(window, draft, step)
@@ -287,6 +288,28 @@ class _Run:
     def _restore(self, history, recovery):
         previous = None
         charged = self.ex.spent_corrections()
+        # An unsent repair has a prepared slot but no decision. Re-enter its
+        # original parent so the same slot and no-tool fence survive takeover.
+        if (
+            len(history) >= 2
+            and history[-1]["turn_id"] == history[-2]["turn_id"] == self.ex.tid
+            and history[-1]["step"].startswith("answer.")
+            and history[-2].get("checkpoint")
+            and "answer_error" in decision_items.read(history[-2]["checkpoint"])
+        ):
+            tail = history[-1]
+            if tail["state"] == "prepared":
+                history = history[:-1]
+            elif tail["state"] == "failed":
+                # An invalid native response on a no-tool correction must not
+                # become permission to request another tool-capable decision.
+                issue = json.loads(tail["checkpoint"] or "{}").get("issue", {})
+                reason = issue.get("reason")
+                if reason not in ("model_refused", "model_output_truncated"):
+                    reason = "model_output_invalid"
+                raise Failure(reason)
+            elif tail["state"] != "completed" or tail["invalidated"]:
+                raise Failure("scope_changed")
         for i, row in enumerate(history):
             if i == len(history) - 1:
                 # Replay earlier progress in order. Only the latest decision
@@ -302,8 +325,9 @@ class _Run:
                 self.number += 1
             if row["state"] != "completed" or row.get("invalidated"):
                 continue
-            self.sent_feedback = len(self.feedback)
             plan = decision_items.read(row["checkpoint"])
+            if not {"draft", "answer_error"} & plan.keys():
+                self.sent_feedback = len(self.feedback)
             if i < len(history) - 1 and charged:
                 # Reconstruct the boundary at which a previous refusal used its
                 # single repair, even when a later independent action waited.
@@ -321,7 +345,11 @@ class _Run:
             # Re-evaluate a final single-item rejection exactly as before a
             # takeover. _accept records its ID and enforces the spent limit.
             latest = live and here and i == len(history) - 1
-            if latest and ("draft" in plan or plan.get("blocked") or "proposal_error" in plan):
+            if here and "answer_error" in plan and i == len(history) - 1 and not live:
+                raise Failure("scope_changed")
+            if latest and (
+                {"draft", "proposal_error", "answer_error"} & plan.keys() or plan.get("blocked")
+            ):
                 return self._accept(plan, step, self._window(self.ex.plan_state()))
             # IDs include unexecuted proposals and older grants. Facts do not.
             self.seen.update(child["native_id"] for child in row["children"])
@@ -335,7 +363,7 @@ class _Run:
             continued = False
             for child in row["children"]:
                 outcome = self._restore_item(
-                    row, child, node, live, recovery, plan["goal_revision"]
+                    row, child, node, live, recovery, plan["goal_revision"], latest=latest
                 )
                 if outcome and outcome.wait is not None:
                     return outcome
@@ -350,7 +378,7 @@ class _Run:
             self.prior = ()
         self.pairs = None
 
-    def _restore_item(self, row, item, node, live, recovery, revision):
+    def _restore_item(self, row, item, node, live, recovery, revision, *, latest):
         if "slot" not in item:
             if (
                 item.get("state") == "pending"
@@ -398,7 +426,10 @@ class _Run:
         bound = self._bind(item, host)
         self.prior += (bound,)
         if (
-            item["action_state"] in ("canceled", "failed")
+            item["action_state"] == "canceled"
+            # Only the last live local search can reuse its original slot.
+            # The gateway checks the accepted retry and remaining debit.
+            or (item["action_state"] == "failed" and not (latest and bound.channel == "local"))
             or item["action_invalidated"]
             or (not live and effect not in recovery.applied)
         ):

@@ -69,14 +69,23 @@ def items(plan: dict) -> tuple[dict, ...]:
     """A legacy native call is its own item. Answers have no action positions."""
     if not isinstance(plan, dict):
         _invalid()
-    if "proposal_error" in plan:
+    if "proposal_error" in plan or "answer_error" in plan:
+        answer = "answer_error" in plan
+        fields = {"answer_error", "window_digest"} if answer else {"proposal_error"}
         if (
-            plan.keys() != {"tool_protocol", "goal_revision", "source_required", "proposal_error"}
+            plan.keys() != {"tool_protocol", "goal_revision", "source_required"} | fields
             or plan["tool_protocol"] != NATIVE_TOOL_PROTOCOL
             or type(plan["goal_revision"]) is not int
             or plan["goal_revision"] < 1
             or type(plan["source_required"]) is not bool
-            or plan["proposal_error"] != "format"
+            or plan["answer_error" if answer else "proposal_error"] != "format"
+            or (
+                answer
+                and (
+                    not isinstance(plan["window_digest"], str)
+                    or not re.fullmatch("[0-9a-f]{64}", plan["window_digest"])
+                )
+            )
         ):
             _invalid()
         return ()
@@ -163,7 +172,7 @@ def positions(db, tid):
         (tid,),
     ):
         plan = json.loads(raw)
-        if isinstance(plan, dict):
+        if isinstance(plan, dict) and not ({"answer_error", "proposal_error"} & plan.keys()):
             group = plan.get("items", [plan])
             if isinstance(group, list):
                 for ordinal, item in enumerate(group):

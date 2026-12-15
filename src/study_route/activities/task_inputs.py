@@ -43,11 +43,28 @@ def record(
     inherited = {"upstream:" + p for p in edges if json.loads(p)[0] != tid}
     refs = json.dumps(sorted(set(inputs) | inherited | {WINDOW}))
     upstream = json.dumps(sorted(edges))
+    digest = _digest(key(tid, step), refs, upstream)
+    # A confirmed unsent attempt releases its debit but leaves the exact
+    # input window. Reuse it only after the same live-parent checks above.
+    prior = db.execute(
+        """SELECT i.refs,g.parents,g.digest,g.window_order=i.rowid
+           FROM runtime_calls c JOIN runtime_call_attempts a USING(turn_id,step)
+           LEFT JOIN chat_model_inputs i USING(turn_id,step)
+           LEFT JOIN agent_task_inputs g USING(turn_id,step)
+           WHERE c.turn_id=? AND c.step=? AND c.state='prepared'
+             AND c.invalidated=0 AND c.checkpoint IS NULL
+             AND a.attempt=c.attempts AND a.state='unsent'""",
+        (tid, step),
+    ).fetchone()
+    if prior:
+        if tuple(prior) != (refs, upstream, digest, 1):
+            raise Failure("scope_changed")
+        return
     db.execute("INSERT INTO chat_model_inputs VALUES(?,?,?)", (tid, step, refs))
     db.execute(
         """INSERT INTO agent_task_inputs(window_order,turn_id,step,parents,digest)
                VALUES(last_insert_rowid(),?,?,?,?)""",
-        (tid, step, upstream, _digest(key(tid, step), refs, upstream)),
+        (tid, step, upstream, digest),
     )
 
 

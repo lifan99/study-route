@@ -191,8 +191,12 @@ class ModelGateway:
             before_model_call.reset(guard)
         try:
             parsed = json.loads(raw, object_pairs_hook=unique_fields)
-            if not isinstance(parsed, dict):
-                raise ValueError
+        except json.JSONDecodeError:
+            parsed = None
         except (ValueError, RecursionError):
+            # Duplicate fields and nesting violations are never correctable.
             raise ModelFailure("model_output_invalid") from None
+        if not isinstance(parsed, dict):
+            # Only a complete, non-refused provider reply reached content parsing.
+            raise ModelFailure("model_output_invalid", issue="json/shape")
         return parsed

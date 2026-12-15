@@ -53,13 +53,14 @@ def test_verified_quote_must_support_each_claim(tmp_path, draft, verdicts, expec
     )
     with chat_client(tmp_path, url, quiz["material_ids"], script=script) as c:
         run = submit(c, url, spec("claims", "index", material_ids=quiz["material_ids"]))
-        page = observed(c, run, "failed" if expected == "invalid" else "completed")
+        page = observed(c, run, "completed")
         detail = c.get(run.replace("/runs/activity/", "/activities/")).json()
-        assert script.stages == ["decide", "decide", "verify"]
+        reviews = 2 if expected == "invalid" else 1
+        assert script.stages == ["decide", "decide"] + ["verify"] * reviews
+        assert page["usage"]["total_tokens"] == (2 + reviews) * 18
         assert c.get(url).json()["turns"] == []
-        if expected == "invalid":
-            assert page["reason"] == "model_output_invalid" and not detail["output"]
-        elif expected == "gap":
+        if expected in {"invalid", "gap"}:
+            assert page["reason"] == "unverified_evidence"
             assert detail["output"]["kind"] == "insufficient_evidence"
             assert not detail["output"]["sources"] and draft not in detail["output"]["text"]
         else:
@@ -134,11 +135,14 @@ def test_extra_answer_field_is_rejected_and_all_physical_calls_are_counted(tmp_p
     )
     with chat_client(tmp_path, url, quiz["material_ids"], script=script) as c:
         run = submit(c, url, spec("wire", "index", material_ids=quiz["material_ids"]))
-        page = observed(c, run, "failed")
-        assert page["reason"] == "model_output_invalid"
-        assert script.stages == ["decide", "decide"] and page["usage"]["total_tokens"] == 36
+        page = observed(c, run, "completed")
+        assert page["reason"] == "unverified_evidence"
+        assert script.stages == ["decide"] * 3 and page["usage"]["total_tokens"] == 54
         detail = c.get(run.replace("/runs/activity/", "/activities/")).json()
-        assert not detail["output"] and "PRIVATE" not in str(page)
+        assert "回答格式未通过检查" in detail["output"]["text"]
+        assert not detail["output"]["sources"] and "PRIVATE" not in str(
+            (detail, page, script.requests)
+        )
 
 
 def _delivery_issues(root, run):
@@ -183,9 +187,7 @@ def _delivery_case(root, fault, state, requests):
             assert detail["output"]["kind"] == "insufficient_evidence"
         else:
             assert not detail["output"]
-            assert page["reason"] == (
-                "egress_denied" if fault == "revoked" else "model_output_invalid"
-            )
+            assert fault == "revoked" and page["reason"] == "egress_denied"
     return _delivery_issues(root, run)
 
 
@@ -205,32 +207,26 @@ def test_delivery_stage(tmp_path, monkeypatch):
     reviewed = [*decisions, "verify"]
     records = []
     for fault, state, requests in [
-        ("extra", "failed", decisions),
+        ("extra", "completed", [*decisions, "decide"]),
         ("unseen", "completed", decisions),
-        ("malformed", "failed", reviewed),
-        ("omitted", "failed", reviewed),
+        ("malformed", "completed", [*reviewed, "verify"]),
+        ("omitted", "completed", [*reviewed, "verify"]),
         ("negative", "completed", reviewed),
         ("revoked", "failed", reviewed),
     ]:
         if fault == "revoked":
             _revoke_at_publish(monkeypatch)
         records.extend(_delivery_case(tmp_path / fault, fault, state, requests))
-    stages = [issue["stage"] for _, issue in records]
-    assert stages == [
-        "answer_shape",
-        "source",
-        "verify_shape",
-        "verify_coverage",
-        "verdict",
-        "publish",
-    ]
-    assert [step for step, _ in records] == [
-        "plan.1",
-        "plan.1",
-        "verify.plan.1",
-        "verify.plan.1",
-        "verify.plan.1",
-        "plan.1",
+    assert [(step, issue["stage"], issue["used"]) for step, issue in records] == [
+        ("plan.1", "answer_shape", 0),
+        ("answer.2", "answer_shape", 1),
+        ("plan.1", "source", 0),
+        ("verify.plan.1", "verify_shape", 0),
+        ("verify.plan.1.repair", "verify_shape", 1),
+        ("verify.plan.1", "verify_coverage", 0),
+        ("verify.plan.1.repair", "verify_coverage", 1),
+        ("verify.plan.1", "verdict", 0),
+        ("plan.1", "publish", 0),
     ]
 
 
@@ -241,12 +237,13 @@ def test_delivery_issue_private(tmp_path):
     )
     with chat_client(tmp_path, url, quiz["material_ids"], script=script) as c:
         run = submit(c, url, spec("private", "index", material_ids=quiz["material_ids"]))
-        observed(c, run, "failed")
+        observed(c, run, "completed")
         detail = c.get(run.replace("/runs/activity/", "/activities/")).raise_for_status().json()
-    [(step, issue)] = _delivery_issues(tmp_path, run)
-    assert step == "plan.1"
-    assert set(issue) == {"stage", "reason", "used"} and issue["used"] in (0, 1)
-    assert "PRIVATE" not in json.dumps(issue) and "PRIVATE" not in str(detail)
+    records = _delivery_issues(tmp_path, run)
+    assert [step for step, _ in records] == ["plan.1", "answer.2"]
+    for count, (_, issue) in enumerate(records):
+        assert set(issue) == {"stage", "reason", "used"} and issue["used"] == count
+        assert "PRIVATE" not in json.dumps(issue) and "PRIVATE" not in str(detail)
 
 
 def test_delivery_native_and_binding_are_distinct(tmp_path):
@@ -352,10 +349,9 @@ def _take_over(service, old):
     return current
 
 
-def test_delivery_takeover_annotates_original_candidate_at_publish(tmp_path, monkeypatch):
+def _capture_services(monkeypatch):
     from study_route import app
 
-    url, quiz = prepare_chat(tmp_path)
     make_service = app.TurnService
     services = []
 
@@ -365,6 +361,12 @@ def test_delivery_takeover_annotates_original_candidate_at_publish(tmp_path, mon
         return service
 
     monkeypatch.setattr(app, "TurnService", capture)
+    return services
+
+
+def test_delivery_takeover_annotates_original_candidate_at_publish(tmp_path, monkeypatch):
+    url, quiz = prepare_chat(tmp_path)
+    services = _capture_services(monkeypatch)
     _revoke_at_publish(monkeypatch)
     mids = quiz["material_ids"]
     script = ModelScript(search_index)
@@ -420,3 +422,471 @@ def test_delivery_never_restores_revoked_checkpoint(tmp_path):
             (execution.tid,),
         ).fetchone()
         assert state == "completed" and checkpoint is None
+
+
+def test_repair_each_stage_once(tmp_path):
+    from native_chat import NativeResponder, from_passage
+    from test_agent_loop import call, output
+
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+
+    def decide(packet):
+        if not packet["searches"]:
+            return call("lookup", "search_materials", query="index")
+        if len(script.requests) == 2:
+            return dict(text="PRIVATE", citations=[], unexpected=True)
+        return from_passage(packet)
+
+    def verify(packet):
+        checks = [dict(claim=0, verdict="supported", sources=[0])]
+        return dict(answers_question=True, checks=[] if len(script.requests) == 4 else checks)
+
+    script = NativeResponder(decide, verify=verify)
+    with chat_client(tmp_path, url, mids, script=script) as c:
+        run = submit(c, url, spec("repair", "index", material_ids=mids))
+        page = observed(c, run, "completed")
+        result = output(c, run)
+        assert result["text"] == TEXT and result["sources"][0]["quote"] == TEXT
+        assert page["usage"]["total_tokens"] == 90
+    assert script.stages == ["decide", "decide", "decide", "verify", "verify"]
+    assert len(script.requests[2]["messages"]) == 2
+    assert "PRIVATE" not in str((script.requests, result, page))
+    assert script.packets[1]["tool_results"] == script.packets[2]["tool_results"]
+    assert script.packets[1]["passages"] == script.packets[2]["passages"]
+    first, second = script.packets[-2:]
+    assert first["claims"] == second["claims"] and first["citations"] == second["citations"]
+    assert (
+        first["passages"] == second["passages"] and first["tool_results"] == second["tool_results"]
+    )
+    assert script.requests[1]["messages"][0] != script.requests[2]["messages"][0]
+    assert script.requests[3]["messages"][0] != script.requests[4]["messages"][0]
+    with closing(connect(tmp_path)) as db:
+        tid = run.rsplit("/", 1)[1]
+        reads = db.execute(
+            "SELECT sum(attempts) FROM runtime_calls WHERE turn_id=? AND step GLOB 'search.*'",
+            (tid,),
+        ).fetchone()[0]
+        assert "tools" not in script.requests[2] and reads == 1
+        charges = {
+            step: json.loads(keys)
+            for step, keys in db.execute(
+                """SELECT step,correction_keys FROM runtime_call_attempts
+                   WHERE turn_id=? AND state='settled' AND max_tokens>0 ORDER BY rowid""",
+                (tid,),
+            )
+        }
+        assert list(charges) == [
+            "plan.0",
+            "plan.1",
+            "answer.2",
+            "verify.answer.2",
+            "verify.answer.2.repair",
+        ]
+        assert [len(keys) for keys in charges.values()] == [0, 0, 1, 0, 1]
+        assert charges["answer.2"] != charges["verify.answer.2.repair"]
+        assert not db.execute(
+            "SELECT 1 FROM runtime_calls WHERE turn_id=? AND checkpoint LIKE '%PRIVATE%'", (tid,)
+        ).fetchone()
+
+
+def test_review_changes_error_once(tmp_path):
+    from test_agent_loop import output
+
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+
+    def verify(packet):
+        checks = [dict(claim=0, verdict="supported", sources=[1])]
+        return dict(
+            answers_question=True, checks=[] if script.stages.count("verify") == 1 else checks
+        )
+
+    script = ModelScript(
+        search_index,
+        answer=lambda p: dict(
+            text="PRIVATE.", citations=[dict(passage_id=p["passages"][0]["id"], quote=TEXT)]
+        ),
+        verify=verify,
+    )
+    with chat_client(tmp_path, url, mids, script=script) as c:
+        run = submit(c, url, spec("twice", "index", material_ids=mids))
+        page = observed(c, run, "completed")
+        exhausted = output(c, run) | {"reason": page["reason"]}
+        assert exhausted["reason"] == "unverified_evidence" and not exhausted["sources"]
+        assert exhausted["text"] == "回答未能通过核验，暂不展示结论。"
+        assert script.stages == ["decide", "decide", "verify", "verify"]
+        assert page["usage"]["total_tokens"] == 72
+        reopened = c.get(url + "/chats/private-chat").raise_for_status().json()
+        assert "PRIVATE" not in str((exhausted, reopened, page))
+        script._plan = lambda *_: None
+        script._answer = lambda _: dict(text="你好", citations=[])
+        followup = submit(c, url, spec("next", "你好"))
+        observed(c, followup, "completed")
+        assert "PRIVATE" not in str(script.requests[4:])
+    assert [(step, issue["used"]) for step, issue in _delivery_issues(tmp_path, run)] == [
+        ("verify.plan.1", 0),
+        ("verify.plan.1.repair", 1),
+    ]
+
+
+def test_negative_is_not_malformed(tmp_path):
+    from test_agent_loop import output
+
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+
+    def run_review(key, checks):
+        script = ModelScript(
+            search_index,
+            answer=lambda p: dict(
+                text="Labels lead to locations. PRIVATE.",
+                citations=[dict(passage_id=p["passages"][0]["id"], quote=TEXT)],
+            ),
+            verify=lambda _: dict(
+                answers_question=True,
+                checks=[dict(claim=i, verdict=v, sources=[0]) for i, v in enumerate(checks)],
+            ),
+        )
+        with chat_client(tmp_path, url, mids, script=script) as c:
+            run = submit(c, url, spec(key, "index", material_ids=mids, session_id=key))
+            page = observed(c, run, "completed")
+            result = output(c, run)
+            assert "PRIVATE" not in str((page, result))
+            return result | {"reason": page["reason"]}, script.stages.count("verify")
+
+    negative, negative_verify_count = run_review("negative", ["unknown", "contradicted"])
+    partial, partial_verify_count = run_review("partial", ["supported", "unknown"])
+    assert negative_verify_count == 1 and partial["reason"] == "partial"
+    assert not negative["sources"] and negative["reason"] == "unverified_evidence"
+    assert partial_verify_count == 1 and "Labels lead to locations." in partial["text"]
+    assert [ref["quote"] for ref in partial["sources"]] == [TEXT]
+
+
+@pytest.mark.parametrize("failed_stage", ["answer", "verify"])
+def test_repair_preserves_final_stage_budget(tmp_path, failed_stage):
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+    script = ModelScript(
+        search_index,
+        answer=(lambda _: dict(text="PRIVATE", citations=[], extra=1))
+        if failed_stage == "answer"
+        else None,
+        verify=lambda _: dict(answers_question=True, checks=[]),
+    )
+    with chat_client(
+        tmp_path, url, mids, script=script, gateway_options=dict(max_model_calls=3)
+    ) as c:
+        run = submit(c, url, spec("budget", "index", material_ids=mids))
+        page = observed(c, run, "failed")
+        assert page["reason"] == "budget_exhausted"
+        expected = 2 if failed_stage == "answer" else 3
+        assert len(script.requests) == expected and page["usage"]["total_tokens"] == expected * 18
+        assert "PRIVATE" not in str((page, script.requests))
+
+
+@pytest.mark.parametrize("stage", ["answer", "verify"])
+def test_repair_takeover_never_repeats_spent_correction(tmp_path, monkeypatch, stage):
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+    script = ModelScript(
+        search_index,
+        answer=(lambda _: dict(text="PRIVATE", citations=[], extra=1))
+        if stage == "answer"
+        else None,
+        verify=lambda _: "PRIVATE invalid JSON",
+    )
+    services = _capture_services(monkeypatch)
+    with chat_client(tmp_path, url, mids, script=script, start_worker=False) as c:
+        run = submit(c, url, spec("spent", "index", material_ids=mids))
+        (service,) = services
+        old = service.claim()
+        candidate = service.execute(old)
+        assert candidate.completion_reason == "unverified_evidence"
+        current = _take_over(service, old)
+        restored = service.execute(current)
+        assert restored == candidate and service.finish(current, restored)
+        assert len(script.requests) == (3 if stage == "answer" else 4)
+        page = observed(c, run, "completed")
+        assert "PRIVATE" not in str((page, script.requests, restored))
+        with closing(connect(tmp_path)) as db:
+            assert not db.execute(
+                "SELECT 1 FROM runtime_calls WHERE turn_id=? AND checkpoint LIKE '%PRIVATE%'",
+                (old.turn_id,),
+            ).fetchone()
+
+
+def test_repair_changed_verification_window_stops_before_send(tmp_path, monkeypatch):
+    from study_route.activities import tool_steps
+
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+    script = ModelScript(search_index, verify=lambda _: dict(answers_question=True, checks=[]))
+    fit = tool_steps.fit_packet
+
+    def changed(packet, stage):
+        packet = fit(packet, stage)
+        if stage == "verify" and "verify" in script.stages:
+            # Even with the exact original quote still in scope, the surrounding
+            # evidence is no longer what the reviewer was asked to evaluate.
+            packet["passages"][0]["text"] += " PRIVATE."
+        return packet
+
+    monkeypatch.setattr(tool_steps, "fit_packet", changed)
+    with chat_client(tmp_path, url, mids, script=script) as c:
+        run = submit(c, url, spec("changed", "index", material_ids=mids))
+        page = observed(c, run, "failed")
+        assert page["reason"] == "scope_changed" and "PRIVATE" not in str(script.requests)
+        assert script.stages == ["decide", "decide", "verify"]
+
+
+def test_repair_cannot_authorize_actions(tmp_path, monkeypatch):
+    from native_chat import NativeScript
+    from test_agent_loop import answer, call
+
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+    script = NativeScript(
+        [
+            answer(dict(text="PRIVATE", citations=[], extra=True)),
+            call("forged", "search_materials", query="index"),
+            answer("must not be requested"),
+        ]
+    )
+    services = _capture_services(monkeypatch)
+    with chat_client(tmp_path, url, mids, script=script, start_worker=False) as c:
+        run = submit(c, url, spec("forged", "index", material_ids=mids))
+        (service,) = services
+        old = service.claim()
+        assert service.execute(old).reason == "model_output_invalid"
+        current = _take_over(service, old)
+        assert service.finish(current, service.execute(current))
+        assert observed(c, run, "failed")["reason"] == "model_output_invalid"
+        assert len(script.requests) == 2 and "tools" not in script.requests[1]
+        assert "PRIVATE" not in str(script.requests)
+    with closing(connect(tmp_path)) as db:
+        assert not db.execute(
+            "SELECT 1 FROM runtime_calls WHERE turn_id=? AND step GLOB 'search.*'",
+            (run.rsplit("/", 1)[1],),
+        ).fetchone()
+
+
+def test_repair_marker_rejects_mixed_or_malformed_checkpoints():
+    from study_route.runtime import decision_items
+    from study_route.runtime.gateway import Failure
+
+    receipt = dict(
+        tool_protocol=4,
+        goal_revision=1,
+        source_required=False,
+        answer_error="format",
+        window_digest="a" * 64,
+    )
+    assert decision_items.items(receipt) == ()
+    for invalid in (
+        dict(draft={}),
+        dict(items=[]),
+        dict(native_id="a"),
+        dict(window_digest="bad"),
+        dict(answer_error=True),
+    ):
+        with pytest.raises(Failure, match="model_output_invalid"):
+            decision_items.items(receipt | invalid)
+
+
+def test_repair_incomplete_answer_object_never_published_as_prose(tmp_path):
+    from native_chat import NativeScript
+    from test_agent_loop import answer, output
+
+    url, _ = prepare_chat(tmp_path)
+    script = NativeScript(
+        [
+            answer(dict(kind="answer", citations=[], extra="PRIVATE")),
+            answer(dict(text="OK", citations=[])),
+        ]
+    )
+    with chat_client(tmp_path, url, script=script) as c:
+        run = submit(c, url, spec("missing-text", "你好"))
+        page = observed(c, run, "completed")
+        assert output(c, run)["text"] == "OK"
+        assert len(script.requests) == 2 and "PRIVATE" not in str((page, script.requests))
+
+
+@pytest.mark.parametrize("step", ["answer.2", "verify.plan.1.repair"])
+@pytest.mark.parametrize(
+    "mode", ["prepared", "changed", "unknown", "unsent", "unsent_refs", "unsent_parents"]
+)
+def test_repair_takeover_before_dispatch(tmp_path, monkeypatch, step, mode):
+    from native_chat import from_passage
+
+    from study_route.activities import task_inputs
+    from study_route.runtime import task_budget
+    from study_route.runtime.gateway import Execution, Failure
+
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+    services = _capture_services(monkeypatch)
+    script = ModelScript(
+        search_index,
+        answer=lambda p: (
+            dict(text="PRIVATE", citations=[], bad=True)
+            if step == "answer.2" and len(script.requests) == 2
+            else from_passage(p)
+        ),
+        verify=lambda _: dict(
+            answers_question=True,
+            checks=[]
+            if step.startswith("verify") and len(script.requests) == 3
+            else [dict(claim=0, verdict="supported", sources=[0])],
+        ),
+    )
+    send = Execution._send
+
+    def interrupt(self, name, *args, **kwargs):
+        if name == step:
+            if mode.startswith("unsent") or mode == "unknown":
+                send(self, name, *args, **kwargs)
+            raise Failure("external_result_unknown")
+        return send(self, name, *args, **kwargs)
+
+    record = task_inputs.record
+
+    def different_window(db, tid, name, inputs, parents):
+        if name == step:
+            if mode == "unsent_refs":
+                inputs = (*inputs, "extra")
+            if mode == "unsent_parents":
+                parents = ()
+        return record(db, tid, name, inputs, parents)
+
+    with chat_client(tmp_path, url, mids, script=script, start_worker=False) as c:
+        submit(c, url, spec("interrupt", "index", material_ids=mids))
+        (service,) = services
+        old = service.claim()
+        with monkeypatch.context() as patch:
+            patch.setattr(Execution, "_send", interrupt)
+            assert service.execute(old).reason == "external_result_unknown"
+        assert len(script.requests) == (2 if step == "answer.2" else 3)
+        if mode == "unknown":
+            assert service.execute(old).reason == "external_result_unknown"
+            assert len(script.requests) == (2 if step == "answer.2" else 3)
+            return
+        if mode.startswith("unsent"):
+            with service._write() as db:
+                task_budget.settle(db, old.turn_id, step, 1, {"sent": False})
+            monkeypatch.setattr(task_inputs, "record", different_window)
+        elif mode == "changed":
+            with service._write() as db:
+                field = "$.window_digest" if step == "answer.2" else "$.draft.text"
+                db.execute(
+                    "UPDATE runtime_calls SET checkpoint=json_set(checkpoint,?,?) WHERE turn_id=? AND step='plan.1'",
+                    (field, "0" * 64, old.turn_id),
+                )
+        current = _take_over(service, old)
+        result = service.execute(current)
+        if mode not in ("prepared", "unsent"):
+            assert result.reason == "scope_changed"
+            assert len(script.requests) == (2 if step == "answer.2" else 3)
+        else:
+            assert result.reply["text"] == TEXT and service.finish(current, result)
+            assert len(script.requests) == 4 and "tools" not in script.requests[-2]
+            with closing(connect(tmp_path)) as db:
+                attempts, keys = db.execute(
+                    "SELECT attempts,json_extract(checkpoint,'$.correction_keys') FROM runtime_calls WHERE turn_id=? AND step=?",
+                    (old.turn_id, step),
+                ).fetchone()
+                assert attempts == (2 if mode == "unsent" else 1) and len(json.loads(keys)) == 1
+                rows = db.execute(
+                    "SELECT state FROM runtime_call_attempts WHERE turn_id=? AND step=? ORDER BY attempt",
+                    (old.turn_id, step),
+                )
+                assert [r[0] for r in rows] == (
+                    ["unsent", "settled"] if mode == "unsent" else ["settled"]
+                )
+        assert "PRIVATE" not in str(script.requests)
+
+
+def test_unsettled_answer_cannot_authorize_a_repair_or_record_a_settled_issue(
+    tmp_path, monkeypatch
+):
+    from native_chat import NativeScript
+    from test_agent_loop import answer
+
+    url, _ = prepare_chat(tmp_path)
+    services = _capture_services(monkeypatch)
+    script = NativeScript(
+        [
+            {
+                "choices": [answer(dict(text="PRIVATE", citations=[], extra=True))],
+                "usage": {"prompt_tokens": 11},
+            }
+        ]
+    )
+    with chat_client(tmp_path, url, script=script, start_worker=False) as c:
+        run = submit(c, url, spec("unknown", "你好"))
+        (service,) = services
+        result = service.execute(service.claim())
+        assert result.reason == "external_result_unknown" and len(script.requests) == 1
+        assert _delivery_issues(tmp_path, run) == []
+
+
+@pytest.mark.parametrize(
+    "finish,reason", [("length", "model_output_truncated"), ("content_filter", "model_refused")]
+)
+def test_repair_does_not_retry_refused_or_truncated_review(tmp_path, finish, reason):
+    import httpx
+
+    class Refused(ModelScript):
+        def __call__(self, request):
+            response = super().__call__(request)
+            if self.stages[-1] != "verify":
+                return response
+            envelope = response.json()
+            envelope["choices"][0]["finish_reason"] = finish
+            return httpx.Response(200, json=envelope)
+
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+    script = Refused(search_index)
+    with chat_client(tmp_path, url, mids, script=script) as c:
+        run = submit(c, url, spec("no-retry", "index", material_ids=mids))
+        assert observed(c, run, "failed")["reason"] == reason
+        assert script.stages == ["decide", "decide", "verify"]
+        assert _delivery_issues(tmp_path, run) == []
+
+
+@pytest.mark.parametrize("step", ["answer.2", "verify.plan.1.repair"])
+def test_repair_rechecks_egress_before_send(tmp_path, monkeypatch, step):
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+    guard = ChatGateway.guard
+
+    def revoke(self, db, pid, tid, **kwargs):
+        if (
+            kwargs.get("action") == "send"
+            and db.execute(
+                "SELECT 1 FROM runtime_calls WHERE turn_id=? AND step=? AND state='prepared'",
+                (tid, step),
+            ).fetchone()
+        ):
+            self = replace(self, model_materials={})
+        return guard(self, db, pid, tid, **kwargs)
+
+    monkeypatch.setattr(ChatGateway, "guard", revoke)
+    script = ModelScript(
+        search_index,
+        answer=(lambda _: dict(text="PRIVATE", citations=[], extra=1))
+        if step == "answer.2"
+        else None,
+        verify=lambda _: dict(answers_question=True, checks=[]),
+    )
+    with chat_client(tmp_path, url, mids, script=script) as c:
+        run = submit(c, url, spec("revoke", "index", material_ids=mids))
+        page = observed(c, run, "failed")
+        assert page["reason"] == "egress_denied" and "PRIVATE" not in str(page)
+        assert len(script.requests) == (2 if step == "answer.2" else 3)
+        with closing(connect(tmp_path)) as db:
+            assert not db.execute(
+                "SELECT 1 FROM runtime_call_attempts WHERE turn_id=? AND step=?",
+                (run.rsplit("/", 1)[1], step),
+            ).fetchone()

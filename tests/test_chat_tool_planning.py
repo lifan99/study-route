@@ -1111,6 +1111,8 @@ def test_local_retry_after_failure_respects_remaining_physical_budget(
         view = observed(client, url, expected)
         journal = calls(client, url)
         (search,) = [row for row in journal["calls"] if row["step"] == "search.1"]
+        assert len(attempts) == budget
+        assert script.stages == (["decide", "decide", "verify"] if budget == 2 else ["decide"])
         if budget == 2:
             assert view["sources"][0]["quote"] == "乙段：红箱编号为朱二。"
             assert (search["state"], search["attempts"]) == ("completed", 2)
@@ -1970,9 +1972,12 @@ def test_prior_capability_keeps_frozen_checkpoints_while_current_work_finishes(
             )
             assert prior["phase"] == phase
         after = stored()
-        # The old fixture predates file citations. Compare every original column.
+        # The fixture predates file citations and explicit invalidation. Verify
+        # both new defaults, then compare every original field byte-for-byte.
         for row in after["runtime_turns"]:
             assert row.pop("file_sources") == "[]"
+        for row in after["runtime_calls"]:
+            assert row.pop("invalidated") == 0
         assert after == before
 
 
@@ -2079,3 +2084,59 @@ def test_v1_chat_continuation_cannot_write_or_dispatch(tmp_path, monkeypatch, ac
         _, url = submit(client, pid, key="new-v2", prompt="新问题")
         assert observed(client, url, "completed")["text"]
         assert all(p["prompt"] == "新问题" for p in script.packets)
+
+
+@pytest.mark.parametrize("change", ["missing_retry", "revoked"])
+def test_failed_local_search_requires_retry_receipt_and_live_grant(tmp_path, monkeypatch, change):
+    from chat_activity_client import chat_client
+    from test_activity_runs import submit as start
+    from test_agent_loop import search
+    from test_chat_support import _capture_services
+    from test_workspace_files import base
+
+    pid, doc, _ = setup(tmp_path)
+    services = _capture_services(monkeypatch)
+    attempts = []
+
+    def fail(self, *args):
+        attempts.append(1)
+        raise Failure("execution_failed")
+
+    guard = ChatGateway.guard
+    revoked = False
+
+    def current_grant(self, *args, **kwargs):
+        if revoked:
+            self = replace(self, model_materials={})
+        return guard(self, *args, **kwargs)
+
+    # The runtime freezes a bound guard when the capability is registered.
+    monkeypatch.setattr(ChatGateway, "guard", current_grant)
+    monkeypatch.setattr(ChatGateway, "search", fail)
+    script = ModelScript(lambda *_: dict(tool="search_materials", arguments=dict(query="月标")))
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script, start_worker=False) as c:
+        start(c, base(pid), search(doc))
+        (service,) = services
+        original = service.claim()
+        assert service.finish(original, service.execute(original))
+        url = f"/api/v2/projects/{pid}/turns/{original.turn_id}"
+        failed = observed(c, url, "failed")
+        c.post(
+            url + "/commands",
+            json=dict(action="retry", command_id="repeat", expected_revision=failed["revision"]),
+        ).raise_for_status()
+        current = service.claim()
+        if change == "missing_retry":
+            # Corrupt only the test ledger. A running lease alone is insufficient.
+            with service._write() as db:
+                db.execute(
+                    "DELETE FROM runtime_commands WHERE turn_id=? AND command_id='repeat'",
+                    (original.turn_id,),
+                )
+        else:
+            revoked = True
+        result = service.execute(current)
+        assert result.reason == (
+            "execution_failed" if change == "missing_retry" else "egress_denied"
+        )
+        assert len(attempts) == 1 and script.stages == ["decide"]
