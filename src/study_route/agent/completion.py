@@ -29,6 +29,7 @@ class Review(BaseModel):
 class Decision:
     state: Literal["complete", "continue", "partial", "wait"]
     missing: tuple[str, ...] = ()
+    reason: str | None = None
 
 
 def directory_complete(facts: tuple[ToolFact, ...], name: str) -> bool:
@@ -226,61 +227,90 @@ def assess(goal: dict, facts: tuple[ToolFact, ...], review: dict | None) -> Deci
         return partial
     if goal.get("needs_input") or any(f.kind == "wait" for f in facts):
         return Decision("wait")
+    # A missing or mismatched receipt must never lead to a second write or a
+    # new self-assessment. A request alone may still be waiting for input.
+    confirmed = _effects_confirmed(goal, facts)
+    if not confirmed and (
+        goal.get("effects")
+        or goal.get("declined", {}) is None
+        or any(f.kind == "effect" for f in facts)
+    ):
+        return Decision("partial", reason="effect_unproven")
     if goal.get("insufficient"):
         return partial if goal.get("corrected") or goal.get("exhausted") else Decision("continue")
-    if _requires_review(goal, facts) and review is None:
-        return partial
+
     items = goal.get("items", [])
     current = goal.get("current", goal["original"])
     missing = []
+    conclusions = {}
+    # A declined preview is closed, never an invitation to reassess the write.
+    unreported = partial if goal.get("declined") else Decision("partial", reason="review_missing")
+    invalid = partial if goal.get("declined") else Decision("partial", reason="review_invalid")
     if review is not None:
         try:
             checked = Review.model_validate(review)
         except ValidationError:
-            return partial
+            return invalid
         if checked.revision != goal.get("revision", 1):
-            return partial
+            return invalid
         if any(q not in current for q in checked.missing):
             return Decision("wait")
         conclusions = {x.quote: x.status for x in checked.items}
         if len(conclusions) != len(checked.items) or any(q not in current for q in conclusions):
-            return partial
+            return invalid
         if "wait" in conclusions.values():
             return Decision("wait")
         if "partial" in conclusions.values():
             return partial
-        if not items and not conclusions and not checked.missing:
-            return partial
         missing.extend(q for q, status in conclusions.items() if status == "missing")
         missing.extend(checked.missing)
-        missing.extend(item["quote"] for item in items if item["quote"] not in conclusions)
+    if not confirmed:
+        return Decision("partial", reason="effect_unproven")
+    if review is None and _requires_review(goal, facts):
+        return unreported
+    if review is not None and not items and not conclusions and not missing:
+        return unreported
 
-    # A lost or changed effect needs reconciliation, never another write proposal.
-    if not _effects_confirmed(goal, facts):
-        return partial
+    needs_review = False
     if "directory" in goal and not directory_complete(facts, goal["directory"]):
         missing.append(current)
-    # A verified handoff delivers exactly one local entry, never a submitted answer.
     handoffs = dict(goal.get("handoffs", {}))
     for item in items:
-        if item["kind"] == "learning":
+        kind, quote = item["kind"], item["quote"]
+        omitted = quote not in conclusions
+        if kind == "learning":
             refs = handoffs.pop(item["check"], None)
             if not refs or not any(
-                f.kind == item["kind"] and f.status == "ok" and f.complete and f.refs == tuple(refs)
+                f.kind == kind and f.status == "ok" and f.complete and f.refs == tuple(refs)
                 for f in facts
             ):
-                return partial
+                return Decision("partial", reason="evidence_gap")
+        elif kind == "answer":
+            if omitted:
+                missing.append(quote)
             continue
-        if item["kind"] not in ("answer", "effect") and not _observed(item, facts):
-            if item["quote"] not in missing and item["kind"] != "directory":
-                # A claim of a completed read without matching coverage is unverifiable.
-                return partial
-            missing.append(item["quote"])
+        elif kind != "effect" and not _observed(item, facts):
+            if not omitted and quote not in missing and kind != "directory":
+                return Decision("partial", reason="evidence_gap")
+            missing.append(quote)
+            continue
+        if omitted:
+            needs_review = True
     if missing:
+        # Both explicit gaps and omissions can name a closed action. A
+        # misleading declaration cannot undo the host's matching receipt.
+        closed = {r["quote"] for r in goal.get("required_effects", ())}
+        closed.update(item["quote"] for item in items if item["kind"] == "effect")
+        remaining = tuple(dict.fromkeys(q for q in missing if q not in closed))
+        if not remaining:
+            return unreported
         return Decision(
             "partial" if goal.get("exhausted") or goal.get("corrected") else "continue",
-            tuple(dict.fromkeys(missing)),
+            remaining,
+            reason="work_missing",
         )
+    if needs_review:
+        return unreported
     if goal.get("compound") and not items:
         return partial
     if not goal.get("answer", "").strip() or goal.get("partial"):

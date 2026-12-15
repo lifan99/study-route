@@ -90,6 +90,66 @@ def test_omitted_second_goal(tmp_path):
     assert decision.state == "continue" and decision.missing == ("整理计划",)
 
 
+def test_completion_gap_reason(tmp_path):
+    from study_route.agent.completion import assess
+
+    service, owner, host = admitted(tmp_path)
+    assert call(host, "declare_goal", items=[APPEND]).complete
+    owner, host, fact = append(service, owner, host)
+    with closing(service.open_db()) as db:
+        goal = host.review_goal(db) | {"answer": "已追加"}
+    assert assess(goal, (fact,), None).reason == "review_missing"
+    assert assess(goal, (fact,), done("整理计划")).reason == "review_missing"
+    assert assess(goal, (fact,), DONE).reason is None
+    # A misleading declaration cannot reopen a host-confirmed operation.
+    disguised = goal | {"items": [APPEND | {"kind": "answer"}, PLAN]}
+    decision = assess(disguised, (fact,), done("整理计划"))
+    assert decision.reason == "review_missing" and not decision.missing
+    for invalid in ({"items": []}, DONE | {"revision": 2}, DONE | {"items": DONE["items"] * 2}):
+        assert assess(goal, (fact,), invalid).reason == "review_invalid"
+    for wrong in (
+        replace(fact, refs=("effect:other",)),
+        replace(fact, data=fact.data | {"target": "别的.md"}),
+        replace(fact, data=fact.data | {"operation": "delete"}),
+        replace(fact, data=fact.data | {"version": 1}),
+    ):
+        for review in (DONE, None):
+            decision = assess(goal, (wrong,), review)
+            assert decision.state == "partial" and not decision.missing
+            assert decision.reason == "effect_unproven"
+    assert assess(goal, (), DONE).reason == "effect_unproven"
+    restricted = assess(goal | {"original_allowed": False}, (), None)
+    assert restricted.state == "partial" and restricted.reason is None
+    pending = assess(goal | {"needs_input": True}, (), None)
+    assert pending.state == "wait" and pending.reason is None
+
+    for review in (
+        DONE | {"missing": ["整理计划"]},
+        DONE | {"missing": ["追加一行", "整理计划"]},
+        {"items": [], "missing": ["整理计划"]},
+    ):
+        decision = assess(goal, (fact,), review)
+        assert decision.state == "continue" and decision.missing == ("整理计划",)
+        assert decision.reason == "work_missing"
+    omitted = assess(goal | {"items": [APPEND, PLAN]}, (fact,), DONE)
+    assert omitted.reason == "work_missing" and omitted.missing == ("整理计划",)
+
+
+def test_completion_gap_reason_for_read_coverage():
+    from study_route.agent.completion import assess
+
+    goal = dict(
+        original="读完甲.md，整理计划",
+        items=[dict(quote="甲.md", kind="file_slice", check="甲.md"), PLAN],
+        answer="周一练习",
+    )
+    omitted = done("整理计划")
+    assert assess(goal, (), done("甲.md", "整理计划")).reason == "evidence_gap"
+    assert assess(goal, (file_fact("甲.md", "a"),), omitted).reason == "review_missing"
+    missing = assess(goal, (), omitted)
+    assert missing.reason == "work_missing" and missing.missing == ("甲.md",)
+
+
 def test_no_review_or_fake_success(tmp_path):
     from study_route.agent.completion import assess, review_input
 

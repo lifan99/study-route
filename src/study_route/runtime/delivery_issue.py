@@ -11,6 +11,13 @@ _REASONS = {
     "native": _OUTPUT_ERRORS,
     "bind": {"invalid_arguments", "rejected"},
     "answer_shape": {"model_output_invalid", "claim_count"},
+    "completion": {
+        "effect_unproven",
+        "work_missing",
+        "review_missing",
+        "review_invalid",
+        "evidence_gap",
+    },
     "source": {"missing", "invalid", "outside_window", "unavailable"},
     "verify_shape": _OUTPUT_ERRORS,
     "verify_coverage": {"incomplete"},

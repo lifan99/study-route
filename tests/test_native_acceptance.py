@@ -200,6 +200,92 @@ def test_group_delivery_from_activity(tmp_path: Path) -> None:
         assert (value["slot"], data["file_id"], data["text"]) == (slot, docs[key], text)
 
 
+@pytest.mark.parametrize(
+    "gap", ["review_missing", "review_invalid", "work_missing", "effect_unproven"]
+)
+def test_group_completion_evidence(tmp_path, gap, monkeypatch):
+    from test_chat_support import _delivery_issues
+    from test_group_execution import batch, reads
+
+    from study_route.runtime.gateway import Execution
+
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    prompt = "按顺序合并 A、B、C 三份讲义，保存为复习.md，并解释联系"
+    texts = ("复习图", "复习树", "复习堆")
+    docs = [seed(tmp_path, pid, key + ".md", text) for key, text in zip("ABC", texts, strict=True)]
+    citations = [
+        dict(file_id=fid, version=1, offset=0, quote=text)
+        for fid, text in zip(docs, texts, strict=True)
+    ]
+    if gap == "effect_unproven":
+        original = Execution.review_goal
+
+        def different_version(self, db):
+            goal = original(self, db)
+            for receipt in goal["effects"]:
+                receipt["version"] += 1
+            return goal
+
+        monkeypatch.setattr(Execution, "review_goal", different_version)
+
+    raw = dict(text="复习图、复习树、复习堆。", citations=citations)
+    if gap == "effect_unproven":
+        # Even a cited partial answer cannot certify a mismatched receipt.
+        raw.update(text="三份讲义均已保存到复习.md。", partial=True)
+    if gap != "review_missing":
+        raw["review"] = dict(
+            revision=2 if gap == "review_invalid" else 1,
+            items=[dict(quote="保存为复习.md", status="done")],
+            missing=["解释联系"] if gap == "work_missing" else [],
+        )
+    verify = dict(
+        answers_question=True, checks=[dict(claim=0, verdict="supported", sources=[0, 1, 2])]
+    )
+    script = NativeScript(
+        [
+            batch(
+                *(call(str(i), "read_file", file_id=fid, version=1) for i, fid in enumerate(docs))
+            ),
+            call(
+                "save",
+                "write_file",
+                operation="create",
+                path="复习.md",
+                content="复习图[1]。\n复习树[2]。\n复习堆[3]。",
+                citations=citations,
+            ),
+            answer(raw),
+            *([answer(raw)] if gap == "work_missing" else []),
+            answer(verify),
+        ]
+    )
+    gate = counting_gateway(pid, [], script, {"local": 0})
+    with loopback(tmp_path, gate) as client:
+        run = submit(client, url, spec("group-evidence", prompt))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["target"] == "复习.md"
+        client.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        result = observed(client, run, "completed")
+        assert result["reason"] == "partial"
+        (receipt,) = result["chat_runtime"]["effects"]
+        (message,) = client.get(url + "/chats/private-chat").raise_for_status().json()["messages"]
+        assert message["chat_runtime"]["effects"] == [receipt]
+        saved = client.get(item(pid, receipt["file_id"])).raise_for_status().text
+        assert "复习图[1]。\n复习树[2]。\n复习堆[3]。" in saved
+    with closing(connect(tmp_path)) as db:
+        writes = db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0]
+    assert writes == 1 and len(reads(tmp_path)) == 3
+    assert len(script.requests) == (4 if gap == "work_missing" else 3)
+    if gap == "work_missing":
+        assert facts(script.requests[-1])["missing"] == ["解释联系"]
+    issues = _delivery_issues(tmp_path, run)
+    issue = {"stage": "completion", "reason": gap, "used": 0}
+    assert issues[0] == ("plan.2", issue)
+    if gap == "work_missing":
+        assert issues[1:] == [("plan.3", issue | {"used": 1})]
+
+
 def test_web_failures_are_not_model_answers(tmp_path):
     from test_chat_tool_planning import set_web
     from test_chat_web_sources import PROMPT

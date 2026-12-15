@@ -117,6 +117,13 @@ class _Run:
         )
         return completion.assess(goal, window.facts, draft.get("review"))
 
+    def _completion_used(self, decision):
+        return int(
+            decision.reason == "work_missing"
+            and self._correction_key("incomplete", decision.missing)
+            in self.corrections | self.pending_corrections
+        )
+
     def _normalize(self, proposal, window):
         plan = dict(
             tool_protocol=NATIVE_TOOL_PROTOCOL,
@@ -138,6 +145,10 @@ class _Run:
                 return plan
             draft = plan["draft"]
             decision = self._assess(window, draft)
+            if decision.reason:
+                plan["issue"] = dict(
+                    stage="completion", reason=decision.reason, used=self._completion_used(decision)
+                )
             if decision.state in {"continue", "wait"}:
                 # Record intent only. The next actual send consumes it, even
                 # across a pause, owner change or successor segment.
@@ -203,6 +214,11 @@ class _Run:
             # A format correction can deliver a checked answer, never reopen
             # planning or turn missing work into a tool proposal.
             repaired = step.startswith("answer.") and window.answer_key in self.corrections
+            if decision.reason and "issue" not in plan:
+                used = 1 if repaired else self._completion_used(decision)
+                self.ex.record_issue(step, "completion", decision.reason, used)
+            if decision.reason == "effect_unproven":
+                return self.limited()
             if (
                 not repaired
                 and decision.state == "continue"
