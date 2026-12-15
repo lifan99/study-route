@@ -329,6 +329,11 @@ class _Run:
             # The physical attempt survives loss of the previous owner's
             # checkpoint. Only a settled send can close its pending feedback.
             consumed = charged.intersection(json.loads(row["sent_keys"] or "[]"))
+            if row["sent_keys"] is not None:
+                # Rebuild the original feedback from the settled attempt.
+                # The remaining budget has changed since that request.
+                pending = self.pending_corrections.intersection(self.tool_corrections)
+                self._discard_tool_corrections(pending - consumed)
             self.corrections.update(consumed)
             answered = consumed & self.pending_corrections
             self.pending_corrections.difference_update(self.corrections)
@@ -496,6 +501,12 @@ class _Run:
                 unavailable.add(key)
         if not unavailable:
             return window
+        self._discard_tool_corrections(unavailable)
+        return self._window(state)
+
+    def _discard_tool_corrections(self, unavailable):
+        if not unavailable:
+            return
         self.pending_corrections.difference_update(unavailable)
         self.feedback[self.sent_feedback :] = [
             entry for entry in self.feedback[self.sent_feedback :] if entry[2] not in unavailable
@@ -507,7 +518,6 @@ class _Run:
             self.problem = None
         # A group cannot be replayed with one of its corrections removed.
         self.pairs = None
-        return self._window(state)
 
     def drive(self):
         goal, history, recovery = self.host.resume()

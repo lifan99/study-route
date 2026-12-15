@@ -900,3 +900,57 @@ def test_file_correction_identity_observes_frozen_grant(tmp_path):
             set_access(client, pid, False)
             with pytest.raises(gateway.Failure, match="scope_changed"):
                 store.scoped_file_id(db, scope, a)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_answer_repair_takeover_uses_only_dispatched_feedback(tmp_path, monkeypatch, mixed):
+    from test_chat_support import _capture_services, _take_over
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "A.md", "内容")
+    read = call("read", "read_file", file_id=fid)
+    script = NativeScript(
+        [
+            batch(read, call("search", "search_files")) if mixed else read,
+            answer(dict(text="PRIVATE", citations=[], bad=True)),
+            answer(dict(text="声称完成。", citations=[])),
+        ]
+    )
+    services = _capture_services(monkeypatch)
+    send = gateway.Execution._send
+
+    def interrupt(self, step, *args, **kwargs):
+        if step == "answer.2":
+            raise gateway.Failure("external_result_unknown")
+        return send(self, step, *args, **kwargs)
+
+    with chat_client(
+        tmp_path,
+        base(pid),
+        script=script,
+        start_worker=False,
+        gateway_options={"max_model_calls": 3},
+    ) as client:
+        run = submit(client, base(pid), spec("answer-repair", "请读取 A.md"))
+        (service,) = services
+        old = service.claim()
+        with monkeypatch.context() as patch:
+            patch.setattr(gateway.Execution, "_send", interrupt)
+            assert service.execute(old).reason == "external_result_unknown"
+        assert len(script.requests) == 2
+        before = facts(script.requests[1])
+        assert [item["missing"] for item in before.get("tool_feedback", [])] == (
+            [["query"]] if mixed else []
+        )
+        current = _take_over(service, old)
+        result = service.execute(current)
+        assert result.reason is None
+        assert service.finish(current, result)
+        page = observed(client, run, "completed")
+        saved = output(client, run)
+    assert page["reason"] == "partial" and "未能读取" in saved["text"]
+    assert len(script.requests) == 3 and "tools" not in script.requests[2]
+    assert facts(script.requests[2]) == before
+    assert "PRIVATE" not in str(script.requests) + str(saved) + str(plan(tmp_path, 1))
+    assert not reads(tmp_path)
+    assert [len(k) for k in charges(tmp_path)] == ([1, 1] if mixed else [1])

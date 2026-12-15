@@ -278,7 +278,7 @@ def test_failed_step_diagnostic_preserves_no_extra_data(tmp_path):
         assert "stale" not in ledger.call(db, ex.tid, "plan.0")["checkpoint"]
 
 
-@pytest.mark.parametrize("problem", ["proposal_format", "invalid_arguments"])
+@pytest.mark.parametrize("problem", ["proposal_format", "invalid_arguments", "mixed"])
 @pytest.mark.parametrize("sent", [True, False])
 def test_takeover_of_correction_dispatch(tmp_path, monkeypatch, problem, sent):
     from chat_activity_client import chat_client
@@ -288,7 +288,7 @@ def test_takeover_of_correction_dispatch(tmp_path, monkeypatch, problem, sent):
     from test_chat_support import _capture_services, _take_over
     from test_chat_tool_planning import setup
     from test_chat_web_sources import spec
-    from test_group_execution import batch, charges, reads
+    from test_group_execution import batch, charges, plan, reads
     from test_workspace_files import base, seed
 
     from study_route.runtime.contracts import Conflict
@@ -302,6 +302,10 @@ def test_takeover_of_correction_dispatch(tmp_path, monkeypatch, problem, sent):
         if problem == "proposal_format"
         else call("bad", "read_file", file_id=fid)
     )
+    options = {}
+    if problem == "mixed":
+        first = batch(first, call("search", "search_files"))
+        options = {"max_model_calls": 3}
     script = NativeScript([first, answer("未读取。"), answer("不应补发")])
     services = _capture_services(monkeypatch)
     usage, send = Execution._usage, Execution._send
@@ -317,7 +321,9 @@ def test_takeover_of_correction_dispatch(tmp_path, monkeypatch, problem, sent):
         if step == "plan.1":
             raise Failure("external_result_unknown")
 
-    with chat_client(tmp_path, base(pid), script=script, start_worker=False) as client:
+    with chat_client(
+        tmp_path, base(pid), script=script, start_worker=False, gateway_options=options
+    ) as client:
         run = submit(client, base(pid), spec("dispatch", "请读 A.md"))
         (service,) = services
         old = service.claim()
@@ -338,7 +344,14 @@ def test_takeover_of_correction_dispatch(tmp_path, monkeypatch, problem, sent):
         assert len(charges(tmp_path)) == int(sent)
         current = _take_over(service, old)
         recovered = service.execute(current)
-        assert len(script.requests) == 2 and facts(script.requests[1])["blocked"] == problem
+        assert len(script.requests) == 2
+        packet = facts(script.requests[1])
+        if problem == "mixed":
+            assert packet["blocked"] == "invalid_arguments"
+            assert [item["missing"] for item in packet["tool_feedback"]] == [["query"]]
+            assert charges(tmp_path) == [[plan(tmp_path)["items"][1]["correction_key"]]]
+        else:
+            assert packet["blocked"] == problem
         assert service.finish(current, recovered)
         page = observed(client, run, "completed")
         assert not reads(tmp_path) and len(charges(tmp_path)) == 1
