@@ -1,6 +1,7 @@
 """Native chat decisions through the production worker and a disposable local library."""
 
 import json
+from contextlib import closing
 
 import pytest
 from chat_activity_client import answer_wait, chat_client, clarification
@@ -12,6 +13,8 @@ from test_chat_tool_planning import submit as turn
 from test_chat_web_sources import spec
 from test_runtime_kernel import observed as observed_turn
 from test_workspace_files import base
+
+from study_route.db import connect
 
 TEXT = "试架不得在积水条件下启动。"
 OTHER = "第二组试架记录允许在积水条件下试启。"
@@ -191,12 +194,63 @@ def test_conflicting_records_keep_both_sources_with_their_own_claims(tmp_path):
     ],
 )
 def test_invalid_review_cannot_publish_a_source_claim(tmp_path, checks):
+    # The authorized excerpt can remain in retrieval history. Give the unverified
+    # claim different wording so a leaked draft cannot be mistaken for that excerpt.
+    claim = "有积水时禁止启动试架。"
     script = scripted(
-        search(), from_passage, verify=lambda p: dict(answers_question=True, checks=checks)
+        search(),
+        lambda p: from_passage(p) | {"text": claim},
+        verify=lambda p: dict(answers_question=True, checks=checks),
     )
-    view, _ = ask_turn(tmp_path, script, phase="failed")
-    assert view["reason"] == "model_output_invalid" and not view.get("sources")
-    assert script.stages == ["decide", "decide", "verify"]
+    pid, doc, _ = setup(tmp_path, TEXT)
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script) as c:
+        tid, url = turn(c, pid, doc, prompt="解释所问事项")
+        view = observed_turn(c, url, "completed")
+        detail = c.get(f"{base(pid)}/activities/{tid}").raise_for_status().json()
+        history = c.get(f"{base(pid)}/chats/synthetic").raise_for_status().json()
+        journal = calls(c, url)
+
+    (saved,) = history["messages"]
+    assert claim not in str((view, detail, history, journal))
+    assert view["reason"] == saved["reason"] == detail["reason"] == "unverified_evidence"
+    assert detail["output"]["kind"] == "insufficient_evidence"
+    for reply in (view, detail["output"], saved):
+        assert reply["text"] == "回答未能通过核验，暂不展示结论。"
+        assert reply["sources"] == [] and not reply.get("citations")
+    assert not view["external_sources"] and not view["file_sources"]
+    assert not saved["web_sources"] and not saved["visual_sources"] and not saved["file_sources"]
+
+    assert len(script.requests) == 4
+    assert script.stages == ["decide", "decide", "verify", "verify"]
+    _, writer, first, repair = script.packets
+    (hit,) = journal["evidence"]
+    passage = hit["passage_id"]
+    (lookup,) = saved["retrieval"]["steps"]
+    (source,) = lookup["sources"]
+    assert source["passage_id"] == passage and source["quote"] == TEXT
+    assert first == repair and first["claims"] == [claim]
+    assert first["citations"] == [dict(passage_id=passage, quote=TEXT)]
+    assert first["passages"] == writer["passages"] == [dict(id=passage, text=TEXT)]
+    assert first["tool_results"] == writer["tool_results"]
+    assert all("tools" not in request for request in script.requests[2:])
+    _assert_one_review_repair(tmp_path, tid, journal["calls"])
+
+
+def _assert_one_review_repair(tmp_path, tid, journal):
+    steps = ["plan.0", "search.1", "plan.1", "verify.plan.1", "verify.plan.1.repair"]
+    assert [row["step"] for row in journal] == steps
+    assert all(row["state"] == "completed" and row["attempts"] == 1 for row in journal)
+    assert [row["usage"].get("total_tokens", 0) for row in journal] == [18, 0, 18, 18, 18]
+    with closing(connect(tmp_path)) as db:
+        attempts = db.execute(
+            """SELECT step,attempt,state,usage,correction_keys FROM runtime_call_attempts
+               WHERE turn_id=? ORDER BY rowid""",
+            (tid,),
+        ).fetchall()
+    assert [row["step"] for row in attempts] == steps
+    assert all(row["attempt"] == 1 and row["state"] == "settled" for row in attempts)
+    assert [json.loads(row["usage"] or "{}") for row in attempts] == [r["usage"] for r in journal]
+    assert [len(json.loads(r["correction_keys"] or "[]")) for r in attempts] == [0, 0, 0, 0, 1]
 
 
 def clicked(c, pid, doc):
