@@ -412,6 +412,112 @@ def test_host_accepts_one_verified_explicit_effect_and_requires_review(tmp_path)
     assert assess(goal, (fact,), None).state == "partial"
 
 
+def named_effect(prompt, operation):
+    from study_route.tools.catalog import ToolFact
+
+    data = dict(area="file", target="笔记.md", version=2, operation=operation)
+    fact = ToolFact("effect", "applied", ("effect:id",), data, True)
+    goal = dict(
+        original=prompt,
+        current=prompt,
+        revision=1,
+        original_allowed=True,
+        effects=[dict(effect_id="id", revision=1, **data)],
+        required_effects=[dict(quote=prompt, operation=operation, candidates=["id"])],
+    )
+    return goal, fact
+
+
+def test_receipt_never_proves_content():
+    from study_route.agent.completion import assess, receipt_text
+
+    prompt = "删除笔记.md"
+    goal, deleted = named_effect(prompt, "delete")
+    proof = (deleted,)
+    assert receipt_text(goal, proof) == "已按要求完成操作。"
+    assert assess(goal, proof, None).state == "partial"
+    rejected = replace(deleted, status="rejected", refs=("declined:x",), data={}, complete=False)
+    declined = goal | dict(
+        declined={"x": [0]},
+        required_effects=[dict(quote=prompt, operation="delete", candidates=[])],
+        effects=[],
+    )
+    assert assess(declined | {"answer": "已取消。"}, (rejected,), done(prompt)).state == "complete"
+    for unproven in (
+        goal | {"current": prompt + "，并解释原因"},
+        goal | {"current": "先逐页核对，再" + prompt},
+        goal | {"items": [dict(quote=prompt, kind="answer", check="说明原因")]},
+        goal | {"directory": ""},
+        goal | {"original_allowed": False},
+        goal | {"needs_input": True},
+        goal | {"required_effects": []},
+        goal | {"effects": []},
+    ):
+        assert receipt_text(unproven, proof) is None
+    assert receipt_text(declined, (rejected,)) is None
+    for wrong in (
+        replace(deleted, status="unknown"),
+        replace(deleted, status="revoked"),
+        replace(deleted, complete=False),
+        replace(deleted, data=deleted.data | {"version": 1}),
+        replace(deleted, refs=("effect:old",)),
+    ):
+        assert receipt_text(goal, (wrong,)) is None
+    for request, operation in (
+        ("合并三份讲义，保存为笔记.md", "create"),
+        ("追加到笔记.md", "append"),
+    ):
+        writing, saved = named_effect(request, operation)
+        assert receipt_text(writing, (saved,)) is None
+
+
+def test_receipt_only_current_goal_quote():
+    # Host obligations omit sentence punctuation. A full review can still quote it.
+    clause = "删除笔记.md"
+    goal, deleted = named_effect(clause, "delete")
+    for current in (clause + "。", clause + "，并解释原因。"):
+        snapshot = goal | dict(current=current, original=current)
+        window = chat_turn.NativeWindow(
+            None, snapshot, dict(source_required=False), (deleted,), (), False
+        )
+        raw = dict(kind="answer", citations=[], review=done(current))
+        plan = chat_turn._draft(window, json.dumps(raw))
+        if current == clause + "。":
+            assert plan.get("draft", {}).get("text") == "已按要求完成操作。"
+        else:
+            assert plan["answer_error"] == "format"
+
+
+def test_receipt_never_relaxes_answer_shape():
+    prompt = "删除笔记.md"
+    goal, deleted = named_effect(prompt, "delete")
+    packet = dict(source_required=False)
+    window = chat_turn.NativeWindow(None, goal, packet, (deleted,), (), False)
+    raw = dict(kind="answer", citations=[], review=done(prompt))
+    for invalid in (
+        raw | {"text": ""},
+        raw | {"partial": True},
+        raw | {"done": True},
+        raw | {"action": "write_file"},
+        raw | {"review": None},
+        raw | {"review": done("伪造")},
+        raw | {"review": done("删除")},
+        raw | {"review": done(prompt, prompt)},
+        raw | {"review": done(prompt, revision=2)},
+        raw | {"review": done(prompt) | {"missing": [prompt]}},
+        raw | {"review": dict(items=[dict(quote=prompt, status="wait")], missing=[])},
+        {k: v for k, v in raw.items() if k != "kind"},
+        {k: v for k, v in raw.items() if k != "citations"},
+    ):
+        assert chat_turn._draft(window, json.dumps(invalid))["answer_error"] == "format"
+    assert chat_turn._draft(window, "  ")["answer_error"] == "format"
+    sourced = replace(window, packet=dict(source_required=True))
+    assert chat_turn._draft(sourced, json.dumps(raw))["answer_error"] == "format"
+    duplicate = json.dumps(raw).replace('"status":', '"status":"wait", "status":')
+    with pytest.raises(gateway.Failure):
+        chat_turn._draft(window, duplicate)
+
+
 def test_an_unregistered_compound_answer_cannot_certify_itself():
     from study_route.agent.completion import assess
 

@@ -685,16 +685,28 @@ def test_append_keeps_only_committed_bytes(tmp_path, via):
 
 
 def test_confirmed_delete_after_listing_preserves_final(tmp_path):
+    prompt = "删除文件答辩草稿.md"
+    _confirmed_delete_after_listing(tmp_path, prompt, review(prompt))
 
+
+def test_receipt_only_delivery(tmp_path):
+    prompt = "删除文件答辩草稿.md"
+    checked = dict(items=[dict(quote=prompt, status="done")], missing=[])
+    reply = answer(dict(kind="answer", citations=[], review=checked))
+    text = _confirmed_delete_after_listing(tmp_path, prompt, reply)
+    assert text == "已按要求完成操作。"
+
+
+def _confirmed_delete_after_listing(tmp_path, prompt, reply):
     pid, _, _ = setup(tmp_path, None)
     draft = seed(tmp_path, pid, "答辩草稿.md", "草稿")
     final = seed(tmp_path, pid, "答辩定稿.md", "定稿")
-    prompt = "删除文件答辩草稿.md"
     script = NativeScript(
         [
             call("list", "list_files"),
             call("del", "write_file", operation="delete", path="答辩草稿.md", content=""),
-            review(prompt),
+            reply,
+            review(prompt),  # A needless format repair must be observable in the call count.
         ]
     )
     with chat_client(tmp_path, base(pid), script=script) as client:
@@ -705,12 +717,16 @@ def test_confirmed_delete_after_listing_preserves_final(tmp_path):
         )
         command = choice(card)
         ack = client.post(run + "/tool-response", json=command).raise_for_status().json()
-        (effect,) = observed(client, run, "completed")["chat_runtime"]["effects"]
+        result = observed(client, run, "completed")
+        assert not result.get("reason")
+        (effect,) = result["chat_runtime"]["effects"]
+        text = output(client, run)["text"]
         assert client.post(run + "/tool-response", json=command).raise_for_status().json() == ack
         assert effect["applied"] and effect["file_id"] == draft and not effect["can_open"]
         assert client.get(item(pid, draft)).status_code == 404
         assert client.get(item(pid, final)).text == "定稿"
     assert len(script.requests) == 3 and draft not in str(script.requests[-1])
+    return text
 
 
 @pytest.mark.parametrize("inherit_history", [True, False])

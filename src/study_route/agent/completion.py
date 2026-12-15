@@ -174,6 +174,31 @@ def _effects_confirmed(goal, facts):
     return True
 
 
+def receipt_text(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:
+    """A named deletion has no body to verify. A write never proves its contents."""
+    required = goal.get("required_effects")
+    if (
+        not _available(goal)
+        or not required
+        or goal.get("needs_input")
+        or goal.get("declined")
+        or "directory" in goal
+        or any(item["kind"] != "effect" for item in goal.get("items", ()))
+        or any(f.kind == "wait" for f in facts)
+        or not _effects_confirmed(goal, facts)
+    ):
+        return None
+    # Only the host's matched clauses can account for the current request.
+    # An omitted method or follow-up still leaves words outside those clauses.
+    remaining = goal.get("current", goal["original"]).strip()
+    for request in required:
+        quote = request["quote"]
+        if request["operation"] != "delete" or not remaining.startswith(quote):
+            return None
+        remaining = remaining[len(quote) :].lstrip(" ，。；、,;\n！!")
+    return None if remaining else "已按要求完成操作。"
+
+
 def _file_complete(item, facts):
     """A terminal slice proves only its own end, not a whole file."""
     path = item["check"]

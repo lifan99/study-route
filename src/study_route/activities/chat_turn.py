@@ -13,7 +13,7 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from study_route.agent import vision as page_vision
-from study_route.agent.completion import Review
+from study_route.agent.completion import Review, receipt_text
 from study_route.agent.native import unique_fields
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.agent.turn_gateway import ModelFailure
@@ -992,6 +992,38 @@ class NativeWindow:
         )
 
 
+def _receipt_summary(window: NativeWindow, raw: dict) -> str | None:
+    if (
+        raw.get("kind") != "answer"
+        or "text" in raw
+        or raw.get("citations") != []
+        or raw.get("partial", False) is not False
+        or window.verify
+    ):
+        return None
+    goal = window.snapshot
+    try:
+        review = Review.model_validate(raw.get("review"))
+    except ValidationError:
+        return None
+    expected = goal.get("items") or goal.get("required_effects", ())
+    quotes = {item.quote for item in review.items}
+    if (
+        review.revision != goal["revision"]
+        or review.missing
+        or len(quotes) != len(review.items)
+        or len(quotes) != len(expected)
+        or any(item.status != "done" for item in review.items)
+    ):
+        return None
+    # With no declaration the single checked quote may include final punctuation.
+    if quotes != {item["quote"] for item in expected} and (
+        goal.get("items") or quotes != {goal.get("current", goal["original"])}
+    ):
+        return None
+    return receipt_text(goal, window.facts)
+
+
 def _draft(window: NativeWindow, text: str, *, repair: bool = False) -> dict:
     """Keep plain chat as prose. The correction must be a strict final answer."""
     plan = dict(
@@ -1027,6 +1059,8 @@ def _draft(window: NativeWindow, text: str, *, repair: bool = False) -> dict:
         parsed = {"text": text, "citations": []}
     elif duplicate:
         raise Failure("model_output_invalid", stage="native")
+    elif isinstance(parsed, dict) and (summary := _receipt_summary(window, parsed)):
+        parsed["text"] = summary
     try:
         draft = _validated("answer", parsed, plan)
     except Failure as exc:
