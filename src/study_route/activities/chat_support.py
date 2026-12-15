@@ -154,6 +154,8 @@ def file_claims_match(body: str, levels: dict[int, str], quotes: list[str]) -> b
         return all(matches_evidence(claim, set()) for claim in answer_claims(body))
     # Treat list ordinals like bullets before sentence splitting, only in the review copy.
     text = _ORDERED_ITEM.sub("- ", body)
+    # A source's list prefix is neither part of the excerpt nor evidence of a count.
+    quotes = [_ORDERED_ITEM.sub("", quote) for quote in quotes]
     # Both “claim[1]。” and “claim。[1]” cite the preceding claim.
     text = _POSTFIX.sub(r"\2\1", text.replace("【", "[").replace("】", "]"))
     text = re.sub(r"(?<=\])[，,；;]", "\n", text)

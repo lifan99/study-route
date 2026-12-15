@@ -25,9 +25,12 @@ from study_route.activities.chat_support import file_claims_match
         ("1. 接收时先校验批号[1]。", 1, False),
     ],
 )
-def test_numbered_draft_checks_sources_before_approval(tmp_path, first, offset, valid):
+@pytest.mark.parametrize("numbered", [False, True])
+def test_numbered_draft_checks_sources_before_approval(tmp_path, first, offset, valid, numbered):
     pid, _, _ = setup(tmp_path, None)
     quotes = ["接收时先校验批号。", "审批改为双人复核。", "交付后归档回执。"]
+    if numbered:
+        quotes = [f"{i}) {quote}" for i, quote in enumerate(quotes, 1)]
     files = [seed(tmp_path, pid, f"{i}.md", quote) for i, quote in enumerate(quotes)]
     citations = [
         dict(file_id=fid, version=1, offset=0, quote=quote)
@@ -88,3 +91,18 @@ def test_only_list_marker_is_formatting(prefix):
 )
 def test_numbers_in_prose_still_need_support(draft):
     assert not file_claims_match(draft, {0: "file", 1: "file"}, ["校验批号。", "确认签名。"])
+
+
+@pytest.mark.parametrize(
+    "body,valid",
+    [
+        ("1) 接收时先校验批号[1]。\n2) 审批改为双人复核[2]。", True),
+        ("1) 接收时先校验批号[2]。\n2) 审批改为双人复核[1]。", False),
+        ("接收时先校验批号[2]。", False),
+        ("1) 接收时先校验批号 1 次[1]。", False),
+        ("1) 接收时不得校验批号[1]。", False),
+    ],
+)
+def test_numbered_quotes_do_not_supply_list_numbers_or_hide_swaps(body, valid):
+    quotes = ["1) 接收时先校验批号。", "2) 审批改为双人复核。"]
+    assert file_claims_match(body, {0: "file", 1: "file"}, quotes) is valid
