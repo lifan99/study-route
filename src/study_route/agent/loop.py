@@ -52,6 +52,7 @@ class _Run:
         self.tool_corrections = {}
         self.repairs = group_execution.ArgumentRepairs()
         self.disabled = set()
+        self.reported_limits = set()
         self.plans = {}
         self.paused_plans = set()
         self.confirmed = set()

@@ -520,6 +520,102 @@ def test_group_prerequisites_survive_wait_without_replaying_success(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("followup", ["answer", "repeat", "mixed"])
+def test_exhausted_external_keeps_only_the_observed_result_across_takeover(
+    tmp_path, monkeypatch, followup
+):
+    from test_chat_support import _capture_services, _take_over
+    from test_chat_tool_planning import ModelScript
+    from test_chat_web_sources import QUOTE, ROW
+    from test_public_search import mode, web
+
+    pid, _, _ = setup_library(tmp_path) if followup == "mixed" else setup(tmp_path, None)
+    requests = []
+    first = web("FastAPI")
+    last = None
+    if followup == "repeat":
+        last = web("FastAPI")
+    elif followup == "mixed":
+        # A local limit in the first group cannot close an independent web result.
+        first = batch(
+            call("local", "search_materials", query="quartzsignal"),
+            call("other", "search_materials", query="another"),
+            call("summary", "search_web_summaries", query="FastAPI"),
+        )
+        last = batch(
+            call("hidden", "search_materials", query="HiddenMarker"),
+            call("again", "search_web_summaries", query="FastAPI"),
+        )
+    steps = iter([first, web("PrivateMarker"), last])
+    script = ModelScript(lambda *_: next(steps, None))
+    services = _capture_services(monkeypatch)
+    with chat_client(
+        tmp_path,
+        base(pid),
+        script=script,
+        web=lambda q: requests.append(q) or [ROW],
+        gateway_options={"max_external": 1, "max_searches": 1},
+        start_worker=False,
+    ) as client:
+        mode(client, "public")
+        run = submit(
+            client, base(pid), spec("last-web", "请查阅 FastAPI 官方文档", web_requested=True)
+        )
+        (service,) = services
+        owner = service.claim()
+        original = service.execute(owner)
+        assert original.reason is None
+        current = _take_over(service, owner)
+        restored = service.execute(current)
+        assert service.finish(current, restored)
+        page = observed(client, run, "completed")
+        if followup != "answer":
+            assert page["reason"] == "partial"
+        else:
+            assert output(client, run)["external_sources"][0]["quote"] == QUOTE
+    assert requests == ["FastAPI"] and not charges(tmp_path)
+    if followup == "mixed":
+        assert script.packets[1]["tool_feedback"] == [
+            dict(ordinal=1, status="not_executed", reason="budget_exhausted")
+        ]
+    assert script.stages == ["decide"] * 3 + (["verify"] if followup == "answer" else [])
+    assert rows(
+        tmp_path, "SELECT step FROM runtime_call_attempts WHERE step GLOB 'external.*'"
+    ) == [("external.1",)]
+    assert all(
+        "search_web_summaries" not in {t["name"] for t in p["tools"]} for p in script.packets[1:3]
+    )
+    assert len(script.requests[2]["messages"]) == 2
+    assert "PrivateMarker" not in str(script.requests) + str(plan(tmp_path, 1))
+    packet = script.packets[2]
+    assert packet["tool_feedback"] == [
+        dict(ordinal=0, status="not_executed", reason="budget_exhausted")
+    ]
+    assert packet["tool_results"] == script.packets[1]["tool_results"]
+
+
+def test_summary_only_grant_stays_hidden_after_last_external_start(tmp_path):
+    from test_chat_tool_planning import HIT, WEB_PROMPT, WEB_QUERY, ModelScript
+    from test_public_search import web
+
+    pid, _, _ = setup(tmp_path, None)
+    requests = []
+    script = ModelScript(lambda *_: web(WEB_QUERY))
+    with chat_client(
+        tmp_path,
+        base(pid),
+        script=script,
+        web=lambda q: requests.append(q) or [HIT],
+        gateway_options={"max_external": 1},
+    ) as client:
+        set_web(client, True)
+        run = submit(client, base(pid), spec("single-web", WEB_PROMPT, tools=["web"]))
+        assert observed(client, run, "failed")["reason"] == "model_output_invalid"
+    assert requests == [WEB_QUERY] and len(script.requests) == 2
+    assert plan(tmp_path, 1)["items"][0]["blocked"] == "tool_not_visible"
+    assert not charges(tmp_path)
+
+
 def test_granted_web_revoked_while_group_in_flight(tmp_path):
     from test_chat_web_sources import PROMPT
 

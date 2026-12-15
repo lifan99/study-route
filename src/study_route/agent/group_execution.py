@@ -175,15 +175,34 @@ def has_budget(definition, state):
     return True
 
 
-def _binding(run, call, item, state, host, after_read):
+def _binding(run, call, item, state, host, after_read, window):
     def refused(reason, *, replayable=False, **extra):
         return item | dict(state="blocked", blocked=reason, **extra), None, replayable
 
     definition = run.catalog.get(call.name)
     if item["ordinal"] in run.denied or call.name not in run.offered:
+        # Exhaustion hides the schema and the decoder scrubs the arguments.
+        # Report only the limit, never infer a match or replay this proposal.
+        if (
+            definition.channel == "external"
+            and not has_budget(definition, state)
+            and window.host.web_authorized
+            and host.web_authorized
+            and call.name not in run.disabled
+            and definition.visible(window.host.view)
+            and definition.visible(host.view)
+            and any(
+                entry.bound.tool == call.name
+                and entry.revision == run.revision
+                and entry.node in window.parents
+                and entry.fact.status in {"found", "ok", "text"}
+                for entry in run.results
+            )
+        ):
+            return refused("budget_exhausted", tool=call.name)
         return refused("tool_not_visible")
     if not state.remaining_actions or not has_budget(definition, state):
-        return refused("budget_exhausted")
+        return refused("budget_exhausted", tool=call.name)
     if (
         not definition.visible(host.view)
         or call.name in run.disabled
@@ -266,6 +285,11 @@ def blocked(run: _Run, node, item, *, step=None):
     elif reason in {"duplicate_read", "already_applied"}:
         key = run._correction_key(reason, ())
         retry = run._progress(reason, key=key, tool=item.get("tool"))
+    elif reason == "budget_exhausted" and "tool" in item:
+        # Give each tool one limit notice, independent of sibling refusals.
+        # Replaying the blocked item rebuilds this guard without a correction debit.
+        retry = item["tool"] not in run.reported_limits
+        run.reported_limits.add(item["tool"])
     elif reason in {"needs_results", "budget_exhausted"}:
         retry = True
     elif reason not in {
@@ -295,12 +319,13 @@ def advance(run: _Run, plan: dict, step: str, window: NativeWindow) -> Outcome |
     stop = None
     continued = False
     after_read = False
+    hidden = 0
     for call, item in zip(run.calls, group, strict=True):
         state = run.ex.plan_state()
         host = run.host.tools(state, run.prior, run.results, run.required, run.prompt)
         if window.host.web_authorized and not host.web_authorized:
             raise Failure("scope_changed")
-        child, bound, replayable = _binding(run, call, item, state, host, after_read)
+        child, bound, replayable = _binding(run, call, item, state, host, after_read, window)
         run.ex.bind_item(step, item["ordinal"], child)
         # A failed or disabled read is not evidence either. The model must
         # see what happened before asking to publish a dependent draft.
@@ -309,6 +334,8 @@ def advance(run: _Run, plan: dict, step: str, window: NativeWindow) -> Outcome |
         if bound is None:
             reason = child["blocked"]
             if reason == "tool_not_visible":
+                if item["ordinal"] in run.denied:
+                    hidden += 1
                 run.ex.record_issue(step, "bind", "rejected")
             outcome, feedback = blocked(run, node, child, step=step)
             # A safe feedback object does not attest to the original arguments.
@@ -354,7 +381,7 @@ def advance(run: _Run, plan: dict, step: str, window: NativeWindow) -> Outcome |
         run.exchange.take(None, None)
     run.repairs.finish(run)
     if not continued:
-        if all(i in run.denied for i in range(len(group))):
+        if hidden == len(group):
             raise Failure("model_output_invalid", stage="native")
         return stop
     return None
