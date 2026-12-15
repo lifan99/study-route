@@ -1,7 +1,7 @@
 """One decision at a time. The activity supplies windows, the runtime owns all effects."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 
 from study_route.activities import chat_turn, task_inputs, tool_steps
@@ -471,7 +471,7 @@ class _Run:
         return self._act(bound, node, historical=result, revision=revision)
 
     def _window(self, state):
-        return self.host.window(
+        window = self.host.window(
             state,
             self.prior,
             self.results,
@@ -481,6 +481,8 @@ class _Run:
             self.feedback,
             self.sent_feedback,
         )
+        materials = self.repairs.repair_materials(self, state.editions, window.feedback_keys)
+        return replace(window, repair_materials=materials) if materials else window
 
     def _fit_corrections(self, state, window):
         # Decide only after the final tool set and live input window are known.

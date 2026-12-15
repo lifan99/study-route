@@ -1111,3 +1111,95 @@ def test_material_repair_requires_the_original_authority(tmp_path, change, after
     assert all(
         value not in str(script.requests) for value in ("PRIVATE", "Replacement", "REV-TEXT")
     )
+
+
+@pytest.mark.parametrize("takeover", [False, True])
+@pytest.mark.parametrize("tail_first", [False, True])
+@pytest.mark.parametrize("offset", [2, 8])
+def test_terminal_slice_cannot_repair_a_missing_file_start(
+    tmp_path, monkeypatch, offset, tail_first, takeover
+):
+    from test_chat_support import _capture_services, _take_over
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "A.md", "甲乙丙")
+    missing = call("start", "read_file", file_id=fid, offset=0)
+    tail = call("tail", "read_file", file_id=fid, version=1, offset=offset)
+    replies = [batch(tail, missing) if tail_first else batch(missing, tail)]
+    if offset == 2:
+        replies.extend(
+            [
+                answer(
+                    dict(text="丙", citations=[dict(file_id=fid, version=1, offset=2, quote="丙")])
+                ),
+                answer(
+                    dict(
+                        answers_question=True,
+                        checks=[dict(claim=0, verdict="supported", sources=[0])],
+                    )
+                ),
+            ]
+        )
+    else:
+        replies.append(answer("已读开头。"))
+    script = NativeScript(replies)
+    services = _capture_services(monkeypatch)
+    with chat_client(tmp_path, base(pid), script=script, start_worker=False) as client:
+        run = submit(client, base(pid), spec("tail-only", "请读取 A.md 的开头和末尾"))
+        (service,) = services
+        owner = service.claim()
+        result = service.execute(owner)
+        if takeover:
+            owner = _take_over(service, owner)
+            result = service.execute(owner)
+        assert service.finish(owner, result)
+        page = observed(client, run, "completed")
+        saved = output(client, run)
+    ordinal = int(tail_first)
+    assert [item["ordinal"] for item in facts(script.requests[1]).get("tool_feedback", [])] == [
+        ordinal
+    ]
+    assert plan(tmp_path)["items"][ordinal]["correction_key"] in charges(tmp_path)[0]
+    assert page["reason"] == "partial" and "未能读取" in saved["text"]
+    assert "已读开头" not in saved["text"] and ("丙" in saved["text"]) == (offset == 2)
+    assert reads(tmp_path) == [("read.1", fid)] and len(script.requests) == len(replies)
+
+
+@pytest.mark.parametrize("related", [True, False])
+def test_page_repair_rechecks_only_its_edition_at_dispatch(tmp_path, monkeypatch, related):
+    from study_route.materials.editions import put
+
+    pid, lid, doc = setup_library(tmp_path)
+    with closing(connect(tmp_path)) as db, db:
+        other = put(db, tmp_path, lid, "other.txt", b"Unrelated")
+    script = NativeScript(
+        [
+            call("bad", "read_material_page", material_id=doc.material_id, page=1, view="PRIVATE"),
+            answer("未读取。"),
+        ]
+    )
+    send = gateway.Execution._send
+    changed = []
+
+    def replace_before_send(self, step, *args, **kwargs):
+        if step == "plan.1":
+            with closing(connect(tmp_path)) as db, db:
+                name = "private33.txt" if related else "other.txt"
+                changed.append(put(db, tmp_path, lid, name, b"Replacement").material_id)
+        return send(self, step, *args, **kwargs)
+
+    monkeypatch.setattr(gateway.Execution, "_send", replace_before_send)
+    with chat_client(
+        tmp_path, base(pid), [doc.material_id, other.material_id], script=script
+    ) as client:
+        run = submit(client, base(pid), spec("dispatch-page", "请读第 1 页"))
+        if related:
+            assert observed(client, run, "failed")["reason"] == "scope_changed"
+        else:
+            assert observed(client, run, "completed")["reason"] == "partial"
+    assert changed == [doc.material_id if related else other.material_id]
+    assert len(script.requests) == (1 if related else 2) and not reads(tmp_path)
+    assert len(charges(tmp_path)) == (0 if related else 1)
+    assert all(
+        value not in str(script.requests) for value in ("PRIVATE", "Replacement", "REV-TEXT")
+    )

@@ -971,6 +971,7 @@ class NativeWindow:
     trimmed: bool
     permitted_feedback: tuple[dict, ...] = ()
     feedback_keys: frozenset[str] = frozenset()
+    repair_materials: frozenset[str] = frozenset()
 
     @property
     def digest(self):
@@ -1294,6 +1295,12 @@ class NativeHost:
                     raise Failure("scope_changed")
 
             def record(db):
+                # A rejected read may have no directory or passage dependencies.
+                # Recheck its own edition in the same transaction as dispatch.
+                if window.repair_materials:
+                    chat_context.check_current_editions(
+                        db, self.frozen["editions"], window.repair_materials
+                    )
                 tool_steps.record_inputs(db, ex.tid, step, window.packet, parents=window.parents)
 
             try:

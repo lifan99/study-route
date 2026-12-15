@@ -66,6 +66,19 @@ class ArgumentRepairs:
             return next(iter(active))
         return self.anonymous.get(tool) or _anonymous(run, tool)
 
+    def repair_materials(self, run, editions, feedback_keys):
+        # Reconstruct only in-scope targets, including after a takeover.
+        # The checkpoint holds opaque keys, not the rejected model arguments.
+        keys = self._page_gaps.keys() & feedback_keys
+        if not keys:
+            return frozenset()
+        mids = frozenset(
+            mid for mid in editions if _key(run, "read_material_page", "material:" + mid) in keys
+        )
+        if len(mids) != len(keys):
+            raise Failure("scope_changed")
+        return mids
+
     def _resolve(self, tool, key):
         self.unresolved[tool].remove(key)
         self.ambiguous.discard(key)
@@ -113,7 +126,9 @@ class ArgumentRepairs:
             exact = _key(run, tool, "file:" + fact.data["file_id"])
         elif fact.kind == "material_page" and "page_ref" in fact.data:
             exact = _key(run, tool, "material:" + fact.data["page_ref"]["material_id"])
-        if exact and (fact.complete or exact in run.corrections):
+        # A terminal file slice ends at EOF but can omit the entire prefix.
+        complete = fact.complete and (fact.kind != "file_slice" or fact.data["offset"] == 0)
+        if exact and (complete or exact in run.corrections):
             covered = self._group_reads.setdefault((tool, exact), set())
             if fact.kind == "material_page":
                 ref = fact.data["page_ref"]
