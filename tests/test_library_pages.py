@@ -111,6 +111,10 @@ def _notice_script(reads, text, *, answers=True, source=0, marked=False, on_veri
         ("请核实车次信息", (1,), "通知并未明确返程车次。", True, False),
         ("请核实 notice.pdf", (1, 2), "other.pdf 未提及车次。", True, False),
         ("Check page 1 for tickets", (1,), "No mention of tickets.", True, True),
+        ("Check page 1 for train G820", (1,), "No mention of G820.", True, True),
+        ("Does page 1 mention 2027?", (1,), "No mention of 2027 on page 1.", True, True),
+        ("第 1 页是否提到 2027 年？", (1,), "第 1 页未提及 2027 年。", True, True),
+        ("Check page 1 for train G820", (1,), "No mention on page 1 and 2.", True, False),
         ("Check page 1-2 for tickets", (1,), "No mention of tickets.", True, False),
     ],
 )
@@ -258,7 +262,12 @@ def test_notice_absence_marked_needs_unambiguous_identity(tmp_path, qualified):
 
 @pytest.mark.parametrize(
     "question,text",
-    [("检查结果如何？", "检查结果未见异常。"), ("Is lunch included?", "Lunch is not included.")],
+    [
+        ("检查结果如何？", "检查结果未见异常。"),
+        ("Is lunch included?", "Lunch is not included."),
+        ("Is lunch included in the price?", "Lunch is not included in the price."),
+        ("Does the price include lunch?", "The price does not include lunch."),
+    ],
 )
 def test_notice_absence_explicit_negative_does_not_need_other_pages(tmp_path, question, text):
     url, _, doc = _notice(tmp_path, text)
@@ -321,6 +330,10 @@ def test_notice_absence_each_claim_needs_its_own_in_scope_quote(tmp_path):
         ("Check page 1 and 2 for tickets", "No mention of tickets."),
         ("I saw page 1. Does the notice mention tickets?", "No mention of tickets."),
         ("第 1 页是封面，通知有写返程车次吗？", "通知没有写返程车次。"),
+        ("第 1 页是封面 通知有写返程车次吗？", "通知没有写返程车次。"),
+        ("Page 1 is a cover does the notice mention tickets?", "No mention of tickets."),
+        ("Does the notice cover tickets?", "Ticket details are not included in the notice."),
+        ("Does the notice cover tickets?", "The notice does not include ticket details."),
         ("通知有没有写返程车次？", "通知未提返程车次。"),
     ],
 )

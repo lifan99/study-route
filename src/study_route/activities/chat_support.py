@@ -1,6 +1,7 @@
 """把材料结论逐项与已核对引句比对，拒绝缺项或无法确认的释义。"""
 
 import re
+from collections.abc import Iterable
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -105,14 +106,27 @@ _ABSENCE = re.compile(
     r"|没(?:有)?找到|找不到|只字未提"
     r"|(?:未见|没有|未提供|缺少|并无|无)[^。！？\n]{0,32}(?:信息|记载|描述|记录|说明|内容)"
     r"|\b(?:not|never|doesn't|isn't|no)\s+(?:explicitly\s+)?"
-    r"(?:mention\w*|stat(?:e|ed)|list(?:ed)?|specif(?:y|ied)|include|record(?:ed)?)\b"
+    r"(?:mention\w*|stat(?:e|ed)|list(?:ed)?|specif(?:y|ied)|record(?:ed)?)\b"
     r"|\b(?:silent on|no reference to|not found in)\b",
     re.I,
 )
 
 
-def claims_absence(claim: str) -> bool:
-    return bool(_ABSENCE.search(claim))
+_POSSIBLE_OMISSION = re.compile(
+    r"\b(?:not|never|doesn't|isn't|aren't)\s+(?:explicitly\s+)?(?:include|included\s+(?:in|on))\b",
+    re.I,
+)
+
+
+def claims_absence(claim: str, quotes: Iterable[str] = ()) -> bool:
+    if _ABSENCE.search(claim):
+        return True
+    # A negative statement about inclusion may be a quoted exclusion. Without
+    # that evidence, it may be reporting something omitted from a document.
+    if not _POSSIBLE_OMISSION.search(claim):
+        return False
+    statement = claim.rstrip(".!?").casefold()
+    return not any(statement in quote.casefold() for quote in quotes)
 
 
 _PAGE_NUMBER = re.compile(r"第\s*([1-9]\d{0,5})\s*页|\bpage\s+([1-9]\d{0,5})\b", re.I)
@@ -122,22 +136,36 @@ _DOCUMENT_SUFFIX = re.compile(
 )
 
 
-def requested_page(current: str) -> int | None:
-    """Only a single explicit locator in the user's current request can narrow coverage."""
-    text = current.strip().rstrip(".。！？!?")
+def _single_locator(text: str) -> re.Match[str] | None:
+    """Reject ranges adjoining the locator, not quantities inside the search term."""
     locator = _PAGE_NUMBER.search(text)
-    if not locator or _WHOLE.search(text):
+    if not locator:
         return None
-    # A page in a background clause or a list does not restrict the document.
-    # Accept only a leading page subject or a direct request for one page.
-    prefix = text[: locator.start()].strip()
-    if not re.fullmatch(
-        r"(?:请)?(?:只|仅)?(?:查看|检查|核对|读)?|check|does|on|only", prefix, re.I
+    tail = text[locator.end() :]
+    if re.search(r"页|\bpages?\b", text[: locator.start()] + tail, re.I) or re.match(
+        r"\s*(?:[-–—~至到、和及,，&/]|\b(?:and|or|to|through)\b)\s*\d", tail, re.I
     ):
         return None
-    if re.search(r"[\d页，,。.;；!?！？、\n]|\bpages?\b", text[locator.end() :], re.I):
+    return locator
+
+
+def requested_page(current: str) -> int | None:
+    """Narrow only if the request directly targets a single page."""
+    text = current.strip().rstrip(".。！？!?")
+    locator = _single_locator(text)
+    if not locator or _WHOLE.search(text) or re.search(r"[，,。.;；!?！？、\n]", text):
         return None
-    return int(locator[1] or locator[2])
+    prefix = text[: locator.start()].strip().casefold()
+    tail = text[locator.end() :].strip()
+    if locator[1]:
+        direct = re.fullmatch(r"(?:请)?(?:只|仅)?(?:查看|检查|核对|读)?", prefix) and (
+            not tail or re.match(r"[上中里]?\s*(?:是否|有无|有没有|有写)", tail)
+        )
+    else:
+        direct = prefix == "does" or (
+            prefix == "check" and (not tail or re.match(r"for\b", tail, re.I))
+        )
+    return int(locator[1] or locator[2]) if direct else None
 
 
 def conflicts_with_scope(text: str, source: dict, page: int | None = None) -> bool:
@@ -147,11 +175,14 @@ def conflicts_with_scope(text: str, source: dict, page: int | None = None) -> bo
     # so a title ending in another file's name cannot identify that shorter file.
     boundary = r"(?<![\w./\\-])(?:(?:请|请帮我|帮我)?(?:核对|核实|检查|查看|查阅|阅读|根据|关于|看|读|问|在))?"
     rest = re.sub(boundary + re.escape(source["name"]), "", text)
+    if page and _PAGE_NUMBER.search(text):
+        locator = _single_locator(text)
+        if not locator or int(locator[1] or locator[2]) != page:
+            return True
     return bool(
         ids - {source["material_id"], source["version"]}
         or _DOCUMENT_SUFFIX.search(rest)
-        or page
-        and (_WHOLE.search(text) or (_PAGE_NUMBER.search(text) and requested_page(text) != page))
+        or (page and _WHOLE.search(text))
     )
 
 

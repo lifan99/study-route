@@ -997,7 +997,13 @@ def _finish(
         item.claim
         for item in review.checks
         if item.claim in supported
-        and (item.requires_full_scope or claims_absence(claims[item.claim]))
+        and (
+            item.requires_full_scope
+            or claims_absence(
+                claims[item.claim],
+                (citations[n]["quote"] for n in item.sources if levels[n] == "material"),
+            )
+        )
     }
     if scoped:
         page = requested_page(goal["current"])
