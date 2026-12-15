@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from .capabilities import child_records, executed, matching_action
 from .cases import RESILIENCE, Key, Obj
+from .checks import _write
 from .grading import identity_conflict
 from .observations import position, proposals
 from .review import _attempts, report_stages, verdicts
@@ -113,6 +114,27 @@ def _source(item):
     )
 
 
+def _verified_writes(turn):
+    """Match each committed effect once, including when several files changed."""
+    files = turn.delivery.get("files", [])
+    writes = [
+        t for t in turn.tools if t.get("status") == "applied" and t.get("tool") == "write_file"
+    ]
+    unique = [
+        Counter(item.get("effect_id") for item in rows)
+        for rows in (writes, files, turn.delivery.get("effects", []))
+    ]
+    return {
+        effect
+        for file in files
+        if (effect := file.get("effect_id"))
+        and all(ids[effect] == 1 for ids in unique)
+        and file.get("verified") is True
+        and file.get("target")
+        and _write(turn, file["target"]) is True
+    }
+
+
 def _tool_counts(facts):
     by_tool = defaultdict(Counter)
     for f in facts:
@@ -136,12 +158,9 @@ def _tool_counts(facts):
         }
         hits = [{_source(h) for h in t.get("hits", []) if h.get("ref")} for t in f["tools"]]
         frequencies = Counter(h for group in hits for h in group)
-        files = f["delivery"].get("files", [])
-        writes = sum(
-            t.get("status") == "applied" and t.get("tool") == "write_file" for t in f["tools"]
-        )
         turn = SimpleNamespace(**(dict(sent=(), run_id=None, request_id=None) | f))
         indexed = child_records(turn)
+        verified_writes = _verified_writes(turn)
         for tool, sources in zip(f["tools"], hits, strict=True):
             starts = tool["attempts"]
             row = by_tool[tool.get("tool") or "unknown"]
@@ -178,9 +197,7 @@ def _tool_counts(facts):
                 applied = (
                     tool.get("tool") == "write_file"
                     and status == "applied"
-                    and writes == 1
-                    and len(files) == 1
-                    and files[0].get("verified") is True
+                    and tool.get("effect_id") in verified_writes
                 )
                 row["effective"] += applied or any(frequencies[h] == 1 for h in cited & sources)
 

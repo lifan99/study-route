@@ -362,8 +362,18 @@ def _group(
             else dict(
                 tool=read.name,
                 slot=f"read.{n}",
-                status="found",
-                data=dict(file_id=c.lower() * 32, version=1, offset=0),
+                kind="file_slice",
+                status="ok",
+                refs=[],
+                complete=True,
+                data=dict(
+                    kind="file",
+                    file_id=c.lower() * 32,
+                    version=1,
+                    offset=0,
+                    text=c,
+                    next_offset=None,
+                ),
             )
             for n, c in enumerate("ABC", 1)
             if not feedback or c != "B"
@@ -486,8 +496,13 @@ def test_group_transport_checks_program_feedback_and_window_even_with_matching_w
         dict(
             tool="read_file",
             slot=f"read.{n}",
-            status="found",
-            data=dict(file_id=c.lower() * 32, version=1, offset=0),
+            kind="file_slice",
+            status="ok",
+            refs=[],
+            complete=True,
+            data=dict(
+                kind="file", file_id=c.lower() * 32, version=1, offset=0, text=c, next_offset=None
+            ),
         )
         for n, c in enumerate("ABC", 1)
     ]
@@ -604,3 +619,85 @@ def test_group_read_target_rejects_other_authorized_file(setup, change):
     with pytest.raises(ModelFailure, match="evaluation_input"):
         _group(env, middle_args=dict(file_id="b" * 32, version=1) | change)
     assert not env.journal.snapshot()["calls"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["swap", "version", "page", "view", "listing", "file_shape", "wire_refs", None, "fallback"],
+)
+def test_group_page_and_file_bindings_before_send(setup, fault):
+    from dataclasses import replace
+
+    env = setup()
+    env.ctx = replace(env.ctx, editions={"A": "v1", "B": "v2"})
+    tool = "read_file" if fault == "file_shape" else "read_material_page"
+    calls, results = [], []
+    for number, mid in enumerate(("A", "B"), 1):
+        args = dict(material_id=mid, page=number)
+        if fault == "fallback":
+            args["view"] = "image"
+        if fault == "file_shape":
+            args = dict(file_id=mid.lower() * 32, version=1)
+        calls.append(NativeCall(mid, tool, args))
+        page = dict(material_id=mid, version=f"v{number}", page=number, view="text")
+        status = "vision_unavailable" if fault == "fallback" else "text"
+        data = dict(page_ref=page, status=status, passage_count=1)
+        if fault == "file_shape":
+            data = dict(kind="file_list", files=[], **args, offset=0)
+            status = "ok"
+        results.append(
+            dict(
+                tool=tool,
+                slot=f"read.{number}",
+                kind="file_slice" if fault == "file_shape" else "material_page",
+                data=data,
+                status=status,
+                refs=[],
+                complete=status != "vision_unavailable",
+            )
+        )
+    first, second = results
+    if fault == "swap":
+        first["data"], second["data"] = second["data"], first["data"]
+    elif fault in ("version", "page", "view"):
+        first["data"]["page_ref"][fault] = {"version": "v2", "page": 2, "view": "image"}[fault]
+    elif fault == "wire_refs":
+        first["refs"] = ["material:B"]
+    elif fault == "listing":
+        first.update(kind="directory", data=dict(files=[], total=0), status="empty")
+    guard = wrap(env, lambda _: httpx.Response(200, json=envelope(choices=[proposal(tool)])))
+    model = ChatModelGateway(
+        enabled=True, base_url=URL, model="flash", api_key="FAKE_KEY", transport=guard
+    )
+    exchange = NativeExchange()
+    exchange.remember(
+        (model.route_id, model.model, model.config_revision, None, "scope", "groups"),
+        [],
+        NativeBatch(tuple(calls), frozenset()),
+        None,
+    )
+
+    def send():
+        return model.decide(
+            dict(
+                facts=FACTS | dict(tool_results=results),
+                tools=(CATALOG.get(tool).spec(),),
+                scope_revision="scope",
+                exchange=exchange,
+                registered=frozenset({tool}),
+                seen={"A", "B"},
+                pairs=tuple(zip(calls, results, strict=True)),
+                permitted_results=tuple(results),
+            ),
+            max_tokens=256,
+            before_send=lambda: None,
+            on_usage=lambda counts: None,
+        )
+
+    if fault in (None, "fallback"):
+        send()
+        assert len(env.journal.snapshot()["calls"]) == 1
+    else:
+        with pytest.raises(ModelFailure, match="evaluation_input"):
+            send()
+        assert not env.journal.snapshot()["calls"]

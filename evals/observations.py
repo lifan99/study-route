@@ -49,6 +49,8 @@ class CallContext:
     goal_revision: NonNegativeInt | None = None
     max_tokens: NonNegativeInt | None = None
     monotonic_deadline: float | None = None
+    # Local transport guard only. Do not copy frozen source IDs to the journal.
+    editions: dict[str, str] | None = None
 
 
 class Window(BaseModel):

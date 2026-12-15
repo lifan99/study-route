@@ -20,7 +20,13 @@ from study_route.agent.native import NativeBatch, decode, tool_options
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.runtime.tool_budget import CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
 
-from .capabilities import NATIVE_CATALOG, NATIVE_CHECKS, NATIVE_SPECS, file_result_matches
+from .capabilities import (
+    NATIVE_CATALOG,
+    NATIVE_CHECKS,
+    NATIVE_SPECS,
+    file_result_matches,
+    page_result_matches,
+)
 from .cases import Case, Obj, _dump, _object
 from .cost import actual_cost, dispatch_quote
 from .journal import Journal
@@ -140,7 +146,30 @@ def _feedback(value, ordinal, missing):
     )
 
 
-def _history(body, packet, scope, thinking):
+def _read_result(call, value, editions):
+    """Validate tool-specific payloads even if the host approved the wrong pair."""
+    data, status = value["data"], value["status"]
+    # The wire contains the projection only, never internal dependency references.
+    if call.name in ("read_file", "read_material_page") and value.get("refs") != []:
+        return False
+    if call.name == "read_file":
+        if value.get("kind") != "file_slice":
+            return False
+        if status == "unavailable":
+            return not data
+        return file_result_matches(call.arguments, data) and status == (
+            "ok" if data["text"] else "empty"
+        )
+    if call.name == "read_material_page":
+        return (
+            value.get("kind") == "material_page"
+            and status == data.get("status", "ok")
+            and page_result_matches(call.arguments, data, editions)
+        )
+    return True
+
+
+def _history(body, packet, scope, thinking, editions):
     """Consume each complete decision, preserving multiplicity and result order."""
     results = packet.get("tool_results", ())
     approved = scope.permitted_results if scope.permitted_results is not None else results
@@ -189,11 +218,7 @@ def _history(body, packet, scope, thinking):
                     or not isinstance(value.get("status"), str)
                     or not isinstance(value.get("data"), dict)
                     or type(value.get("complete", True)) is not bool
-                    or (
-                        call.name == "read_file"
-                        and not (value["status"] == "unavailable" and not value["data"])
-                        and not file_result_matches(call.arguments, value["data"])
-                    )
+                    or not _read_result(call, value, editions)
                     or key not in current
                 ):
                     raise ValueError("unmatched result")
@@ -204,7 +229,7 @@ def _history(body, packet, scope, thinking):
     return seen
 
 
-def _native(body: _Body, packet: Obj) -> None:
+def _native(body: _Body, packet: Obj, editions) -> None:
     """Check the wire independently, then match the host's exact authorized window."""
     scope = native_dispatch.get()
     if (
@@ -231,7 +256,7 @@ def _native(body: _Body, packet: Obj) -> None:
     ):
         raise ValueError("unauthorized definitions")
     thinking = "reasoning_content" in features and body.thinking != {"type": "disabled"}
-    seen = _history(body, packet, scope, thinking)
+    seen = _history(body, packet, scope, thinking, editions)
     if not scope.registered <= NATIVE_SPECS.keys():
         raise ValueError("unknown tool catalog")
     if _dump(sent["messages"]) != _dump(scope.messages):
@@ -245,7 +270,7 @@ def _native(body: _Body, packet: Obj) -> None:
     )
 
 
-def _decode(request: httpx.Request, route: Route, entry: str) -> tuple[_Body, Obj]:
+def _decode(request: httpx.Request, route: Route, entry: str, editions) -> tuple[_Body, Obj]:
     body = _Body.model_validate(json.loads(request.content, object_pairs_hook=_object))
     system, user = body.messages[:2]
     if system.role != "system" or user.role != "user":
@@ -257,7 +282,7 @@ def _decode(request: httpx.Request, route: Route, entry: str) -> tuple[_Body, Ob
     if "response_format" not in body.model_fields_set:
         if entry != "chat":
             raise ValueError("unexpected native request")
-        _native(body, packet)
+        _native(body, packet, editions)
     elif (
         len(body.messages) != 2
         or {"tools", "tool_choice", "parallel_tool_calls"} & body.model_fields_set
@@ -464,7 +489,7 @@ class _Guard(httpx.BaseTransport):
                 block("credential")
         try:
             entry = self.ask_role or self.case.scene.entry
-            body, packet = _decode(request, route, entry)
+            body, packet = _decode(request, route, entry, ctx.editions)
             if scope := native_dispatch.get():
                 gateway = ChatModelGateway(
                     base_url=self.fixed_url or route.endpoint, model=route.model

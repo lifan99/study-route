@@ -245,6 +245,12 @@ def test_failed_answer_does_not_erase_or_repeat_append(root, case):
             assert saved["verified"] and saved["version"] == 2 and saved["text"] == "seedadded"
             assert f.tools[0]["status"] == "applied"
             assert f.tools[0]["effect_id"] == saved["effect_id"]
+            from evals.metrics import _tool_counts
+
+            observed = f.model_dump(mode="json")
+            assert _tool_counts([observed])["effective"] == 1
+            observed["delivery"]["files"][0]["effect_id"] = "other"
+            assert _tool_counts([observed])["effective"] == 0
 
 
 def test_verified_delivery_without_optional_diagnostics(root, case):
@@ -535,6 +541,16 @@ def test_group_file_receipts_cannot_swap_bodies():
             "unsupported",
         ]
         assert "private" not in str(ledger)
+        directory = dict(
+            refs=[],
+            information=dict(
+                kind="file_list", files=[dict(file_id="a" * 32, path="A.md", version=1)]
+            ),
+        )
+        db.execute(
+            "UPDATE runtime_calls SET checkpoint=? WHERE step='read.1'", (json.dumps(directory),)
+        )
+        assert read_steps(db, "t", "visible")["receipts"]["read.1"] == {"state": "unsupported"}
         calls = [dict(step=k, attempts=1, state="completed") for k in ledger["receipts"]]
         tools = list(evidence._tools(None, calls, ledger, []))
         stats = _tool_counts(
@@ -663,3 +679,105 @@ def test_group_read_target_matches_normalized_binding_and_legacy_is_single(case)
         assert _tool_counts([f.model_dump(mode="json")])["execution"] == [0, 1]
     legacy.responses[0]["call_key"]["generation"] += 1
     assert receipt(legacy, "file_body", 1) is None
+
+
+def test_group_material_receipts_match_their_own_request(root, case, monkeypatch):
+    from copy import deepcopy
+
+    from evaluation.test_native_transport import proposal
+    from evaluation.test_sandbox import recipe
+
+    from evals.capabilities import receipt
+    from evals.metrics import _tool_counts
+
+    item = card(
+        case,
+        tools=["read_material_page"],
+        materials=[
+            recipe("alpha", "alpha.pdf", "alpha text"),
+            recipe("beta", "beta.pdf", "beta text"),
+        ],
+    )
+    journal, (key,), profile = fixed_batch(root, item)
+
+    def reply(packet):
+        if packet["tool_results"]:
+            return simple(packet)
+        batch = proposal()
+        batch["message"]["tool_calls"] = [
+            proposal(
+                "read_material_page",
+                name,
+                json.dumps(dict(material_id=app.materials[name]["material_id"], page=n)),
+            )["message"]["tool_calls"][0]
+            for n, name in enumerate(("alpha", "beta"), 1)
+        ]
+        return batch
+
+    def counts(f):
+        return _tool_counts([f.model_dump(mode="json")])["execution"]
+
+    with (
+        fixed_model(reply) as model,
+        instance(journal, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        original = run_chat(app)
+        assert not original.product["blocked"] and len(model.requests) == 2
+        assert [t["hits"][0]["page"] for t in original.tools] == [1, 2]
+        assert counts(original) == [2, 2]
+        with evidence._database(app.root) as db, closing(sqlite3.connect(":memory:")) as changed:
+            changed.execute(
+                "CREATE TABLE runtime_calls(turn_id,step,state,checkpoint,generation,attempts)"
+            )
+            changed.executemany(
+                "INSERT INTO runtime_calls VALUES(?,?,?,?,?,?)",
+                db.execute(
+                    "SELECT turn_id,step,state,checkpoint,generation,attempts FROM runtime_calls WHERE turn_id=?",
+                    (original.run_id,),
+                ),
+            )
+            monkeypatch.setattr(evidence, "_database", lambda _: changed)
+            rows = changed.execute(
+                "SELECT checkpoint FROM runtime_calls WHERE step GLOB 'read.*' ORDER BY step"
+            ).fetchall()
+            changed.executemany(
+                "UPDATE runtime_calls SET checkpoint=? WHERE step=?",
+                [(rows[1][0], "read.1"), (rows[0][0], "read.2")],
+            )
+            swapped = collect(app, original.run_id, journal.read(key))
+            counts_by_fault = {"receipt": counts(swapped)}
+            for fault in ("view", "version", "listing"):
+                value = json.loads(rows[0][0])
+                if fault == "listing":
+                    value = dict(refs=[], information=dict(files=[], total=0))
+                elif fault == "version":
+                    value["information"]["page_ref"]["version"] = "other"
+                    for ref in value["refs"]:
+                        ref["version"] = "other"
+                else:
+                    value["information"]["page_ref"]["view"] = "bogus"
+                changed.executemany(
+                    "UPDATE runtime_calls SET checkpoint=? WHERE step=?",
+                    [(json.dumps(value), "read.1"), (rows[1][0], "read.2")],
+                )
+                counts_by_fault[fault] = counts(collect(app, original.run_id, journal.read(key)))
+        altered = deepcopy(original)
+        a, b = altered.responses[0]["native"]
+        a["arguments_digest"], b["arguments_digest"] = b["arguments_digest"], a["arguments_digest"]
+        counts_by_fault["proposal"] = counts(altered)
+        altered = deepcopy(original)
+        a, b = altered.tools
+        a["hits"], b["hits"] = b["hits"], a["hits"]
+        counts_by_fault["hits"] = counts(altered)
+        assert counts_by_fault == {
+            "receipt": [0, 2],
+            "proposal": [0, 2],
+            "hits": [0, 2],
+            "view": [1, 2],
+            "version": [1, 2],
+            "listing": [1, 2],
+        }
+        assert all(t["status"] == "unsupported" and "hits" not in t for t in swapped.tools)
+        assert receipt(original, "material_body", 2) is True
+        assert receipt(swapped, "material_body", 2) is None
+        assert receipt(altered, "material_body", 2) is None

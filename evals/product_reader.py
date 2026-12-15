@@ -10,7 +10,13 @@ from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 from study_route.tools import BoundTool, ToolResult
 from study_route.tracing.calls import call_reference
 
-from .capabilities import NATIVE_CATALOG, NATIVE_SPECS, file_result_matches
+from .capabilities import (
+    NATIVE_CATALOG,
+    NATIVE_SPECS,
+    file_result_matches,
+    page_result_matches,
+    page_target,
+)
 from .cases import Obj, _object
 from .profile import _digest
 
@@ -221,8 +227,6 @@ def _decode(channel, value):
         return decode_read({"refs": value})
     if not isinstance(value, dict):
         return {"state": "unsupported"}
-    if channel == "read":
-        return decode_read(value)
     if channel == "external":
         return _external(value)
     if channel == "write":
@@ -265,9 +269,9 @@ def issue(step, value):
     return None
 
 
-def _read_digests(args):
+def _read_digests(name, args):
     """A read binding expands defaults. Compare all equivalent raw argument hashes."""
-    schema = NATIVE_CATALOG.get("read_file").parameters
+    schema = NATIVE_CATALOG.get(name).parameters
     try:
         normalized = schema.model_validate(args, strict=True).model_dump()
     except ValueError:
@@ -279,7 +283,7 @@ def _read_digests(args):
     return [_digest(row) for row in variants]
 
 
-def _decisions(turn, step, value, decisions):
+def _decisions(turn, step, value, decisions, editions):
     decision = dict(
         turn_id=turn,
         step=step,
@@ -309,9 +313,14 @@ def _decisions(turn, step, value, decisions):
             yield row | dict(action=item["state"])
         elif _strings(item, "slot", "tool", "tool_version") and item["tool"] in NATIVE_SPECS:
             slot = item["slot"]
-            if item["tool"] == "read_file":
-                row["read_digests"] = _read_digests(item.get("arguments"))
-            if slot.startswith("interaction.") or item["tool"] == "read_file":
+            if item["tool"] in ("read_file", "read_material_page"):
+                args = item["arguments"]
+                row["read_digests"] = _read_digests(item["tool"], args)
+                if item["tool"] == "read_material_page" and row["read_digests"] and editions:
+                    mid = args["material_id"]
+                    if mid in editions:
+                        row["page_target"] = page_target(mid, editions[mid], args["page"])
+            if slot.startswith(("interaction.", "read.")):
                 plan_step = f"{step}.{item['ordinal']}" if "items" in value else step
                 decisions[slot] = (plan_step, item) if slot not in decisions else None
             yield row | dict(
@@ -319,19 +328,38 @@ def _decisions(turn, step, value, decisions):
             )
 
 
-def _file_matches(decision, value):
-    """An empty refs list alone cannot attribute a file body to a particular read."""
+def _read_receipt(decision, value, editions):
+    """Check shape and requested identity before dropping raw receipt fields."""
+    unsupported = {"state": "unsupported"}
+    receipt = decode_read(value)
+    if not decision or receipt["state"] == "unsupported":
+        return unsupported
     _, item = decision
     info = value.get("information", {})
-    args = item["arguments"]
-    return (
-        info.get("kind") == "file"
-        and isinstance(info.get("text"), str)
-        and file_result_matches(args, info)
-    )
+    name, args = item["tool"], item["arguments"]
+    definition = NATIVE_CATALOG.get(name)
+    if (
+        definition.channel != "read"
+        or item.get("channel") != definition.channel
+        or item["tool_version"] != definition.version
+    ):
+        return unsupported
+    if receipt["state"] in ("unavailable", "denied", "version_changed", "unrecorded"):
+        return receipt
+    if name == "read_file":
+        valid = receipt.get("hits") == [] and file_result_matches(args, info)
+    elif name == "read_material_page":
+        valid = "hits" in receipt and page_result_matches(args, info, editions)
+    elif name in ("list_files", "search_files"):
+        valid = "listing_count" in receipt and info.get("kind") == "file_list"
+    elif name == "kb_files":
+        valid = "listing_count" in receipt and "total" in info and "kind" not in info
+    else:
+        return receipt
+    return receipt if valid else unsupported
 
 
-def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
+def read_steps(db: sqlite3.Connection, turn: str, visibility: str, *, editions=None) -> Obj:
     """Never open checkpoints after withdrawal. Only completed slots prove results."""
     actions, receipts = [], {}
     decisions, results = {}, {}
@@ -360,7 +388,7 @@ def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
             if channel == "verify" or state != "completed":
                 continue
             if isinstance(value, dict) and value.get("tool_protocol") == NATIVE_TOOL_PROTOCOL:
-                actions.extend(_decisions(turn, step, value, decisions))
+                actions.extend(_decisions(turn, step, value, decisions, editions))
             elif _strings(value, "action"):
                 actions.append(
                     dict(
@@ -374,20 +402,17 @@ def read_steps(db: sqlite3.Connection, turn: str, visibility: str) -> Obj:
                 )
         elif state != "completed" or raw is None:
             receipts[step] = {"state": "unrecorded"}
-        elif channel == "interaction":
+        elif channel in ("interaction", "read"):
             results[step] = value
         else:
-            receipt = _decode(channel, value)
-            if (
-                channel == "read"
-                and step in decisions
-                and receipt["state"] == "empty"
-                and (not decisions[step] or not _file_matches(decisions[step], value))
-            ):
-                receipt = {"state": "unsupported"}
-            receipts[step] = receipt
+            receipts[step] = _decode(channel, value)
     for slot, value in results.items():
-        receipts[slot] = {"state": _interaction(db, turn, decisions.get(slot), value)}
+        if slot.startswith("interaction."):
+            receipts[slot] = {"state": _interaction(db, turn, decisions.get(slot), value)}
+        elif slot in decisions:
+            receipts[slot] = _read_receipt(decisions[slot], value, editions)
+        else:
+            receipts[slot] = decode_read(value)
     return result
 
 

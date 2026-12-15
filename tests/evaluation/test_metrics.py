@@ -472,3 +472,42 @@ def test_completed_external_slot_needs_receipt(
     assert tools["execution"] == [successes, 1]
     assert tools["failed"] == failures
     assert tools["unresolved"] == unresolved
+
+
+def test_file_use_requires_unique_effect_and_verified_file(case):
+    from hashlib import sha256
+
+    from evals.metrics import _tool_counts
+
+    tools = []
+    effects, files, after = [], [], {}
+    for i, name in enumerate(("a", "b"), 1):
+        fid, target = name * 32, name + ".md"
+        effect = dict(effect_id=name, file_id=fid, operation="create", version=1)
+        effects.append(effect)
+        files.append(effect | dict(verified=True, target=target, text=name))
+        after[fid] = dict(
+            version=1,
+            path_digest=sha256(target.encode()).hexdigest(),
+            digest=sha256(name.encode()).hexdigest(),
+        )
+        tools.append(
+            dict(
+                tool="write_file",
+                state="completed",
+                step=f"write.{i}",
+                effect_id=name,
+                attempts=1,
+                status="applied",
+            )
+        )
+    f = turn(
+        case,
+        tools=tuple(tools),
+        delivery=dict(files_changed=True, effects=effects, files=files, after=dict(files=after)),
+    ).model_dump(mode="json")
+    assert _tool_counts([f])["effective"] == 2
+    f["delivery"]["files"][0]["effect_id"] = "unrelated"
+    assert _tool_counts([f])["effective"] == 1
+    f["tools"][0]["effect_id"] = "b"
+    assert _tool_counts([f])["effective"] == 0

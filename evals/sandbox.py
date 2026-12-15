@@ -196,7 +196,8 @@ def _context(journal, key, case, root, data):
         (m["material_id"], m["version"]) for ref, m in data["materials"].items() if ref in refs
     }
     # Validate the actual frozen scope even when an HTTP client deviates from the card.
-    if not set(json.loads(editions).items()) <= selected or (
+    frozen = json.loads(editions)
+    if not set(frozen.items()) <= selected or (
         case.scene.entry == "chat" and memory and not case.scene.memory_enabled
     ):
         grant = replace(grant, enabled=False)
@@ -248,6 +249,7 @@ def _context(journal, key, case, root, data):
         max_tokens=cap,
         task_id=task,
         goal_revision=revision,
+        editions=frozen,
     )
 
 

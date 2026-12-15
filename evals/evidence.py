@@ -553,7 +553,7 @@ def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
     visible = visibility == "visible"
     before, after = submit["before"], inventory(app)
     with _database(app.root) as db:
-        ledger = product_reader.read_steps(db, run_id, visibility)
+        ledger = product_reader.read_steps(db, run_id, visibility, editions=message.get("editions"))
     calls = history["calls"]
     passages = history["evidence"] if visible else []
     tools = tuple(_tools(app, calls, ledger, passages))

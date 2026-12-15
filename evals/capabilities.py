@@ -4,6 +4,7 @@ from study_route.agent.chat_model import ChatModelGateway, supports_native
 from study_route.tools.searches import chat_tool_catalog
 
 from .observations import linked_calls, position, proposals
+from .profile import _digest
 
 # Evidence required even from a synthetic route. Names alone do not grant access.
 NATIVE_CHECKS = ("round_trip", "direct_answer", "rejection", "usage", "cancellation")
@@ -82,10 +83,12 @@ def file_result_matches(arguments, data):
     fields = NATIVE_CATALOG.get("read_file").parameters.model_fields
     offset = arguments.get("offset", fields["offset"].default)
     limit = arguments.get("limit", fields["limit"].default)
-    text = data.get("text", "")
+    text = data.get("text")
     end = data.get("next_offset")
     return (
-        isinstance(data.get("file_id"), str)
+        data.get("kind") == "file"
+        and not data.keys() & {"files", "page_ref", "passage_count"}
+        and isinstance(data.get("file_id"), str)
         and data["file_id"] == arguments.get("file_id")
         and type(data.get("version")) is int
         and data["version"] == arguments.get("version")
@@ -95,6 +98,70 @@ def file_result_matches(arguments, data):
         and type(limit) is int
         and len(text) <= limit
         and (end is None or type(end) is int and end == offset + len(text))
+    )
+
+
+def page_result_matches(arguments, data, editions):
+    """The only view substitution is a requested image falling back to text."""
+    ref = data.get("page_ref")
+    status = data.get("status")
+    if ref is None:
+        return status == "unavailable" and not data.keys() - {"status", "page_error"}
+    if (
+        not isinstance(ref, dict)
+        or ref.keys() != {"material_id", "version", "page", "view"}
+        or data.keys() & {"files", "kind", "file_id", "text"}
+        or ref["material_id"] != arguments.get("material_id")
+        or type(ref["page"]) is not int
+        or ref["page"] != arguments.get("page")
+        or not isinstance(ref["version"], str)
+        or not ref["version"]
+        or editions is None
+        or editions.get(ref["material_id"]) != ref["version"]
+    ):
+        return False
+    view = arguments.get("view", "text")
+    if ref["view"] == "image":
+        return (
+            view == "image"
+            and status in (None, "vision_unavailable")
+            and "passage_count" not in data
+        )
+    count = data.get("passage_count")
+    if ref["view"] != "text" or type(count) is not int or count < 0:
+        return False
+    if view == "image":
+        return status == "vision_unavailable"
+    return view == "text" and status == ("text" if count else "no_text")
+
+
+def page_target(material_id, version, page):
+    return _digest([material_id, version, page])
+
+
+def _read_matches(action, tool, proposed):
+    name = tool["tool"]
+    if name not in ("read_file", "read_material_page"):
+        return True
+    digests = action.get("read_digests")
+    if not isinstance(digests, list) or proposed["arguments_digest"] not in digests:
+        return False
+    if tool.get("status") in ("unavailable", "denied"):
+        return True
+    hits = tool.get("hits")
+    if "listing_count" in tool or not isinstance(hits, list):
+        return False
+    if name == "read_file":
+        return tool.get("status") == "empty" and not hits
+    target = action.get("page_target")
+    return (
+        bool(target)
+        and tool.get("status") == ("found" if hits else "empty")
+        and all(
+            isinstance(hit, dict)
+            and page_target(hit.get("material_id"), hit.get("version"), hit.get("page")) == target
+            for hit in hits
+        )
     )
 
 
@@ -174,13 +241,7 @@ def matching_action(f, tool):
         [position(p) for p in proposed] != [position(a) for a in group]
         or ordinal >= len(proposed)
         or proposed[ordinal]["tool"] != tool.get("tool")
-        or (
-            tool.get("tool") == "read_file"
-            and (
-                not isinstance(action.get("read_digests"), list)
-                or proposed[ordinal]["arguments_digest"] not in action["read_digests"]
-            )
-        )
+        or not _read_matches(action, tool, proposed[ordinal])
     ):
         return None
     return action
@@ -228,8 +289,9 @@ def receipt(f, effect: str, count: int | None) -> bool | None:
                 or [e.get("effect_id") for e in f.delivery.get("effects", [])] != [t["effect_id"]]
             ):
                 return None
-        elif effect == "web_summary":
-            if t.get("status") not in ("found", "empty") or not isinstance(t.get("hits"), list):
+        elif effect in ("web_summary", "material_body"):
+            hits = t.get("hits")
+            if not isinstance(hits, list) or t.get("status") != ("found" if hits else "empty"):
                 return None
         elif effect == "web_body":
             if t.get("status") != "unavailable":
