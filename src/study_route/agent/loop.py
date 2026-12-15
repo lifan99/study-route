@@ -308,6 +308,7 @@ class _Run:
             if row["state"] != "completed" or not row["checkpoint"]:
                 continue
             plan = json.loads(row["checkpoint"])
+            plan.pop("issue", None)
             if plan.get("tool_protocol") != NATIVE_TOOL_PROTOCOL or not plan.get("goal_revision"):
                 raise Failure("model_output_invalid")
             if cid := plan.get("native_id"):
@@ -448,6 +449,11 @@ class _Run:
                 verify,
             )
             self.ex.require_settled()
+            if plan.get("blocked") == "invalid_arguments":
+                used = self._correction_key("invalid_arguments", ()) in self.corrections
+                self.ex.record_issue(step, "bind", "invalid_arguments", int(used))
+            elif plan.get("rejected"):
+                self.ex.record_issue(step, "bind", "rejected")
             outcome = self._accept(plan, step, window)
             if outcome:
                 return outcome

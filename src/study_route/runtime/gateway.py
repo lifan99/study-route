@@ -10,7 +10,16 @@ from uuid import uuid4
 
 from study_route.tracing.calls import CallKey, TraceSink, bind_call, confirm_attempt
 
-from . import effects, interactions, ledger, store, task_budget, task_commands, tasks
+from . import (
+    delivery_issue,
+    effects,
+    interactions,
+    ledger,
+    store,
+    task_budget,
+    task_commands,
+    tasks,
+)
 from .contracts import Conflict, Publication, Publisher, StepInput, Submission, WaitCard
 from .ledger import Limits
 from .tool_budget import stage_cap
@@ -37,9 +46,10 @@ def verified_editions(db, cap, pid, tid, pinned, *, action="read"):
 class Failure(ValueError):
     """A stable, non-sensitive domain reason safe for the public progress view."""
 
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, *, stage: str | None = None):
         super().__init__(reason)
         self.reason = reason
+        self.stage = stage
 
 
 def validate_native_slots(history, actions):
@@ -122,6 +132,7 @@ class Outcome:
     wait_step: str | None = None
     continuation: tuple[str, str] | None = None
     declined: dict[str, list[int]] | None = None
+    answer_step: str | None = None
 
 
 @dataclass(frozen=True)
@@ -316,6 +327,13 @@ class Execution:
             if not row:
                 raise Failure("scope_changed")
             return row[0]
+
+    def record_issue(self, step: str, stage: str, reason: str, used: int = 0) -> None:
+        """Attach a post-response check to the decision or review it judged."""
+        with self.write() as db:
+            # The current receipt could already belong to a replacement worker.
+            if store.owns(store.load(db, self.pid, self.tid), self.generation):
+                delivery_issue.mark(db, self.tid, step, stage, reason, used)
 
     def require_settled(self):
         """An adapter may accept late usage. A task cannot act on it until then."""
@@ -853,7 +871,10 @@ class Execution:
             if saved and saved["state"] == "completed":
                 if saved["checkpoint"] is None:
                     raise Failure(STAGE_SCOPE_CHANGED)
-                return json.loads(saved["checkpoint"])
+                reply = json.loads(saved["checkpoint"])
+                if self._task:
+                    reply.pop("issue", None)
+                return reply
             if ledger.sent(db, self.tid):
                 raise Failure("external_result_unknown")
             if self._task and saved and saved["state"] != "prepared":
@@ -883,11 +904,13 @@ class Execution:
                     "model_refused",
                 }:
                     with self.write() as db:
-                        db.execute(
+                        failed = db.execute(
                             """UPDATE runtime_calls SET state='failed'
                             WHERE turn_id=? AND step=? AND generation=? AND attempts=? AND state='sent' AND usage<>'{}'""",
                             (self.tid, step, self.generation, key.attempt),
                         )
+                        if failed.rowcount and isinstance(exc, Failure) and exc.stage:
+                            delivery_issue.mark(db, self.tid, step, exc.stage, exc.reason, 0)
                 raise
             if self._task and not checkpoint:
                 # A lost owner may settle usage but never return a publishable payload.
@@ -1004,6 +1027,9 @@ class Execution:
                 reason = exc.reason
         if not store.owns(row, self.generation):
             return False
+        if reason and result.answer_step and result.reply is not None:
+            category = reason if reason in {"scope_changed", "egress_denied"} else "rejected"
+            delivery_issue.mark(db, self.tid, result.answer_step, "publish", category, 0)
         if card is not None:
             wait_id = interactions.park(db, self.tid, result.wait_step, card)
             store.transition(

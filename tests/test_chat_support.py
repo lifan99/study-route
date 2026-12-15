@@ -1,11 +1,18 @@
 """Exercise the writer and reviewer via the public activity submission and receipt."""
 
+import json
+from contextlib import closing
+from dataclasses import replace
+
 import pytest
 from chat_activity_client import chat_client, prepare_chat, search_index
 from test_activity_runs import observed, submit
 from test_chat_tool_planning import ModelScript
 from test_chat_web_sources import spec
 from test_quiz_workflow import TEXT
+
+from study_route.activities.chat_turn import ChatGateway
+from study_route.db import connect
 
 
 @pytest.mark.parametrize(
@@ -64,6 +71,7 @@ def test_verified_quote_must_support_each_claim(tmp_path, draft, verdicts, expec
                 )
             else:
                 assert detail["output"]["text"] == draft
+                assert _delivery_issues(tmp_path, run) == []
 
 
 def test_unrelated_rewrite_cannot_use_a_verbatim_passage_as_the_answer(tmp_path):
@@ -131,3 +139,205 @@ def test_extra_answer_field_is_rejected_and_all_physical_calls_are_counted(tmp_p
         assert script.stages == ["decide", "decide"] and page["usage"]["total_tokens"] == 36
         detail = c.get(run.replace("/runs/activity/", "/activities/")).json()
         assert not detail["output"] and "PRIVATE" not in str(page)
+
+
+def _delivery_issues(root, run):
+    with closing(connect(root)) as db:
+        rows = db.execute(
+            """SELECT step,json_extract(checkpoint,'$.issue') FROM runtime_calls
+               WHERE turn_id=? AND json_type(checkpoint,'$.issue') IS NOT NULL ORDER BY rowid""",
+            (run.rsplit("/", 1)[-1],),
+        )
+        return [(step, json.loads(issue)) for step, issue in rows]
+
+
+def _delivery_case(root, fault, state, requests):
+    url, quiz = prepare_chat(root)
+    mids = quiz["material_ids"]
+
+    def draft(packet):
+        citation = {"passage_id": packet["passages"][0]["id"], "quote": TEXT}
+        if fault == "unseen":
+            citation["quote"] = "Outside the authorized excerpt."
+        result = {"text": "PRIVATE.", "citations": [citation]}
+        if fault == "extra":
+            result["unexpected"] = True
+        return result
+
+    def verify(packet):
+        if fault == "malformed":
+            return {"answers_question": "yes", "checks": []}
+        verdict = "contradicted" if fault == "negative" else "supported"
+        check = {"claim": 0, "verdict": verdict, "sources": [0]}
+        return {"answers_question": True, "checks": [] if fault == "omitted" else [check]}
+
+    script = ModelScript(search_index, answer=draft, verify=verify)
+    with chat_client(root, url, mids, script=script) as c:
+        run = submit(c, url, spec(fault, "index", material_ids=mids))
+        page = observed(c, run, state)
+        detail = c.get(run.replace("/runs/activity/", "/activities/")).raise_for_status().json()
+        assert script.stages == requests
+        assert page["usage"]["total_tokens"] == 18 * len(requests)
+        assert "PRIVATE" not in str(detail) and "PRIVATE" not in str(page)
+        if state == "completed":
+            assert detail["output"]["kind"] == "insufficient_evidence"
+        else:
+            assert not detail["output"]
+            assert page["reason"] == (
+                "egress_denied" if fault == "revoked" else "model_output_invalid"
+            )
+    return _delivery_issues(root, run)
+
+
+def test_delivery_stage(tmp_path, monkeypatch):
+    guard = ChatGateway.guard
+
+    def revoke_at_publish(self, db, pid, tid, **kwargs):
+        if kwargs.get("action") == "publish":
+            self = replace(self, model_materials={})
+        return guard(self, db, pid, tid, **kwargs)
+
+    decisions = ["decide", "decide"]
+    reviewed = [*decisions, "verify"]
+    records = []
+    for fault, state, requests in [
+        ("extra", "failed", decisions),
+        ("unseen", "completed", decisions),
+        ("malformed", "failed", reviewed),
+        ("omitted", "failed", reviewed),
+        ("negative", "completed", reviewed),
+        ("revoked", "failed", reviewed),
+    ]:
+        if fault == "revoked":
+            monkeypatch.setattr(ChatGateway, "guard", revoke_at_publish)
+        records.extend(_delivery_case(tmp_path / fault, fault, state, requests))
+    stages = [issue["stage"] for _, issue in records]
+    assert stages == [
+        "answer_shape",
+        "source",
+        "verify_shape",
+        "verify_coverage",
+        "verdict",
+        "publish",
+    ]
+    assert [step for step, _ in records] == [
+        "plan.1",
+        "plan.1",
+        "verify.plan.1",
+        "verify.plan.1",
+        "verify.plan.1",
+        "plan.1",
+    ]
+
+
+def test_delivery_issue_private(tmp_path):
+    url, quiz = prepare_chat(tmp_path)
+    script = ModelScript(
+        search_index, answer=lambda _: {"text": "PRIVATE", "citations": [], "extra": "PRIVATE"}
+    )
+    with chat_client(tmp_path, url, quiz["material_ids"], script=script) as c:
+        run = submit(c, url, spec("private", "index", material_ids=quiz["material_ids"]))
+        observed(c, run, "failed")
+        detail = c.get(run.replace("/runs/activity/", "/activities/")).raise_for_status().json()
+    [(step, issue)] = _delivery_issues(tmp_path, run)
+    assert step == "plan.1"
+    assert set(issue) == {"stage", "reason", "used"} and issue["used"] in (0, 1)
+    assert "PRIVATE" not in json.dumps(issue) and "PRIVATE" not in str(detail)
+
+
+def test_delivery_native_and_binding_are_distinct(tmp_path):
+    from native_chat import NativeScript
+    from test_agent_loop import call
+
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+    script = NativeScript(
+        [
+            call("ok", "search_materials", unexpected="PRIVATE"),
+            call("", "search_materials", query="PRIVATE"),
+        ]
+    )
+    with chat_client(tmp_path, url, mids, script=script) as c:
+        run = submit(c, url, spec("invalid", "index", material_ids=mids))
+        page = observed(c, run, "failed")
+        assert page["reason"] == "model_output_invalid" and len(script.requests) == 2
+    records = _delivery_issues(tmp_path, run)
+    assert [(step, issue["stage"]) for step, issue in records] == [
+        ("plan.0", "bind"),
+        ("plan.1", "native"),
+    ]
+    assert "PRIVATE" not in str(records)
+
+
+def test_delivery_review_checkpoint_excludes_diagnostics_on_resume(tmp_path):
+    from test_task_budget import running
+
+    service, _, execution = running(tmp_path)
+    response = {"answers_question": True, "checks": []}
+
+    def reviewer(_, before_send, on_usage, **kwargs):
+        before_send()
+        on_usage({"total_tokens": 18})
+        return response
+
+    execution.model("verify.plan.0", reviewer)
+    with service._write() as db:
+        db.execute(
+            """UPDATE runtime_calls SET checkpoint=json_set(checkpoint,'$.issue',
+               json_object('stage','verify_coverage','reason','incomplete','used',0))
+               WHERE turn_id=? AND step='verify.plan.0'""",
+            (execution.tid,),
+        )
+    assert execution.model("verify.plan.0", reviewer) == response
+
+
+def test_delivery_only_current_owner_can_annotate_a_settled_call(tmp_path):
+    from copy import copy
+
+    from test_task_budget import running, success
+
+    _, _, execution = running(tmp_path)
+    execution.model("plan.0", success)
+    obsolete = copy(execution)
+    obsolete.generation -= 1
+    obsolete.record_issue("plan.0", "source", "missing")
+    execution.record_issue("plan.0", "source", "PRIVATE")
+    execution.record_issue("plan.0", "PRIVATE", "missing")
+    execution.record_issue("plan.0", "source", "missing", 2)
+    assert _delivery_issues(tmp_path, execution.tid) == []
+
+    def pending(_, before_send, on_usage, **kwargs):
+        before_send()
+        on_usage({"prompt_tokens": 7})
+        return {"text": "pending"}
+
+    execution.model("plan.1", pending)
+    execution.record_issue("plan.1", "source", "missing")
+    execution.record_issue("plan.0", "source", "missing")
+    assert _delivery_issues(tmp_path, execution.tid) == []
+
+
+def test_delivery_never_restores_revoked_checkpoint(tmp_path):
+    from test_task_budget import running
+
+    from study_route.runtime.gateway import Failure
+
+    service, _, execution = running(tmp_path)
+    allowed = True
+
+    def revoked(_, before_send, on_usage, **kwargs):
+        nonlocal allowed
+        before_send()
+        on_usage({"total_tokens": 18})
+        allowed = False
+        return {"text": "PRIVATE"}
+
+    with pytest.raises(Failure, match="stage_scope_changed"):
+        execution.model("plan.0", revoked, authorized=lambda db: allowed)
+    execution.record_issue("plan.0", "source", "unavailable")
+    with service._write() as db:
+        state, checkpoint = db.execute(
+            "SELECT state,checkpoint FROM runtime_calls WHERE turn_id=? AND step='plan.0'",
+            (execution.tid,),
+        ).fetchone()
+        assert state == "completed" and checkpoint is None

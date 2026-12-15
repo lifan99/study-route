@@ -127,7 +127,7 @@ def _validated(stage: str, raw: dict, packet: dict) -> dict:
     try:
         result = schema.model_validate(raw).model_dump()
     except ValidationError:
-        raise Failure("model_output_invalid") from None
+        raise Failure("model_output_invalid", stage=f"{stage}_shape") from None
     return result
 
 
@@ -665,7 +665,8 @@ def _stage(
             )
         except ModelFailure as exc:
             raise Failure(
-                "external_result_unknown" if exc.reason == "model_result_unknown" else exc.reason
+                "external_result_unknown" if exc.reason == "model_result_unknown" else exc.reason,
+                stage="verify_shape",
             ) from None
         # A sent call's complete checkpoint contains only the bounded, validated domain response.
         return _validated(stage, reply, packet)
@@ -696,6 +697,10 @@ def _finish(
     goal: dict,
     parent: str,
 ) -> Outcome:
+    def source_gap(reason: str):
+        execution.record_issue(parent, "source", reason)
+        return _gap(_UNSUPPORTED)
+
     material_required = packet["source_required"]
     public_hits = list(chat_web.observations(packet))
     passages = _eligible_passages(execution.passages(), packet)
@@ -765,9 +770,9 @@ def _finish(
         if any(o.get("kind") in {"file_list", "file_status", "file"} for o in observations) and any(
             claims_file_content(claim) for claim in answer_claims(draft["text"])
         ):
-            return _gap(_UNSUPPORTED)
+            return source_gap("missing")
         if draft["citations"]:
-            return _gap(_UNSUPPORTED)
+            return source_gap("invalid")
         text = draft["text"] + ("\n" + _WEB_NO_EVIDENCE if web_gap else "")
         return Outcome(
             reply={"kind": "general", "text": text, "citations": []},
@@ -779,7 +784,7 @@ def _finish(
     try:
         text = draft["text"]
         if not draft["citations"] or (public_hits and chat_web.contains_model_link(text)):
-            return _gap(_UNSUPPORTED)
+            return source_gap("invalid" if draft["citations"] else "missing")
         with closing(execution.open_db()) as db:
             db.execute("BEGIN")
             pinned = tool_scope.pin(
@@ -787,20 +792,23 @@ def _finish(
             )
             checked = chat_evidence.verify_refs(db, pinned, draft["citations"], action="send")
         if material_required and not checked.sources:
-            return _gap(_UNSUPPORTED)
+            return source_gap("missing")
         if not chat_evidence.in_window(packet, checked.citations):
-            return _gap(_UNSUPPORTED)
+            return source_gap("outside_window")
     except Failure as exc:
         if exc.reason not in {"model_output_invalid", "uncited_answer"}:
+            execution.record_issue(parent, "source", "unavailable")
             raise
-        return _gap(_UNSUPPORTED)
+        return source_gap("invalid")
     citations = checked.citations
     claims = answer_claims(text, legacy=answer_policy == "legacy")
     if not 1 <= len(claims) <= 32:
+        execution.record_issue(parent, "answer_shape", "claim_count")
         return _gap(_UNSUPPORTED)
+    review_step = "verify." + parent
     decision = _stage(
         execution,
-        "verify." + parent,
+        review_step,
         "verify",
         packet | {"claims": claims, "citations": citations},
         parents=(parent,),
@@ -812,6 +820,7 @@ def _finish(
     review = SupportReview.model_validate(decision)
     if not review.covers(len(claims), len(citations)):
         # A received but unusable review is not evidence that the claim was unsupported.
+        execution.record_issue(review_step, "verify_coverage", "incomplete")
         raise Failure("model_output_invalid")
     supported = supported_claims(review, len(claims), len(citations))
     levels = checked.levels()
@@ -821,14 +830,18 @@ def _finish(
         if matches_evidence(claims[i], {levels[n] for n in refs})
     }
     if not supported:
+        verdict = "unsupported" if review.answers_question else "off_topic"
+        execution.record_issue(review_step, "verdict", verdict)
         return _gap(_UNSUPPORTED)
     used = {i for indices in supported.values() for i in indices}
     if material_required and not any(levels[n] == "material" for n in used):
+        execution.record_issue(review_step, "verdict", "unsupported")
         return _gap(_UNSUPPORTED)
     partial = draft["partial"] or web_gap
     web_only = public_hits and not material_required and not file_evidence
     limitation = _WEB_NO_EVIDENCE if web_gap else _WEB_PARTIAL if web_only else _PARTIAL
     if len(supported) < len(claims):
+        execution.record_issue(review_step, "verdict", "partial")
         text = "\n".join(claim for i, claim in enumerate(claims) if i in supported)
         partial = True
     return Outcome(
@@ -1059,7 +1072,8 @@ class NativeHost:
                 raise Failure(
                     "external_result_unknown"
                     if exc.reason == "model_result_unknown"
-                    else exc.reason
+                    else exc.reason,
+                    stage="native",
                 ) from None
             if proposal.get("state") == "waiting_model":
                 raise Failure("model_configuration")
@@ -1106,9 +1120,12 @@ class NativeHost:
                 goal=window.snapshot,
             )
             # Recheck declined originals inside the final publication transaction.
-            return replace(outcome, declined=window.snapshot.get("declined") or None)
+            return replace(
+                outcome, answer_step=step, declined=window.snapshot.get("declined") or None
+            )
         except Failure as exc:
             if exc.reason == "uncited_answer":
+                self.execution.record_issue(step, "source", "outside_window")
                 return _gap(_UNSUPPORTED)
             raise
 
