@@ -850,15 +850,20 @@ def test_only_available_repairs_are_offered_and_charged(tmp_path, mixed):
     assert page["reason"] == "partial" and "未能读取" in saved["text"]
 
 
-def test_read_completed_in_same_group_needs_no_additional_repair(tmp_path):
+@pytest.mark.parametrize("matched_first", [False, True])
+@pytest.mark.parametrize("takeover", [False, True])
+def test_read_completed_in_same_group_needs_no_additional_repair(
+    tmp_path, monkeypatch, matched_first, takeover
+):
+    from test_chat_support import _capture_services, _take_over
+
     pid, _, _ = setup(tmp_path, None)
     fid = seed(tmp_path, pid, "A.md", "复习A")
+    missing = call("missing", "read_file", file_id=fid)
+    matched = call("matched", "read_file", file_id=fid, version=1)
     script = NativeScript(
         [
-            batch(
-                call("missing", "read_file", file_id=fid),
-                call("matched", "read_file", file_id=fid, version=1),
-            ),
+            batch(matched, missing) if matched_first else batch(missing, matched),
             answer(
                 dict(
                     text="复习A。",
@@ -872,13 +877,22 @@ def test_read_completed_in_same_group_needs_no_additional_repair(tmp_path):
             ),
         ]
     )
-    with chat_client(tmp_path, base(pid), script=script) as client:
+    services = _capture_services(monkeypatch)
+    with chat_client(tmp_path, base(pid), script=script, start_worker=False) as client:
         run = submit(client, base(pid), spec("already-read", "请读取 A.md"))
+        (service,) = services
+        owner = service.claim()
+        result = service.execute(owner)
+        if takeover:
+            owner = _take_over(service, owner)
+            result = service.execute(owner)
+        assert service.finish(owner, result)
         page = observed(client, run, "completed")
         saved = output(client, run)
     assert reads(tmp_path) == [("read.1", fid)] and not charges(tmp_path)
     assert page["reason"] is None and saved["text"] == "复习A。"
     assert "tool_feedback" not in facts(script.requests[1])
+    assert "blocked" not in facts(script.requests[1]) and len(script.requests) == 3
 
 
 def test_file_correction_identity_observes_frozen_grant(tmp_path):

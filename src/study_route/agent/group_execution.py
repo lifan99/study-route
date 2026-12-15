@@ -48,6 +48,7 @@ class ArgumentRepairs:
         self.identified: set[str] = set()
         self.exhausted: set[str] = set()
         self.ambiguous: set[str] = set()
+        self._group_reads: set[tuple[str, str]] = set()
 
     @property
     def unread(self):
@@ -98,7 +99,7 @@ class ArgumentRepairs:
 
     def completed(self, run, tool, fact):
         active = self.unresolved.get(tool, set()) - self.exhausted
-        if not active or fact.status not in {"ok", "empty", "text", "found", "applied"}:
+        if fact.status not in {"ok", "empty", "text", "found", "applied"}:
             return
         # Only the catalog's validated fact can resolve a target, never a
         # guessed proposal ID or a successful receipt for a different file.
@@ -107,12 +108,20 @@ class ArgumentRepairs:
             exact = _key(run, tool, "file:" + fact.data["file_id"])
         elif fact.kind == "material_page" and "page_ref" in fact.data:
             exact = _key(run, tool, "material:" + fact.data["page_ref"]["material_id"])
-        if exact in active and (exact in run.corrections or fact.complete):
+        if exact and fact.complete:
+            self._group_reads.add((tool, exact))
+        if exact in active and exact in run.corrections:
             self._resolve(tool, exact)
         elif self.anonymous.get(tool) in active & run.corrections and exact not in run.corrections:
             self._identify(tool, exact)
 
     def finish(self):
+        # An exact read can precede or follow a sibling's missing arguments.
+        # Reconcile at the same decision boundary on first execution and replay.
+        for tool, key in self._group_reads:
+            if key in self.unresolved.get(tool, ()) and key not in self.exhausted:
+                self._resolve(tool, key)
+        self._group_reads.clear()
         self.exhausted.update(self.ambiguous)
         self.ambiguous.clear()
 
