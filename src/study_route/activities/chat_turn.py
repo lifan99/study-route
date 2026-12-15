@@ -909,7 +909,12 @@ def _finish(
             return _gap(_WEB_NO_EVIDENCE)
         draft = draft | {"text": "\n".join(retained)}
     if not packet["source_required"]:
-        if packet.get("selected_materials") and claims_absence(draft["text"]):
+        # A default library makes tools available even in ordinary conversation.
+        # Only actual directory or page observations can imply an uncited lookup.
+        if any(
+            item.get("kind") in {"directory", "material_page"}
+            for item in packet.get("tool_results", ())
+        ) and claims_absence(draft["text"]):
             return source_gap("missing")
         if any(o.get("kind") in {"file_list", "file_status", "file"} for o in observations) and any(
             claims_file_content(claim) for claim in answer_claims(draft["text"])

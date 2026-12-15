@@ -110,6 +110,7 @@ def _notice_script(reads, text, *, answers=True, source=0, marked=False, on_veri
         ("请核实车次信息", (1,), "通知中没有车次信息。", True, False),
         ("请核实车次信息", (1,), "通知并未明确返程车次。", True, False),
         ("请核实 notice.pdf", (1, 2), "other.pdf 未提及车次。", True, False),
+        ("Check page 1 for tickets", (1,), "No mention of tickets.", True, True),
         ("Check page 1-2 for tickets", (1,), "No mention of tickets.", True, False),
     ],
 )
@@ -160,7 +161,9 @@ def test_notice_absence_last_page_has_the_answer(tmp_path, read_last):
             assert result["reason"] == "unverified_evidence"
 
 
-@pytest.mark.parametrize("fault", ["same_name", "wrong_id", "mixed", "issue", "read_error"])
+@pytest.mark.parametrize(
+    "fault", ["same_name", "wrong_id", "different_documents", "issue", "read_error"]
+)
 def test_notice_absence_uncertain_original(tmp_path, monkeypatch, fault):
     from study_route.materials import library
 
@@ -168,11 +171,11 @@ def test_notice_absence_uncertain_original(tmp_path, monkeypatch, fault):
     question = "notice.pdf 是否提及车次？"
     reads = [(doc, 1), (doc, 2)]
     with closing(connect(tmp_path)) as db, db:
-        if fault in {"same_name", "mixed", "wrong_id"}:
+        if fault in {"same_name", "different_documents", "wrong_id"}:
             other = editions.put(db, tmp_path, lid, "old/notice.pdf", pdf_bytes("Other", "G820"))
             if fault != "same_name":
                 question = f"资料 {other.material_id} 是否提及车次？"
-            if fault == "mixed":
+            if fault == "different_documents":
                 reads = [(other, 1), (doc, 2)]
         elif fault == "issue":
             db.execute("UPDATE material_layouts SET issues=?", ('[{"page":2,"kind":"legacy"}]',))
@@ -253,13 +256,17 @@ def test_notice_absence_marked_needs_unambiguous_identity(tmp_path, qualified):
             assert result["reason"] == "unverified_evidence" and not out["sources"]
 
 
-def test_notice_absence_explicit_negative_does_not_need_other_pages(tmp_path):
-    url, _, doc = _notice(tmp_path, "检查结果未见异常。")
-    script = _notice_script([(doc, 2)], "检查结果未见异常。")
+@pytest.mark.parametrize(
+    "question,text",
+    [("检查结果如何？", "检查结果未见异常。"), ("Is lunch included?", "Lunch is not included.")],
+)
+def test_notice_absence_explicit_negative_does_not_need_other_pages(tmp_path, question, text):
+    url, _, doc = _notice(tmp_path, text)
+    script = _notice_script([(doc, 2)], text)
     with chat_client(tmp_path, url, script=script) as client:
-        run = submit_activity(client, url, spec("direct", "检查结果如何？"))
+        run = submit_activity(client, url, spec("direct", question))
         assert not observed(client, run, "completed").get("reason")
-        assert output(client, run)["text"] == "检查结果未见异常。"
+        assert output(client, run)["text"] == text
         assert script.stages == ["decide", "decide", "verify"]
 
 
@@ -306,3 +313,66 @@ def test_notice_absence_each_claim_needs_its_own_in_scope_quote(tmp_path):
         assert "未说明返程安排" in out["text"] and "联系人" not in out["text"]
         assert [s["page"] for s in out["sources"]] == [1]
         assert script.stages == ["decide"] * 3 + ["verify"]
+
+
+@pytest.mark.parametrize(
+    "question,claim",
+    [
+        ("Check page 1 and 2 for tickets", "No mention of tickets."),
+        ("I saw page 1. Does the notice mention tickets?", "No mention of tickets."),
+        ("第 1 页是封面，通知有写返程车次吗？", "通知没有写返程车次。"),
+        ("通知有没有写返程车次？", "通知未提返程车次。"),
+    ],
+)
+def test_notice_absence_page_is_not_necessarily_the_scope(tmp_path, question, claim):
+    url, _, doc = _notice(tmp_path, "Tickets: G820")
+    script = _notice_script([(doc, 1)], claim)
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit_activity(client, url, spec("scope", question))
+        result = observed(client, run, "completed")
+        assert script.stages == ["decide", "decide", "verify"]
+        assert result["reason"] == "unverified_evidence"
+        assert claim not in output(client, run)["text"]
+
+
+def test_available_library_does_not_require_evidence_for_ordinary_chat(tmp_path):
+    url, _, _ = _notice(tmp_path)
+    text = "你没有提到学习时长。建议先安排一次短练习。"
+    script = NativeResponder(lambda _: dict(text=text, citations=[]))
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit_activity(client, url, spec("general", "帮我安排今天的学习。"))
+        result = observed(client, run, "completed")
+        assert script.stages == ["decide"] and script.packets[0]["selected_materials"] == 1
+        assert not result.get("reason") and output(client, run)["text"] == text
+
+
+def test_notice_absence_cannot_join_two_versions_of_one_document(tmp_path, monkeypatch):
+    from study_route.activities import tool_steps
+    from study_route.materials import library
+
+    url, lid, old = _notice(tmp_path)
+    with closing(connect(tmp_path)) as db, db:
+        policy = scope.Policy(True, "test")
+        allowed = scope.check(db, scope.pin(db, url.split("/")[-1], "s", policy), policy, "read")
+        (prior,) = library.unit_contents(db, allowed, old.material_id, old.version, 2)
+        doc = editions.put(db, tmp_path, lid, "notice.pdf", pdf_bytes("New page", "G820"))
+    assert doc.material_id == old.material_id and doc.version != old.version
+    fit = tool_steps.fit_packet
+    mixed = []
+
+    def splice(packet, stage):
+        packet = fit(packet, stage)
+        if stage == "verify":
+            # Keep the real cited first page but substitute a stale, uncited last page.
+            packet["passages"][1].update(id=prior["id"], text=prior["text"], version=old.version)
+            mixed.extend((p["material_id"], p["page"], p["version"]) for p in packet["passages"])
+        return packet
+
+    monkeypatch.setattr(tool_steps, "fit_packet", splice)
+    script = _notice_script([(doc, 1), (doc, 2)], "通知未提及车次。")
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit_activity(client, url, spec("versions", "通知是否提及车次？"))
+        result = observed(client, run, "failed")
+        assert mixed == [(doc.material_id, 1, doc.version), (doc.material_id, 2, old.version)]
+        assert result["reason"] == "scope_changed" and script.stages == ["decide"] * 3
+        assert "未提及" not in str(result) and prior["text"] not in str(script.packets)

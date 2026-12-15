@@ -101,11 +101,11 @@ def covers_scope(expected: dict[str, str], shown: dict[str, str]) -> bool:
 # proposition (e.g. a prohibition stated directly in the quoted sentence).
 _ABSENCE = re.compile(
     r"(?:未曾?|没有|没|不曾|并无|无)(?:明确|具体|详细|直接)?"
-    r"(?:写|提及|提到|提过|列出|列明|载明|说明|注明|标明|记载|记录|涉及|给出|披露|出现|明确)"
+    r"(?:写|提(?![交供前取升醒])|列出|列明|载明|说明|注明|标明|记载|记录|涉及|给出|披露|出现|明确)"
     r"|没(?:有)?找到|找不到|只字未提"
     r"|(?:未见|没有|未提供|缺少|并无|无)[^。！？\n]{0,32}(?:信息|记载|描述|记录|说明|内容)"
     r"|\b(?:not|never|doesn't|isn't|no)\s+(?:explicitly\s+)?"
-    r"(?:mention\w*|stat(?:e|ed)|list(?:ed)?|specif(?:y|ied)|include[ds]?|record(?:ed)?)\b"
+    r"(?:mention\w*|stat(?:e|ed)|list(?:ed)?|specif(?:y|ied)|include|record(?:ed)?)\b"
     r"|\b(?:silent on|no reference to|not found in)\b",
     re.I,
 )
@@ -124,16 +124,20 @@ _DOCUMENT_SUFFIX = re.compile(
 
 def requested_page(current: str) -> int | None:
     """Only a single explicit locator in the user's current request can narrow coverage."""
-    pages = _PAGE_NUMBER.findall(current)
-    if (
-        len(pages) != 1
-        or _WHOLE.search(current)
-        or re.search(
-            r"页|\bpages?\b|(?:[-–—~至到]|\bto\b)\s*\d", _PAGE_NUMBER.sub("", current), re.I
-        )
+    text = current.strip().rstrip(".。！？!?")
+    locator = _PAGE_NUMBER.search(text)
+    if not locator or _WHOLE.search(text):
+        return None
+    # A page in a background clause or a list does not restrict the document.
+    # Accept only a leading page subject or a direct request for one page.
+    prefix = text[: locator.start()].strip()
+    if not re.fullmatch(
+        r"(?:请)?(?:只|仅)?(?:查看|检查|核对|读)?|check|does|on|only", prefix, re.I
     ):
         return None
-    return int(pages[0][0] or pages[0][1])
+    if re.search(r"[\d页，,。.;；!?！？、\n]|\bpages?\b", text[locator.end() :], re.I):
+        return None
+    return int(locator[1] or locator[2])
 
 
 def conflicts_with_scope(text: str, source: dict, page: int | None = None) -> bool:
