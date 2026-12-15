@@ -10,7 +10,7 @@ from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
 from study_route.tools import BoundTool, ToolResult
 from study_route.tracing.calls import call_reference
 
-from .capabilities import NATIVE_CATALOG, NATIVE_SPECS
+from .capabilities import NATIVE_CATALOG, NATIVE_SPECS, file_result_matches
 from .cases import Obj, _object
 from .profile import _digest
 
@@ -265,6 +265,20 @@ def issue(step, value):
     return None
 
 
+def _read_digests(args):
+    """A read binding expands defaults. Compare all equivalent raw argument hashes."""
+    schema = NATIVE_CATALOG.get("read_file").parameters
+    try:
+        normalized = schema.model_validate(args, strict=True).model_dump()
+    except ValueError:
+        return []
+    variants = [normalized]
+    for name, field in schema.model_fields.items():
+        if not field.is_required() and normalized[name] == field.default:
+            variants += [{k: v for k, v in row.items() if k != name} for row in variants]
+    return [_digest(row) for row in variants]
+
+
 def _decisions(turn, step, value, decisions):
     decision = dict(
         turn_id=turn,
@@ -295,6 +309,8 @@ def _decisions(turn, step, value, decisions):
             yield row | dict(action=item["state"])
         elif _strings(item, "slot", "tool", "tool_version") and item["tool"] in NATIVE_SPECS:
             slot = item["slot"]
+            if item["tool"] == "read_file":
+                row["read_digests"] = _read_digests(item.get("arguments"))
             if slot.startswith("interaction.") or item["tool"] == "read_file":
                 plan_step = f"{step}.{item['ordinal']}" if "items" in value else step
                 decisions[slot] = (plan_step, item) if slot not in decisions else None
@@ -311,10 +327,7 @@ def _file_matches(decision, value):
     return (
         info.get("kind") == "file"
         and isinstance(info.get("text"), str)
-        and type(info.get("version")) is int
-        and type(info.get("offset")) is int
-        and _strings(info, "file_id")
-        and all(info[k] == args.get(k) for k in ("file_id", "version", "offset"))
+        and file_result_matches(args, info)
     )
 
 

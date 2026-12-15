@@ -363,7 +363,7 @@ def _group(
                 tool=read.name,
                 slot=f"read.{n}",
                 status="found",
-                data=dict(file_id=c.lower() * 32, version=1),
+                data=dict(file_id=c.lower() * 32, version=1, offset=0),
             )
             for n, c in enumerate("ABC", 1)
             if not feedback or c != "B"
@@ -487,14 +487,14 @@ def test_group_transport_checks_program_feedback_and_window_even_with_matching_w
             tool="read_file",
             slot=f"read.{n}",
             status="found",
-            data=dict(file_id=c.lower() * 32, version=1),
+            data=dict(file_id=c.lower() * 32, version=1, offset=0),
         )
         for n, c in enumerate("ABC", 1)
     ]
     for forged in (
         [results[0], results[2], results[1]],
         [results[0], results[0], results[2]],
-        [*results[:2], results[2] | dict(data=dict(file_id="c" * 32, version=True))],
+        [*results[:2], results[2] | dict(data=dict(file_id="c" * 32, version=True, offset=0))],
     ):
         bad = setup()
         with pytest.raises(ModelFailure, match="evaluation_input"):
@@ -595,4 +595,12 @@ def test_group_guard_rejects_unsafe_parameters_even_if_authorized(setup, bad):
     )
     with pytest.raises(ModelFailure, match="evaluation_input"):
         _group(env, feedback=feedback, middle_args={"file_id": "b" * 32, **bad})
+    assert not env.journal.snapshot()["calls"]
+
+
+@pytest.mark.parametrize("change", [dict(file_id="d" * 32), dict(version=2), dict(offset=1)])
+def test_group_read_target_rejects_other_authorized_file(setup, change):
+    env = setup()
+    with pytest.raises(ModelFailure, match="evaluation_input"):
+        _group(env, middle_args=dict(file_id="b" * 32, version=1) | change)
     assert not env.journal.snapshot()["calls"]

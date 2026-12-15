@@ -20,7 +20,7 @@ from study_route.agent.native import NativeBatch, decode, tool_options
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.runtime.tool_budget import CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
 
-from .capabilities import NATIVE_CATALOG, NATIVE_CHECKS, NATIVE_SPECS
+from .capabilities import NATIVE_CATALOG, NATIVE_CHECKS, NATIVE_SPECS, file_result_matches
 from .cases import Case, Obj, _dump, _object
 from .cost import actual_cost, dispatch_quote
 from .journal import Journal
@@ -189,6 +189,11 @@ def _history(body, packet, scope, thinking):
                     or not isinstance(value.get("status"), str)
                     or not isinstance(value.get("data"), dict)
                     or type(value.get("complete", True)) is not bool
+                    or (
+                        call.name == "read_file"
+                        and not (value["status"] == "unavailable" and not value["data"])
+                        and not file_result_matches(call.arguments, value["data"])
+                    )
                     or key not in current
                 ):
                     raise ValueError("unmatched result")

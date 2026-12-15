@@ -77,6 +77,45 @@ def executed(row: dict) -> str | None:
     return effect if _prefix(row.get("step")) == prefix else None
 
 
+def file_result_matches(arguments, data):
+    """Compare the file target, using only registered defaults for omitted fields."""
+    fields = NATIVE_CATALOG.get("read_file").parameters.model_fields
+    offset = arguments.get("offset", fields["offset"].default)
+    limit = arguments.get("limit", fields["limit"].default)
+    text = data.get("text", "")
+    end = data.get("next_offset")
+    return (
+        isinstance(data.get("file_id"), str)
+        and data["file_id"] == arguments.get("file_id")
+        and type(data.get("version")) is int
+        and data["version"] == arguments.get("version")
+        and type(data.get("offset")) is int
+        and data["offset"] == offset
+        and isinstance(text, str)
+        and type(limit) is int
+        and len(text) <= limit
+        and (end is None or type(end) is int and end == offset + len(text))
+    )
+
+
+def child_records(f):
+    """Missing ordinals cannot turn an indexed decision back into a legacy one."""
+    actions = f.product.get("actions", [])
+    steps = [row.get("step") for row in actions if row.get("step")]
+    return (
+        len(set(steps)) != len(steps)
+        or any(
+            "ordinal" in row or "turn_id" in row or "read_digests" in row
+            for row in (*actions, *f.tools)
+        )
+        or any(
+            len(events) > 1 or any("ordinal" in event for event in events)
+            for r in f.responses
+            if r.get("action") == "use_tool" and (events := r.get("native"))
+        )
+    )
+
+
 def matching_action(f, tool):
     """Require one slot, one decision position and its independently observed proposal."""
     slot, key = tool.get("step"), position(tool)
@@ -96,9 +135,24 @@ def matching_action(f, tool):
         or action.get("version", _INITIAL) != tool.get("version", _INITIAL)
     ):
         return None
-    if "ordinal" not in action and "ordinal" not in tool:
-        return action  # Historical rows did not record child identity.
     step, ordinal, ref = key
+    group = [a for a in actions if a.get("step") == step]
+    starts = [t for t in f.tools if t.get("plan_step") == step]
+    if not child_records(f):
+        if len(group) != 1 or len(starts) != 1:
+            return None
+        # Early single-action snapshots predate physical call keys. Where a key
+        # exists, an older schema still cannot excuse a mismatched generation.
+        if not any(row.get("call_key") for row in (*f.sent, *f.responses)):
+            return action
+        matches = [p for _, r in linked_calls(f) if r["step_id"] == step for p in proposals(r)]
+        if (
+            len(matches) != 1
+            or position(matches[0]) != key
+            or matches[0]["tool"] != tool.get("tool")
+        ):
+            return None
+        return action
     if (
         not ref
         or "ordinal" not in action
@@ -108,7 +162,10 @@ def matching_action(f, tool):
         or sum(position(a) is not None and position(a)[2] == ref for a in actions) != 1
     ):
         return None
-    group = [a for a in actions if a.get("step") == step]
+    if [a.get("slot") for a in group if a.get("action") == "use_tool"] != [
+        t.get("step") for t in starts
+    ]:
+        return None
     matches = [r for _, r in linked_calls(f) if r.get("step_id") == step]
     if len(matches) != 1 or matches[0].get("goal_revision") != action.get("goal_revision"):
         return None
@@ -117,6 +174,13 @@ def matching_action(f, tool):
         [position(p) for p in proposed] != [position(a) for a in group]
         or ordinal >= len(proposed)
         or proposed[ordinal]["tool"] != tool.get("tool")
+        or (
+            tool.get("tool") == "read_file"
+            and (
+                not isinstance(action.get("read_digests"), list)
+                or proposed[ordinal]["arguments_digest"] not in action["read_digests"]
+            )
+        )
     ):
         return None
     return action

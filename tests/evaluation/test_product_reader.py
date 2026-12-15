@@ -381,6 +381,7 @@ def test_group_receipt_identity(root, case, repair):
         )
         assert sum(line.startswith("模型提出") for line in _timeline(before_repair, True)) == 3
         assert receipt(before_repair, "file_body", 3) is (not repair)
+        assert counts["execution"] == [len(before_repair.tools)] * 2
         swapped_rows = f.model_copy(update=dict(tools=(f.tools[1], f.tools[0], f.tools[2])))
         assert receipt(swapped_rows, "file_body", 3) is None
         for k in ("ordinal", "call_ref", "step"):
@@ -392,6 +393,22 @@ def test_group_receipt_identity(root, case, repair):
         bad = deepcopy(f)
         bad.responses[0]["call_key"]["generation"] += 1
         assert _linked(bad) == [] and receipt(bad, "file_body", 3) is None
+        bad.tools[0]["hits"] = [dict(ref="spurious")]
+        bad.delivery["citations"] = [dict(ref="spurious", opened=True)]
+        wrong_generation = _tool_counts([bad.model_dump(mode="json")])
+        assert wrong_generation["effective"] == 0
+        stripped = deepcopy(f)
+        for row in (*stripped.tools, *stripped.product["actions"]):
+            row.pop("ordinal", None)
+        assert receipt(stripped, "file_body", 3) is None
+        assert wrong_generation["execution"] == [0, 3] and wrong_generation["unresolved"] == 3
+        assert _tool_counts([stripped.model_dump(mode="json")])["execution"] == [0, 3]
+        stripped.responses[0]["call_key"]["generation"] += 1
+        assert receipt(stripped, "file_body", 3) is None
+        for status in ("unrecorded", "unsupported", None):
+            missing = deepcopy(f)
+            missing.tools[0]["status"] = status
+            assert _tool_counts([missing.model_dump(mode="json")])["execution"] == [2, 3]
         bad = deepcopy(f)
         for r in (bad.sent[0], bad.responses[0]):
             r.pop("call_key")
@@ -475,6 +492,7 @@ def test_group_search_recovers_only_the_selected_slot():
 
 
 def test_group_file_receipts_cannot_swap_bodies():
+    from evals.metrics import _tool_counts
     from evals.product_reader import read_steps
     from study_route.tools import BoundTool
 
@@ -517,6 +535,22 @@ def test_group_file_receipts_cannot_swap_bodies():
             "unsupported",
         ]
         assert "private" not in str(ledger)
+        calls = [dict(step=k, attempts=1, state="completed") for k in ledger["receipts"]]
+        tools = list(evidence._tools(None, calls, ledger, []))
+        stats = _tool_counts(
+            [
+                dict(
+                    run_id="t",
+                    request_id="req",
+                    sent=[],
+                    responses=[],
+                    product=ledger,
+                    tools=tools,
+                    delivery={},
+                )
+            ]
+        )
+        assert stats["execution"] == [0, 2] and stats["unresolved"] == 2
 
 
 def test_group_diagnostics_never_promote_arbitrary_checkpoint_fields():
@@ -543,3 +577,89 @@ def test_group_diagnostics_never_promote_arbitrary_checkpoint_fields():
         assert (
             len(lines) == 1 and "verify_shape" in lines[0] and "untrusted-draft" not in str(lines)
         )
+
+
+def test_group_read_target_matches_normalized_binding_and_legacy_is_single(case):
+    from copy import deepcopy
+
+    from evaluation.test_checks import turn
+
+    from evals.capabilities import receipt
+    from evals.metrics import _tool_counts
+    from evals.product_reader import read_steps
+    from evals.profile import _digest
+    from study_route.tools import BoundTool
+
+    args = dict(file_id="a" * 32, version=1, offset=0, limit=1600)
+    bound = BoundTool("read_file", "1.0.0", "read", "read.1", args, args)
+    child = bound.plan_fields() | dict(
+        ordinal=0, native_id="cid", state="bound", binding_digest=bound.digest()
+    )
+    plan = dict(tool_protocol=4, goal_revision=1, source_required=True, items=[child])
+    body = dict(
+        refs=[],
+        information=dict(
+            file_id=args["file_id"],
+            version=1,
+            offset=0,
+            text="private",
+            kind="file",
+            next_offset=None,
+        ),
+    )
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE runtime_calls(turn_id,step,state,checkpoint)")
+        db.executemany(
+            """INSERT INTO runtime_calls VALUES('r',?,'completed',?)""",
+            [("plan.0", json.dumps(plan)), ("read.1", json.dumps(body))],
+        )
+        ledger = read_steps(db, "r", "visible")
+    assert "private" not in str(ledger) and args["file_id"] not in str(ledger)
+    calls = [dict(step="read.1", attempts=1, state="completed")]
+    tools = tuple(evidence._tools(None, calls, ledger, []))
+    key = dict(turn_id="r", step="plan.0", generation=1, attempt=1)
+    request = dict(
+        step_id="plan.0",
+        stage="plan",
+        call_id=_digest(key),
+        request_id="request",
+        goal_revision=1,
+        task_id="t",
+        call_key=key,
+    )
+    event = dict(kind="proposal", tool="read_file", call_ref=tools[0]["call_ref"], ordinal=0)
+    reply = request | dict(
+        action="use_tool",
+        status="ok",
+        tool="read_file",
+        native=[event],
+        arguments_digest=_digest(args),
+    )
+    f = turn(
+        case,
+        tools=tools,
+        product=dict(receipt_state="recorded", actions=ledger["actions"]),
+        sent=(request,),
+        responses=(reply,),
+    )
+    for omit in ((), ("offset",), ("limit",), ("offset", "limit")):
+        f.responses[0]["arguments_digest"] = _digest(
+            {k: v for k, v in args.items() if k not in omit}
+        )
+        assert receipt(f, "file_body", 1) is True
+    damaged = deepcopy(f)
+    damaged.product["actions"][0].pop("read_digests")
+    assert receipt(damaged, "file_body", 1) is None
+    legacy = deepcopy(f)
+    for row in (*legacy.tools, *legacy.product["actions"], *legacy.responses[0]["native"]):
+        row.pop("ordinal", None)
+        row.pop("turn_id", None)
+        row.pop("read_digests", None)
+    assert receipt(legacy, "file_body", 1) is True
+    assert _tool_counts([legacy.model_dump(mode="json")])["execution"] == [1, 1]
+    for change in (dict(file_id="b" * 32), dict(version=2), dict(offset=1), dict(limit=1)):
+        f.responses[0]["arguments_digest"] = _digest(args | change)
+        assert receipt(f, "file_body", 1) is None
+        assert _tool_counts([f.model_dump(mode="json")])["execution"] == [0, 1]
+    legacy.responses[0]["call_key"]["generation"] += 1
+    assert receipt(legacy, "file_body", 1) is None

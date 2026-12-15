@@ -2,7 +2,9 @@
 
 from collections import Counter, defaultdict
 from statistics import median
+from types import SimpleNamespace
 
+from .capabilities import child_records, executed, matching_action
 from .cases import RESILIENCE, Key, Obj
 from .grading import identity_conflict
 from .observations import position, proposals
@@ -138,6 +140,8 @@ def _tool_counts(facts):
         writes = sum(
             t.get("status") == "applied" and t.get("tool") == "write_file" for t in f["tools"]
         )
+        turn = SimpleNamespace(**(dict(sent=(), run_id=None, request_id=None) | f))
+        indexed = child_records(turn)
         for tool, sources in zip(f["tools"], hits, strict=True):
             starts = tool["attempts"]
             row = by_tool[tool.get("tool") or "unknown"]
@@ -151,6 +155,20 @@ def _tool_counts(facts):
             elif status in ("timeout", "unavailable") or tool["state"] == "failed":
                 row["failed"] += 1
             elif tool["state"] == "completed":
+                # Old search reports stored only a hit list. A modern completion
+                # without both an independently identified start and a usable
+                # receipt remains unresolved, never successful or effective.
+                if indexed or tool.get("call_ref"):
+                    if (
+                        f["product"].get("receipt_state") != "recorded"
+                        or not executed(tool)
+                        or not matching_action(turn, tool)
+                    ):
+                        continue
+                if status not in {"found", "empty", "ok", "applied"} and not (
+                    not indexed and "status" not in tool and isinstance(tool.get("hits"), list)
+                ):
+                    continue
                 # A closed external slot can hide an unavailable result after revocation.
                 if tool["step"].startswith("external.") and status not in ("found", "empty"):
                     continue
