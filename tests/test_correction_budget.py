@@ -276,3 +276,75 @@ def test_failed_step_diagnostic_preserves_no_extra_data(tmp_path):
     with service._write() as db:
         assert spent(db, task) == frozenset({KA})
         assert "stale" not in ledger.call(db, ex.tid, "plan.0")["checkpoint"]
+
+
+@pytest.mark.parametrize("problem", ["proposal_format", "invalid_arguments"])
+@pytest.mark.parametrize("sent", [True, False])
+def test_takeover_of_correction_dispatch(tmp_path, monkeypatch, problem, sent):
+    from chat_activity_client import chat_client
+    from native_chat import NativeScript
+    from test_activity_runs import observed, submit
+    from test_agent_loop import answer, call, facts
+    from test_chat_support import _capture_services, _take_over
+    from test_chat_tool_planning import setup
+    from test_chat_web_sources import spec
+    from test_group_execution import batch, charges, reads
+    from test_workspace_files import base, seed
+
+    from study_route.runtime.contracts import Conflict
+    from study_route.runtime.gateway import Execution
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "A.md", "甲")
+    duplicate = call("duplicate", "list_files")
+    first = (
+        batch(duplicate, duplicate)
+        if problem == "proposal_format"
+        else call("bad", "read_file", file_id=fid)
+    )
+    script = NativeScript([first, answer("未读取。"), answer("不应补发")])
+    services = _capture_services(monkeypatch)
+    usage, send = Execution._usage, Execution._send
+
+    def expire(self, step, *args, **kwargs):
+        usage(self, step, *args, **kwargs)
+        if step == "plan.1":
+            with self.write() as db:
+                db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (self.tid,))
+
+    def unsent(self, step, *args, **kwargs):
+        send(self, step, *args, **kwargs)
+        if step == "plan.1":
+            raise Failure("external_result_unknown")
+
+    with chat_client(tmp_path, base(pid), script=script, start_worker=False) as client:
+        run = submit(client, base(pid), spec("dispatch", "请读 A.md"))
+        (service,) = services
+        old = service.claim()
+        with monkeypatch.context() as patch:
+            if sent:
+                patch.setattr(Execution, "_usage", expire)
+                with pytest.raises(Conflict):
+                    service.execute(old)
+            else:
+                patch.setattr(Execution, "_send", unsent)
+                assert service.execute(old).reason == "external_result_unknown"
+        with service._write() as db:
+            if sent:
+                row = ledger.call(db, old.turn_id, "plan.1")
+                assert row["invalidated"] and row["checkpoint"] is None
+            else:
+                task_budget.settle(db, old.turn_id, "plan.1", 1, {"sent": False})
+        assert len(charges(tmp_path)) == int(sent)
+        current = _take_over(service, old)
+        recovered = service.execute(current)
+        assert len(script.requests) == 2 and facts(script.requests[1])["blocked"] == problem
+        assert service.finish(current, recovered)
+        page = observed(client, run, "completed")
+        assert not reads(tmp_path) and len(charges(tmp_path)) == 1
+        assert page["usage"]["total_tokens"] == 36
+        if sent:
+            assert page["reason"] == "partial"
+        else:
+            with service._write() as db:
+                assert ledger.call(db, old.turn_id, "plan.1")["attempts"] == 2

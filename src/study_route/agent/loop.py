@@ -315,25 +315,31 @@ class _Run:
                 # Replay earlier progress in order. Only the latest decision
                 # may need a fresh send, checked against all physical attempts.
                 self.corrections.update(charged)
-                self.pending_corrections.difference_update(charged)
             tid, step = row["turn_id"], row["step"]
             here = tid == self.ex.tid
             if tid != previous:
                 previous = tid
                 self.prior = ()
-            if here:
+            if here and row["state"] != "prepared":
                 self.number += 1
+            # The physical attempt survives loss of the previous owner's
+            # checkpoint. Only a settled send can close its pending feedback.
+            consumed = charged.intersection(json.loads(row["sent_keys"] or "[]"))
+            self.corrections.update(consumed)
+            answered = consumed & self.pending_corrections
+            self.pending_corrections.difference_update(self.corrections)
+            if row.get("invalidated") and answered:
+                self.sent_feedback = len(self.feedback)
+                self.problem = None
+                self.missing = ()
+                self.repairs.exhausted.update(answered)
+                if here and i == len(history) - 1 and not self.pending_corrections:
+                    return _limited()
             if row["state"] != "completed" or row.get("invalidated"):
                 continue
             plan = decision_items.read(row["checkpoint"])
             if not {"draft", "answer_error"} & plan.keys():
                 self.sent_feedback = len(self.feedback)
-            if i < len(history) - 1 and charged:
-                # Reconstruct the boundary at which a previous refusal used its
-                # single repair, even when a later independent action waited.
-                consumed = json.loads(row["checkpoint"]).get("correction_keys", ())
-                self.corrections.update(charged.intersection(consumed))
-                self.pending_corrections.difference_update(self.corrections)
             if plan.get("tool_protocol") != NATIVE_TOOL_PROTOCOL or not plan.get("goal_revision"):
                 raise Failure("model_output_invalid")
             node = task_inputs.key(tid, step)

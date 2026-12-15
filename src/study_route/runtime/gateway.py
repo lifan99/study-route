@@ -165,8 +165,11 @@ def native_records(db, task):
         dict(row)
         for row in db.execute(
             """SELECT p.turn_id,p.step,p.state,p.checkpoint,p.invalidated,
-            a.rowid < (SELECT rowid FROM agent_task_turns WHERE turn_id=?) AS before_consent
+            a.rowid < (SELECT rowid FROM agent_task_turns WHERE turn_id=?) AS before_consent,
+            charge.correction_keys AS sent_keys
             FROM agent_task_turns a JOIN runtime_calls p USING(turn_id)
+            LEFT JOIN runtime_call_attempts charge ON charge.turn_id=p.turn_id
+                AND charge.step=p.step AND charge.attempt=p.attempts AND charge.state='settled'
             WHERE a.task_id=? AND (p.step GLOB 'plan.*' OR p.step GLOB 'answer.*')
             ORDER BY a.rowid,p.rowid""",
             (tasks.authorized_start(db, task), task_id),
