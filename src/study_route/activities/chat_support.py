@@ -111,6 +111,8 @@ def matches_evidence(claim: str, levels: set[str]) -> bool:
     return not _WEB_ATTRIBUTION.search(claim) or bool({"page", "summary"} & levels)
 
 
+# Keep year-like numbers and long identifiers subject to evidence checks.
+_ORDERED_ITEM = re.compile(r"^ {0,3}[0-9]{1,3}[.)][ \t]+(?=\S)", re.MULTILINE)
 _MARKER = re.compile(r"\[([0-9][0-9,，、 ]*)\]")
 _POSTFIX = re.compile(rf"([。！？!?.]{_CLOSERS})[ \t]*((?:\[[0-9][0-9,，、 ]*\])+)")
 _NEGATION = re.compile(
@@ -150,8 +152,10 @@ def file_claims_match(body: str, levels: dict[int, str], quotes: list[str]) -> b
     """
     if not levels:
         return all(matches_evidence(claim, set()) for claim in answer_claims(body))
+    # Treat list ordinals like bullets before sentence splitting, only in the review copy.
+    text = _ORDERED_ITEM.sub("- ", body)
     # Both “claim[1]。” and “claim。[1]” cite the preceding claim.
-    text = _POSTFIX.sub(r"\2\1", body.replace("【", "[").replace("】", "]"))
+    text = _POSTFIX.sub(r"\2\1", text.replace("【", "[").replace("】", "]"))
     text = re.sub(r"(?<=\])[，,；;]", "\n", text)
     numbers = {str(i + 1): i for i in levels}
     excerpts = [q.rstrip("。.!?！？").casefold() for q in quotes]
