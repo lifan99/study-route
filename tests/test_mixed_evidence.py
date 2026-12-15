@@ -420,3 +420,72 @@ def test_internet_topic_is_not_an_attribution_to_a_website(tmp_path):
         )
         assert "已联网" not in msg["text"] and "根据官网" not in msg["text"]
         assert not msg["web_sources"] and msg["sources"][0]["quote"] == quote
+
+
+def test_native_answer_examples_fit_real_windows_before_and_during_repair(tmp_path):
+    from native_chat import NativeResponder
+    from test_agent_loop import call, facts
+    from test_group_execution import batch
+    from test_workspace_files import base, seed
+
+    from study_route.activities.chat_evidence import in_window
+    from study_route.activities.chat_turn import _NativeDraft
+
+    pid, _, doc = setup_library(tmp_path)
+    fid = seed(tmp_path, pid, "note.md", "甲乙丙")
+
+    def decide(packet):
+        results = packet["tool_results"]
+        if not results:
+            return batch(
+                call("book", "read_material_page", material_id=doc.material_id, page=1),
+                call("file", "read_file", file_id=fid, version=1, offset=1),
+                call("query", "search_web_summaries", query="FastAPI"),
+            )
+        if len(results) == 3:
+            return call("page", "web_fetch", link_id=results[-1]["data"]["hits"][0]["id"])
+        passage = packet["passages"][0]
+        local = dict(passage_id=passage["id"], quote=passage["text"])
+        if len(script.requests) == 3:
+            return dict(text="PRIVATE", citations=[local | dict(version=1)])
+        file, summary, page_data = (r["data"] for r in results[1:])
+        return dict(
+            text=passage["text"],
+            citations=[
+                local,
+                dict(web_id=summary["hits"][0]["id"], quote=QUOTE),
+                dict(web_id=page_data["id"], quote="Connection pool"),
+                dict(file_id=file["file_id"], version=file["version"], offset=2, quote="丙"),
+            ],
+        )
+
+    script = NativeResponder(decide)
+    with chat_client(
+        tmp_path, base(pid), script=script, web=lambda _: [SUMMARY], chat_web_transport=Fake(page())
+    ) as c:
+        mode(c, "public")
+        prompt = PROMPT.split("，把结果保存")[0] + "。"
+        run = submit(c, base(pid), spec("format", prompt, web_requested=True))
+        observed(c, run, "completed")
+    _, _, normal, repair, verify = script.requests
+    assert "tools" not in repair and "PRIVATE" not in str(repair)
+    assert not any(
+        t["function"]["name"] in repair["messages"][0]["content"] for t in normal["tools"]
+    )
+    assert facts(normal) == facts(repair)
+    sources = facts(verify)["citations"]
+    assert len(sources) == 4 and in_window(facts(repair), sources)
+    for request in (normal, repair):
+        instructions = request["messages"][0]["content"]
+        samples = [
+            line
+            for line in instructions.splitlines()
+            if line.startswith("{") and '"citations"' in line
+        ]
+        assert len(samples) == 1, "missing a complete JSON answer example"
+        example = _NativeDraft.model_validate_json(samples[0])
+        assert len(example.citations) == 3
+        assert {frozenset(c.model_dump()) for c in example.citations} == {
+            frozenset(c) for c in sources
+        }
+        assert all(key in instructions for key in ("passages[].id", "data.hits[].id", "data.id"))
