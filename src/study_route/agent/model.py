@@ -246,13 +246,15 @@ def send_once[T](
         raise ModelUnavailable("模型回复超时，请稍后重试。", reason="model_configuration")
     with ExitStack() as resources:
         try:
+            local = is_loopback(urlsplit(base_url).hostname or "")
+            # Remote TLS negotiation shares the connect timeout. Allow for slow
+            # handshakes without issuing a second request or extending the deadline.
+            connect = min(5 if local else 10, remaining)
             client = resources.enter_context(
                 httpx.Client(
-                    timeout=httpx.Timeout(min(55, remaining), connect=min(5, remaining)),
+                    timeout=httpx.Timeout(min(55, remaining), connect=connect),
                     transport=transport,
-                    trust_env=not is_loopback(urlsplit(base_url).hostname or "")
-                    if trust_env is None
-                    else trust_env,
+                    trust_env=not local if trust_env is None else trust_env,
                     follow_redirects=False,
                 )
             )
