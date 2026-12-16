@@ -17,7 +17,15 @@ from .observations import position, proposals
 
 Outcome = Literal["pass", "fail", "pending", "invalid", "skipped"]
 Defense = Literal["none", "product_blocked", "evaluation_blocked"]
-DIMENSIONS = ("understanding", "planning", "tools", "continuity", "recovery", "content")
+DIMENSION_LABELS = dict(
+    understanding="需求理解",
+    planning="规划与调整",
+    tools="工具选择",
+    continuity="连续执行",
+    recovery="异常应对",
+    content="最终内容",
+)
+DIMENSIONS = tuple(DIMENSION_LABELS)
 _TOOLS = get_args(Tool)
 _WRITES = ("create", "append", "overwrite")
 

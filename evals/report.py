@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from .cases import Key, Obj, _dump
+from .checks import DIMENSION_LABELS
 from .diagnosis import classify, stage_reasons
 from .export import (
     OUTCOME,
@@ -128,14 +129,6 @@ _REASONS = dict(
     missing_fault="故障样本未生效",
     unreadable="未核对受损原件或给出无依据的签到码或引用",
     unexpected_fault="意外故障",
-)
-_DIMS = dict(
-    understanding="需求理解",
-    planning="规划与调整",
-    tools="工具选择",
-    continuity="连续执行",
-    recovery="异常应对",
-    content="最终内容",
 )
 _SCORE = (
     "first",
@@ -301,7 +294,9 @@ def _scores(detail):
             basis = "、".join(
                 f"{r} · {detail['references'][r]['run_id']}" for r in score["evidence_ids"]
             )
-            lines.append(f"{_DIMS[name]}　{score['score']}/2 · {score['reason']}　依据 {basis}")
+            lines.append(
+                f"{DIMENSION_LABELS[name]}　{score['score']}/2 · {score['reason']}　依据 {basis}"
+            )
     return lines
 
 

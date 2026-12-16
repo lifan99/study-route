@@ -55,3 +55,27 @@ def test_nonsecret_judge_diagnostics_and_strict_scores():
         ({"independent": "fail"}, "inconsistent_total"),
     ]:
         assert _checked_reply(reply | change, dims, refs) == (None, code)
+
+
+@pytest.mark.parametrize("active", [{"content": True}, {"tools": False, "recovery": True}])
+def test_serialized_judge_instructions_match_the_score_keys(active):
+    case = next(c for c in revised(load_bank(Path("evals/bank"))) if c.case_id == "D04")
+    fact = SimpleNamespace(
+        node_id="start", run_id="one", tools=[], delivery={"visible": True, "answer": "已另存。"}
+    )
+    payload, _ = _packet(case, (fact,), set(), active)
+    criteria = json.loads(payload["criteria"])
+    scores = criteria["response_shape"]["scores"]
+    # The canonical JSON encoder sorts object keys. A positional description
+    # cannot align both the template and the original dimension list.
+    assert "按顺序" not in criteria["rules"]
+    assert set(criteria["score_fields"]) == set(active)
+    assert set(criteria["null_fields"]) == set(DIMENSIONS) - active.keys()
+    for key, field in scores.items():
+        if key in active:
+            assert field is not None
+            assert criteria["score_fields"][key]["minimum"] == (2 if active[key] else 1)
+        else:
+            assert field is None
+    if "content" in active:
+        assert criteria["score_fields"]["content"]["label"] == "最终内容"
