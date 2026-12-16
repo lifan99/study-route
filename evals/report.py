@@ -163,6 +163,7 @@ def _conditions(manifest):
             for r in profile
             if r in _ROLES
         },
+        "网络路径": profile.get("model_proxy"),
         "权限": profile["grants"],
         "工具与入口": (
             manifest["entry"],
@@ -313,6 +314,35 @@ _PLAN_ISSUES = {
     "plan_label": "计划标题或原因含有不允许的字符",
     "plan_label_omitted": "已省略不合规的计划标题或原因，动作格式有效",
 }
+
+
+def _timeout_notes(events):
+    phases = {
+        "connect": "建立连接",
+        "tls": "TLS 握手",
+        "read": "等待模型响应",
+        "write": "发送请求",
+        "pool": "等待空闲连接",
+    }
+    roles = {
+        "primary": "主模型",
+        "control": "对照模型",
+        "probe": "补证模型",
+        "simulator": "模拟用户",
+        "judge": "评委",
+    }
+    for name, item in events.items():
+        if not (
+            name.startswith("observation:")
+            and name.endswith(":result")
+            and isinstance(item, dict)
+            and item.get("status") == "timeout"
+        ):
+            continue
+        role, phase = item.get("role"), item.get("timeout_phase")
+        label = roles.get(role, "模型") if isinstance(role, str) else "模型"
+        stage = phases.get(phase) if isinstance(phase, str) else None
+        yield f"{label} · {stage}超时" if stage else f"{label} · 超时（阶段未记录）"
 
 
 def _plan_notes(turns):
@@ -663,6 +693,8 @@ def _attempt(snapshot, key, entry, item, all_events, selected, profile, conflict
                 ],
             ]
         ]
+    if notes := list(_timeout_notes(events)):
+        rows.append(["模型连接诊断", notes])
     if lines := _reassessments(events, item, conflict):
         rows.append(["规则重评", lines])
     return goal, {

@@ -494,7 +494,7 @@ class ProbeSender:
             transport = (
                 offline_guarded(app.fixed_endpoint, j, profile, case, context)
                 if app.fixed_endpoint
-                else guarded(direct(), j, profile, case, context)
+                else guarded(direct(profile.model_proxy), j, profile, case, context)
             )
             plan = dict(
                 call_id=cid,

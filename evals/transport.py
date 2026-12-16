@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
 from study_route.activities.chat_settings import NATIVE_COMPATIBILITY
 from study_route.agent.chat_model import ChatModelGateway, native_dispatch
 from study_route.agent.model import ModelUnavailable, complete
+from study_route.agent.model_transport import ModelTransport, timeout_phase
 from study_route.agent.native import NativeBatch, decode, tool_options
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.runtime.tool_budget import CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
@@ -46,14 +47,12 @@ from .profile import Profile, Route, _digest, require_current
 _LIMIT = 65536  # study_route.agent.model._read_once
 
 
-class _Direct(httpx.HTTPTransport):
-    def __init__(self):
-        super().__init__(trust_env=False, retries=0)
+class _Direct(ModelTransport):
+    """Only the transport pinned by the evaluation profile may send."""
 
 
-def direct() -> httpx.BaseTransport:
-    """The only network transport accepted for a live run."""
-    return _Direct()
+def direct(proxy: str | None = None) -> _Direct:
+    return _Direct(proxy)
 
 
 class _Strict(BaseModel):
@@ -372,6 +371,7 @@ class _Observed(httpx.Response):
         self.reading = True
         data = bytearray()
         status = "partial"
+        phase = None
         try:
             for chunk in super().iter_bytes(chunk_size):
                 if len(data) + len(chunk) > _LIMIT:
@@ -381,11 +381,12 @@ class _Observed(httpx.Response):
                 data.extend(chunk)
                 yield chunk
             status = "read"
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as exc:
             status = "timeout"
+            phase = timeout_phase(exc)
             raise
         finally:
-            self.finish(status, self.status_code, data)
+            self.finish(status, self.status_code, data, phase=phase)
 
     def close(self):
         try:
@@ -553,12 +554,14 @@ class _Guard(httpx.BaseTransport):
         start = time.monotonic()
         settled = False
 
-        def finish(status, code=None, data=None):
+        def finish(status, code=None, data=None, *, phase=None):
             nonlocal settled
             if settled:
                 return
             settled = True
             detail = {"status": status}
+            if phase is not None:
+                detail["timeout_phase"] = phase
             if status == "read" or (status == "http" and data):
                 detail = receipt(data, packet, self.case, code, secret, self.ask_role)
             result = Observation.model_validate(
@@ -573,7 +576,10 @@ class _Guard(httpx.BaseTransport):
         try:
             response = self.inner.handle_request(request)
         except Exception as error:
-            finish("timeout" if isinstance(error, httpx.TimeoutException) else "network")
+            if isinstance(error, httpx.TimeoutException):
+                finish("timeout", phase=timeout_phase(error))
+            else:
+                finish("network")
             raise
         if response.is_stream_consumed:
             # In-memory transports can return an already decoded and closed response.
@@ -606,6 +612,8 @@ def guarded(
     trusted_type = _Direct if journal.manifest.live else httpx.MockTransport
     if type(inner) is not trusted_type or journal.manifest.live != (profile.mode == "live"):
         raise ValueError("untrusted evaluation transport")
+    if journal.manifest.live and inner.proxy_url != profile.model_proxy:
+        raise ValueError("untrusted evaluation proxy")
     return _Guard(inner, journal, profile, case, context, owner_alive=owner_alive)
 
 

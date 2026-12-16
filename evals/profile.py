@@ -11,6 +11,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 
 from study_route.agent.chat_model import ChatModelGateway
 from study_route.agent.model import ModelUnavailable, check_endpoint, provider_reasoning_efforts
+from study_route.agent.model_transport import is_loopback, local_proxy
 from study_route.runtime.contracts import ReasoningEffort
 from study_route.runtime.ledger import Limits
 from study_route.runtime.tool_budget import CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
@@ -112,11 +113,29 @@ class Authorization(Permission):
 class Profile(_Frozen):
     metered: bool = Field(default=False, exclude_if=lambda v: not v)
     mode: Literal["offline", "live"]
+    model_proxy: str | None = Field(default=None, exclude_if=lambda v: v is None)
     primary: Route
     control: Route
     simulator: Route
     judge: Route
     grants: tuple[Authorization, ...] = ()
+
+    @field_validator("model_proxy")
+    @classmethod
+    def normalize_proxy(cls, value):
+        return local_proxy(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def validate_proxy(self) -> Self:
+        if self.model_proxy is not None:
+            if self.mode != "live":
+                raise ValueError("model proxy requires a live profile")
+            for route in (self.primary, self.control, self.simulator, self.judge):
+                if route.endpoint:
+                    url = urlsplit(route.endpoint)
+                    if url.scheme != "https" or is_loopback(url.hostname or ""):
+                        raise ValueError("model proxy requires remote HTTPS routes")
+        return self
 
     def route(self, role: str) -> Route:
         if role == "probe":

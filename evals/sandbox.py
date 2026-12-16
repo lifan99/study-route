@@ -470,7 +470,9 @@ def _application(root, journal, key, case, data, endpoint, owner_fd):
     transport = (
         offline_guarded(endpoint, journal, profile, case, context)
         if endpoint
-        else guarded(direct(), journal, profile, case, context, owner_alive=owner_alive)
+        else guarded(
+            direct(profile.model_proxy), journal, profile, case, context, owner_alive=owner_alive
+        )
     )
     pid = data["project_id"]
     options = dict(
@@ -621,7 +623,9 @@ def _serve():
     endpoint = start["fixed_endpoint"]
     root = _validate(journal, key, case, profile, endpoint)
     with socket.socket() as sock:
-        _limit_egress(endpoint or profile.route(key.role).endpoint, sock)
+        # With a tunnel, only the pinned local proxy is a socket destination.
+        # _Guard still requires the exact remote model URL before every send.
+        _limit_egress(endpoint or profile.model_proxy or profile.route(key.role).endpoint, sock)
         if start["reopen"]:
             data = _restore(root, journal, key, endpoint)
         else:

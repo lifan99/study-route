@@ -6,12 +6,13 @@ import re
 from dataclasses import asdict
 from typing import Literal, NotRequired, TypedDict
 
-from pydantic import BaseModel, ConfigDict, NonNegativeInt
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt
 from pydantic.dataclasses import dataclass
 
 from study_route.activities import research, solve
 from study_route.activities.chat_turn import _validated
 from study_route.agent.model import _parse_envelope
+from study_route.agent.model_transport import TimeoutPhase
 from study_route.agent.native import ModelFailure, NativeBatch, decode
 from study_route.runtime.gateway import Failure
 from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
@@ -112,6 +113,7 @@ class Observation(BaseModel):
         "http",
         "pending",
     ]
+    timeout_phase: TimeoutPhase | None = Field(default=None, exclude_if=lambda v: v is None)
     elapsed_ms: NonNegativeInt | None = None
     http_status: int | None = None
     model: str | None = None

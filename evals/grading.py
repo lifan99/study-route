@@ -486,7 +486,7 @@ class Judge:
         ctx = CallContext(key, "judge", "grade", call_id, refs, grant, effective)
         args = (j, profile, case, lambda: ctx)
         transport = (
-            guarded(direct(), *args)
+            guarded(direct(profile.model_proxy), *args)
             if j.manifest.live
             else offline_guarded(self.endpoint or "", *args)
         )

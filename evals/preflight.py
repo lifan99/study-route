@@ -199,6 +199,13 @@ def inspect(
         turns=turns,
         sends=0,
         live_requested=live,
+        model_connection=(
+            "offline"
+            if profile.mode == "offline"
+            else "local_proxy"
+            if profile.model_proxy
+            else "direct"
+        ),
         metered=profile.metered,
         live_ready=not required.union({"budget", "live_profile"}).intersection(missing),
         missing=missing,

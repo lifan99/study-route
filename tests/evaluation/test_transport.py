@@ -333,6 +333,8 @@ def test_stream_failure_retains_one_hold_and_product_reason(setup, fault, reason
     snap = env.journal.snapshot()
     assert snap["held"] == 36000 and snap["pending"] == ["call-1"]
     assert "FAKE_KEY" not in str(snap)
+    if fault == "timeout":
+        assert observations(env)[0].timeout_phase == "read"
     if fault != "connect":
         assert stream.closed == 1
     if fault == "large":
@@ -404,6 +406,75 @@ def test_fixed_model_is_loopback_only_and_disallowed_in_live(setup):
                 guarded(direct(), *args)
         with pytest.raises(ValueError):
             guarded(httpx.HTTPTransport(retries=1), *args)
+
+
+def test_local_proxy_is_explicit_pinned_and_isolated(setup):
+    from evals.profile import Profile
+
+    env = setup(mode="live", change={"endpoint": "https://api.deepseek.com/v1"})
+    data = env.profile.model_dump(mode="json")
+    assert "model_proxy" not in data
+    proxy = "http://127.0.0.1:18123"
+
+    def profile(**overrides):
+        return Profile.model_validate_json(json.dumps(data | overrides))
+
+    cfg = profile(model_proxy=proxy)
+    assert cfg.model_proxy == proxy
+    assert (
+        freeze(cfg, (env.card,), (KEY,), True).fingerprint
+        != freeze(env.profile, (env.card,), (KEY,), True).fingerprint
+    )
+    with pytest.raises(ValueError):
+        profile(mode="offline", model_proxy=proxy)
+    with pytest.raises(ValueError):
+        profile(model_proxy="http://example.invalid:80")
+    with pytest.raises(ValueError):
+        profile(model_proxy=proxy, primary=data["primary"] | {"endpoint": URL})
+    with direct(proxy) as transport:
+        assert transport.proxy_url == proxy
+        with pytest.raises(ValueError):
+            guarded(transport, env.journal, env.profile, env.card, lambda: env.ctx)
+
+
+@pytest.mark.parametrize(
+    "error,phase",
+    [(httpx.ConnectTimeout, "connect"), (httpx.ReadTimeout, "read"), (httpx.WriteTimeout, "write")],
+)
+def test_timeout_phase_preserves_hold_and_redaction(setup, error, phase):
+    from evals.report import _timeout_notes
+
+    env = setup()
+
+    def fail(request):
+        raise error("FAKE_KEY")
+
+    with pytest.raises(ModelFailure, match="model_result_unknown"):
+        stage(wrap(env, fail))
+    (observation,) = observations(env)
+    assert observation.status == "timeout" and observation.timeout_phase == phase
+    snapshot = env.journal.snapshot()
+    assert snapshot["held"] == 36000 and len(snapshot["calls"]) == 1
+    events = {e["event"]: e["value"] for e in env.journal.read(env.ctx.key)}
+    assert len(list(_timeout_notes(events))) == 1
+    assert "FAKE_KEY" not in str(snapshot)
+
+
+def test_timeout_diagnostics_use_only_closed_labels():
+    from evals.report import _timeout_notes
+
+    events = {
+        "observation:judge:result": dict(role="judge", status="timeout", timeout_phase="tls"),
+        "observation:x:result": dict(role="FAKE_KEY", status="timeout", timeout_phase="FAKE_KEY"),
+        "observation:y:result": dict(role="primary", status="ok", timeout_phase="tls"),
+    }
+    notes = list(_timeout_notes(events))
+    assert (
+        len(notes) == 2
+        and "TLS" in notes[0]
+        and "评委" in notes[0]
+        and "FAKE_KEY" not in str(notes)
+    )
 
 
 def test_workflow_schema_uses_same_boundary(setup):

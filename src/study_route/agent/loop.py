@@ -14,6 +14,7 @@ from study_route.tools.catalog import ToolFact
 
 from . import completion, group_execution
 from .chat_model import supports_native
+from .model_transport import model_connections
 from .native import NativeExchange
 
 
@@ -896,4 +897,5 @@ class _Run:
 
 
 def run(execution: Execution, request: StepInput, frozen: dict) -> Outcome:
-    return _Run(execution, request, frozen).drive()
+    with model_connections():
+        return _Run(execution, request, frozen).drive()

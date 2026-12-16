@@ -5,7 +5,6 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack, closing
 from contextvars import ContextVar
-from ipaddress import ip_address
 from typing import get_args
 from urllib.parse import urlsplit
 
@@ -15,6 +14,7 @@ from study_route.runtime.contracts import ReasoningEffort
 from study_route.tools import ToolSpec
 from study_route.tracing.calls import attempted, observe, received
 
+from .model_transport import TimeoutPhase, for_request, is_loopback, timeout_phase
 from .native import ModelFailure, NativeBatch, NativeText, decode
 
 # A synchronous model request can report tokens before validation or a competing cancellation.
@@ -43,20 +43,13 @@ class ModelUnavailable(Exception):
         reason: str = "model_unavailable",
         issue: str | None = None,
         usage: dict[str, int] | None = None,
+        timeout_phase: TimeoutPhase | None = None,
     ):
         super().__init__(message)
+        self.timeout_phase = timeout_phase
         self.reason = reason
         self.issue = issue
         self.usage = usage or {}
-
-
-def is_loopback(host: str) -> bool:
-    if host.lower() == "localhost":
-        return True
-    try:
-        return ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 def check_endpoint(base_url: str) -> None:
@@ -132,15 +125,19 @@ def _read_once(
             for chunk in response.iter_bytes():
                 if time.monotonic() > deadline:
                     raise ModelUnavailable(
-                        "模型回复超时，请稍后重试。", reason="model_result_unknown"
+                        "模型回复超时，请稍后重试。",
+                        reason="model_result_unknown",
+                        timeout_phase="read",
                     )
                 if len(raw) + len(chunk) > 65536:
                     return response.status_code, None
                 raw.extend(chunk)
             return response.status_code, raw
-    except httpx.TimeoutException:
+    except httpx.TimeoutException as exc:
         raise ModelUnavailable(
-            "模型回复超时，请稍后重试。", reason="model_result_unknown"
+            "模型请求超时，请稍后重试。",
+            reason="model_result_unknown",
+            timeout_phase=timeout_phase(exc),
         ) from None
     except (httpx.HTTPError, ValueError, UnicodeError):
         raise ModelUnavailable(
@@ -253,7 +250,9 @@ def send_once[T](
             client = resources.enter_context(
                 httpx.Client(
                     timeout=httpx.Timeout(min(55, remaining), connect=connect),
-                    transport=transport,
+                    transport=for_request(
+                        transport, base_url=base_url, model=model, local=local, trust_env=trust_env
+                    ),
                     trust_env=not local if trust_env is None else trust_env,
                     follow_redirects=False,
                 )
@@ -282,7 +281,7 @@ def send_once[T](
                 "model_result_unknown": "unknown",
                 "model_request_rejected": "rejected",
             }.get(exc.reason, "invalid")
-            received(state, exc.usage)
+            received(state, exc.usage, timeout_phase=exc.timeout_phase)
             raise
         except Exception:
             received("unknown", {})

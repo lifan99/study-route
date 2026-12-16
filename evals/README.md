@@ -47,6 +47,12 @@ printf '%s\n' "$STUDYROUTE_EVAL_HOME"
 - 每条 `grants` 记录题号 `case_id`、修订 `revision`、角色 `role`、用途 `purpose`、允许的来源数组 `refs`、接收方摘要 `recipient`。从预检的角色项核对接收方。也可用 `load_profile(Path(...)).recipient(role)` 在本机计算，包含仅供本地导出的 `export`。角色和用途配对为 `primary/answer`、`control/answer`、`simulator/simulate`、`judge/grade`、`probe/verify`、`export/review`。补证使用主力路线且另需许可。连接例也需要单独的 `SMOKE`、`v1`、`primary/answer`、空来源数组和接收方摘要。
 - 题卡和私有配置共同限制每次发送。派生内容继承全部依赖，模型、路径或接收方改变后须重新核对授权。可选角色缺授权时相应检查可能待核或跳过，需逐项看 `blocked`。模型只能用合成场景，不提供真实资料、原始私聊或完整请求日志。
 
+### 可选的本机模型代理
+
+实测默认直连。需要代理时，在私有配置顶层添加 `"model_proxy": "http://127.0.0.1:7890"`，将示例端口换成本机代理实际开放的 HTTP 端口。允许主机为 `127.0.0.1`、`localhost` 或 `[::1]`，禁止用户名、密码和路径。仅用于远程 HTTPS 模型，离线配置不接受该选项。评测不继承聊天服务或系统代理变量。预检的 `model_connection` 显示 `offline`、`direct` 或 `local_proxy`。代理地址参与批次指纹，不能在续测时改变。
+
+主模型、评委、模拟用户和补证均遵守同一配置。子进程只允许连接配置指定的出口，仍逐次核查实际目标、授权和预算。聊天的连续执行段可复用连接，暂停或结束时释放。报告按连接、TLS 握手、发送、等待响应和连接池等待区分超时。旧记录缺少阶段时标为未知。失败不会自动改走其他网络路径或重发。未知费用仍按原上限预留。
+
 ## 单独获准后才能实测
 
 先确定接收方、资料用途、有效价格、凭据环境和人民币总上限。把连接例额度设为总上限的一部分。下列命令仅用于已获得对应授权的本机，按步骤逐项检查，不要整段自动串联。
@@ -68,8 +74,11 @@ j = Journal.open(Path(os.environ["STUDYROUTE_EVAL_HOME"]), sys.argv[1])
 state = j.snapshot()
 print({key: state[key] for key in ("cap", "spent", "held", "paused", "pending")})
 for event in j.read(j.manifest.keys[0]):
-    if event["event"] == "smoke:result":
-        print(event["value"])
+    name, value = event["event"], event["value"]
+    if name == "smoke:result":
+        print(value)
+    if name.startswith("observation:") and name.endswith(":result") and value.get("status") == "timeout":
+        print("主模型超时", value.get("timeout_phase") or "unknown")
 PYTHON
 ```
 
