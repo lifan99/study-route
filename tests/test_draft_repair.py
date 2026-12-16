@@ -98,6 +98,64 @@ def test_verified_save_and_content_are_checked_separately(tmp_path, supported):
     assert rows(tmp_path, "SELECT count(*) FROM workspace_file_commits") == [(1,)]
 
 
+def test_only_completed_named_save_is_retired_after_approval(tmp_path):
+    pid, read, write, citations = scenario(tmp_path)
+    url = base(pid)
+    replies = iter([read, write("save", BODY), *final(citations)])
+    seen = []
+
+    class SaveAgainIfAvailable(NativeScript):
+        def __call__(self, request):
+            if len(self.requests) == 2:
+                import json
+
+                tools = json.loads(request.content).get("tools", [])
+                seen.extend(tool["function"]["name"] for tool in tools)
+                if "write_file" in seen:
+                    self.replies = iter(
+                        [
+                            call(
+                                "again",
+                                "write_file",
+                                operation="overwrite",
+                                path="新流程.md",
+                                content=BODY + "\n",
+                                citations=citations,
+                            )
+                        ]
+                    )
+            return super().__call__(request)
+
+    script = SaveAgainIfAvailable(replies)
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("single-delivery", PROMPT))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        client.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        result = observed(client, run, "completed")
+        assert not result.get("reason")
+        assert "文件已保存" in output(client, run)["text"]
+        (receipt,) = result["chat_runtime"]["effects"]
+        assert client.get(item(pid, receipt["file_id"], 1)).text == card["preview"]["content"]
+    assert "write_file" not in seen and "read_file" in seen
+    assert len(script.requests) == 4
+    assert rows(tmp_path, "SELECT count(*) FROM workspace_file_commits") == [(1,)]
+
+
+def test_another_requested_save_remains_available(tmp_path):
+    pid, read, write, _ = scenario(tmp_path)
+    url = base(pid)
+    script = NativeScript([read, write("first", BODY, "甲.md"), write("second", BODY, "乙.md")])
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("two-saves", "整理记录，保存为甲.md，保存为乙.md"))
+        first = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert first["preview"]["target"] == "甲.md"
+        client.post(run + "/tool-response", json=choice(first)).raise_for_status()
+        second = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert second["preview"]["target"] == "乙.md"
+    assert "write_file" in {t["function"]["name"] for t in script.requests[2]["tools"]}
+    assert rows(tmp_path, "SELECT count(*) FROM workspace_file_commits") == [(1,)]
+
+
 def test_correct_draft_before_approval_and_resume_once(tmp_path):
     pid, read, write, citations = scenario(tmp_path)
     url = base(pid)

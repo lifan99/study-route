@@ -806,10 +806,16 @@ class _Run:
         can_verify = stage_cap(
             state.limits, state.model_calls, state.reserved_tokens, "decide", verify=True
         )
+        # A newly published version is outside the original read/write grant.
+        # Once the one named, evidence-backed creation is proven, the model can
+        # still read and answer without proposing to overwrite the new file.
+        saved = window.created_file if window.verify else None
+        delivered = saved and saved in window.snapshot["required_effects"][0]["quote"]
         return tuple(
             t
             for t in self.catalog.describe(window.host.view)
-            if t.name not in self.disabled
+            if not (delivered and t.name == "write_file")
+            and t.name not in self.disabled
             and t.name not in self.paused_plans
             and group_execution.has_budget(self.catalog.get(t.name), state)
             and (can_verify or not self.catalog.get(t.name).produces_evidence)
