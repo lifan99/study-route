@@ -320,13 +320,22 @@ def test_wire_truncation_keeps_actual_usage_in_both_protocols(tmp_path):
         )
 
 
-def test_expired_owner_cannot_publish_an_invalid_result_after_slow_validation(tmp_path):
-    from time import sleep
+def test_expired_owner_cannot_publish_an_invalid_result_after_slow_validation(
+    tmp_path, monkeypatch
+):
+    from time import monotonic
+    from types import SimpleNamespace
 
+    from study_route.runtime import service, store
     from study_route.runtime.gateway import Failure
 
     pid, _ = ids(tmp_path)
     validating, release = Event(), Event()
+    # Validation holds the write lock. Advance only the lease clock, keeping worker timers real.
+    now = 1.0
+    clock = SimpleNamespace(time=lambda: now, monotonic=monotonic)
+    monkeypatch.setattr(service, "time", clock)
+    monkeypatch.setattr(store, "time", clock)
 
     class DelayedValidation(TurnGateway):
         def result(self, reply, passages):
@@ -343,7 +352,15 @@ def test_expired_owner_cannot_publish_an_invalid_result_after_slow_validation(tm
         tid = c.post(url, json=REQUEST).raise_for_status().json()["turn_id"]
         try:
             assert validating.wait(5)
-            sleep(1.1)
+            with closing(connect(tmp_path)) as db:
+                grant = db.execute(
+                    """SELECT t.lease_until FROM runtime_turns t
+                       JOIN runtime_calls c ON c.turn_id=t.id AND c.generation=t.generation
+                       WHERE t.id=? AND t.phase='running' AND c.step='answer' AND c.state='sent'""",
+                    (tid,),
+                ).fetchone()
+            assert grant is not None and now < grant["lease_until"]
+            now = grant["lease_until"] + 1
         finally:
             release.set()
         result = observed(c, url + "/" + tid, "reconciliation_required")
