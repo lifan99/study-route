@@ -1,5 +1,28 @@
 # StudyRoute Agent 核心交接
 
+## 高思考模式复测与回答完整性 · 2026-12-16 UTC
+
+**实测基线 `b12a786`**　四道标准聊天题使用 DeepSeek Flash 高思考模式和 Qwen Plus 盲评。仅在隔离副本沿用计费适配。两次补样分别使用新的合成数据目录和原题指纹，首次结果保留。未调整题库和评分。
+
+| 题目 | 首次 | 补样与实物核查 |
+| --- | --- | --- |
+| D03 | 写入前主模型超时 | 补样通过。只提交一次，保留原行和末尾换行，反馈与下载结果一致。 |
+| D04 | 盲评维度适用性无效 | 补样评分超时。两次均保留原件，另存内容和答复正确。正式评分未决。 |
+| F03 | 通过 | 保留了漏项结论，区分相近编号，两条引用均能打开。 |
+| F05 | 部分完成 | 对比结果和两条引文正确，额外的选择说明被删后，系统又添加了依据不足提示。 |
+
+四题和两次补样共 23 次请求。21 次有用量，按冻结价上界估算 ¥0.117888。两次超时保留 ¥3.016397，不把未知费用记成零。高思考模式前后两批合计按上界占用 ¥7.647284。
+
+**本次离线修正**　原先只认末尾的一类引导语。现在沿用现有的逐句核验请求，让核验器检查保留下来的结论是否答全。缺项由 `partial` 标记，既有结果若缺少此字段，仍按草稿、逐句结论和引用检查判断。删除无关附加说明时，只保留已获支持的句子。引用未覆盖、需要全范围核对、明确的数量、编号或禁止性要求等仍触发保守判断。原草稿的未完成状态和网页证据缺口不会被清除。
+
+在隔离聊天入口重现了实测草稿、两条引句及逐句判定。修改前误报部分完成，修改后保留两份出处且不再附加缺口提示。核验仍需模型准确识别漏项。固定答复能检验程序如何处理判定，无法证明真实模型会稳定给出正确判定。本次修改后未再调用付费模型，未进行全量验收。
+
+针对性离线检查 79 项通过，另有 128 项未选入。Ruff 检查通过。复跑时在隔离环境执行以下命令。
+
+```bash
+python -m pytest -p no:cacheprovider -q tests/test_chat_delivery_regressions.py tests/test_chat_support.py tests/test_chat_support_web_metadata.py tests/test_chat_turn_policy.py tests/test_chat_web_sources.py tests/test_draft_repair.py tests/test_trace_calls.py -k 'chat_delivery_regressions or chat_support_web_metadata or verified_quote or unverified_web or partial_answer or conflicting_records or invalid_review or complete_review or unrelated_rewrite or only_citations or negative_is_not_malformed or review_checkpoint or verify_fields or organization_never or absence_after_packet_fit or repair_each_stage_once or repair_rechecks_egress'
+```
+
 ## 文件交付和资料核对 · 2026-12-16 UTC
 
 本次从 `codex/agent-planning-fix` 的 `c70606a` 开始。沿用原有调度、文件授权、资料版本和引用检查。未改评测题、判分或模型设置。

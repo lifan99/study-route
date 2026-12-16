@@ -26,6 +26,7 @@ class ClaimCheck(BaseModel):
 class SupportReview(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     answers_question: bool
+    partial: bool = False
     checks: list[ClaimCheck] = Field(max_length=32)
 
     def covers(self, claim_count: int, source_count: int) -> bool:
@@ -256,18 +257,6 @@ def requested_page(current: str) -> int | None:
     return int(locator[1] or locator[2]) if direct else None
 
 
-def trailing_signpost(claim: str, check: ClaimCheck) -> bool:
-    """Only a standalone navigation label. Never discard a factual uncertainty."""
-    return (
-        check.verdict == "unrelated"
-        and not check.sources
-        and not check.requires_full_scope
-        and bool(
-            re.fullmatch(r"(?:两(?:版|者|份)|具体|详情|对比结果|内容)?(?:分别)?如下[：:]", claim)
-        )
-    )
-
-
 def conflicts_with_scope(text: str, sources: list[dict], page: int | None = None) -> bool:
     """Reject an explicit switch of document, edition, or requested page."""
     ids = set(_SCOPE_ID.findall(text))
@@ -341,6 +330,26 @@ def _quantities(text):
     }
 
 
+_ASSERTION = re.compile(r"必须|应当|规定|要求|务必|强制|一律|仅限|原文|显示|指出|已经|改为")
+
+
+def optional_comment(claim: str, check: ClaimCheck) -> bool:
+    """A discarded aside must carry neither evidence nor a material assertion."""
+    return (
+        check.verdict == "unrelated"
+        and not check.sources
+        and not check.requires_full_scope
+        and not claims_absence(claim)
+        and matches_evidence(claim, set())
+        and not _ASSERTION.search(claim)
+        and not _NEGATION.search(claim)
+        and not _quantities(claim)
+        # IDs, page locators and citation markers can matter even when they
+        # are not quantities in a sentence.
+        and not any(char.isdigit() for char in claim)
+    )
+
+
 def file_claim_issues(body: str, levels: dict[int, str], quotes: list[str]) -> list[dict]:
     """Check the numbered body only. Never include draft text in feedback."""
     text = _ORDERED_ITEM.sub("- ", body)
@@ -398,7 +407,7 @@ def file_claim_issues(body: str, levels: dict[int, str], quotes: list[str]) -> l
 
 def _editorial_line(line: str, excerpts: list[str]) -> bool:
     """Permit signposting and advice, without opting an entire section out of checks."""
-    if re.search(r"必须|应当|规定|要求|务必|强制|一律|仅限|原文|显示|指出|已经|改为", line):
+    if _ASSERTION.search(line):
         return False
     # A count in a navigation sentence describes the list, not a source quantity.
     # All named subjects must actually occur in the verified excerpts.
@@ -477,7 +486,7 @@ def supporting_citations(
     except ValidationError:
         return []
     by_claim = supported_claims(review, len(claims), len(sources))
-    if len(by_claim) != len(claims):
+    if review.partial or len(by_claim) != len(claims):
         return []
     used = {index for indices in by_claim.values() for index in indices}
     return [citation for i, citation in enumerate(citations) if i in used]

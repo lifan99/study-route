@@ -59,9 +59,9 @@ from .chat_support import (
     conflicts_with_scope,
     covers_scope,
     matches_evidence,
+    optional_comment,
     requested_page,
     supported_claims,
-    trailing_signpost,
 )
 from .research import Provider
 from .turn_tools import TurnGateway
@@ -1076,14 +1076,19 @@ def _finish(
     is_partial = draft["partial"] or web_gap
     web_only = public_hits and not material_required and not file_evidence
     limitation = _WEB_NO_EVIDENCE if web_gap else _WEB_PARTIAL if web_only else _PARTIAL
-    if len(supported) < len(claims):
-        # Keep the original indices for the review and citations. An empty
-        # trailing heading has no delivery obligation of its own.
-        last = len(claims) - 1
-        check = next(item for item in review.checks if item.claim == last)
-        if set(supported) != set(range(last)) or not trailing_signpost(claims[last], check):
-            execution.record_issue(review_step, "verdict", "partial", used_repair)
-            is_partial = True
+    # The reviewer judges the retained answer, then the host may still reject
+    # additional claims on provenance or scope grounds. Neither can erase a gap.
+    removed = [check for check in review.checks if check.claim not in supported]
+    if review.partial or (
+        removed
+        and (
+            len(used) != len(citations)
+            or any(not optional_comment(claims[check.claim], check) for check in removed)
+        )
+    ):
+        execution.record_issue(review_step, "verdict", "partial", used_repair)
+        is_partial = True
+    if removed:
         text = "\n".join(claim for i, claim in enumerate(claims) if i in supported)
     return Outcome(
         reply={

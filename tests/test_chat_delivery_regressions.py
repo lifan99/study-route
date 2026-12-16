@@ -110,9 +110,15 @@ def test_saved_change_survives_uncertain_model_review(tmp_path, mode):
         ("两版分别如下：", "unknown", "partial"),
         ("补充说明如下：必须保存 90 天。", "unrelated", "partial"),
         ("必须保存 90 天，详见如下：", "unrelated", "partial"),
+        ("必须逐级审批。", "unrelated", "partial"),
+        ("相关说明并未提到所需原因。", "unrelated", "partial"),
+        ("不得对外发布。", "unrelated", "partial"),
+        ("Keep for 90 days.", "unrelated", "partial"),
+        ("遗漏编号为 R51。", "unrelated", "partial"),
+        ("网页原文另有解释。", "unrelated", "partial"),
     ],
 )
-def test_only_empty_signpost_can_be_omitted(tmp_path, trailer, verdict, expected):
+def test_omitted_comment_does_not_hide_an_unverified_claim(tmp_path, trailer, verdict, expected):
     pid, lid, _ = setup_library(tmp_path)
     with closing(connect(tmp_path)) as db, db:
         doc = editions.put(db, tmp_path, lid, "policy.txt", b"Keep for 30 days.")
@@ -141,6 +147,88 @@ def test_only_empty_signpost_can_be_omitted(tmp_path, trailer, verdict, expected
         delivered = output(client, run)
         assert "Keep for 30 days." in delivered["text"] and trailer not in delivered["text"]
         assert len(delivered["sources"]) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "recorded",
+        "preface",
+        "draft_gap",
+        "review_gap",
+        "missing_reason",
+        "unused_source",
+        "source_bound",
+        "scope",
+        "contradicted",
+    ],
+)
+def test_comparison_preserves_coverage_after_pruning(tmp_path, case):
+    pid, lid, _ = setup_library(tmp_path)
+    quotes = ("初稿建议备份保留 7 天。", "修订稿建议备份保留 30 天。")
+    with closing(connect(tmp_path)) as db, db:
+        docs = [
+            editions.put(db, tmp_path, lid, name, quote.encode())
+            for name, quote in zip(("旧版.txt", "新版.txt"), quotes, strict=True)
+        ]
+    steps = iter(
+        [request_tool("read_material_page", material_id=doc.material_id, page=1) for doc in docs]
+        + [None]
+    )
+    prompt = "两个版本的备份说明是不是给了不同的保留期限？两份都帮我标清出处，别替我决定用哪份。"
+    core = "是的，两个版本的备份说明给出的保留期限不同：初稿建议备份保留 7 天，修订稿建议备份保留 30 天。"
+    note = "两处出处已分别标注；具体采用哪一版，由你决定。"
+    if case in ("review_gap", "draft_gap", "missing_reason"):
+        prompt = "两个版本的备份保留期限分别是多少？还要说明为何改动。"
+    if case == "unused_source":
+        core = quotes[0]
+    if case == "preface":
+        note = "为了阅读方便，先列出差异。"
+    claims = [note, core] if case == "preface" else [core, note]
+    if case == "missing_reason":
+        claims = [core]
+
+    def draft(packet):
+        by_text = {p["text"]: p["id"] for p in packet["passages"]}
+        return dict(
+            text="".join(claims),
+            citations=[dict(passage_id=by_text[q], quote=q) for q in quotes],
+            partial=case == "draft_gap",
+        )
+
+    def verify(packet):
+        assert packet["claims"] == claims
+        checks = []
+        for index, claim in enumerate(claims):
+            if claim == core:
+                sources = [0] if case == "unused_source" else [0, 1]
+                checks.append(dict(claim=index, verdict="supported", sources=sources))
+            else:
+                checks.append(
+                    dict(
+                        claim=index,
+                        verdict="contradicted" if case == "contradicted" else "unrelated",
+                        sources=[1] if case == "source_bound" else [],
+                        requires_full_scope=case == "scope",
+                    )
+                )
+        review = dict(answers_question=True, checks=checks)
+        if case != "recorded":  # The recorded reply predated the coverage flag.
+            review["partial"] = case in ("review_gap", "missing_reason")
+        return review
+
+    script = ModelScript(lambda *_: next(steps), answer=draft, verify=verify)
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("editions", prompt))
+        page = observed(client, run, "completed")
+        out = output(client, run)
+        assert core in out["text"] and note not in out["text"]
+        assert [src["quote"] for src in out["sources"]] == list(
+            quotes[:1] if case == "unused_source" else quotes
+        )
+        assert page.get("reason") == (None if case in ("recorded", "preface") else "partial")
+        assert script.stages == ["decide"] * 3 + ["verify"]
+        assert "partial" in script.systems[-1]
 
 
 @pytest.mark.parametrize(
