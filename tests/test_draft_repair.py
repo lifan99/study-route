@@ -56,6 +56,48 @@ def final(citations):
     ]
 
 
+@pytest.mark.parametrize("supported", [True, False])
+def test_verified_save_and_content_are_checked_separately(tmp_path, supported):
+    pid, read, write, citations = scenario(tmp_path)
+    url = base(pid)
+    summary = "审批改为双人复核。"
+    review = dict(items=[dict(quote=PROMPT, status="done")], missing=[])
+    reply = answer(
+        dict(text="已保存为《新流程.md》。" + summary, citations=citations, review=review)
+    )
+    verdict = answer(
+        dict(
+            answers_question=True,
+            checks=[
+                dict(
+                    claim=0,
+                    verdict="supported" if supported else "unknown",
+                    sources=[1] if supported else [],
+                )
+            ],
+        )
+    )
+    script = NativeScript([read, write("save", BODY), reply, verdict])
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("separate", PROMPT))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        client.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        result = observed(client, run, "completed")
+        text = output(client, run)["text"]
+        (receipt,) = result["chat_runtime"]["effects"]
+        assert client.get(item(pid, receipt["file_id"], 1)).text == card["preview"]["content"]
+    assert facts(script.requests[3])["claims"] == [summary]
+    assert len(script.requests) == 4
+    assert "保存状态由系统" in script.requests[2]["messages"][0]["content"]
+    assert text.count("已保存") == 1
+    if supported:
+        assert not result.get("reason") and text == "文件已保存。\n" + summary
+    else:
+        assert result.get("reason") == "unverified_evidence"
+        assert summary not in text and "尚未核实" in text
+    assert rows(tmp_path, "SELECT count(*) FROM workspace_file_commits") == [(1,)]
+
+
 def test_correct_draft_before_approval_and_resume_once(tmp_path):
     pid, read, write, citations = scenario(tmp_path)
     url = base(pid)
@@ -70,6 +112,7 @@ def test_correct_draft_before_approval_and_resume_once(tmp_path):
         assert len(retry["messages"]) == 2
         repair = "再次调用 write_file"
         assert repair in retry["messages"][0]["content"]
+        assert "第一项事实[1]。" in retry["messages"][0]["content"]
         assert all(repair not in r["messages"][0]["content"] for r in script.requests[:2])
         (feedback,) = facts(retry)["tool_feedback"]
         assert feedback["status"] == "not_executed" and feedback["reason"] == "invalid_draft"

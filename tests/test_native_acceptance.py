@@ -174,7 +174,7 @@ def test_group_delivery_from_activity(tmp_path: Path) -> None:
         assert receipt["applied"] and receipt["can_open"] and receipt["target"] == "复习.md"
         assert receipt["version"] == 1 and receipt["operation"] == "create"
         file_id = receipt["file_id"]
-        assert output(client, run)["text"] == "复习图、复习树、复习堆。"
+        assert output(client, run)["text"] == "文件已保存。\n复习图、复习树、复习堆。"
         assert submit(client, url, body) == run
 
     with loopback(tmp_path, gate) as client:
@@ -394,7 +394,9 @@ def test_group_completion_evidence(tmp_path, monkeypatch, gap, repair, reason, f
         assert receipt["file_id"] not in str(packet)
         assert [len(keys) for keys in charges(tmp_path)] == [1]
     if reason is None:
-        assert text == "图、树、堆都是复习主题。"
+        assert text == "文件已保存。\n图、树、堆都是复习主题。"
+    if gap == "effect_unproven":
+        assert "已保存" not in text
     if reason != "partial":
         assert facts(script.requests[-1])["stage"] == "verify"
     elif first_issue == "review_missing":

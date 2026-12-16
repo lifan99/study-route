@@ -13,7 +13,7 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from study_route.agent import vision as page_vision
-from study_route.agent.completion import Review, _file_complete, receipt_text
+from study_route.agent.completion import Review, _file_complete, created_file, receipt_text
 from study_route.agent.native import unique_fields
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.agent.turn_gateway import ModelFailure
@@ -89,6 +89,7 @@ _UNSUPPORTED = "这份回答的引句或结论未能通过原文核对，暂时�
 _ANSWER_INVALID = "回答格式未通过检查，暂不展示结论。"
 _REVIEW_INVALID = "回答未能通过核验，暂不展示结论。"
 _PARTIAL = "其余部分在当前资料中缺少可核对的依据。"
+SAVED_UNVERIFIED = "文件已保存。文件内容和答复是否满足全部要求尚未核实。"
 _UNREAD = "部分文件未能读取，相关内容尚未核实。"
 _WEB_PARTIAL = "其余部分在网页摘要中缺少可核对的依据。"
 _WEB_LIMITS = {
@@ -465,6 +466,7 @@ class ChatGateway(TurnGateway):
             _UNSUPPORTED,
             _ANSWER_INVALID,
             _REVIEW_INVALID,
+            SAVED_UNVERIFIED,
             *_WEB_LIMITS.values(),
             page_vision.UNAVAILABLE,
             _PAGE_MISSING,
@@ -1092,12 +1094,30 @@ class NativeWindow:
         )
 
     @property
+    def created_file(self):
+        return created_file(self.snapshot, self.facts)
+
+    @property
     def verify(self):
         return bool(
             self.packet["source_required"]
             or _file_evidence(self.packet)
             or any(chat_web.observations(self.packet))
         )
+
+
+def _content_only(draft, target):
+    """Remove only literal acknowledgements of the host-verified operation."""
+    if not target or draft.get("kind") != "answer":
+        return draft
+    text = draft["text"]
+    # Other filenames, qualifiers and additional claims still require verification.
+    for phrase in ("文件已保存", "已保存", f"已保存为《{target}》", f"已保存《{target}》"):
+        for mark in ("。", "，", "\n"):
+            if text.startswith(phrase + mark):
+                body = text[len(phrase) + 1 :].strip()
+                return draft | {"text": body} if body else {"kind": "insufficient"}
+    return draft
 
 
 def _receipt_summary(window: NativeWindow, raw: dict) -> str | None:
@@ -1516,6 +1536,7 @@ class NativeHost:
                 proposal = self.model.decide(
                     dict(
                         facts=window.packet,
+                        report_save=window.verify and bool(window.created_file),
                         repair_answer=repair,
                         completion=completion,
                         tools=tools,
@@ -1659,17 +1680,10 @@ class NativeHost:
     def _confirmed_create(self, window, results, sources):
         """Compare the bound body locally. Its generated reference footer is never evidence."""
         goal = window.snapshot
-        if len(goal["effects"]) != 1 or len(goal["required_effects"]) != 1:
+        if not window.created_file:
             return None
         effect = goal["effects"][0]
         eid = effect["effect_id"]
-        if (
-            effect["revision"] != goal["revision"]
-            or effect["area"] != "file"
-            or effect["operation"] != "create"
-            or goal["required_effects"][0]["candidates"] != [eid]
-        ):
-            return None
         entry = next((r for r in results if r.fact.refs == ("effect:" + eid,)), None)
         if not entry or entry.node not in window.parents or entry.bound.tool != "write_file":
             return None
@@ -1751,6 +1765,7 @@ class NativeHost:
         return result
 
     def finish(self, window, draft, step, *, unread=False):
+        saved = window.created_file if window.verify else None
         try:
             outcome = _finish(
                 self.execution,
@@ -1758,10 +1773,18 @@ class NativeHost:
                 output_cap=self.frozen["stage_output_cap"],
                 reasoning_effort=self.frozen.get("reasoning_effort"),
                 answer_policy=self.frozen["answer_policy"],
-                draft=draft,
+                draft=_content_only(draft, saved),
                 parent=step,
                 goal=window.snapshot,
             )
+            if saved and outcome.reply:
+                # Attach a fact from the ledger after reviewing the answer. A partial
+                # or rejected summary keeps its original completion reason.
+                if outcome.reply.get("citations"):
+                    text = "文件已保存。\n" + outcome.reply["text"]
+                else:
+                    text = SAVED_UNVERIFIED
+                outcome = replace(outcome, reply=outcome.reply | {"text": text})
             if unread and outcome.reply and outcome.reply.get("citations"):
                 # Retain only claims that passed the ordinary independent review.
                 outcome = replace(

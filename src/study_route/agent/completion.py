@@ -182,6 +182,29 @@ def pending_effects(goal, facts) -> tuple[dict, ...] | None:
     return tuple(pending)
 
 
+def created_file(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:
+    """One matched creation proves the save, never the contents of the file."""
+    if (
+        not _available(goal)
+        or goal.get("needs_input")
+        or goal.get("declined")
+        or len(goal.get("effects", ())) != 1
+        or len(goal.get("required_effects", ())) != 1
+        or any(f.kind == "wait" for f in facts)
+    ):
+        return None
+    effect = goal["effects"][0]
+    if (
+        effect["revision"] != goal["revision"]
+        or effect["area"] != "file"
+        or effect["operation"] != "create"
+        or goal["required_effects"][0]["candidates"] != [effect["effect_id"]]
+        or pending_effects(goal, facts) != ()
+    ):
+        return None
+    return effect["target"]
+
+
 def receipt_text(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:
     """A named deletion has no body to verify. A write never proves its contents."""
     required = goal.get("required_effects")

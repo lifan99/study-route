@@ -41,19 +41,7 @@ def _limited():
 
 
 def _review_gap(window):
-    saved = any(
-        fact.kind == "effect"
-        and fact.status == "applied"
-        and fact.complete
-        and fact.data.get("area") == "file"
-        and fact.data.get("operation") == "create"
-        for fact in window.facts
-    )
-    text = (
-        "文件已保存。文件内容和答复是否满足全部要求尚未核实。"
-        if saved
-        else "回答是否满足全部要求尚未核实。"
-    )
+    text = chat_turn.SAVED_UNVERIFIED if window.created_file else "回答是否满足全部要求尚未核实。"
     return Outcome(reply=dict(kind="general", text=text, citations=[]), completion_reason="partial")
 
 

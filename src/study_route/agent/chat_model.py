@@ -89,6 +89,7 @@ _NATIVE_ACTIONS = (
     "读取只用本轮收到的标识，不猜测或用名称、路径代替。工作区文件用目录返回的 file_id 和 version。"
     "用户要求保存时仅按获准路径和操作写入。文件中每条引用陈述后紧跟对应编号 [1] 等，"
     "按首次出现顺序列 citations，从 1 起编号，不加无对应引文的编号。"
+    "多份原文合成文档时，直接用简短标题和逐条有引用的正文。不要另写无依据的引言、结论或来源列表。"
     "searches 是已查词。空结果只能换方法补查一次，不重复调用。优先补齐 missing，不重做已完成事项。"
     "能从获准依据补齐的参数和内容自行修正。遇到 correction_exhausted 停止该项，继续其他独立事项。"
     "仅缺用户才能提供的信息、决定或授权时才请求交互。文字 wait 不能暂停。"
@@ -106,7 +107,9 @@ _DRAFT_REPAIR = (
     "用户要求保存且当前依据足够时，本轮请用全新调用 ID 再次调用 write_file，"
     "沿用用户要求的路径和操作，提交修正后的完整参数和 citations，等待预览确认。"
     "利用 tool_results 中已有原文，一次改完全部问题。每条事实紧跟 [n]，"
-    "可直接按标题和要点组织，删去无依据的扩展。不要重复读取。"
+    "多来源汇总时，正文可直接写成以下形式，按任务调整顺序、替换占位内容："
+    "「# 标题\\n1. 第一项事实[1]。\\n2. 第二项事实[2]。」"
+    "按事实首次出现顺序提供原文引句，不另写引言、出处列表或无据扩展，不重复读取。"
     "聊天正文或 review 不会保存文件，最终答复格式只在结束任务时使用。"
 )
 
@@ -220,6 +223,11 @@ class ChatModelGateway(ModelGateway):
                 )
             instructions += _NATIVE_ACTIONS
         instructions += _NATIVE_ANSWER
+        if packet.get("report_save"):
+            instructions += (
+                "保存状态由系统根据已匹配的回执单独报告。text 只写有原文支持的交付内容摘要和用户要求的解答，"
+                "不写操作状态、文件名或引用编号。citations 给出相应原句，review 仍须核对完整要求。"
+            )
         if (
             not packet.get("completion")
             and not packet.get("repair_answer")
