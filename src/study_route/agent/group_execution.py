@@ -380,6 +380,10 @@ def _register(run, step, item, window, binding):
     child, bound, replayable = binding
     if bound is not None and bound.tool == "write_file":
         try:
+            # A source repair cannot become an unchecked free-form write by
+            # dropping every marker and citation. Leave ordinary notes alone.
+            if _draft_key(run, bound) in run.corrections and not bound.arguments.get("citations"):
+                raise InvalidDraft([{"claim": 1, "reason": "missing_source"}])
             run.ex.bind_item(step, item["ordinal"], child, write=bound)
             return binding
         except InvalidDraft as exc:

@@ -154,6 +154,22 @@ def test_same_draft_new_error_stops_without_writing(tmp_path, second):
     assert not rows(tmp_path, "SELECT effect_id FROM workspace_file_commits")
 
 
+def test_repair_cannot_hide_a_changed_quantity_by_removing_all_citations(tmp_path):
+    pid, read, write, _ = scenario(tmp_path)
+    initial = write("first", "审批改为三人复核[2]。")
+    retry = call(
+        "repair", "write_file", path="新流程.md", operation="create", content="审批改为三人复核。"
+    )
+    script = NativeScript([read, initial, retry])
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("strip", PROMPT))
+        assert observed(client, run, "completed")["reason"] == "partial"
+        assert "未保存" in output(client, run)["text"]
+    assert len(script.requests) == 3 and [len(keys) for keys in charges(tmp_path)] == [1]
+    assert not rows(tmp_path, "SELECT step FROM runtime_effects")
+    assert "三人复核" not in str(plan(tmp_path, 2))
+
+
 def test_no_repeat_after_recovery(tmp_path, monkeypatch):
     from test_chat_support import _capture_services, _take_over
 
