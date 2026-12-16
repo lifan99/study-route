@@ -221,9 +221,15 @@ class ChatModelGateway(ModelGateway):
         else:
             if any(tool.name == "kb_files" for tool in visible):
                 instructions += (
-                    "读页缺 material_id 时可先用 kb_files 查目录，取 data.files[].id。"
-                    "可按 name 筛选，将 next_offset 传入 offset 翻页。若提供检索，也可先检索正文。"
+                    "读页时 material_id 必须取自本轮获准的资料标识。不能用文件名中的数字、序号或页码代替。"
+                    "只有名称时先用 kb_files 按 name 筛选，匹配文件后取 data.files[].id 再读页。"
+                    "将 next_offset 传入 offset 翻页。若提供检索，也可先检索正文。"
                 )
+                if packet["facts"].get("blocked") == "material_page_unavailable":
+                    instructions += (
+                        "当前 material_page_unavailable，先用 kb_files 核对资料标识和页数。"
+                        "仅切换 view 无法修复标识或页码错误，不得用邻页替代。"
+                    )
             instructions += _NATIVE_ACTIONS
         instructions += _NATIVE_ANSWER
         if packet.get("report_save"):

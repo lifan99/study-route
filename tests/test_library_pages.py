@@ -62,6 +62,40 @@ def test_registered_reader_returns_exact_page_only(tmp_path):
         assert not result["refs"] and result["information"]["page_ref"]["view"] == "image"
 
 
+def test_unavailable_page_can_recover_with_authorized_directory_id(tmp_path):
+    from native_chat import from_passage
+
+    pid, lid, _ = setup_library(tmp_path)
+    with closing(connect(tmp_path)) as db, db:
+        doc = editions.put(db, tmp_path, lid, "讲义17.pdf", pdf_bytes("邻页", "签到码 ORBIT42"))
+    url = f"/api/projects/{pid}"
+
+    def respond(packet):
+        if not packet["tool_results"]:
+            return call("guess", "read_material_page", material_id="17", page=2)
+        if packet.get("blocked") == "material_page_unavailable":
+            assert not packet["passages"]
+            return call("lookup", "kb_files", name="讲义17")
+        if not packet["passages"]:
+            (entry,) = packet["tool_results"][-1]["data"]["files"]
+            return call("read", "read_material_page", material_id=entry["id"], page=2)
+        return from_passage(packet)
+
+    script = NativeResponder(respond)
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit_activity(client, url, spec("lookup", "请引用讲义17 第2页的签到码。"))
+        result = observed(client, run, "completed")
+        out = output(client, run)
+        assert not result.get("reason") and "ORBIT42" in out["text"]
+        (ref,) = out["sources"]
+        assert ref["material_id"] == doc.material_id and ref["page"] == 2
+    assert script.stages == ["decide"] * 4 + ["verify"]
+    first, correction, resolved = [r["messages"][0]["content"] for r in script.requests[:3]]
+    assert "data.files[].id" in first and "文件名中的数字" in first
+    assert "material_page_unavailable" in correction and "kb_files" in correction
+    assert "material_page_unavailable" not in first + resolved
+
+
 def _notice(root, last="请提前到场。", *, first="禁止携带酒精。"):
     from study_route.app import create_app
     from study_route.source_library import catalog, selection
