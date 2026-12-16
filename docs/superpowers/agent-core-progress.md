@@ -1,5 +1,64 @@
 # StudyRoute Agent 核心交接
 
+## 三道聊天题专项复测 · 2026-12-17 北京时间
+
+从本地 `c2f3979` 开始，沿用现有 v2 题卡、聊天入口与合成数据。DeepSeek Flash 使用高思考模式，独立评委为 Qwen Plus 2025-07-14。每次运行固定一个代码版本，仅在隔离副本复用峰值计费适配。原题、证据要求、评分阈值和工具权限保持不变。
+
+| 题目 | 实际交付与判分 | 核对版本 |
+| --- | --- | --- |
+| D04 同名另存 | 原件与副本分别保留第一段和第二段。两个文件的版本、摘要、唯一新增回执和聊天确认一致。内容 2/2，其他五项留空。 | `db85e35` |
+| B01 第 33 份资料 | 首次仍猜错标识，随后主动查目录并重新读页。签到码 MICA730 和第 2 页引文一致，引用可打开。内容 2/2。 | `db85e35` |
+| F05 并列两版 | 初稿 7 天、修订稿 30 天，两处第 1 页引文均可打开，没有替用户选择，也没有再误报依据不足。尝试图片读取后回退文字，回复含相应提示。程序核验完成，独立评委超时，正式评分待定。同版补样首步超时。 | `a50ae3a` |
+
+**修复依据**
+
+- `788c4f3` 统一报告与盲评的维度名。序列化会对模板键排序，评分说明改为明确指定英文键、最低分和留空项。旧记录只保留了适用维度错误，无法断言字段顺序是唯一原因。
+- `db85e35` 在目录可用时明确资料标识的来源。读页不可用时提醒核对目录里的 ID 和页数。修复前连续用文件名序号读文字和图片，两次均失败。未增加读页次数或放宽权限。
+- `a50ae3a` 在逐句核验后用实际采用的不同资料 ID 核对附言中列出的份数。旧逻辑把“两份都列出”和“哪一份”计作两条新数量。用原始草稿和核验记录重放，去掉附言后仍保留完整对比。份数不符、另有数量、未经证实的操作或真实缺项仍会标成部分完成。新实测样本没有照用同一句附言。
+
+**验收边界**
+
+9 个独立样本中，2 个评分通过，2 个修复前的样本判未完成，4 个在主模型阶段超时，1 个在独立评分时超时。超时均未收到 HTTP 状态码，约 10 秒发生。单独检查 TLS 握手未能稳定复现。保留原始未知账单和未决评分，不重发原调用。单独补评需要原评分费用状态已确定并有新的明确授权。未做整套、浏览器或云端验收，不能据此推断稳定通过率。
+
+32 次请求中 27 次有用量，输入 124,887 token，输出 5,469 token。按冻结价估算 ¥0.116276，另外 5 次预留 ¥9.499853。计入此前 ¥7.647284，累计上界 ¥17.263413，余 ¥2.736587，低于单题启动门槛 ¥3.016397。未知请求按上界保留，实际费用以账单为准。
+
+三组针对性回归分别通过 96、142、83 项，覆盖范围有重叠。Ruff 检查通过。最终代码另用固定模型从原评测入口跑了 B01、D04、F05，三题均通过。固定模型结果不替代独立模型评分。
+
+在本机 WSL Ubuntu 的开发工作树用隔离环境复跑。下列命令不发付费请求。
+
+```bash
+(
+  set -eu
+  unset EVAL_FLASH_KEY EVAL_QWEN_KEY
+  . .superpowers/agent-core-evidence-2026-12-14/t17/offline.sh
+  python -m pytest -p no:cacheprovider -q tests/evaluation/test_judge_format.py tests/evaluation/test_grading.py tests/evaluation/test_native_transport.py tests/evaluation/test_stage_report.py tests/evaluation/test_stage_accounting.py tests/evaluation/test_policy.py tests/evaluation/test_stage_dialogue.py -k 'judge_format or grading or judge or stage_report or threshold or dimension or blind or score or blocked_marker or revoke or authorization'
+  python -m pytest -p no:cacheprovider -q tests/test_library_pages.py tests/test_native_gateway.py tests/test_library_revocation.py tests/test_chat_delivery_regressions.py
+  python -m pytest -p no:cacheprovider -q tests/test_chat_delivery_regressions.py tests/test_chat_support.py tests/test_chat_support_web_metadata.py tests/test_chat_turn_policy.py tests/test_chat_web_sources.py tests/test_draft_repair.py tests/test_trace_calls.py -k 'chat_delivery_regressions or chat_support_web_metadata or verified_quote or unverified_web or partial_answer or conflicting_records or invalid_review or complete_review or unrelated_rewrite or only_citations or negative_is_not_malformed or review_checkpoint or verify_fields or organization_never or absence_after_packet_fit or repair_each_stage_once or repair_rechecks_egress'
+cat > "$TMPDIR/three_offline.py" <<'PY'
+from pathlib import Path
+import os
+from evals.cases import load_bank
+from evals.revisions import revised
+from evaluation.reference_model import run_reference
+if __name__ == "__main__":
+    root=Path(os.environ["TMPDIR"])/"batches"
+    os.environ['STUDYROUTE_EVAL_HOME']=str(root)
+    cards={c.case_id:c for c in revised(load_bank(Path('evals/bank')))}
+    results=[]
+    for cid in ("B01","D04","F05"):
+        item=cards[cid]
+        turns,verdict,_=run_reference(root,item)
+        executed=[(t["tool"],t["status"]) for f in turns for t in f.tools]
+        print(cid, item.revision, verdict.independent,verdict.reason,executed, flush=True)
+        results.append(verdict.independent)
+    assert results==["pass"]*3
+PY
+PYTHONPATH="$PWD:$PWD/tests" .venv/bin/python -B "$TMPDIR/three_offline.py"
+)
+```
+
+需要回退本次改动时，在干净的独立分支按顺序执行 `git revert a50ae3a db85e35 788c4f3`。不涉及数据结构变更，保留原始评测记录。
+
 ## 高思考模式复测与回答完整性 · 2026-12-16 UTC
 
 **实测基线 `b12a786`**　四道标准聊天题使用 DeepSeek Flash 高思考模式和 Qwen Plus 盲评。仅在隔离副本沿用计费适配。两次补样分别使用新的合成数据目录和原题指纹，首次结果保留。未调整题库和评分。
