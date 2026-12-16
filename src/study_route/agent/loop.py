@@ -29,6 +29,10 @@ class Observation:
         return tool_steps.fact_observation(self.bound, self.fact)
 
 
+def _writer(request):
+    return "write_file" if request["area"] == "file" else "write_memory"
+
+
 def _limited():
     return Outcome(
         reply=dict(kind="general", text="目标尚未全部核实。已生效的操作请查看回执。", citations=[]),
@@ -146,16 +150,12 @@ class _Run:
         state = self.ex.plan_state()
         window = self._window(state)
         goal = window.snapshot
-        if goal.get("declined") is None:
+        pending = completion.pending_effects(goal, window.facts)
+        if pending is None:
             return False
-        # Each user instruction has its own host-matched receipt candidates.
-        # Completing one append says nothing about another file's append.
-        declined = {i for indices in goal["declined"].values() for i in indices}
         available = {t.name for t in self._tools(state, window)}
-        for i, request in enumerate(goal["required_effects"]):
-            tool = "write_file" if request["area"] == "file" else "write_memory"
-            if tool in available and not request["candidates"] and i not in declined:
-                return True
+        if any(_writer(request) in available for request in pending):
+            return True
         unavailable = {
             kind for name, kind in group_execution.TARGET_READS.items() if name not in available
         }
@@ -237,6 +237,18 @@ class _Run:
     def _actionable(self, window, missing):
         goal = window.snapshot
         closed = set()
+        if goal["required_effects"]:
+            pending = completion.pending_effects(goal, window.facts)
+            if pending is None:
+                return ()
+            available = {_writer(r) for r in pending}
+            if available:
+                available &= {t.name for t in self._tools(self.ex.plan_state(), window)}
+            for request in goal["required_effects"]:
+                if request not in pending or _writer(request) not in available:
+                    closed.update(
+                        q for q in missing if completion.matches_action(goal["current"], request, q)
+                    )
         if goal.get("declined"):
             # A refusal is final. Continue only distinct, declared non-write work.
             allowed = {i["quote"] for i in goal["items"] if i["kind"] != "effect"}
@@ -401,12 +413,19 @@ class _Run:
                         item["quote"] = current[span[0] : span[1]]
             decision = self._assess(window, draft)
             if (
-                completion_repair
-                and decision.state == "complete"
+                decision.state == "complete"
                 and window.snapshot["effects"]
-                and not any(i["quote"] == window.snapshot["current"] for i in review["items"])
+                and (
+                    chat_turn.incomplete_copy(window, self.results)
+                    or (
+                        completion_repair
+                        and not any(
+                            i["quote"] == window.snapshot["current"] for i in review["items"]
+                        )
+                    )
+                )
             ):
-                # A declared save clause cannot narrow the user's request.
+                # Neither the save clause nor a self-review proves the saved contents.
                 decision = completion.Decision("partial", reason="review_missing")
             # A correction can deliver a checked answer, never reopen
             # planning or turn missing work into a tool proposal.

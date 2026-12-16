@@ -113,14 +113,14 @@ def _matches(required, fact):
     )
 
 
-def _effects_confirmed(goal, facts):
-    """Revalidate old results separately. Only an explicit retention can use an old write."""
+def pending_effects(goal, facts) -> tuple[dict, ...] | None:
+    """Unattempted requests only. None means an operation could not be reconciled."""
     revision = goal.get("revision", 1)
     receipts = goal.get("effects", ())
     # A declined draft is not an applied effect. Match every decision once
     # to the private, live proof for this revision, never to an assertion of success.
     if goal.get("declined", {}) is None:
-        return False
+        return None
     declined = {"declined:" + eid: indices for eid, indices in goal.get("declined", {}).items()}
     closed = []
     writes = []
@@ -129,30 +129,35 @@ def _effects_confirmed(goal, facts):
             continue
         if f.status == "rejected":
             if f.complete or f.data or len(f.refs) != 1 or f.refs[0] not in declined:
-                return False
+                return None
             closed.append(declined.pop(f.refs[0]))
         else:
             writes.append(f)
     if declined:
-        return False
+        return None
     if any(not any(_matches(e, f) for e in receipts) for f in writes):
-        return False
+        return None
     verified = [e for e in receipts if any(_matches(e, f) for f in writes)]
     if any(e["revision"] == revision and e not in verified for e in receipts):
-        return False
+        return None
     # A receipt can satisfy a host constraint and its corresponding declaration,
     # never two independent constraints or two independent declarations.
+    pending = []
     matched = []
     for index, request in enumerate(goal.get("required_effects", ())):
         candidates = [e for e in verified if e["effect_id"] in request["candidates"]]
         if not candidates:
             alternatives = [indices for indices in closed if index in indices]
-            if len(alternatives) != 1:
-                return False
-            closed.remove(alternatives[0])
+            if request["candidates"] or len(alternatives) > 1:
+                return None
+            if alternatives:
+                closed.remove(alternatives[0])
+            else:
+                pending.append(request)
+                matched.append((request, None))
             continue
         if len(candidates) != 1:
-            return False
+            return None
         receipt = candidates[0]
         verified.remove(receipt)
         matched.append((request, receipt))
@@ -163,15 +168,18 @@ def _effects_confirmed(goal, facts):
             (
                 (r, e)
                 for r, e in matched
-                if item["check"] in (r["operation"], e["operation"])
+                if (item["check"] == r["operation"] or (e and item["check"] == e["operation"]))
                 and (r["quote"] in item["quote"] or item["quote"] in r["quote"])
             ),
             None,
         )
         if pair is None:
-            return False
+            return None
         matched.remove(pair)
-    return True
+    # An unmatched receipt may be the very operation reported as missing.
+    if pending and (verified or goal.get("declined")):
+        return None
+    return tuple(pending)
 
 
 def receipt_text(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:
@@ -185,7 +193,7 @@ def receipt_text(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:
         or "directory" in goal
         or any(item["kind"] != "effect" for item in goal.get("items", ()))
         or any(f.kind == "wait" for f in facts)
-        or not _effects_confirmed(goal, facts)
+        or pending_effects(goal, facts) != ()
     ):
         return None
     # Only the host's matched clauses can account for the current request.
@@ -246,6 +254,16 @@ def _observed(item, facts):
     )
 
 
+def matches_action(current, request, quote):
+    """Match a unique omission only against the final action, not preceding comparisons."""
+    clause = re.split(r"[，。；,;\n]", request["quote"])[-1]
+    return (
+        request["quote"] in current
+        and quote in clause
+        and current.find(quote) == current.rfind(quote)
+    )
+
+
 def assess(goal: dict, facts: tuple[ToolFact, ...], review: dict | None) -> Decision:
     """The host supplies the validated answer and live facts, never a plan's checkmarks."""
     partial = Decision("partial")
@@ -255,8 +273,8 @@ def assess(goal: dict, facts: tuple[ToolFact, ...], review: dict | None) -> Deci
         return Decision("wait")
     # A missing or mismatched receipt must never lead to a second write or a
     # new self-assessment. A request alone may still be waiting for input.
-    confirmed = _effects_confirmed(goal, facts)
-    if not confirmed and (
+    pending = pending_effects(goal, facts)
+    if (pending is None or (pending and goal.get("insufficient"))) and (
         goal.get("effects")
         or goal.get("declined", {}) is None
         or any(f.kind == "effect" for f in facts)
@@ -290,7 +308,11 @@ def assess(goal: dict, facts: tuple[ToolFact, ...], review: dict | None) -> Deci
             return partial
         missing.extend(q for q, status in conclusions.items() if status == "missing")
         missing.extend(checked.missing)
-    if not confirmed:
+    # Never infer permission to retry from a missing receipt. The model must
+    # explicitly identify each open clause, with no ambiguity about its target.
+    if pending is None or any(
+        not any(matches_action(current, request, q) for q in missing) for request in pending
+    ):
         return Decision("partial", reason="effect_unproven")
     if review is None and _requires_review(goal, facts):
         return unreported
@@ -326,15 +348,11 @@ def assess(goal: dict, facts: tuple[ToolFact, ...], review: dict | None) -> Deci
         # A declaration may span the whole task. Even the host's write request
         # can include preceding comparison clauses. Only suppress a gap that
         # points unambiguously to the final, confirmed action clause.
-        closed = [
-            re.split(r"[，。；,;\n]", request["quote"])[-1]
-            for request in goal.get("required_effects", ())
-            if request["quote"] in current
-        ]
+        closed = [r for r in goal.get("required_effects", ()) if r not in pending]
         remaining = tuple(
             q
             for q in dict.fromkeys(missing)
-            if current.find(q) != current.rfind(q) or not any(q in clause for clause in closed)
+            if not any(matches_action(current, r, q) for r in closed)
         )
         if not remaining:
             return unreported

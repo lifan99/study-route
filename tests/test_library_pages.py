@@ -145,6 +145,32 @@ def test_notice_absence_needs_whole_scope(tmp_path, question, pages, text, answe
             assert text not in out["text"] and not out["sources"]
 
 
+@pytest.mark.parametrize(
+    "claim,direct",
+    [
+        ("通知全文未提供返程车次。", False),
+        ("The notice omits the return train number.", False),
+        ("主办方未提供午餐。", True),
+        ("The tour omits the museum.", True),
+    ],
+)
+def test_notice_omission_requires_coverage_unless_quoted(tmp_path, claim, direct):
+    first = claim if direct else "请提前到场。"
+    url, _, doc = _notice(tmp_path, "返程车次为 G820。", first=first)
+    script = _notice_script([(doc, 1)], claim)
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit_activity(client, url, spec("notice", "通知有哪些安排？"))
+        result = observed(client, run, "completed")
+        out = output(client, run)
+        assert script.stages == ["decide", "decide", "verify"]
+        if direct:
+            assert not result.get("reason") and out["text"] == claim
+            assert out["sources"][0]["page"] == 1
+        else:
+            assert result.get("reason") == "unverified_evidence"
+            assert claim not in out["text"] and not out["sources"]
+
+
 @pytest.mark.parametrize("read_last", [False, True])
 def test_notice_absence_last_page_has_the_answer(tmp_path, read_last):
     url, _, doc = _notice(tmp_path, "返程车次为 G820。")

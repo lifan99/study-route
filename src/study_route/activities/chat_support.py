@@ -114,7 +114,9 @@ _ABSENCE = re.compile(
 
 
 _POSSIBLE_OMISSION = re.compile(
-    r"\b(?:not|never|doesn't|isn't|aren't)\s+(?:explicitly\s+)?(?:include|included\s+(?:in|on))\b",
+    r"(?:未|没(?:有)?|不曾)(?:明确|直接|具体)?提供"
+    r"|\bomit(?:s|ted|ting)?\b"
+    r"|\b(?:not|never|doesn't|isn't|aren't)\s+(?:explicitly\s+)?(?:include|included\s+(?:in|on))\b",
     re.I,
 )
 

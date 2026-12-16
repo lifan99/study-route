@@ -428,6 +428,34 @@ def named_effect(prompt, operation):
     return goal, fact
 
 
+def test_only_an_unattempted_write_can_be_missing():
+    from study_route.agent.completion import assess
+
+    a, b = "追加到笔记.md", "追加到记录.md"
+    goal, fact = named_effect(a, "append")
+    goal.update(current=a + "，" + b, answer="还差一项。")
+    goal["required_effects"].append(dict(quote=b, operation="append", candidates=[]))
+    review = done(a) | {"missing": [a, b]}
+    assert assess(goal, (fact,), review).missing == (b,)
+    assert assess(goal, (fact,), done(a, b)).state == "partial"
+    assert assess(goal | {"insufficient": True}, (fact,), None).reason == "effect_unproven"
+    assert assess(goal, (fact,), None).state == "partial"
+    assert assess(goal | {"needs_input": True}, (fact,), review).state == "wait"
+    assert assess(goal | {"declined": None}, (fact,), review).reason == "effect_unproven"
+    # Even an explicit omission cannot reopen an ambiguous or unproven operation.
+    for candidates in (["id"], ["lost"]):
+        goal["required_effects"][1]["candidates"] = candidates
+        assert assess(goal, (fact,), review).reason == "effect_unproven"
+    goal["required_effects"][1]["candidates"] = []
+    wrong = goal["effects"][0] | dict(effect_id="other", target="别处.md")
+    unlinked = replace(fact, refs=("effect:other",), data=fact.data | {"target": "别处.md"})
+    for proof in ((), (fact,), (fact, unlinked)):
+        assert (
+            assess(goal | {"effects": [*goal["effects"], wrong]}, proof, review).reason
+            == "effect_unproven"
+        )
+
+
 def test_receipt_never_proves_content():
     from study_route.agent.completion import assess, receipt_text
 

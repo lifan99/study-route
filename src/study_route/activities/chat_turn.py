@@ -677,6 +677,11 @@ def _stage(
         if previous and context["source_required"]:
             packet["previous_quotes"] = previous
         packet = tool_steps.fit_packet(packet, stage)
+        if any(
+            r.get("kind") == "question" and not r.get("complete")
+            for r in packet.get("tool_results", ())
+        ):
+            raise Failure("uncited_answer")
         if not chat_evidence.in_window(packet, packet["citations"]):
             raise Failure("uncited_answer")
 
@@ -1179,6 +1184,42 @@ def _draft(window: NativeWindow, text: str, *, repair: bool = False) -> dict:
     return plan | {"draft": draft}
 
 
+def _copied_body(args) -> bool | None:
+    """Compare literal excerpts only. A paraphrase needs the ordinary content review."""
+    quotes = [c["quote"] for c in args["citations"]]
+    body = args["content"].strip()
+    for index, text in enumerate(quotes, 1):
+        if not body:
+            return False
+        if not body.startswith(text):
+            # A different excerpt in this position contradicts the declared order.
+            return False if body.startswith(tuple(quotes)) else None
+        body = body[len(text) :].removeprefix(f"[{index}]").lstrip("。. \n\t\r")
+    return True if not body else None
+
+
+def incomplete_copy(window, results):
+    """A self-review cannot override an observable omission in a committed copy."""
+    for entry in results:
+        if (
+            entry.bound.tool == "write_file"
+            and entry.fact.status == "applied"
+            and entry.revision == window.snapshot["revision"]
+            and entry.node in window.parents
+            and entry.bound.arguments["operation"] == "create"
+        ):
+            args = entry.bound.arguments
+            citations = args["citations"]
+            if (
+                citations
+                and all("file_id" in c for c in citations)
+                and chat_evidence.in_window(window.packet, citations)
+                and _copied_body(args) is False
+            ):
+                return True
+    return False
+
+
 class NativeHost:
     """Activity adapters for a single execution. No provider call may hold a DB handle."""
 
@@ -1557,6 +1598,35 @@ class NativeHost:
         ]
         if not sources or any(not r["data"].get("text") for r in sources):
             return None
+        # Every answered question of this revision must survive the live window.
+        # Do not reconstruct missing text from private bindings or old decisions.
+        questions = [r for r in window.packet["tool_results"] if r["kind"] == "question"]
+        expected = [
+            r for r in results if r.fact.kind == "question" and r.revision == goal["revision"]
+        ]
+        if len(questions) != len(expected) or any(
+            not q["complete"] or q["status"] != "ok" or q != original.observation
+            for q, original in zip(questions, expected, strict=True)
+        ):
+            return None
+        # The option labels explain a user's selection. A model's previous
+        # recommendation is not part of that selection or a source of evidence.
+        clarifications = []
+        for result in questions:
+            data = result["data"]
+            prompts = [
+                dict(
+                    question_id=q["question_id"],
+                    text=q["text"],
+                    options=[
+                        dict(option_id=o["option_id"], label=o["label"]) for o in q["options"]
+                    ],
+                )
+                for q in data["questions"]
+            ]
+            clarifications.append(
+                result | {"data": dict(questions=prompts, answers=data["answers"])}
+            )
         packet = dict(
             prompt=goal["current"],
             current=goal["current"],
@@ -1581,8 +1651,9 @@ class NativeHost:
             if delivery is None:
                 return None
             packet["tool_results"] = delivery
-            if len(encode_context(packet)) > MAX_CONTEXT_CHARS:
-                return None
+        packet["tool_results"] = [*clarifications, *packet["tool_results"]]
+        if len(encode_context(packet)) > MAX_CONTEXT_CHARS:
+            return None
         return replace(window, packet=packet, permitted_feedback=(), feedback_keys=frozenset())
 
     def _confirmed_create(self, window, results, sources):
@@ -1614,17 +1685,14 @@ class NativeHost:
         # the actual delivery order so the reviewer can compare it to the request.
         originals = {(r["data"]["file_id"], r["data"]["version"]): r for r in sources}
         ordered = []
-        body = args["content"].strip()
-        for i, citation in enumerate(citations, 1):
+        for citation in citations:
             result = originals.pop((citation.get("file_id"), citation.get("version")), None)
             if not result or not result["complete"] or result["data"]["offset"] != 0:
                 return None
-            text = result["data"]["text"]
-            if citation["quote"] != text or not body.startswith(text):
+            if citation["quote"] != result["data"]["text"]:
                 return None
             ordered.append(result)
-            body = body[len(text) :].removeprefix(f"[{i}]").lstrip("。. \n\t\r")
-        if body:
+        if not _copied_body(args):
             return None
         ex = self.execution
         with closing(ex.open_db()) as db:
