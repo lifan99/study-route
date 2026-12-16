@@ -1,60 +1,47 @@
-"""Use both HTTP engines to check cross-engine chat continuation with bounded local fixtures."""
+"""Check web consent on chat continuations submitted through the public activity URLs."""
 
 import pytest
 from fastapi.testclient import TestClient
-from test_chat_web_sources import ROW, Author, finish, spec
+from native_chat import NativeScript
+from test_agent_loop import answer
+from test_chat_tool_planning import scripted_model
+from test_chat_web_sources import ROW, spec
+from test_chat_web_v2 import set_enabled
 from test_runtime_kernel import BASE, observed, project, urls
 from test_turn_gateway_http import upload
 
-from zhibu.activities.chat_turn import ChatGateway
-from zhibu.app import create_app
+from study_route.activities.chat_turn import ChatGateway
+from study_route.app import create_app
 
 
-class LocalPlanner:
-    enabled = True
-    route_id = "local-chat-lineage"
-
-    def stage(self, stage, packet, *, before_send, **kwargs):
-        before_send()
-        if stage == "plan":
-            return {"action": "answer", "source_required": packet["source_required"]}
-        return {"text": "合成蓝栏", "citations": []}
-
-
-class LocalAuthor(Author):
+class LocalPlanner(NativeScript):
     def __init__(self):
-        super().__init__()
-        self.history = []
+        super().__init__([answer("合成蓝栏")])
 
-    def compose(self, *, context, **kwargs):
-        self.history.extend(context.get("history", []))
-        return super().compose(context=context, **kwargs)
+    @property
+    def calls(self):
+        return len(self.requests)
 
 
 @pytest.fixture
-def routes(tmp_path, request):
-    author, queries = LocalAuthor(), []
+def routes(tmp_path):
+    planner, queries = LocalPlanner(), []
 
     def lookup(query):
         queries.append(query)
         return [ROW]
 
-    with TestClient(
-        create_app(tmp_path, model=author, research_sources={"web": lookup}), base_url=BASE
-    ) as c:
+    with TestClient(create_app(tmp_path, research_sources={}), base_url=BASE) as c:
         pid = project(c)
         doc = upload(c, pid, "合成潮汐台铭文为丁香。")
-        if getattr(request, "param", False):
-            finish(c, urls(pid)[0], spec("web", "合成网页问题", tools=["materials", "web"]))
     gate = ChatGateway(
-        model=LocalPlanner(),
+        model=scripted_model(planner),
         allowed_projects=frozenset({pid}),
         model_materials={pid: frozenset({doc["id"]})},
     )
     with TestClient(
         create_app(
             tmp_path,
-            model=author,
             runtime_v2=True,
             chat_gateway=gate,
             enabled_activities={"chat"},
@@ -62,7 +49,7 @@ def routes(tmp_path, request):
         ),
         base_url=BASE,
     ) as c:
-        yield c, *urls(pid), author, queries, doc
+        yield c, *urls(pid), planner, queries, doc
 
 
 def native(c, new, **options):
@@ -78,21 +65,25 @@ def native(c, new, **options):
 
 @pytest.mark.parametrize("endpoint", ["/activities", "/runs/activity"])
 @pytest.mark.parametrize("remember", [False, True])
-def test_v2_parent_cannot_start_legacy_web_or_export_transcript(routes, endpoint, remember):
-    c, old, new, author, queries, _ = routes
+def test_public_followup_cannot_send_parent_context_without_web_consent(routes, endpoint, remember):
+    c, old, new, planner, queries, _ = routes
     parent = native(c, new, memory=remember)
+    calls = planner.calls
     response = c.post(
         old + endpoint,
         json=spec("web", "新合成问题", parent_run_id=parent["turn_id"], tools=["materials", "web"]),
     )
     assert response.status_code == 403
-    assert queries == [] and author.history == []
+    assert queries == [] and planner.calls == calls
+    assert c.get(old + "/runs/activity/receipts/web").status_code == 404
 
 
 @pytest.mark.parametrize("endpoint", ["/activities", "/runs/activity"])
 def test_source_bound_v2_parent_cannot_switch_to_a_web_answer(routes, endpoint):
-    c, old, new, _, queries, _ = routes
+    c, old, new, planner, queries, _ = routes
+    set_enabled(c, True)
     parent = native(c, new, source_required=True)
+    calls = planner.calls
     assert parent["reason"] == "missing_evidence"
     response = c.post(
         old + endpoint,
@@ -100,13 +91,17 @@ def test_source_bound_v2_parent_cannot_switch_to_a_web_answer(routes, endpoint):
             "web", "合成来源承接", parent_run_id=parent["turn_id"], tools=["materials", "web"]
         ),
     )
-    assert response.status_code == 409 and queries == []
+    assert response.status_code == 403
+    assert response.json()["detail"] == "本轮来源或会话范围不允许网页检索"
+    assert queries == [] and planner.calls == calls
 
 
-def test_v1_cannot_export_selected_editions_under_its_own_model_grant(routes):
-    c, old, new, _, queries, doc = routes
+def test_public_followup_cannot_export_selected_editions_with_web_consent(routes):
+    c, old, new, planner, queries, doc = routes
+    set_enabled(c, True)
     selection = {"material_ids": [doc["id"]], "editions": {doc["id"]: doc["version"]}}
     parent = native(c, new, **selection)
+    calls = planner.calls
     assert parent["sources"] == [] and parent["text"] == "合成蓝栏"
     response = c.post(
         old + "/runs/activity",
@@ -118,17 +113,6 @@ def test_v1_cannot_export_selected_editions_under_its_own_model_grant(routes):
             **selection,
         ),
     )
-    assert response.status_code == 409 and queries == []
-
-
-@pytest.mark.parametrize("routes", [True], indirect=True)
-def test_v1_web_parent_can_switch_off_web_after_v2_rollout(routes):
-    c, old, new, author, queries, _ = routes
-    tid = c.get(old + "/runs/activity/receipts/web").raise_for_status().json()["run_id"]
-    second_spec = spec("local", "合成后续问题", parent_run_id=tid)
-    _, second = finish(c, old, second_spec)
-    assert c.get(new + "/runs/activity/" + second["id"]).json()["engine_version"] == 1
-    assert queries == ["合成网页问题"] and any(
-        p["prompt"] == "合成网页问题" for p in author.history
-    )
-    assert c.post(old + "/runs/activity", json=second_spec).json()["run_id"] == second["id"]
+    assert response.status_code == 403
+    assert response.json()["detail"] == "本轮来源或会话范围不允许网页检索"
+    assert queries == [] and planner.calls == calls

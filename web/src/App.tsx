@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { message, post, request } from './api/client';
+import { message, modelConfigurationText, post, request } from './api/client';
 import type { ModelStatus, Project } from './api/client';
 import { Overview } from './learning/Overview';
 import { useLearningRoute, projectLink, settingsLink, chatLink, studyLink, type ChatOrigin } from './learning/navigation';
@@ -8,6 +8,7 @@ import { Settings } from './settings/Settings';
 import { StudyHome } from './study/StudyHome';
 import { ChatHome } from './study/ChatHome';
 import { Workspace } from './study/Workspace';
+import { LibraryPage } from './materials/LibraryPage';
 import { Icon } from './ui/Icon';
 
 function NewProject({
@@ -98,12 +99,17 @@ export function App() {
   const load = useCallback(async () => {
     setError('');
     setStatusFailed(false);
-    const [list, config] = await Promise.allSettled([
+    const [list, config, home] = await Promise.allSettled([
       request<Project[]>('/api/projects'),
       request<ModelStatus>('/api/status'),
+      window.location.hash ? null : request<{project_id:string}>('/api/workspace-default'),
     ]);
     if (list.status === 'fulfilled') {
       setProjects(list.value);
+      if (!window.location.hash && home.status === 'fulfilled' && home.value &&
+          list.value.some(p => p.id === home.value?.project_id)) {
+        window.location.hash = projectLink(home.value.project_id);
+      }
       setProjectsLoaded(true);
     }
     if (config.status === 'fulfilled') setStatus(config.value);
@@ -128,7 +134,7 @@ export function App() {
     study: '学习对话',
     records: '学习记录',
     practice: '练习',
-    library:'阅读与笔记',activities:'学习活动',organizer:'学习组织',
+    libraries:'资料库',library:'阅读与笔记',activities:'学习活动',organizer:'学习组织',
     missing: '页面未找到',
   }[route.view];
   const create = route.view === 'new';
@@ -170,6 +176,8 @@ export function App() {
             {project && <a className={'project-link' + (route.view === 'chat' ? ' selected' : '')}
               href={origin ? chatLink(project.id, origin.session, origin.message) : projectLink(project.id)}>
               <Icon name="chat" />普通聊天</a>}
+            {project && <a className={'project-link' + (route.view === 'libraries' ? ' selected' : '')}
+              href={studyLink(project.id, 'libraries', chatHere)}><Icon name="stack" />资料库</a>}
             <a href="#/new" className={'project-link' + (route.view === 'new' ? ' selected' : '')}>
               <Icon name="plus" />
               新建学习活动
@@ -195,10 +203,12 @@ export function App() {
             ))}
           </nav>
           <div className="rail-footer">
-            <span className="rail-model-status">
-              <span className={'status-dot ' + (status?.model_configured ? 'connected' : '')} aria-hidden="true"></span>
-              {status ? (status.model_configured ? '模型已配置' : '模型待配置') : '连接服务中'}
-            </span>
+            {status ? <div className="rail-models">
+              <span className="rail-model-status"><span className={'status-dot ' + (status.chat_model_configured ? 'connected' : '')}
+                aria-hidden="true" />聊天模型{modelConfigurationText(status.chat_model_configured)}</span>
+              <span className="rail-model-status"><span className={'status-dot ' + (status.model_configured ? 'connected' : '')}
+                aria-hidden="true" />教学模型{modelConfigurationText(status.model_configured)}</span>
+            </div> : <span>{statusFailed ? '无法读取模型状态' : '连接服务中'}</span>}
             <a className="rail-settings" href={settingsLink(returnTo ?? ('href' in route ? route : undefined))}
               aria-current={route.view === 'settings' ? 'page' : undefined}>
               <Icon name="settings" size={16} /> 设置
@@ -224,6 +234,7 @@ export function App() {
             </a>
           )}
         </nav>
+        {status?.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
         {route.view === 'settings' ? (
           <Settings
             key={returnTo?.href}
@@ -264,8 +275,10 @@ export function App() {
               ) : route.view === 'learn' && project && status ? (
                 <StudyHome key={route.handoff ? route.href : JSON.stringify([project.id, route.pathId])} handoff={route.handoff} path={route.pathId} project={project} modelStatus={status} origin={origin} />
               ) : route.view === 'chat' && project ? (
-                <ChatHome key={project.id} project={project} session={route.params.get('session') || ''}
+                <ChatHome key={project.id} readOnly={status?.shared_demo} project={project} session={route.params.get('session') || ''}
                   anchor={route.params.get('message') || ''} onPosition={setChatPosition} />
+              ) : route.view === 'libraries' && project ? (
+                <LibraryPage key={project.id} project={project.id} localFolders={!!status?.local_folders_enabled} />
               ) : route.view !== 'missing' && project && status ? (
                 <Workspace
                   key={project.id + '/' + route.view}

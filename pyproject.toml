@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "zhibu"
+name = "study-route"
 version = "0.1.0"
-description = "知步：基于学习者实际作答和帮助历史的辅导"
+description = "StudyRoute：基于学习者实际作答和帮助历史的辅导"
 requires-python = ">=3.12"
 dependencies = [
     "tzdata>=2026.6; sys_platform == 'win32'",
@@ -20,18 +20,19 @@ dependencies = [
 dev = ["pytest>=8,<10", "ruff>=0.11,<1", "reportlab>=4,<6", "httpx2<3"]
 
 [project.scripts]
-zhibu-study = "zhibu.app:main"
-zhibu-replay = "zhibu.replay:main"
+zhibu-study = "study_route.app:main"
+zhibu-replay = "study_route.replay:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-"zhibu.materials" = ["windows_ocr.ps1"]
-"zhibu.activities" = ["windows_speech.ps1"]
+"study_route.materials" = ["windows_ocr.ps1"]
+"study_route.activities" = ["windows_speech.ps1"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["tests"]
 
 [tool.ruff]
 target-version = "py312"

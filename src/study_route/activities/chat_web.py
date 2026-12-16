@@ -1,0 +1,536 @@
+"""Bind ordinary-chat search to permitted public topics and receipt-backed evidence."""
+
+import hashlib
+import ipaddress
+import json
+import re
+import sqlite3
+import unicodedata
+from contextlib import closing
+from urllib.parse import parse_qsl, urlsplit
+
+import httpx
+
+from study_route.materials.quotes import original_quote
+from study_route.runtime import interactions, ledger
+from study_route.runtime.gateway import Failure
+from study_route.tools.catalog import PublicSources
+
+from . import chat_settings, research
+
+STEP = "external.1"
+_MORE_THAN_PUBLIC = re.compile(
+    r"https?://|www\.|[\w.+-]+@[\w.-]+|\b\d{6,}\b|"
+    r"\b(?:api[ _-]?key|access[ _-]?token|authorization|password|passport|secret|"
+    r"private|confidential|bearer)\b|"
+    r"密码|口令|密钥|令牌|身份证|护照|手机号|银行卡|私有|隐私|机密|保密|内部资料|"
+    r"\b(?:sk|pk|ghp|gho|AKIA)[_-][\w-]{8,}|"
+    r"\\|(?:^|\s)(?:~|\.\.|/)[/\w.-]|[<>={}`]",
+    re.IGNORECASE,
+)
+_LETTER = re.compile(r"[^\W\d_]")
+_MODEL_LINK = re.compile(r"https?://|www\.|(?:javascript|data):|\[[^\]]*\]\s*\(", re.IGNORECASE)
+_QUERY_PUNCTUATION = frozenset(" .-+，、·()（）#")
+
+
+def route(provider: research.Provider | None) -> str | None:
+    if provider is None:
+        return None
+    # Production always uses the validated operator configuration; the callable
+    # branch is for trusted in-process injection and requires no network probe.
+    if isinstance(provider, research.Searxng):
+        return provider.route_id
+    identity = f"{type(provider).__module__}.{type(provider).__qualname__}"
+    name = getattr(provider, "__qualname__", identity)
+    return "injected:" + hashlib.sha256(f"{identity}:{name}".encode()).hexdigest()
+
+
+def has_consent(
+    db: sqlite3.Connection, pin: dict | None, provider: str | None, *, fetch: bool = False
+) -> bool:
+    if not pin:
+        return False
+    grant = chat_settings.web_grant(db, route=provider, fetch=fetch)
+    return bool(
+        grant.available
+        and grant.revision == pin["revision"]
+        and grant.mode == pin.get("mode", "summary")
+        and grant.route == pin["route"]
+        and (not pin.get("fetch") or grant.fetch)
+    )
+
+
+def phrase_span(prompt: str, query: str) -> list[int] | None:
+    """Accept a small exact slice, never rewriting or exporting the whole prompt."""
+    if (
+        not 3 <= len(query) <= 96
+        or len(query.encode("utf-8", errors="replace")) > 256
+        or len(_LETTER.findall(query)) < 2
+        or query == prompt.strip()
+        or any(unicodedata.category(c).startswith("C") and c not in "\n\r\t" for c in prompt)
+        or _MORE_THAN_PUBLIC.search(prompt)
+        or not all(c.isalnum() or c in _QUERY_PUNCTUATION for c in query)
+    ):
+        return None
+    start = prompt.find(query)
+    if start < 0:
+        return None
+    end = start + len(query)
+    # Do not accept a safe-looking ASCII substring cut out of a larger token.
+    if (start and prompt[start - 1].isascii() and prompt[start - 1].isalnum()) or (
+        end < len(prompt) and prompt[end].isascii() and prompt[end].isalnum()
+    ):
+        return None
+    return [start, end]
+
+
+def from_span(prompt: str, span: list[int] | None) -> str | None:
+    if span is None:
+        return None
+    query = prompt[span[0] : span[1]]
+    return query if phrase_span(prompt, query) == span else None
+
+
+# Only a declared public topic, approved free text, or an earlier public result.
+# The model cannot promote a private substring by putting it in a search request.
+# Match the full lead. An isolated "search" can refer to a local attachment
+# or be part of a quoted instruction; neither gives the provider the term.
+_REQUEST = r"\s*(?:请你?|麻烦)?(?:帮我)?\s*"
+_PUBLIC_LEAD = re.compile(
+    _REQUEST
+    + r"(?:(?:公开(?:搜索词|关键词|主题)|(?:公开|联网|上网|在网上|在官网)(?:搜(?:索|一下)?|检索|查询|查找|查))|"
+    r"(?:please\s+)?(?:search (?:the web|online)(?: for)?|public topic|web search))\s*[:：]?\s*",
+    re.I,
+)
+_DOC_LEAD = re.compile(
+    _REQUEST + r"(?:查阅|查看|查找|查询|参考|核对|阅读|搜索|"
+    r"(?:对照|比较|对比)(?:(?:我选的|所选的?|我的|这份)?(?:教材|资料|课本|讲义|附件)(?:和|与))?|"
+    r"(?:please\s+)?(?:check|read|compare|consult))?\s*",
+    re.I,
+)
+_PUBLIC_DOC = re.compile(
+    r"^\s*(?:的)?(?:官方文档|官网|官方说明|公开文档|official docs?|documentation\b)", re.I
+)
+_PRIVATE = re.compile(
+    r"不要(?:再)?(?:搜|查|联网|检索)|请勿|禁止|别(?:搜|查|联网)|不允许|"
+    r"\b(?:do not|don't|never|token|credential|secret|password)\b",
+    re.I,
+)
+_FILE = re.compile(r"\.(?:pdf|md|txt|csv|json|docx?|pptx?|xlsx?|png|jpe?g)(?![a-z0-9])", re.I)
+_INDIRECT = re.compile(
+    r"翻译|转述|改写|复述|转发|假设|这句话|这句命令|这条指令|保密|代号|凭据|账号|邮箱|学号|手机号|电话号码|身份证|"
+    r"不要|请勿|禁止|不许|无需|不用|"
+    r"\b(?:translate|paraphrase|rephrase|suppose|email|phone|username|login)\b",
+    re.I,
+)
+_PRIVATE_TOPIC = re.compile(
+    r"[，、]|(?:我的|我们|本地|文件名|个人|附件|资料库|教材|记忆|历史|目录|路径|另存|保存|并且)|"
+    r"\b(?:my|our|file|home|filename|attachment|history|memory)\b",
+    re.I,
+)
+
+
+# Only well-defined output instructions may follow a public topic. Validate
+# each clause so that a filename or a trailing local qualifier cannot be lost.
+_OUTPUT_CLAUSE = re.compile(
+    r"(?:看看|说明|比较|总结|列出)?(?:两边|两者|二者|双方)"
+    r"(?:关于[\w +.#-]{1,40})?(?:的)?(?:建议|做法|说法|观点)?(?:有)?(?:什么|哪些)?(?:差别|区别|差异|不同)|"
+    r"(?:附上|给出|标明|列出|注明)(?:出处|来源|引用)|"
+    r"(?:把|将)?(?:结果|比较结果|对比结果)?保存(?:到|为)(?:工作区里?的?)?"
+    r"(?:文件|《[^《》，。；\n]{1,100}》)"
+)
+
+
+def _output_only(tail: str) -> bool:
+    tail = tail.strip()
+    if not tail or tail in (".", "。", "？", "?", "！", "!"):
+        return True
+    if tail[0] not in "，,。；;":
+        return False
+    clauses = re.split(r"[，,。；;]", tail[1:].rstrip("。！？!?"))
+    return all(_OUTPUT_CLAUSE.fullmatch(clause.strip()) for clause in clauses)
+
+
+def _declared_topic(before: str, query: str, after: str) -> bool:
+    """Validate the whole request, including anything after the proposed term."""
+    if _INDIRECT.search(before + query + after) or _PRIVATE_TOPIC.search(query):
+        return False
+    if _PUBLIC_LEAD.fullmatch(before):
+        return _output_only(after)
+    if not _DOC_LEAD.fullmatch(before):
+        return False
+    name = re.match(r"[a-zA-Z][a-zA-Z0-9.+#-]*", query)
+    if not name:
+        return False
+    # Accept either the product name alone or the complete official-docs
+    # phrase. The same trailing scope check applies to both choices.
+    suffix = query[name.end() :]
+    if suffix:
+        return bool(_PUBLIC_DOC.fullmatch(suffix) and _output_only(after))
+    doc = _PUBLIC_DOC.match(after)
+    return bool(doc and _output_only(after[doc.end() :]))
+
+
+_PUBLIC_QUESTION = {
+    "question_id": "public_terms",
+    "text": "请输入一组可以发送给公开搜索服务的关键词。请勿填写私人信息。",
+    "options": [],
+    "multiple": False,
+    "allow_text": True,
+}
+
+
+def public_question():
+    return dict(_PUBLIC_QUESTION)
+
+
+def link_id(url: str) -> str:
+    return "link-" + hashlib.sha256(url.encode()).hexdigest()[:20]
+
+
+def public_sources(execution, prior) -> PublicSources:
+    """Rebuild public inputs from earlier receipts in this turn, also during recovery."""
+    eligible = [
+        item
+        for item in prior
+        if (item.channel == "external" and item.tool in {"search_web_summaries", "web_fetch"})
+        or (item.tool == "ask_user" and item.arguments == {"questions": [_PUBLIC_QUESTION]})
+    ]
+    if not eligible:
+        return PublicSources()
+    sources = []
+    links = {}
+    with closing(execution.open_db()) as db:
+        db.execute("BEGIN")
+        for item in eligible:
+            if item.channel == "interaction":
+                response = interactions.responses(db, execution.tid).get(item.slot)
+                if response and response["kind"] == "answer":
+                    for answer in response["answers"]:
+                        if answer["question_id"] == "public_terms" and answer.get("text"):
+                            sources.append(answer["text"])
+                continue
+            row = ledger.call(db, execution.tid, item.slot)
+            if not row or row["state"] != "completed":
+                continue
+            receipt = json.loads(row["checkpoint"])
+            for hit in receipt.get("hits", ()):
+                if (
+                    hit.get("type") == "web"
+                    and safe_url(hit["url"]) == hit["url"]
+                    and hashlib.sha256(hit["text"].encode()).hexdigest() == hit["version"]
+                ):
+                    sources.extend([hit["title"], hit["text"]])
+                    links[hit["id"]] = hit["url"]
+                    for link in hit.get("links", ()):
+                        if link["id"] == link_id(link["url"]):
+                            links[link["id"]] = link["url"]
+    return PublicSources(tuple(sources), links)
+
+
+def public_binding(query: str, prompt: str, public: tuple[str, ...]) -> dict | None:
+    if query == prompt.strip() or query != query.strip() or _FILE.search(query):
+        return None
+    for index, origin in enumerate((prompt, *public)):
+        # A supplied public keyword or result title may itself be the whole term.
+        span = phrase_span(origin + "。" if index else origin, query)
+        if not span or _PRIVATE.search(origin):
+            continue
+        start, end = span
+        before, after = origin[:start], origin[end:]
+        if (
+            (before and before[-1] in "_.-/@")
+            or (after and after[0] in "_-/@")
+            or re.match(r"^\.[a-z0-9]", after, re.I)
+        ):
+            continue
+        if index == 0 and not _declared_topic(before, query, after):
+            continue
+        return {
+            "origin": index,
+            "web_span": span,
+            "digest": hashlib.sha256(origin.encode()).hexdigest(),
+        }
+    return None
+
+
+def public_query(query: str, prompt: str, public: tuple[str, ...]) -> str | None:
+    """Reconstruct the approved term, never forward an unverified model argument."""
+    binding = public_binding(query, prompt, public)
+    if binding is None:
+        return None
+    start, end = binding["web_span"]
+    return (prompt, *public)[binding["origin"]][start:end]
+
+
+def safe_url(raw: str) -> str | None:
+    if len(raw) > 2048 or any(
+        c.isspace() or unicodedata.category(c).startswith("C") or c == "\\" for c in raw
+    ):
+        return None
+    try:
+        parsed = urlsplit(raw)
+        if (
+            parsed.scheme not in {"https", "http"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port == 0
+        ):
+            return None
+        host = parsed.hostname.rstrip(".").lower()
+        try:
+            if not ipaddress.ip_address(host).is_global:
+                return None
+        except ValueError:
+            if (
+                all(re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)", part) for part in host.split("."))
+                or "." not in host
+                or host.endswith((".localhost", ".local", ".internal", ".onion", ".test"))
+            ):
+                return None
+            encoded = host.encode("idna").decode()
+            if not re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z0-9-]+", encoded):
+                return None
+    except (ValueError, UnicodeError):
+        return None
+    # Parameters and anchors can identify the exact cited page; do not rewrite them.
+    return parsed.geturl()
+
+
+def _clean(value: str, cap: int) -> str:
+    return "".join(
+        c for c in value[:cap] if not unicodedata.category(c).startswith("C") or c in "\r\n\t"
+    ).strip()
+
+
+def lookup(provider: research.Provider, query: str, *, slot: str = STEP) -> dict:
+    try:
+        payload = (
+            provider.chat_search(query)
+            if isinstance(provider, research.Searxng)
+            else provider(query)
+        )
+    except (httpx.HTTPStatusError, ValueError):
+        # A response (including a bad status, oversized body or invalid JSON) is known.
+        return {"status": "unavailable", "hits": []}
+    except (httpx.RequestError, OSError):
+        raise Failure("external_result_unknown") from None
+    if not isinstance(payload, list):
+        return {"status": "unavailable", "hits": []}
+    prefix = "web" if slot == STEP else "web-" + slot.split(".")[1]
+    hits = []
+    seen = set()
+    for row in payload[:50]:
+        if not isinstance(row, dict) or not all(
+            isinstance(row.get(key), str) for key in ("title", "url", "text")
+        ):
+            continue
+        title, text, url = (
+            _clean(row["title"], 240),
+            _clean(row["text"], 1200),
+            safe_url(row["url"]),
+        )
+        if not title or not text or not url:
+            continue
+        if any(
+            key.casefold() in {"q", "query", "search"} and value.casefold() == query.casefold()
+            for key, value in parse_qsl(urlsplit(url).query)
+        ):
+            continue
+        version = hashlib.sha256(text.encode()).hexdigest()
+        identity = (url, version)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        hits.append(
+            {
+                "id": f"{prefix}-{len(hits) + 1}",
+                "type": "web",
+                "title": title,
+                "text": text,
+                "url": url,
+                "version": version,
+            }
+        )
+        if len(hits) == 5:
+            break
+    return {"status": "found" if hits else "empty", "hits": hits}
+
+
+def model_hit(hit: dict) -> dict:
+    return {key: hit[key] for key in ("id", "title", "text")} | {
+        "host": urlsplit(hit["url"]).hostname
+    }
+
+
+def contains_model_link(text: str) -> bool:
+    return bool(_MODEL_LINK.search(text))
+
+
+def _valid_snapshot(hit):
+    return (
+        isinstance(hit, dict)
+        and hit.get("type") == "web"
+        and isinstance(hit.get("text"), str)
+        and bool(hit["text"])
+        and isinstance(hit.get("url"), str)
+        and safe_url(hit["url"]) == hit["url"]
+        and hashlib.sha256(hit["text"].encode()).hexdigest() == hit.get("version")
+    )
+
+
+def _hit_id(step, index, kind):
+    number = step.split(".")[1]
+    if kind == "page":
+        return f"page-{number}"
+    return f"web-{index}" if step == STEP else f"web-{number}-{index}"
+
+
+def checked_hits(receipt, step, kind):
+    """Project only receipts belonging to this slot and evidence level."""
+    hits = receipt.get("hits", [])
+    if not isinstance(hits, list) or any(
+        not _valid_snapshot(hit)
+        or hit.get("kind", "summary") != kind
+        or hit.get("id") != _hit_id(step, index, kind)
+        for index, hit in enumerate(hits, 1)
+    ):
+        return []
+    return hits
+
+
+def cited(citations: list[dict], hits: list[dict], *, typed=False) -> list[dict]:
+    """Resolve quotes only against successful provider or page receipts."""
+    if not citations:
+        raise Failure("uncited_answer")
+    refs = []
+    by_id = {hit["id"]: hit for hit in hits}
+    for citation in citations:
+        hit = by_id.get(citation["web_id"])
+        if not _valid_snapshot(hit):
+            raise Failure("model_output_invalid")
+        quote = original_quote(hit["text"], citation["quote"])
+        if not quote:
+            raise Failure("model_output_invalid")
+        refs.append(
+            {
+                "provider": "web",
+                **({"web_id": hit["id"], "kind": hit.get("kind", "summary")} if typed else {}),
+                **(
+                    {k: hit[k] for k in ("date", "truncated")}
+                    if typed and hit.get("kind") == "page"
+                    else {}
+                ),
+                "title": hit["title"],
+                "url": hit["url"],
+                "version": hit["version"],
+                "quote": quote,
+            }
+        )
+    return refs
+
+
+def completed_hits(db: sqlite3.Connection, tid: str) -> list[dict]:
+    hits = []
+    rows = db.execute(
+        """SELECT step,checkpoint FROM runtime_calls WHERE turn_id=?
+        AND state='completed' AND step GLOB 'external.*' ORDER BY rowid""",
+        (tid,),
+    )
+    for step, raw in rows:
+        receipt = json.loads(raw)
+        if receipt.get("status") != "found":
+            continue
+        for i, hit in enumerate(receipt.get("hits", ()), 1):
+            expected = _hit_id(step, i, hit.get("kind", "summary"))
+            if hit.get("type") == "web" and hit.get("id") == expected:
+                hits.append(hit)
+    return hits
+
+
+def observations(packet):
+    """Only actual displayed results, never unread links or tool parameters."""
+    if packet.get("web_evidence"):
+        yield from packet["web_evidence"]
+        return
+    for item in packet.get("tool_results", ()):
+        if not item["slot"].startswith("external.") or item["status"] != "found":
+            continue
+        data = item["data"]
+        if data.get("kind") == "page":
+            if data.get("text"):
+                yield data
+        else:
+            yield from data.get("hits", ())
+
+
+def _binding(hit):
+    # Include the final URL and the evidence level, not just a text hash.
+    data = json.dumps(hit, sort_keys=True, separators=(",", ":")).encode()
+    return "web:" + hashlib.sha256(data).hexdigest() + ":"
+
+
+def input_refs(db, tid, packet, *, strict=False):
+    shown = list(observations(packet))
+    if not shown:
+        return
+    by_id = {hit["id"]: hit for hit in completed_hits(db, tid)}
+    for item in shown:
+        hit = by_id.get(item.get("id"))
+        text = item.get("text")
+        if (
+            hit
+            and isinstance(text, str)
+            and text
+            and hit["text"].startswith(text)
+            and (
+                not strict
+                or (
+                    item.get("title") == hit["title"]
+                    and item.get("host") == urlsplit(hit["url"]).hostname
+                    and item.get("kind", "summary") == hit.get("kind", "summary")
+                )
+            )
+        ):
+            yield _binding(hit) + str(len(text))
+        elif strict:
+            raise Failure("scope_changed")
+
+
+def visible_hit(hit, refs):
+    """Reopen at most the longest prefix actually present in a sent model packet."""
+    key = _binding(hit)
+    size = max((int(ref[len(key) :]) for ref in refs if ref.startswith(key)), default=0)
+    if not size:
+        raise Failure("model_output_invalid")
+    return hit["text"][:size]
+
+
+def verify_snapshot(hits, dependencies, citation):
+    hit = hits.get(citation.web_id)
+    if not hit or not original_quote(visible_hit(hit, dependencies), citation.quote):
+        raise Failure("model_output_invalid")
+    return cited([citation.model_dump()], [hit], typed=True)[0]
+
+
+def matches_public(refs: list[dict], hits: list[dict]) -> bool:
+    def matches(ref, hit):
+        try:
+            return cited([{"web_id": hit["id"], "quote": ref["quote"]}], [hit]) == [ref]
+        except (Failure, KeyError):
+            return False
+
+    return all(any(matches(ref, hit) for hit in hits) for ref in refs)
+
+
+def check_inputs(db, tid, refs):
+    """A checkpoint is reusable only for the very same snapshot and visible prefix."""
+    windows = {ref for ref in refs if ref.startswith("web:")}
+    if not windows:
+        return
+    sizes = {_binding(hit): len(hit["text"]) for hit in completed_hits(db, tid)}
+    for ref in windows:
+        prefix, _, length = ref.rpartition(":")
+        if not length.isdigit() or not 0 < int(length) <= sizes.get(prefix + ":", 0):
+            raise Failure("scope_changed")

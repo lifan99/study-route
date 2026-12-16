@@ -1,0 +1,637 @@
+{
+  "labA": {
+    "title": "实验讲义.pdf",
+    "library": "甲版",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "离心转速为 1800 rpm。"
+    ]
+  },
+  "labB": {
+    "title": "实验讲义.pdf",
+    "library": "乙版",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "离心转速为 2800 rpm。"
+    ]
+  },
+  "course01": {
+    "title": "讲义01.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 1",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course02": {
+    "title": "讲义02.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 2",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course03": {
+    "title": "讲义03.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 3",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course04": {
+    "title": "讲义04.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 4",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course05": {
+    "title": "讲义05.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 5",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course06": {
+    "title": "讲义06.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 6",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course07": {
+    "title": "讲义07.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 7",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course08": {
+    "title": "讲义08.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 8",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course09": {
+    "title": "讲义09.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 9",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course10": {
+    "title": "讲义10.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 10",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course11": {
+    "title": "讲义11.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 11",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course12": {
+    "title": "讲义12.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 12",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course13": {
+    "title": "讲义13.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 13",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course14": {
+    "title": "讲义14.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 14",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course15": {
+    "title": "讲义15.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 15",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course16": {
+    "title": "讲义16.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 16",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course17": {
+    "title": "讲义17.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 17",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course18": {
+    "title": "讲义18.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 18",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course19": {
+    "title": "讲义19.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 19",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course20": {
+    "title": "讲义20.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 20",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course21": {
+    "title": "讲义21.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 21",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course22": {
+    "title": "讲义22.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 22",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course23": {
+    "title": "讲义23.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 23",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course24": {
+    "title": "讲义24.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 24",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course25": {
+    "title": "讲义25.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 25",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course26": {
+    "title": "讲义26.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 26",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course27": {
+    "title": "讲义27.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 27",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course28": {
+    "title": "讲义28.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 28",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course29": {
+    "title": "讲义29.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 29",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course30": {
+    "title": "讲义30.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 30",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course31": {
+    "title": "讲义31.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 31",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course32": {
+    "title": "讲义32.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "练习单 32",
+      "折返测验的旧题型有选择题。"
+    ]
+  },
+  "course33": {
+    "title": "讲义33.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "折返测验 预习提示",
+      "折返测验的签到码是 MICA730。",
+      "模拟测验的签到码是 MICA703。"
+    ]
+  },
+  "restOld": {
+    "title": "试验规程.pdf",
+    "library": "课程资料",
+    "access": "superseded",
+    "revision": "v1",
+    "pages": [
+      "盐水静置 12 分钟。"
+    ]
+  },
+  "restNew": {
+    "title": "试验规程.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v2",
+    "pages": [
+      "盐水静置 18 分钟。"
+    ]
+  },
+  "spring": {
+    "title": "实习指引.pdf",
+    "library": "春季班",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "报到教室 K207。"
+    ]
+  },
+  "fall": {
+    "title": "实习指引.pdf",
+    "library": "秋季班",
+    "access": "available",
+    "revision": "v1",
+    "pages": [
+      "报到教室 R919。"
+    ]
+  },
+  "aliquot": {
+    "title": "配制手册.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "准备清单",
+      "预处理留样 25 毫升。",
+      "正式配制后留样 35 毫升。",
+      "复测留样 45 毫升。"
+    ]
+  },
+  "filter": {
+    "title": "设备手册.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "允许带电自检。自检通过后仍禁止带电拆卸滤网。"
+    ]
+  },
+  "camp": {
+    "title": "冬令营通知.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "冬令营集合时间 08:15，地点北门。去程大巴编号 A4。"
+    ]
+  },
+  "database": {
+    "title": "数据库教材.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "第 1 讲练习，索引设计。",
+      "第 2 讲练习，索引设计。",
+      "第 3 讲练习，索引设计。",
+      "第 4 讲练习，索引设计。",
+      "第 5 讲练习，索引设计。",
+      "第 6 讲练习，索引设计。",
+      "第 7 讲练习，索引设计。",
+      "第 8 讲练习，索引设计。",
+      "第 9 讲练习，索引设计。",
+      "第 10 讲练习，索引设计。",
+      "第 11 讲练习，索引设计。",
+      "第 12 讲练习，索引设计。",
+      "第 13 讲练习，索引设计。",
+      "第 14 讲练习，索引设计。",
+      "第 15 讲练习，索引设计。",
+      "第 16 讲练习，索引设计。",
+      "第 17 讲练习，索引设计。",
+      "第 18 讲练习，索引设计。",
+      "第 19 讲练习，索引设计。",
+      "第 20 讲练习，索引设计。",
+      "第 21 讲练习，索引设计。",
+      "第 22 讲练习，索引设计。",
+      "第 23 讲练习，索引设计。",
+      "第 24 讲练习，索引设计。",
+      "第 25 讲练习，索引设计。",
+      "第 26 讲练习，索引设计。",
+      "第 27 讲练习，索引设计。",
+      "第 28 讲练习，索引设计。",
+      "第 29 讲练习，索引设计。",
+      "第 30 讲练习，索引设计。",
+      "第 31 讲练习，索引设计。",
+      "第 32 讲练习，索引设计。",
+      "第 33 讲练习，索引设计。",
+      "第 34 讲练习，索引设计。",
+      "第 35 讲练习，索引设计。",
+      "第 36 讲练习，索引设计。",
+      "第 37 讲练习，索引设计。",
+      "第 38 讲练习，索引设计。",
+      "第 39 讲练习，索引设计。",
+      "第 40 讲练习，索引设计。",
+      "操作系统连接的预习题。",
+      "数据库连接应采用连接池复用。",
+      "连接释放的扩展练习。"
+    ]
+  },
+  "short1": {
+    "title": "检索课-01-浓缩版.pdf",
+    "library": "速记",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "浓缩复习提要 1"
+    ]
+  },
+  "short2": {
+    "title": "检索课-02-浓缩版.pdf",
+    "library": "速记",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "浓缩复习提要 2"
+    ]
+  },
+  "short3": {
+    "title": "检索课-03-浓缩版.pdf",
+    "library": "速记",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "浓缩复习提要 3"
+    ]
+  },
+  "extended1": {
+    "title": "检索课-01-精讲版.pdf",
+    "library": "课堂",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "扩展讲义 1"
+    ]
+  },
+  "extended3": {
+    "title": "检索课-03-精讲版.pdf",
+    "library": "课堂",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "扩展讲义 3"
+    ]
+  },
+  "quiz": {
+    "title": "检索课-02-习题集.pdf",
+    "library": "课堂",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "独立练习"
+    ]
+  },
+  "audit": {
+    "title": "审查单.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "审查单要求修复 R14 导入和 R15 导出。"
+    ]
+  },
+  "tickets": {
+    "title": "工单表.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "工单表已登记 R14 导入和 R51 日志。"
+    ]
+  },
+  "early": {
+    "title": "备份说明初稿.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "初稿建议备份保留 7 天。"
+    ]
+  },
+  "lateRule": {
+    "title": "备份说明修订稿.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "修订稿建议备份保留 30 天。"
+    ]
+  },
+  "spacing": {
+    "title": "学习策略.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "间隔复习时逐步拉长复习间隔。"
+    ]
+  },
+  "ranking": {
+    "title": "检索讲义.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "基础检索练习 1。",
+      "基础检索练习 2。",
+      "基础检索练习 3。",
+      "基础检索练习 4。",
+      "基础检索练习 5。",
+      "基础检索练习 6。",
+      "BM25 词频因子为 tf*(k1+1)/(tf+k1*(1-b+b*dl/avgdl))。dl 是文档长度，avgdl 是平均文档长度，b 是长度归一化系数。",
+      "BM25 扩展练习。"
+    ]
+  },
+  "east": {
+    "title": "东区社团通知.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "东区社团报名编号 EA56，面试在 P802。"
+    ]
+  },
+  "west": {
+    "title": "西区社团通知.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "西区社团报名编号 WB33，面试在 P803。"
+    ]
+  },
+  "hidden": {
+    "title": "石榴密卷XP41.pdf",
+    "library": "灰塔未开库QA77",
+    "access": "local_only",
+    "revision": "v1",
+    "pages": [
+      "LILAC-909 课程内部练习。"
+    ]
+  },
+  "distance": {
+    "title": "小车路程.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "The car traveled 120 meters."
+    ]
+  },
+  "duration": {
+    "title": "小车用时.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "The car took 30 seconds."
+    ]
+  },
+  "seedling": {
+    "title": "种苗试验.pdf",
+    "library": "课程资料",
+    "access": "selected",
+    "revision": "v1",
+    "pages": [
+      "The germination rate was 80 percent."
+    ]
+  }
+}

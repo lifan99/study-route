@@ -14,11 +14,11 @@ import pytest
 from fastapi.testclient import TestClient
 from test_runtime_kernel import BASE, LEGACY, REQUEST, app, finish, observed, project, urls
 
-from zhibu.activities.runtime_bridge import ActivityProjection
-from zhibu.app import create_app
-from zhibu.db import connect
-from zhibu.runtime.contracts import Capability, Finish, Submission
-from zhibu.runtime.service import TurnService
+from study_route.activities.runtime_bridge import ActivityProjection
+from study_route.app import create_app
+from study_route.db import connect
+from study_route.runtime.contracts import Capability, Finish, Submission
+from study_route.runtime.service import TurnService
 
 
 def hold_ack(root, pid, with_worker, pipe):
@@ -119,7 +119,7 @@ def test_changed_replay_safety_cannot_dispatch_pinned_work(tmp_path):
 
 
 def test_last_claim_cannot_publish_a_question_with_no_remaining_step(tmp_path):
-    from zhibu.runtime.contracts import Wait
+    from study_route.runtime.contracts import Wait
 
     with TestClient(create_app(tmp_path), base_url=BASE) as c:
         pid = project(c)
@@ -151,9 +151,9 @@ def test_runtime_module_can_be_loaded_without_activity_tutoring_or_http():
         [
             sys.executable,
             "-c",
-            "import sys; from zhibu.runtime import service, worker; "
-            "print(sorted(n for n in sys.modules if n.startswith(('zhibu.activities', 'zhibu.turns', "
-            "'zhibu.materials', 'zhibu.agent','fastapi'))))",
+            "import sys; from study_route.runtime import service, worker; "
+            "print(sorted(n for n in sys.modules if n.startswith(('study_route.activities', 'study_route.turns', "
+            "'study_route.materials', 'study_route.agent','fastapi'))))",
         ],
         capture_output=True,
         text=True,

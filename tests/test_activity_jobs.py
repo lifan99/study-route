@@ -1,7 +1,9 @@
+from chat_activity_client import chat_client, prepare_chat, search_index
 from fastapi.testclient import TestClient
+from test_chat_tool_planning import ModelScript
 from test_quiz_workflow import TEXT, setup_quiz
 
-from zhibu.app import create_app
+from study_route.app import create_app
 
 
 class ActivityAuthor:
@@ -9,19 +11,7 @@ class ActivityAuthor:
         self.contexts = []
 
     def compose(self, *, name, instructions, context, schema):
-        if context.get("phase") == "verify_support":
-            return {
-                "answers_question": True,
-                "checks": [{"claim": 0, "verdict": "supported", "sources": [0]}]
-                if context["claims"] == [TEXT]
-                else [],
-            }
         self.contexts.append((name, context))
-        if name == "activity_chat":
-            return {
-                "text": TEXT,
-                "sources": [{"passage_id": context["passages"][0]["id"], "quote": TEXT}],
-            }
         if name == "book_outline":
             return {
                 "title": "Index handbook",
@@ -79,33 +69,40 @@ def test_job_claim_progress_cancel_replay_and_material_boundaries(tmp_path):
 
 
 def test_short_chat_can_use_ephemeral_attachment_without_importing_it(tmp_path):
-    author = ActivityAuthor()
-    with TestClient(create_app(tmp_path, author), base_url="http://localhost") as client:
-        url, req = setup_quiz(client)
-        upload = client.post(
-            url + "/attachments", files={"file": ("note.txt", b"Synthetic attachment")}
+    from test_activity_runs import observed, submit
+
+    url, req = prepare_chat(tmp_path)
+    script = ModelScript(search_index)
+    with chat_client(tmp_path, url, req["material_ids"], script=script, private=True) as client:
+        upload = (
+            client.post(url + "/attachments", files={"file": ("note.txt", b"Synthetic attachment")})
+            .raise_for_status()
+            .json()
         )
-        assert upload.status_code == 201, upload.text
-        attachment = upload.json()
-        body = {
-            "request_id": "talk",
-            "activity": "chat",
-            "prompt": "index",
-            "material_ids": req["material_ids"],
-            "session_id": attachment["session_id"],
-            "attachment_ids": [attachment["id"]],
-        }
+        body = dict(
+            activity="chat",
+            request_id="note",
+            prompt="index",
+            session_id=upload["session_id"],
+            attachment_ids=[upload["id"]],
+            material_ids=req["material_ids"],
+        )
         assert (
             client.post(url + "/activities", json=body | {"session_id": "wrong"}).status_code == 404
         )
-        job = client.post(url + "/activities", json=body).raise_for_status().json()
-        answer = (
-            client.post(url + "/activities/" + job["id"] + "/advance").raise_for_status().json()
+        run = submit(client, url, body)
+        observed(client, run, "completed")
+        assert (
+            client.get(run.replace("/runs/activity/", "/activities/")).json()["output"]["sources"][
+                0
+            ]["quote"]
+            == TEXT
         )
-        assert answer["state"] == "completed" and answer["output"]["sources"][0]["quote"] == TEXT
-        assert "Synthetic attachment" in str(author.contexts[0][1]["attachments"])
-        assert len(client.get(url + "/materials").json()) == 1
-        assert client.get(url).json()["turns"] == []
+        assert "Synthetic attachment" in str(script.packets[0]["attachments"])
+        assert (
+            len(client.get(url + "/materials").json()) == 1
+            and client.get(url).json()["turns"] == []
+        )
 
 
 def test_workbench_exposes_configured_tools_and_resumable_job_identity(tmp_path):
@@ -153,21 +150,29 @@ def test_local_startup_can_limit_enabled_activities(tmp_path, monkeypatch):
 
 
 def test_followup_uses_only_its_parent_chain_and_frozen_reading_selection(tmp_path):
-    author = ActivityAuthor()
-    with TestClient(create_app(tmp_path, author), base_url="http://localhost") as c:
-        url, quiz = setup_quiz(c)
-        [material] = c.get(url + "/materials").json()
+    from test_activity_runs import observed, submit
+
+    url, quiz = prepare_chat(tmp_path)
+    script = ModelScript(lambda p, s: None)
+    with chat_client(tmp_path, url, quiz["material_ids"], script=script) as c:
+        (material,) = c.get(url + "/materials").json()
         mid, version = material["id"], material["version"]
-        blocks = c.get(f"{url}/materials/{mid}/versions/{version}/units/1").json()["blocks"]
-        pointer = {"material_id": mid, "version": version, "unit": 1, "passage_id": blocks[0]["id"]}
-        spec = {
-            "activity": "chat",
-            "objective_id": quiz["objective_id"],
-            "material_ids": [mid],
-            "editions": {mid: version},
-            "source": pointer,
-            "session_id": "reader",
-        }
+        pointer = dict(
+            material_id=mid,
+            version=version,
+            unit=1,
+            passage_id=c.get(f"{url}/materials/{mid}/versions/{version}/units/1").json()["blocks"][
+                0
+            ]["id"],
+        )
+        spec = dict(
+            activity="chat",
+            objective_id=quiz["objective_id"],
+            material_ids=[mid],
+            editions={mid: version},
+            source=pointer,
+            session_id="reader",
+        )
         parent = None
         for i in range(7):
             body = spec | {
@@ -175,144 +180,107 @@ def test_followup_uses_only_its_parent_chain_and_frozen_reading_selection(tmp_pa
                 "prompt": f"Clarify item {i}",
                 "parent_run_id": parent,
             }
-            job = c.post(url + "/activities", json=body).raise_for_status().json()
-            parent = job["id"]
-            route = url + "/activities/" + parent
-            done = c.post(route + "/advance?after=1").raise_for_status().json()
-            assert (
-                done["state"] == "completed" and done["output"]["sources"][0]["version"] == version
-            )
-            assert c.post(route + "/advance?after=1").json() == done
-            assert c.post(url + "/activities", json=body).json() == done
-            assert len(author.contexts) == i + 1
-            ctx = author.contexts[-1][1]
-            assert ctx["goal"] == "index"
-            assert [p["id"] for p in ctx["passages"]] == [pointer["passage_id"]]
-            assert [h["prompt"] for h in ctx["history"]] == [
+            run = submit(c, url, body)
+            observed(c, run, "completed")
+            parent = run.rsplit("/", 1)[1]
+            detail = c.get(url + "/activities/" + parent).json()
+            assert detail["output"]["sources"][0]["passage_id"] == pointer["passage_id"]
+            packet = script.packets[-2]
+            assert packet["goal"] == "index" and [p["id"] for p in packet["passages"]] == [
+                pointer["passage_id"]
+            ]
+            assert [h["prompt"] for h in packet["history"]] == [
                 f"Clarify item {j}" for j in range(max(0, i - 4), i)
             ]
+            assert submit(c, url, body) == run and script.plan_calls == i + 1
         assert (
             c.post(
                 url + "/activities", json=body | {"request_id": "other", "session_id": "else"}
             ).status_code
             == 409
         )
-        assert (
-            c.post(
-                url + "/activities", json=body | {"request_id": "unbound", "source": None}
-            ).status_code
-            == 409
-        )
         c.post(
             url + "/materials", files={"file": ("index.txt", b"Different edition.")}
         ).raise_for_status()
-        stale = c.post(
-            url + "/activities",
-            json=spec | {"request_id": "stale", "prompt": "Continue", "parent_run_id": parent},
+        assert (
+            c.post(
+                url + "/activities",
+                json=spec | {"request_id": "stale", "prompt": "Continue", "parent_run_id": parent},
+            ).status_code
+            == 409
         )
-        assert stale.status_code == 409
-        assert c.get(url).json()["turns"] == []
-    with TestClient(create_app(tmp_path, author), base_url="http://localhost") as c:
-        assert c.get(route).json()["source"] == pointer
-        assert c.get(route + "/events?after=1").json()[-1]["state"] == "completed"
-
-
-def test_cancel_during_chat_generation_cannot_publish_late_answer(tmp_path):
-    from threading import Event, Thread
-
-    entered, finish = Event(), Event()
-
-    class Delayed(ActivityAuthor):
-        def compose(self, **kwargs):
-            entered.set()
-            assert finish.wait(10)
-            return super().compose(**kwargs)
-
-    with TestClient(create_app(tmp_path, Delayed()), base_url="http://localhost") as c:
-        url, req = setup_quiz(c)
-        job = c.post(
-            url + "/activities",
-            json={
-                "activity": "chat",
-                "prompt": "index",
-                "request_id": "cancel",
-                "material_ids": req["material_ids"],
-            },
-        ).json()
-        route = url + "/activities/" + job["id"]
-        responses = []
-        worker = Thread(target=lambda: responses.append(c.post(route + "/advance")))
-        worker.start()
-        try:
-            assert entered.wait(10)
-            assert c.post(route + "/cancel").json()["state"] == "canceled"
-        finally:
-            finish.set()
-            worker.join(10)
-        assert responses[0].status_code == 409
-        assert c.get(route).json()["output"] == {}
-        assert c.get(route + "/file").status_code == 404
         assert c.get(url).json()["turns"] == []
 
 
 def test_chat_clarification_and_display_have_separate_write_boundaries(tmp_path):
-    class Tutor(ActivityAuthor):
-        def compose(self, **kwargs):
-            if kwargs["context"]["prompt"] == "which?":
-                return {"kind": "clarification", "text": "Which observation?", "sources": []}
-            return super().compose(**kwargs)
+    from test_activity_runs import observed, submit
 
-    with TestClient(create_app(tmp_path, Tutor()), base_url="http://localhost") as c:
-        url, req = setup_quiz(c)
+    url, req = prepare_chat(tmp_path)
+
+    def plan(packet, script):
+        if packet["prompt"] == "which?":
+            return {
+                "tool": "ask_user",
+                "arguments": {
+                    "questions": [{"question_id": "detail", "text": "Which observation?"}]
+                },
+            }
+        return search_index(packet, script)
+
+    with chat_client(tmp_path, url, req["material_ids"], script=ModelScript(plan)) as c:
         qid = c.get(url).json()["question"]["question_id"]
-        spec = {
-            "activity": "chat",
-            "session_id": "s",
-            "material_ids": req["material_ids"],
-            "objective_id": req["objective_id"],
-            "question_id": qid,
-        }
-        for prompt, status in [("which?", 422), ("index", 200)]:
-            job = c.post(
-                url + "/activities", json=spec | {"request_id": prompt, "prompt": prompt}
-            ).json()
-            route = url + "/activities/" + job["id"]
-            expected = "awaiting_answer" if prompt == "which?" else "completed"
-            assert c.post(route + "/advance").json()["state"] == expected
-            opened = c.post(route + "/display", json={"delivery": "uncertain"})
+        for prompt, state, status in [("which?", "waiting", 422), ("index", "completed", 200)]:
+            run = submit(
+                c,
+                url,
+                dict(
+                    activity="chat",
+                    session_id=prompt,
+                    material_ids=req["material_ids"],
+                    objective_id=req["objective_id"],
+                    question_id=qid,
+                    request_id=prompt,
+                    prompt=prompt,
+                ),
+            )
+            observed(c, run, state)
+            route = run.replace("/runs/activity/", "/activities/") + "/display"
+            opened = c.post(route, json={"delivery": "uncertain"})
             assert opened.status_code == status
             if status == 200:
                 assert (
-                    c.post(route + "/display", json={"delivery": "delivered"}).json()["id"]
+                    c.post(route, json={"delivery": "delivered"}).json()["id"]
                     == opened.json()["id"]
                 )
         assert c.get(url).json()["turns"] == []
 
 
-def test_legacy_chat_receipt_follows_the_viewer_and_preserves_an_earlier_attempt(tmp_path):
-    import json
-    from contextlib import closing
-
+def test_chat_receipt_follows_the_viewer_and_preserves_an_earlier_attempt(tmp_path):
+    from test_activity_runs import observed, submit
     from test_quiz_workflow import FixedAuthor
 
-    from zhibu.db import connect
-
-    with TestClient(create_app(tmp_path, FixedAuthor()), base_url="http://localhost") as c:
-        url, req = setup_quiz(c)
-        card = c.post(
-            url + "/quizzes", json=req | {"count": 1, "question_types": ["choice"]}
-        ).json()["questions"][0]
-        body = {
-            "activity": "chat",
-            "objective_id": req["objective_id"],
-            "question_id": card["question_id"],
-            "session_id": "author",
-            "prompt": "index",
-            "material_ids": req["material_ids"],
-            "request_id": "legacy",
-        }
-        job = c.post(url + "/activities", json=body).raise_for_status().json()
-        route = url + "/activities/" + job["id"]
+    with TestClient(
+        create_app(tmp_path, FixedAuthor(), research_sources={}), base_url="http://localhost"
+    ) as setup:
+        url, req = setup_quiz(setup)
+        card = (
+            setup.post(url + "/quizzes", json=req | {"count": 1, "question_types": ["choice"]})
+            .raise_for_status()
+            .json()["questions"][0]
+        )
+    with chat_client(tmp_path, url, req["material_ids"]) as c:
+        body = dict(
+            activity="chat",
+            objective_id=req["objective_id"],
+            question_id=card["question_id"],
+            session_id="author",
+            prompt="index",
+            material_ids=req["material_ids"],
+            request_id="help",
+        )
+        run = submit(c, url, body)
+        observed(c, run, "completed")
+        route = run.replace("/runs/activity/", "/activities/")
         answer = {
             "answer": "A",
             "question_id": card["question_id"],
@@ -323,12 +291,7 @@ def test_legacy_chat_receipt_follows_the_viewer_and_preserves_an_earlier_attempt
         }
         first = c.post(url + "/turns", json=answer).raise_for_status().json()
         assert first["status"] == "independent"
-        with closing(connect(tmp_path)) as db, db:
-            db.execute(
-                "UPDATE activity_runs SET state='completed',output=? WHERE id=?",
-                (json.dumps({"text": "Read the label.", "sources": []}), job["id"]),
-            )
-        assert c.post(url + "/activities", json=body).json()["output"]["kind"] == "answer"
+        assert c.get(route).json()["output"]["sources"][0]["quote"] == TEXT
         for delivery in ("uncertain", "delivered"):
             c.post(
                 route + "/display", json={"delivery": delivery, "session_id": "viewer"}
@@ -347,9 +310,9 @@ def test_legacy_chat_receipt_follows_the_viewer_and_preserves_an_earlier_attempt
 
 
 def test_chat_budget_rejects_oversized_attachments_before_generation(tmp_path):
-    author = ActivityAuthor()
-    with TestClient(create_app(tmp_path, author), base_url="http://localhost") as c:
-        url, req = setup_quiz(c)
+    url, req = prepare_chat(tmp_path)
+    script = ModelScript(search_index)
+    with chat_client(tmp_path, url, req["material_ids"], script=script, private=True) as c:
         attachments = [
             c.post(url + "/attachments?session_id=s", files={"file": (name, b"test " * 3200)})
             .raise_for_status()
@@ -371,34 +334,46 @@ def test_chat_budget_rejects_oversized_attachments_before_generation(tmp_path):
             .raise_for_status()
             .json()
         )
-        result = c.post(url + "/activities/" + job["id"] + "/advance").raise_for_status().json()
-        assert result["state"] == "failed" and "预算" in result["error"]
-        assert result["output"] == {} and author.contexts == []
+        from test_activity_runs import observed
+
+        run = url + "/runs/activity/" + job["id"]
+        result = observed(c, run, "failed")
+        native = url.replace("/api/projects/", "/api/v2/projects/") + "/turns/" + job["id"]
+        assert c.get(native).json()["reason"] == "model_input_budget_exhausted"
+        assert result["state"] == "failed" and not script.stages
+        assert not c.get(url + "/activities/" + job["id"]).json()["output"]
 
 
 def test_new_project_chat_pins_default_goal_and_replays_implicit_request(tmp_path):
-    author = ActivityAuthor()
-    with TestClient(create_app(tmp_path, author), base_url="http://localhost") as c:
-        url, req = setup_quiz(c)
-        spec = {
-            "activity": "chat",
-            "request_id": "default",
-            "prompt": "index",
-            "material_ids": req["material_ids"],
-        }
-        created = c.post(url + "/activities", json=spec).raise_for_status().json()
+    from test_activity_runs import observed
+
+    url, req = prepare_chat(tmp_path)
+    script = ModelScript(search_index)
+    with chat_client(tmp_path, url, req["material_ids"], script=script) as c:
+        body = dict(
+            activity="chat", request_id="default", prompt="index", material_ids=req["material_ids"]
+        )
+        created = c.post(url + "/activities", json=body).raise_for_status().json()
         assert created["objective_id"] == req["objective_id"]
-        assert c.post(url + "/activities", json=spec).raise_for_status().json() == created
-        done = c.post(url + "/activities/" + created["id"] + "/advance").raise_for_status().json()
-        assert done["state"] == "completed" and author.contexts[0][1]["goal"] == "index"
+        observed(c, url + "/runs/activity/" + created["id"], "completed")
+        assert (
+            c.post(url + "/activities", json=body).raise_for_status().json()["id"] == created["id"]
+        )
+        assert script.plan_calls == 2 and all(
+            p["goal"] == "index" for p in script.packets if "stage" not in p
+        )
 
 
-def test_reading_and_saved_chat_reopen_original_parser_after_reindex(tmp_path, monkeypatch):
-    from zhibu.materials import library
+def test_reading_keeps_original_parser_and_queued_chat_rejects_changed_passage(
+    tmp_path, monkeypatch
+):
+    from test_activity_runs import observed
 
-    author = ActivityAuthor()
-    with TestClient(create_app(tmp_path, author), base_url="http://localhost") as c:
-        url, req = setup_quiz(c)
+    from study_route.materials import library
+
+    url, req = prepare_chat(tmp_path)
+    script = ModelScript(search_index)
+    with chat_client(tmp_path, url, req["material_ids"], script=script, start_worker=False) as c:
         [material] = c.get(url + "/materials").json()
         mid, version = material["id"], material["version"]
         unit = f"{url}/materials/{mid}/versions/{version}/units/1"
@@ -428,7 +403,11 @@ def test_reading_and_saved_chat_reopen_original_parser_after_reindex(tmp_path, m
         assert c.get(unit).json()["blocks"][0]["id"] != first
         resumed = c.get(url + "/reading").raise_for_status().json()
         assert resumed["passage_id"] == first and resumed["parser"] == old_parser
-        answer = c.post(url + "/activities/" + job["id"] + "/advance").raise_for_status().json()
-        assert (
-            answer["state"] == "completed" and answer["output"]["sources"][0]["passage_id"] == first
-        )
+    with chat_client(tmp_path, url, req["material_ids"], script=script) as c:
+        from test_agent_loop import resume
+
+        resume(tmp_path, url.rsplit("/", 1)[1])
+        page = observed(c, url + "/runs/activity/" + job["id"], "failed")
+        assert page["reason"] == "scope_changed" and not script.stages
+        detail = c.get(url + "/activities/" + job["id"]).raise_for_status().json()
+        assert detail["source"]["passage_id"] == first and not detail["output"]

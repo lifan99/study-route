@@ -3,7 +3,7 @@
 from fastapi.testclient import TestClient
 from test_activity_runs import observed, submit
 
-from zhibu.app import create_app
+from study_route.app import create_app
 
 
 class Analyst:

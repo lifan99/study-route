@@ -8,8 +8,8 @@ from time import monotonic, sleep
 from test_app import api, pdf, project
 from test_short_answer_flow import Tutor
 
-from zhibu.agent.model import ModelUnavailable
-from zhibu.db import connect
+from study_route.agent.model import ModelUnavailable
+from study_route.db import connect
 
 
 def submission(client):
@@ -183,7 +183,7 @@ def test_lease_is_checked_after_waiting_for_final_write_lock(tmp_path, monkeypat
     import pytest
     from test_study import FixedModel, reply
 
-    from zhibu.turns import service
+    from study_route.turns import service
 
     moment = [1.0]
     monkeypatch.setattr(service, "time", SimpleNamespace(time=lambda: moment[0]))
@@ -257,7 +257,7 @@ def test_canceled_coverage_receipt_is_counted_without_issuing_second_http_reques
     import httpx
     from test_agent import envelope
 
-    from zhibu.agent.runtime import OpenAICompatibleModel
+    from study_route.agent.runtime import OpenAICompatibleModel
 
     entered, release = Event(), Event()
     calls = []
@@ -415,7 +415,7 @@ def test_changed_material_before_worker_reads_blocks_generation_and_stale_retry(
 ):
     from test_materials import pdf_bytes
 
-    from zhibu.turns import service
+    from study_route.turns import service
 
     entered, release = Event(), Event()
     execute = service.execute_background

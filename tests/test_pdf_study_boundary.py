@@ -9,9 +9,9 @@ from PIL import Image
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen.canvas import Canvas
 
-from zhibu.db import connect
-from zhibu.materials import library
-from zhibu.turns import service
+from study_route.db import connect
+from study_route.materials import library
+from study_route.turns import service
 
 
 def picture_handout(caption):
@@ -98,7 +98,7 @@ def test_scan_only_preserves_answer_and_names_the_page_without_calling_a_model(t
 
 
 def test_repeated_number_from_a_table_keeps_all_headers_in_visible_evidence():
-    from zhibu.evidence.adjudication import checked_quotes
+    from study_route.evidence.adjudication import checked_quotes
 
     table = "Site\t2024 (kg)\t2025 (kg)\nA\t17\t24\nB\t24\t31"
     page = {

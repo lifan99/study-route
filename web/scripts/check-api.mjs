@@ -12,7 +12,7 @@ const python = process.env.ZHIBU_PYTHON || join(root, '.venv', process.platform 
 const exportSchema = [
   'import json, tempfile',
   'from pathlib import Path',
-  'from zhibu.app import create_app',
+  'from study_route.app import create_app',
   'with tempfile.TemporaryDirectory() as data:',
   '    print(json.dumps(create_app(Path(data), study_v2=True).openapi()))',
 ].join('\n');

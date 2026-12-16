@@ -5,7 +5,7 @@ from test_learning_media import MediaAuthor
 from test_quiz_workflow import setup_quiz
 from test_solve_research import Writer
 
-from zhibu.app import create_app
+from study_route.app import create_app
 
 
 def test_diagram_old_png_and_edited_nodes_remain_linked(tmp_path):
@@ -100,8 +100,8 @@ def test_report_keeps_available_sources_and_names_failed_provider(tmp_path):
 def test_reader_cannot_mix_revisions_during_a_concurrent_edit(tmp_path, monkeypatch, reading_file):
     from contextlib import closing
 
-    from zhibu.activities import editions
-    from zhibu.db import connect
+    from study_route.activities import editions
+    from study_route.db import connect
 
     with api(tmp_path, MediaAuthor()) as c:
         u, q = setup_quiz(c)

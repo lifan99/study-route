@@ -9,9 +9,9 @@ from unittest.mock import patch
 import httpx
 from fastapi.testclient import TestClient
 
-from zhibu.agent.runtime import OpenAICompatibleModel
-from zhibu.app import create_app
-from zhibu.materials import library
+from study_route.agent.runtime import OpenAICompatibleModel
+from study_route.app import create_app
+from study_route.materials import library
 
 SAMPLES = Path(__file__).resolve().parents[1] / "examples" / "materials"
 A = "速度既有大小，也有方向。"

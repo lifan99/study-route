@@ -1,6 +1,6 @@
 """Script only structured model replies. All cards, citations, events and files use product code."""
 
-from zhibu.agent.runtime import TutorReply
+from study_route.agent.runtime import TutorReply
 
 
 class MigrationTutor:

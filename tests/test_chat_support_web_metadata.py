@@ -2,7 +2,7 @@
 
 import pytest
 
-from zhibu.activities.chat import respond
+from study_route.activities.chat import respond
 
 QUOTE = "Open the tutorial to learn the language."
 SOURCES = [

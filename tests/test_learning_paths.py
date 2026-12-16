@@ -1,4 +1,6 @@
 import pytest
+from chat_activity_client import chat_client
+from test_activity_runs import observed
 from test_app import api
 from test_quiz_workflow import TEXT, FixedAuthor, setup_quiz
 
@@ -460,20 +462,18 @@ def test_reopened_workspace_keeps_chat_path_and_reader_on_the_same_edition(tmp_p
             "passage_id": ref["passage_id"],
         }
         c.put(url + "/reading", json=pointer).raise_for_status()
-        job = (
-            c.post(
-                url + "/activities",
-                json={
-                    "activity": "chat",
-                    "request_id": "same",
-                    "prompt": "index",
-                    "objective_id": goal,
-                    "material_ids": [material["id"]],
-                },
-            )
-            .raise_for_status()
-            .json()
-        )
+        request = {
+            "activity": "chat",
+            "request_id": "same",
+            "prompt": "index",
+            "objective_id": goal,
+            "material_ids": [material["id"]],
+        }
+        # A lesson model alone has no consent to use these sources in chat.
+        assert c.post(url + "/activities", json=request).status_code == 403
+    with chat_client(tmp_path, url, [material["id"]]) as c:
+        job = c.post(url + "/activities", json=request).raise_for_status().json()
+        observed(c, url + "/runs/activity/" + job["id"], "completed")
         c.post(
             url + "/materials", files={"file": ("index.txt", b"Replaced edition.")}
         ).raise_for_status()

@@ -5,6 +5,7 @@ import { verifyLearningAttemptReview } from "./learning-attempt-review.mjs";
 import { verifyLearningQuizRetry } from "./learning-quiz-retry.mjs";
 import { verifyLearningSubmitRetry } from "./learning-submit-retry.mjs";
 import { verifyMigration } from "./migration.mjs";
+import { verifySourceLibrary } from "./source_library.mjs";
 import { verifyMaterials } from "./materials.mjs";
 import { completedStudyTurn, submitExplanation } from "./study-run.mjs";
 import { execFile, spawn } from "node:child_process";
@@ -71,7 +72,7 @@ try {
   const page = await browser.newPage({
     viewport: { width: 1280, height: 920 },
   });
-  if (migrationDev) {
+  if (migrationDev || learningSubmitRetry) {
     await page.context().route("**/*", route =>
       new URL(route.request().url()).origin === url
         ? route.continue() : route.abort("blockedbyclient"));
@@ -90,6 +91,7 @@ try {
 }
 
 async function runAcceptance(page, url) {
+  if (process.argv.includes("--source-library")) return verifySourceLibrary(page, url, data, expect);
   if (studyV2) {
     await verifyLearningQuizRetry(page, url, expect, 2, () => server.stdin.write("release\n"));
     await verifyLearningAttemptReview(page, url, expect, 2);
@@ -127,7 +129,7 @@ async function runAcceptance(page, url) {
   }
   if (migration) return verifyMigration(page, url, expect, { transcriptOnly: migrationDev });
   if (multi) return verifyMaterials(page, data, expect);
-  await page.getByRole("link", { name: "创建第一个学习项目" }).click();
+  await page.getByRole("navigation", {name: "学习导航"}).getByRole("link", { name: "新建学习活动" }).click();
   await page.getByLabel("项目名称").fill("汽车转弯");
   await page.getByLabel("学习目标").fill("用自己的话解释转弯时速度是否变化");
   const created = page.waitForResponse(

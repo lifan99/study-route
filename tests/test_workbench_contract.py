@@ -3,7 +3,7 @@ from contextlib import closing
 from test_app import api, pdf, project
 from test_short_answer_flow import Tutor
 
-from zhibu.db import connect
+from study_route.db import connect
 
 
 def test_workbench_gets_current_goal_and_server_study_state(tmp_path):
@@ -32,7 +32,7 @@ def test_backup_reopens_attempt_note_editions_and_exact_media(tmp_path):
     from test_learning_media import MediaAuthor
     from test_quiz_workflow import FixedAuthor, setup_quiz
 
-    from zhibu.backup import export_backup, restore_backup
+    from study_route.backup import export_backup, restore_backup
 
     class Author(FixedAuthor):
         def compose(self, **kw):

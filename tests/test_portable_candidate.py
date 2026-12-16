@@ -36,7 +36,7 @@ def test_reopen_probe_verifies_the_original_bytes_and_project(tmp_path):
 
 
 def test_audit_distinguishes_backend_and_workbench_versions(tmp_path):
-    from zhibu.version import audit
+    from study_route.version import audit
 
     src = tmp_path / "src"
     web = tmp_path / "web"

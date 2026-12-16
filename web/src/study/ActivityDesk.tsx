@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, message, post, projectUrl, request } from '../api/client';
 import type { components } from '../api/generated';
-import type { Citation, Material, Snapshot } from '../api/client';
+import type { ActivityDraft, Citation, Material, Snapshot } from '../api/client';
 import { DeliveryMark, Sources } from './Feedback';
-import { ChatWebSources, type ChatWebSource } from './ChatWebSources';
+import { ChatRetrieval, type RetrievalTrace } from './ChatRetrieval';
+import { ChatFileSources, ChatWebSources, type ChatFileSource, type ChatWebSource } from './ChatWebSources';
 import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningChoice, type ReasoningEffort } from './ChatReasoningChoice';
 import { useVisibleReceipt } from './useVisibleReceipt';
 import { chapterQuiz, repeatablePost, sessionFor, useActivityView } from './activitySession';
@@ -14,6 +15,7 @@ import {
 import type { StudySelection } from './LearningPaths';
 
 import {useRunProgress} from './useRunProgress';
+import { ToolProgress } from './ToolProgress';
 import {RunStatus} from './RunStatus';
 import {runStates,runUrl,type RunPage} from './runProgress';
 
@@ -52,6 +54,7 @@ type Output = {
   text?: string;
   sources?: Citation[];
   external_sources?: ChatWebSource[];
+  file_sources?: ChatFileSource[];
   web_notice?: string;
   plan?: string[];
   unresolved?: string;
@@ -75,6 +78,8 @@ type Job = {
   activity: string;
   state: string;
   workflow_state?: RunPage['state'];
+  reason?: string | null;
+  retrieval?: RetrievalTrace;
   output: Output;
   material_ids: string[];
   editions: Record<string, string>;
@@ -89,7 +94,7 @@ type Job = {
   tools: string[];
 };
 
-function ChatWebChoice({ label, checked, onChange }: {
+function ChatChoice({ label, checked, onChange }: {
   label: string; checked: boolean; onChange: (selected: boolean) => void;
 }) {
   return <label><input type="checkbox" checked={checked} onChange={e => onChange(e.target.checked)} />{label}</label>;
@@ -149,6 +154,8 @@ function JobOutput({
 }) {
   const endpoint = projectUrl(projectId) + '/activities/' + job.id,
     o = job.output;
+  const chatTurn = job.activity === 'chat' && o.sources?.some(source => source.citation_index !== undefined)
+    ? job.id : undefined;
   const parts = o.steps || o.lines || o.nodes || o.chapters || o.sections || emptyParts;
   const chatHelp = job.activity === 'chat' && o.kind === 'answer' && !!job.objective_id;
   const track = chatHelp || (!!job.objective_id && ['solve', 'audio', 'diagram', 'book'].includes(job.activity));
@@ -224,7 +231,7 @@ function JobOutput({
       {o.text && !chatHelp && (
         <>
           <p>{o.text}</p>
-          <Sources projectId={projectId} sources={o.sources || []} />
+          <Sources projectId={projectId} sources={o.sources || []} turnId={chatTurn} />
         </>
       )}
       {placeError && <p role="alert">{placeError}</p>}
@@ -278,11 +285,14 @@ function JobOutput({
           {chatHelp && (
             <>
               <p><DeliveryMark />{o.text}<DeliveryMark /></p>
-              <Sources projectId={projectId} sources={o.sources || []} />
+              <Sources projectId={projectId} sources={o.sources || []} turnId={chatTurn} />
             </>
           )}
           {job.activity === 'chat' && o.web_notice && <p>{o.web_notice}</p>}
-          {job.activity === 'chat' && <ChatWebSources sources={o.external_sources} />}
+          {job.activity === 'chat' && <>
+            <ChatWebSources sources={o.external_sources} />
+            <ChatFileSources base={projectUrl(projectId)} sources={o.file_sources} />
+          </>}
           {o.file_type === 'image/png' && (
             <>
               <DeliveryMark />
@@ -352,12 +362,14 @@ export function ActivityDesk({
   projectId,
   materials,
   selected,
+  explicitSelection,
   snapshot,
   selection,
 }: {
   projectId: string;
   materials: Material[];
   selected: string[];
+  explicitSelection: boolean;
   snapshot: Snapshot;
   selection: StudySelection | null;
 }) {
@@ -367,6 +379,9 @@ export function ActivityDesk({
     [jobs, setJobs] = useState<Job[]>([]),
     [job, setJob] = useState<Job | null>(null);
   const [followup, setFollowup] = useState('');
+  const [memory, setMemory] = useState(true);
+  const [followupMemory, setFollowupMemory] = useState(true);
+  const [regenerateMemory, setRegenerateMemory] = useState(true);
   const [followupWeb, setFollowupWeb] = useState(false);
   const [regenerateWeb, setRegenerateWeb] = useState(false);
   const [reasoning, setReasoning] = useState<Record<string, ReasoningChoice>>({});
@@ -385,7 +400,8 @@ export function ActivityDesk({
   }
   const [kind, setKind] = useState('chat'),
     [prompt, setPrompt] = useState(''),
-    [ids, setIds] = useState(selected),
+    [activityIds, setActivityIds] = useState(selected),
+    [chatIds, setChatIds] = useState(explicitSelection ? selected : []),
     [extra, setExtra] = useState<string[]>([]);
   const [attachments, setAttachments] = useState<{ id: string; name: string }[]>([]),
     [linked, setLinked] = useState(false);
@@ -395,6 +411,8 @@ export function ActivityDesk({
   const selectionRef=useRef<ActivityLocation|null>(null);
   const openGeneration=useRef(0);
   const navigation = useRef(0);
+  const ids = kind === 'chat' ? chatIds : activityIds;
+  const setIds = kind === 'chat' ? setChatIds : setActivityIds;
   const doing = useRef(false);
   const [pending, setPending] = useState(() => listChatSubmissions(sessionStorage, projectId));
   const syncPending = useCallback(() => setPending(listChatSubmissions(sessionStorage, projectId)), [projectId]);
@@ -419,11 +437,13 @@ export function ActivityDesk({
         setFollowup('');
         setFollowupWeb(false);
         setRegenerateWeb(false);
+        setFollowupMemory(true);
+        setRegenerateMemory(true);
       }
       selectionRef.current={id,revision};
       const base = endpoint + '/activities/' + id;
-      const found = await request<Job>(revision ? base+'?revision='+revision : base, { signal });
-      if(ticket!==openGeneration.current)return;
+      const found = await request<Job>(revision ? base+'?revision='+revision : base, {signal, cache:'no-store'});
+      if (ticket !== openGeneration.current || found.id !== id || signal.aborted) return;
       if (!rememberActivity(projectId, {id, revision}, signal)) return;
       setJob(found);
       // 查看历史版本时，不用该版本的状态覆盖活动列表中的当前状态。
@@ -546,7 +566,9 @@ export function ActivityDesk({
           prompt: nextPrompt ?? original.prompt,
           parent_run_id: nextPrompt ? original.id : original.parent_run_id,
           source: original.source,
-          editions: original.editions,
+          editions: original.activity === 'chat'
+            ? Object.fromEntries(original.material_ids.map(id => [id, original.editions[id]]))
+            : original.editions,
           material_ids: original.material_ids,
           tools: original.activity === 'chat'
             ? chatTools(!original.source && (nextPrompt ? followupWeb : regenerateWeb))
@@ -575,13 +597,16 @@ export function ActivityDesk({
       && !spec.attachment_ids.length && !('import_id' in spec && spec.import_id)
       && !original?.tools.includes('web')
       ? sessionReasoning(spec.session_id) : 'auto';
-    const body = effort === 'auto' ? spec : {...spec, reasoning_effort: effort};
+    const body: ActivityDraft = effort === 'auto' ? spec : {...spec, reasoning_effort: effort};
     if (spec.activity === 'chat') {
-      const sent = startChatSubmission(sessionStorage, projectId, body, session);
+      const useMemory = !original ? memory : nextPrompt ? followupMemory : regenerateMemory;
+      const input: ActivityDraft = {...body, activity:'chat', web_requested:spec.tools.includes('web'),
+        ...(useMemory ? {} : {memory:false})};
+      const sent = startChatSubmission(sessionStorage, projectId, input, session);
       syncPending();
-      if (!original) setExtra([]);
-      else if (nextPrompt) setFollowupWeb(false);
-      else setRegenerateWeb(false);
+      if (!original) { setExtra([]); setMemory(true); }
+      else if (nextPrompt) { setFollowupWeb(false); setFollowupMemory(true); }
+      else { setRegenerateWeb(false); setRegenerateMemory(true); }
       await sendChat(sent);
     } else {
       const created = await repeatablePost<RunPage>(endpoint + '/runs/activity', body);
@@ -650,7 +675,7 @@ export function ActivityDesk({
   const canCancel = isChat || actions
     ? actionsReady && (actions ? actions.includes('cancel') : oldCanCancel)
     : oldCanCancel;
-  const canAnswer = actionsReady && (!controls || controls.allowed_actions.includes('answer'));
+  const canAnswer = actionsReady && !controls?.pending && (!controls || controls.allowed_actions.includes('answer'));
   return (
     <section>
       <h2>学习活动与作品</h2>
@@ -713,10 +738,11 @@ export function ActivityDesk({
             </label>
           ))}
         </fieldset>
+        {kind === 'chat' && chat && <ChatChoice label="本轮允许使用记忆" checked={memory} onChange={setMemory} />}
         {kind === 'chat' && chat && (chatWebAvailable ? <>
-          <ChatWebChoice label="本轮允许网页检索" checked={extra.includes('web')}
+          <ChatChoice label="本轮允许网页检索" checked={extra.includes('web')}
             onChange={selected => setExtra(selected ? ['web'] : [])} />
-          <p>勾选后，搜索服务只会收到本轮问题。</p>
+          <p>按设置中的联网范围，搜索服务会收到公开搜索词，阅读网页时目标网站会收到访问请求。</p>
         </> : <p>当前未配置网页检索，仍可使用本地材料问答。</p>)}
         {kind !== 'chat' && allowed?.tools
           .filter((t) => t !== 'materials')
@@ -796,6 +822,16 @@ export function ActivityDesk({
                 : isChat && progress?.reason === 'external_result_unknown' ? '请求可能已被处理，系统不会自动重发'
                 : isChat && progress?.reason === 'capability_changed' ? '当前服务无法继续这次执行'
                 : undefined} />
+            {isChat && <ToolProgress key={job.id} base={endpoint} runId={job.id} status={progress?.has_more ? null : controls}
+              ready={!!actionsReady && !busy && !canceling} refresh={reconnect} />}
+            {isChat && job.retrieval && <ChatRetrieval key={'retrieval-' + job.id} project={projectId}
+              turnId={job.id} trace={job.retrieval} state={job.workflow_state ?? 'completed'} reason={job.reason}
+              editions={job.editions} onOpen={async () => {
+                if (selectionRef.current?.id !== job.id) return;
+                const fresh = await open(job.id, selectionRef.current.revision);
+                if (fresh) reconnect();
+                return fresh;
+              }} />}
             {isChat && progress?.state === 'canceled' && (
               <p>取消后不会显示迟到的回答。已发出的模型请求仍可能产生用量，可刷新进度核对回执。</p>
             )}
@@ -817,8 +853,11 @@ export function ActivityDesk({
             )}
 
             <button onClick={() => void run(async()=>{reconnect();await open(job.id,selectionRef.current?.revision);})}>刷新进度</button>
+            {job.activity === 'chat' && !job.source && (
+              <ChatChoice label="重新生成时允许使用记忆" checked={regenerateMemory} onChange={setRegenerateMemory} />
+            )}
             {job.activity === 'chat' && !job.source && chatWebAvailable && (
-              <ChatWebChoice label="重新生成时允许网页检索" checked={regenerateWeb} onChange={setRegenerateWeb} />
+              <ChatChoice label="重新生成时允许网页检索" checked={regenerateWeb} onChange={setRegenerateWeb} />
             )}
             {needsReconciliation && <p>重新生成会发起新请求，可能再次产生用量。</p>}
             <button onClick={() => void run(() => start(job))}>重新生成一份</button>
@@ -828,8 +867,9 @@ export function ActivityDesk({
                   继续追问
                   <input value={followup} onChange={(e) => setFollowup(e.target.value)} />
                 </label>
+                {!job.source && <ChatChoice label="本次追问允许使用记忆" checked={followupMemory} onChange={setFollowupMemory} />}
                 {!job.source && chatWebAvailable && (
-                  <ChatWebChoice label="本次追问允许网页检索" checked={followupWeb} onChange={setFollowupWeb} />
+                  <ChatChoice label="本次追问允许网页检索" checked={followupWeb} onChange={setFollowupWeb} />
                 )}
                 {reasoningEfforts.length > 0 && !job.attachment_ids.length && !job.import_id
                   && !job.tools.includes('web')

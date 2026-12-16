@@ -6,9 +6,9 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from zhibu.app import create_app
-from zhibu.backup import restore_backup
-from zhibu.db import connect
+from study_route.app import create_app
+from study_route.backup import restore_backup
+from study_route.db import connect
 
 FIXTURE = Path(__file__).parent / "fixtures/turn_runtime_0357510.zip"
 PID = "1fe6cea72b49461da1b91e4e219edde4"
@@ -16,6 +16,17 @@ STUDY = "670e93803ffc4c85a5d5e93c00606b36"
 ACTIVITY = "33e427a254c04a57b802265042cde5e8"
 URL = "/api/projects/" + PID
 BASE = "http://127.0.0.1:8787"
+
+
+def restore_legacy_fixture(tmp_path):
+    restore_backup(FIXTURE, tmp_path)
+    with closing(connect(tmp_path)) as db, db:
+        from library_fixture import mark_project_materials
+
+        mark_project_materials(db)
+        from study_route.source_library import catalog
+
+        catalog.bootstrap(db)
 
 
 def legacy_data(db, columns):
@@ -30,7 +41,7 @@ def legacy_data(db, columns):
 def test_new_admission_cannot_take_a_legacy_send_key(tmp_path):
     from test_runtime_kernel import REQUEST, app, finish
 
-    restore_backup(FIXTURE, tmp_path)
+    restore_legacy_fixture(tmp_path)
     with TestClient(app(tmp_path, finish), base_url=BASE) as c:
         new = "/api/v2/projects/" + PID
         before = c.get(URL + "/runs/activity/" + ACTIVITY).raise_for_status().json()
@@ -44,7 +55,7 @@ def test_new_admission_cannot_take_a_legacy_send_key(tmp_path):
 
 @pytest.mark.parametrize("with_conversation", [False, True])
 def test_old_library_receipts_and_history_survive_repeat_upgrade(tmp_path, with_conversation):
-    restore_backup(FIXTURE, tmp_path)
+    restore_legacy_fixture(tmp_path)
     with closing(connect(tmp_path)) as db, db:
         if with_conversation:
             # Candidate's extra foreign key exercises upgrading a DB with an existing consumer.

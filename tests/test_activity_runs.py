@@ -11,8 +11,8 @@ from test_app import api
 from test_quiz_workflow import TEXT, setup_quiz
 from test_solve_research import Writer
 
-from zhibu.agent.runtime import OpenAICompatibleModel
-from zhibu.db import connect
+from study_route.agent.runtime import OpenAICompatibleModel
+from study_route.db import connect
 
 
 def observed(client, endpoint, state):
@@ -98,12 +98,7 @@ def test_actual_http_usage_survives_failed_validation_retry_and_canceled_late_ou
         else:
             entered.set()
             assert release.wait(10)
-            raw = json.dumps(
-                {
-                    "text": "late output",
-                    "sources": [{"passage_id": context["passages"][0]["id"], "quote": TEXT}],
-                }
-            )
+            raw = json.dumps({"steps": ["late output"]})
         return httpx.Response(
             200,
             json={
@@ -119,7 +114,7 @@ def test_actual_http_usage_survives_failed_validation_retry_and_canceled_late_ou
         url, quiz = setup_quiz(client)
         spec = dict(
             request_id="meter",
-            activity="chat",
+            activity="solve",
             prompt="private index prompt",
             material_ids=quiz["material_ids"],
         )
@@ -265,7 +260,7 @@ def test_expired_claim_cannot_publish_after_reporting_interruption_without_a_tak
 
     entered, finish = Event(), Event()
 
-    class Slow(ActivityAuthor):
+    class Slow(Writer):
         def compose(self, **kw):
             entered.set()
             assert finish.wait(10)
@@ -275,7 +270,7 @@ def test_expired_claim_cannot_publish_after_reporting_interruption_without_a_tak
         url, quiz = setup_quiz(client)
         spec = dict(
             request_id="expired",
-            activity="chat",
+            activity="solve",
             prompt="private",
             material_ids=quiz["material_ids"],
         )
@@ -302,8 +297,7 @@ def test_expired_claim_cannot_publish_after_reporting_interruption_without_a_tak
         assert replies[0].status_code == 409
         assert client.get(endpoint).json() == interrupted
         assert client.get(legacy).json()["output"] == {}
-        with closing(connect(tmp_path)) as db:
-            assert list(db.execute("SELECT run_id FROM chat_epochs WHERE run_id=?", (job,))) == []
+        assert client.get(url).json()["turns"] == []
 
 
 def test_old_report_without_usable_sources_replays_only_its_verifiable_state(tmp_path):
@@ -364,7 +358,7 @@ def test_cancel_between_research_tools_stops_the_next_provider_and_author(tmp_pa
 
     from fastapi.testclient import TestClient
 
-    from zhibu.app import create_app
+    from study_route.app import create_app
 
     entered, release = Event(), Event()
     calls = []
@@ -409,7 +403,7 @@ def test_cancel_between_research_tools_stops_the_next_provider_and_author(tmp_pa
 
 
 def test_legacy_advance_between_automatic_steps_does_not_strand_the_queue(tmp_path, monkeypatch):
-    from zhibu.activities import jobs
+    from study_route.activities import jobs
 
     entered, release, worker_done = Event(), Event(), Event()
     original = jobs.drive
@@ -448,8 +442,8 @@ def test_queued_run_reports_revoked_permission_and_rejects_out_of_range_cursor(
 ):
     from fastapi.testclient import TestClient
 
-    from zhibu.activities import jobs
-    from zhibu.app import create_app
+    from study_route.activities import jobs
+    from study_route.app import create_app
 
     enabled = {"solve"}
     original = jobs.drive
@@ -489,7 +483,7 @@ def test_queued_run_reports_revoked_permission_and_rejects_out_of_range_cursor(
 def test_orphaned_automatic_queue_requires_retry_after_dispatch_lease_expires(
     tmp_path, monkeypatch
 ):
-    from zhibu.activities import jobs
+    from study_route.activities import jobs
 
     with api(tmp_path, Writer()) as c:
         url, quiz = setup_quiz(c)
@@ -544,7 +538,7 @@ def test_old_confirmation_continues_an_automatically_run_book(tmp_path):
 
 
 def test_legacy_advance_cannot_restart_an_automatic_failure_without_explicit_retry(tmp_path):
-    from zhibu.agent.model import ModelUnavailable
+    from study_route.agent.model import ModelUnavailable
 
     class Flaky(Writer):
         available = False
@@ -581,20 +575,20 @@ def test_legacy_advance_cannot_restart_an_automatic_failure_without_explicit_ret
         assert observed(c, endpoint, "completed")["has_checkpoint"]
 
 
-def test_revoked_activity_does_not_publish_the_returning_chat_reply(tmp_path):
+def test_revoked_activity_does_not_publish_the_returning_solve_plan(tmp_path):
     from fastapi.testclient import TestClient
 
-    from zhibu.app import create_app
+    from study_route.app import create_app
 
     entered, release = Event(), Event()
 
-    class Delayed(ActivityAuthor):
+    class Delayed(Writer):
         def compose(self, **kw):
             entered.set()
             assert release.wait(8)
             return super().compose(**kw)
 
-    enabled = {"chat"}
+    enabled = {"solve"}
     app = create_app(tmp_path, Delayed(), enabled_activities=enabled, research_sources={})
     with TestClient(app, base_url="http://localhost") as c:
         url, quiz = setup_quiz(c)
@@ -603,7 +597,7 @@ def test_revoked_activity_does_not_publish_the_returning_chat_reply(tmp_path):
             url,
             dict(
                 request_id="revoked-late",
-                activity="chat",
+                activity="solve",
                 prompt="private index",
                 material_ids=quiz["material_ids"],
             ),
@@ -624,7 +618,7 @@ def test_stopped_diagram_does_not_start_a_local_render_after_model_returns(tmp_p
 
     from test_learning_media import MediaAuthor
 
-    from zhibu.activities import media
+    from study_route.activities import media
 
     entered, finish, rendered = Event(), Event(), Event()
 
@@ -657,3 +651,65 @@ def test_stopped_diagram_does_not_start_a_local_render_after_model_returns(tmp_p
             finish.set()
         assert request.result().status_code == 409
         assert not rendered.is_set() and c.get(legacy + "/file").status_code == 404
+
+
+def test_chat_disabled_at_startup_rejects_new_work(tmp_path, monkeypatch):
+    from chat_activity_client import chat_client, prepare_chat
+    from test_chat_tool_planning import ModelScript, answer_plan
+
+    url, _ = prepare_chat(tmp_path)
+    script = ModelScript(answer_plan)
+    monkeypatch.setenv("ZHIBU_ACTIVITIES", "book")
+    with chat_client(tmp_path, url, script=script) as c:
+        capabilities = c.get(url + "/capabilities").raise_for_status().json()
+        assert next(cap["enabled"] for cap in capabilities if cap["name"] == "chat") is False
+        response = c.post(
+            url + "/runs/activity",
+            json=dict(activity="chat", request_id="disabled", prompt="Synthetic general question"),
+        )
+        assert response.status_code == 403, response.text
+        assert c.get(url + "/activities").raise_for_status().json() == []
+        assert script.stages == []
+
+
+def test_cancel_inflight_chat_does_not_publish_returning_answer(tmp_path, monkeypatch):
+    from chat_activity_client import chat_client, prepare_chat
+    from test_chat_tool_planning import ModelScript, answer_plan
+
+    from study_route.runtime.service import TurnService
+
+    url, _ = prepare_chat(tmp_path)
+    entered, release, settled = Event(), Event(), Event()
+    finish = TurnService.finish
+
+    def observe_finished(service, claim, result):
+        value = finish(service, claim, result)
+        settled.set()
+        return value
+
+    monkeypatch.setattr(TurnService, "finish", observe_finished)
+
+    def answer(packet):
+        entered.set()
+        assert release.wait(8)
+        return {"text": "CANCELED-ANSWER", "citations": []}
+
+    script = ModelScript(answer_plan, answer=answer)
+    with chat_client(tmp_path, url, script=script) as c:
+        run = submit(
+            c,
+            url,
+            dict(activity="chat", request_id="canceled", prompt="Synthetic general question"),
+        )
+        try:
+            assert entered.wait(5)
+            stopped = c.post(run + "/cancel").raise_for_status().json()
+            assert stopped["state"] == "canceled"
+        finally:
+            release.set()
+        assert settled.wait(5)
+        page = observed(c, run, "canceled")
+        assert page["last_seq"] == stopped["last_seq"]
+        assert not c.get(run.replace("/runs/activity/", "/activities/")).json()["output"]
+        assert c.get(url).json()["turns"] == []
+        assert script.stages == ["decide"]

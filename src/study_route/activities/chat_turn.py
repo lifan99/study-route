@@ -1,0 +1,1559 @@
+"""Ordinary chat chooses bounded actions. The runtime owns every dispatch, receipt and publication."""
+
+import hashlib
+import json
+import re
+import sqlite3
+from collections.abc import Callable
+from contextlib import closing
+from dataclasses import dataclass, field, replace
+from functools import partial
+from typing import Literal, Protocol
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from study_route.agent import vision as page_vision
+from study_route.agent.completion import Review
+from study_route.agent.native import unique_fields
+from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
+from study_route.agent.turn_gateway import ModelFailure
+from study_route.materials import library, turn_evidence
+from study_route.runtime import corrections
+from study_route.runtime.contracts import (
+    Conflict,
+    Denied,
+    Publication,
+    ReasoningEffort,
+    StepInput,
+    Submission,
+)
+from study_route.runtime.gateway import Execution, Failure, Outcome
+from study_route.runtime.tool_budget import (
+    CHAT_LIMITS,
+    NATIVE_TOOL_PROTOCOL,
+)
+from study_route.source_library import scope
+from study_route.tools import (
+    BindContext,
+    BoundTool,
+    ToolCatalog,
+    ToolConfigurationError,
+    TurnView,
+)
+from study_route.workspace_files import store as file_store
+
+from . import chat_context, chat_evidence, chat_web, tool_scope, tool_steps
+from .chat_support import (
+    SupportReview,
+    answer_claims,
+    claims_file_content,
+    matches_evidence,
+    supported_claims,
+)
+from .research import Provider
+from .turn_tools import TurnGateway
+
+CHAT_STAGE_OUTPUT_TOKENS = CHAT_LIMITS.stage_output_tokens
+TOOL_PLAN_NAMESPACE = "zhibu.chat.tool-plan"
+TOOL_PLAN_ROUTE_PREFIX = "toolplan-"
+
+
+def tool_execution_route(model_route: object, protocol: int) -> str:
+    """Derive a namespaced route only from the operator model route and fixed revision.
+
+    Credentials, consent, budgets, visible-tool lists and registration order are
+    intentionally absent. A missing or disabled model route cannot gain eligibility.
+    """
+    if (
+        type(protocol) is not int
+        or not 1 <= protocol <= 1_000_000
+        or not isinstance(model_route, str)
+        or not model_route.strip()
+        or model_route == "disabled"
+    ):
+        raise ToolConfigurationError("工具规划协议缺少可验证的模型执行路由")
+    identity = f"{TOOL_PLAN_NAMESPACE}:{protocol}:{model_route}"
+    return TOOL_PLAN_ROUTE_PREFIX + hashlib.sha256(identity.encode()).hexdigest()
+
+
+_WEB_NO_EVIDENCE = "本轮未能取得可核对的网页内容。可以换个公开链接或稍后再试。"
+_PAGE_MISSING = "无法读取指定页。请核对文件和页码，或在资料库中打开原件。"
+_PAGE_NO_TEXT = "指定页没有可核对的文字。可以尝试看图或在资料库中打开原件。"
+_MISSING = "当前可核对的依据不足，无法确认所问内容。可以补充原文或缩小问题范围。"
+_UNSUPPORTED = "这份回答的引句或结论未能通过原文核对，暂时无法确认。"
+_ANSWER_INVALID = "回答格式未通过检查，暂不展示结论。"
+_REVIEW_INVALID = "回答未能通过核验，暂不展示结论。"
+_PARTIAL = "其余部分在当前资料中缺少可核对的依据。"
+_UNREAD = "部分文件未能读取，相关内容尚未核实。"
+_WEB_PARTIAL = "其余部分在网页摘要中缺少可核对的依据。"
+_WEB_LIMITS = {
+    "web_search_not_allowed": "这轮没有可用于网页检索的公开关键词。可以另发一条只包含公开信息的问题。",
+    "web_search_revoked": "聊天的网页检索授权已变更，这轮不再使用网页结果。",
+    "web_search_unavailable": "网页检索服务暂不可用，本轮未获得可核对的网页结果。",
+    "web_search_empty": "本次网页检索没有找到可核对的摘要。可以换个问法，或补充原文。",
+}
+
+
+class ChatStageModel(Protocol):
+    enabled: bool
+    route_id: str
+
+    def decide(self, packet: dict, **kwargs) -> dict: ...
+
+    def stage(
+        self,
+        stage: str,
+        packet: dict,
+        *,
+        max_tokens: int,
+        before_send: Callable[[], None],
+        on_usage: Callable[[dict[str, int]], None],
+        reasoning_effort: ReasoningEffort | None = None,
+    ) -> dict: ...
+
+
+class _StageData(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+
+
+class _NativeDraft(_StageData):
+    kind: Literal["answer"] = "answer"
+    text: str = Field(min_length=1, max_length=2000)
+    citations: list[chat_evidence.Citation] = Field(max_length=5)
+    partial: bool = False
+    review: Review | None = None
+
+
+def _validated(stage: str, raw: dict, packet: dict) -> dict:
+    """Accept only a final answer or the separate citation review."""
+    if stage not in ("answer", "verify") or packet.get("tool_protocol") != NATIVE_TOOL_PROTOCOL:
+        raise Failure("model_output_invalid")
+    if stage == "answer" and raw == {"kind": "insufficient"}:
+        return raw
+    schema = _NativeDraft if stage == "answer" else SupportReview
+    try:
+        result = schema.model_validate(raw).model_dump()
+    except ValidationError:
+        raise Failure("model_output_invalid", stage=f"{stage}_shape") from None
+    return result
+
+
+@dataclass(frozen=True)
+class ChatGateway(TurnGateway):
+    """Use existing source authority and citation validation for every ordinary-chat stage."""
+
+    model: ChatStageModel | None = field(default=None, repr=False)
+    web_provider: Provider | None = field(default=None, repr=False)
+    web_accepting: bool = False
+    vision: page_vision.Vision | None = field(default=None, repr=False)
+    stage_output_tokens: int = CHAT_STAGE_OUTPUT_TOKENS
+    # Aggregate output ceiling applies even if a task uses all eight calls.
+    turn_output_tokens: int = 6 * CHAT_STAGE_OUTPUT_TOKENS
+    max_model_calls: int = 8
+    max_searches: int = 2
+    open_admission: bool = False
+    shared_demo: bool = False
+    all_model_projects: bool = False
+    private_input_projects: frozenset[str] = frozenset()
+    tool_catalog: ToolCatalog | None = field(default=None, repr=False)
+
+    def __post_init__(self):
+        super().__post_init__()
+        object.__setattr__(self, "limits", self.limits.restricted_by(CHAT_LIMITS))
+        if self.tool_catalog is not None:
+            if self.model is None:
+                raise ToolConfigurationError("工具规划协议需要已启用的模型路由")
+            route = tool_execution_route(
+                getattr(self.model, "route_id", None), NATIVE_TOOL_PROTOCOL
+            )
+            object.__setattr__(self, "route_id", route)
+
+    @property
+    def native_tools(self):
+        from study_route.agent.chat_model import supports_native
+
+        model = self.model
+        return bool(
+            model
+            and supports_native(
+                model.route_id, getattr(model, "model", ""), getattr(model, "config_revision", "")
+            )
+        )
+
+    def model_project(self, pid):
+        return self.all_model_projects or pid in self.allowed_projects
+
+    def admits_project(self, pid):
+        return self.open_admission or self.model_project(pid)
+
+    def dispatch_blocker(self, pid, editions):
+        if not self.model_project(pid):
+            return "egress_denied"
+        return super().dispatch_blocker(
+            pid, {} if isinstance(editions, library.LibraryEditions) else editions
+        )
+
+    @property
+    def legacy_library_route(self):
+        """The protocol-2 route for this exact operator-installed recipient."""
+        return tool_execution_route(self.model.route_id, 2)
+
+    @property
+    def history_routes(self):
+        """Never use a historical route to claim, resume or send a turn."""
+        return self.legacy_library_route, tool_execution_route(self.model.route_id, 3)
+
+    def guard(self, db, pid, tid, *, check_memory=True, action="read"):
+        verified, _ = self.checked_sources(db, pid, tid, check_memory=check_memory, action=action)
+        return verified
+
+    def _pre_scope_history(self, db, pid, tid):
+        """Only positively identified pre-grant records can use the local legacy reader."""
+        row = db.execute(
+            """SELECT t.capability_version,g.route_id,
+                      CASE WHEN json_valid(c.checkpoint)
+                           THEN json_extract(c.checkpoint,'$.tool_protocol') END
+                 FROM runtime_turns t JOIN runtime_gateway_scopes g ON g.turn_id=t.id
+                 LEFT JOIN runtime_calls c ON c.turn_id=t.id AND c.step='plan.0' AND c.state='completed'
+                WHERE t.id=? AND t.project_id=? AND t.capability='chat'
+                  AND NOT EXISTS(SELECT 1 FROM agent_task_turns WHERE turn_id=t.id)""",
+            (tid, pid),
+        ).fetchone()
+        if not row:
+            return False
+        version, route, protocol = row
+        if not isinstance(route, str) or not route:
+            return False
+        if version == 1:
+            return not route.startswith(TOOL_PLAN_ROUTE_PREFIX) and protocol is None
+        if version != 2 or route in (self.route_id, self.history_routes[1]):
+            return False
+        # V2 also allowed local source-free history after operator configuration
+        # changed. Its old model route is opaque, so require the first receipt.
+        return (route == self.legacy_library_route and protocol is None) or (
+            route.startswith(TOOL_PLAN_ROUTE_PREFIX) and protocol == 2
+        )
+
+    def checked_sources(self, db, pid, tid, *, check_memory=True, action="read"):
+        """Return editions and the persisted authority used to verify this turn."""
+        pinned = None
+        policy = self.library_policy(db, pid)
+        if action != "history" or not self._pre_scope_history(db, pid, tid):
+            pinned = tool_scope.pin(db, pid, tid, self.model.route_id)
+            if pinned.demo != self.shared_demo:
+                raise Failure("scope_changed")
+            if pinned.route != self.route_id:
+                if action != "history" or pinned.route != self.history_routes[1]:
+                    raise Failure("scope_changed")
+                policy = replace(policy, route=pinned.route)
+            ctx, verified = tool_scope.checked(
+                db,
+                pinned,
+                action,
+                () if action == "history" else tool_scope.dependencies(db, tid),
+                policy=policy,
+                web_route=self.web_route,
+                web_fetch=self.web_fetch_available,
+            )
+            if action in (
+                "send",
+                "resume",
+                "publish",
+            ):
+                from . import learning_handoff
+
+                learning_handoff.require_live(db, tid)
+            if blocked := self.dispatch_blocker(
+                pid, verified if verified is not None else ctx["editions"]
+            ):
+                raise Failure(blocked)
+        else:
+            # V2 snapshots had no tool scope. Only local history may open them.
+            policy = replace(policy, route=self.legacy_library_route)
+            ctx, verified = chat_context.checked_context(
+                db, pid, tid, check_memory=check_memory, policy=policy
+            )
+            if "tool_scope" in ctx:
+                raise Failure("scope_changed")
+        if (
+            ctx.get("attachments") or ctx.get("external_conversation")
+        ) and pid not in self.private_input_projects:
+            raise Failure("egress_denied")
+
+        if ctx.get("library_pin"):
+            if (
+                ctx["library_pin"].get("vision") != policy.vision
+                and db.execute(
+                    "SELECT 1 FROM runtime_calls WHERE turn_id=? AND step GLOB 'vision.*'", (tid,)
+                ).fetchone()
+            ):
+                raise Failure("scope_changed")
+            return verified, pinned
+        return None, pinned
+
+    def refresh_materials(self, db, task):
+        from . import task_inputs
+
+        pid, tid = task["project_id"], task["current_turn_id"]
+        if editions := self._refreshed_editions(db, pid, tid):
+            return editions, task_inputs.reusable_passages(db, task, editions)
+        return None
+
+    def _refreshed_editions(self, db, pid, tid):
+        """Only an explicit resume can follow replacements within the same library grant."""
+        frozen = scope.load_pin(db, pid, tid)
+        if not frozen or not frozen.editions:
+            return None
+        try:
+            current = scope.refresh(db, frozen)
+            if current.editions == frozen.editions:
+                return None
+            ctx, verified = chat_context.checked_context(
+                db, pid, tid, policy=self.library_policy(db, pid), purpose="resume"
+            )
+            if ctx.get("source") or verified != frozen.editions:
+                raise Failure("scope_changed")
+            return current.editions
+        except (scope.ScopeChanged, Failure) as exc:
+            raise Conflict("资料范围已改变，请核对并重新授权") from exc
+
+    def library_policy(self, db, pid):
+        return scope.Policy(
+            tool_scope.status(db, pid, self)["enabled"],
+            self.route_id,
+            page_vision.identity(db, self.vision),
+        )
+
+    def available_reasoning(self, project_id: str) -> tuple[ReasoningEffort, ...]:
+        if not self.model_project(project_id):
+            return ()
+        return getattr(self.model, "reasoning_efforts", ())
+
+    def pin(self, db: sqlite3.Connection, pid: str, req: Submission) -> dict[str, str]:
+        if (
+            req.reasoning_effort is not None
+            and req.reasoning_effort not in self.available_reasoning(pid)
+        ):
+            raise Denied("当前对话模型不支持所选思考档位")
+        if req.recipient_revision is not None or req.selection:
+            status = tool_scope.status(db, pid, self)
+            if status["revision"] != req.recipient_revision or not status["enabled"]:
+                raise Conflict("请重新核对本任务的接收方")
+        if req.selection and (
+            not req.session_id
+            or not req.selection.mode
+            or req.source
+            or req.attachment_ids
+            or req.import_id
+            or req.parent_run_id
+            or req.material_ids
+            or req.question_id
+            or (not req.materials_requested and req.selection.mode != "none")
+        ):
+            raise Conflict("任务许可与当前聊天来源不一致")
+        if req.source and (req.attachment_ids or req.import_id):
+            raise Denied("阅读器选段只允许原版原段")
+        if not tool_scope.status(db, pid, self)["enabled"] and (
+            req.source
+            or req.attachment_ids
+            or req.import_id
+            or req.material_ids
+            or req.question_id
+            or req.parent_run_id
+        ):
+            raise Denied("请先核对聊天模型接收方并授权私人来源")
+        explicit = super().pin(db, pid, req)
+        if (
+            req.web_requested
+            and not chat_context.chat_settings.web_grant(
+                db, route=self.web_route, fetch=self.web_fetch_available
+            ).available
+        ):
+            raise Denied("本轮网页检索未获许可")
+        if req.attachment_ids or req.import_id:
+            if pid not in self.private_input_projects:
+                raise Denied("该项目未授权将临时附件或导入对话发给聊天模型")
+        if (
+            not req.materials_requested
+            or req.material_ids
+            or req.source
+            or req.attachment_ids
+            or req.import_id
+            or not req.session_id
+        ):
+            return explicit
+        policy = self.library_policy(db, pid)
+        try:
+            frozen = scope.pin(db, pid, req.session_id, policy, choice=req.selection)
+        except turn_evidence.ScopeChanged:
+            raise Conflict("请选择会话许可范围内的资料库") from None
+        if not frozen.grants:
+            return explicit
+        return scope.check(db, frozen, policy, "read")
+
+    def read(self, db, pid, editions, refs, *, for_model):
+        passages = super().read(db, pid, editions, refs, for_model=for_model)
+        if for_model and isinstance(editions, library.LibraryEditions):
+            for passage in passages:
+                passage["library_location"] = {
+                    key: passage[key] for key in ("material_id", "version", "page")
+                }
+        return passages
+
+    def read_scope(self, db, pid, tid, editions):
+        # pin() excludes reader selections from library turns. The host already
+        # verified this scope in the current transaction.
+        if isinstance(editions, library.LibraryEditions):
+            return editions, None
+        source = chat_context.load(db, pid, tid)["source"]
+        if source is None:
+            return editions, None
+        mid = source["material_id"]
+        return {mid: editions[mid]}, source["passage_id"]
+
+    @property
+    def web_route(self) -> str | None:
+        return chat_web.route(self.web_provider) if self.web_accepting else None
+
+    @property
+    def web_fetch_available(self) -> bool:
+        return bool(self.web_accepting and self.tool_catalog and self.tool_catalog.get("web_fetch"))
+
+    def public_web(self, frozen: dict) -> bool:
+        """Only a host-pinned expanded grant may continue past one summary."""
+        return (frozen.get("web") or {}).get("mode") == "public"
+
+    def web_authorized(self, db: sqlite3.Connection, pid: str, tid: str) -> bool:
+        if (
+            not self.model_project(pid)
+            or not (self.web_route or self.web_fetch_available)
+            or self.dispatch_blocker(pid, {}) is not None
+        ):
+            return False
+        try:
+            authority = tool_scope.pin(db, pid, tid, self.model.route_id)
+            tool_scope.checked(
+                db,
+                authority,
+                "external",
+                (),
+                policy=self.library_policy(db, pid),
+                web_route=self.web_route,
+                web_fetch=self.web_fetch_available,
+            )
+            return True
+        except Failure:
+            return False
+
+    def publish_evidence(self, db, pid, tid, reply, passages) -> Publication:
+        if reply.get("citations"):
+            pinned = tool_scope.pin(db, pid, tid, self.model.route_id)
+            return chat_evidence.publish(db, pinned, reply)
+        return Publication(*self.result(reply, passages))
+
+    def result(self, reply: dict, passages: list[dict]) -> tuple[str, list[dict]]:
+        # These server-authored limitations may be published even when a search returned
+        # passages. A model's uncited prose cannot take that path.
+        if reply.get("kind") == "limitation" and reply["text"] in {
+            _MISSING,
+            _UNREAD,
+            _UNSUPPORTED,
+            _ANSWER_INVALID,
+            _REVIEW_INVALID,
+            *_WEB_LIMITS.values(),
+            page_vision.UNAVAILABLE,
+            _PAGE_MISSING,
+            _PAGE_NO_TEXT,
+            _WEB_NO_EVIDENCE,
+        }:
+            return reply["text"], []
+        # An implicit history may carry a previous source. A general answer chosen for
+        # this prompt sees no old excerpts and cannot acquire a citation to that history.
+        if reply.get("kind") == "general":
+            return super().result(reply, [])
+        return super().result(reply, passages)
+
+
+def _gap(text: str = _MISSING) -> Outcome:
+    return Outcome(
+        reply={"kind": "limitation", "text": text, "citations": []},
+        completion_reason="unverified_evidence" if text == _UNSUPPORTED else "missing_evidence",
+    )
+
+
+def unread() -> Outcome:
+    return Outcome(
+        reply=dict(kind="limitation", text=_UNREAD, citations=[]),
+        completion_reason="partial",
+    )
+
+
+def unverified(reason: str) -> Outcome:
+    """Only a server-selected limitation can end a failed delivery."""
+    text = _ANSWER_INVALID if reason == "answer_shape" else _REVIEW_INVALID
+    return Outcome(
+        reply=dict(kind="limitation", text=text, citations=[]),
+        completion_reason="unverified_evidence",
+    )
+
+
+def _digest(packet: dict) -> str:
+    # Canonical object keys, but preserve all ordered claims, citations and evidence.
+    return hashlib.sha256(json.dumps(packet, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _web_gap(reason: str) -> Outcome:
+    return Outcome(
+        reply={"kind": "limitation", "text": _WEB_LIMITS[reason], "citations": []},
+        completion_reason=reason,
+    )
+
+
+def _eligible_passages(passages: list[dict], context: dict) -> list[dict]:
+    """A click binds to one original paragraph even when other saved references share its edition."""
+    if not context.get("material_required", context["source_required"]):
+        return []
+    if context.get("tool_protocol") == NATIVE_TOOL_PROTOCOL and "passages" in context:
+        visible = {p["id"] for p in context["passages"]}
+        passages = [p for p in passages if p["id"] in visible]
+    selected = context["selected_passage"]
+    if selected is None:
+        return passages
+    return [p for p in passages if p["id"] == selected]
+
+
+def _model_passage(passage: dict) -> dict:
+    visible = {"id": passage["id"], "text": passage["text"][:1600]}
+    visible.update(passage.get("library_location", {}))
+    locator = passage.get("locator") or {}
+    sheet = locator.get("sheet")
+    # A worksheet name can distinguish identical row labels. It is not part of the quote.
+    if locator.get("kind") == "sheet" and isinstance(sheet, str) and sheet.strip():
+        visible["sheet"] = sheet[:120]
+    return visible
+
+
+@dataclass(frozen=True)
+class _ToolHost:
+    catalog: ToolCatalog
+    view: TurnView
+    prompt: str
+    required: bool
+    prior: tuple[BoundTool, ...]
+    results: list[dict]
+    max_local_starts: int
+    web_authorized: bool
+    authorized: Callable[[sqlite3.Connection], bool] | None
+
+    max_actions: int = 12
+    max_external: int = 1
+    public_web: bool = False
+    public_sources: chat_web.PublicSources | None = None
+
+    def bind_context(self) -> BindContext:
+        return BindContext(
+            view=self.view,
+            prompt=self.prompt,
+            prior=self.prior,
+            max_local_starts=self.max_local_starts,
+            max_actions=self.max_actions,
+            max_external=self.max_external,
+            reuse_reads=True,
+            authorized=self.authorized,
+            public_sources=self.public_sources,
+        )
+
+
+def _web_authorized_now(execution: Execution) -> bool:
+    authorizer = getattr(execution.ports, "web_authorized", None)
+    if authorizer is None:
+        return False
+    try:
+        with closing(execution.open_db()) as db:
+            db.execute("BEGIN")
+            return bool(authorizer(db, execution.pid, execution.tid))
+    except Failure:
+        return False
+
+
+def _tool_view(
+    frozen: dict,
+    state,
+    searches: list[str],
+    prior: tuple[BoundTool, ...],
+    required: bool,
+    clarification: dict | None,
+    round_number: int,
+    web_authorized: bool,
+    public_web: bool,
+) -> TurnView:
+    remaining = max(0, state.remaining_searches)
+    has_web = any(item.channel == "external" for item in prior)
+    neutral_question = None
+    if frozen.get("question") is not None:
+        from .jobs import request_clarification
+
+        _, neutral = request_clarification()
+        neutral_question = neutral["text"]
+    return TurnView(
+        round=round_number,
+        source_required=required,
+        has_fixed_source=bool(frozen.get("source")),
+        has_library=bool(frozen.get("library_ids")),
+        material_count=len(state.editions),
+        history_count=len(frozen.get("history", [])),
+        previous_quote_count=len(frozen.get("previous_quotes", [])),
+        searches=tuple(searches),
+        remaining_searches=remaining,
+        may_search_local=(bool(state.editions) and not frozen.get("source") and remaining > 0),
+        may_resume_learning=bool(
+            (frozen.get("tool_scope") or {}).get("private")
+            and not frozen["tool_scope"].get("demo")
+            and not frozen.get("source")
+        ),
+        may_use_memory=(frozen.get("tool_scope") or {}).get("memories") is not None,
+        may_use_files=bool(
+            (frozen.get("tool_scope") or {}).get("files") and not frozen.get("source")
+        ),
+        may_fetch_web=bool(
+            public_web
+            and web_authorized
+            and not frozen.get("source")
+            and (frozen.get("web") or {}).get("fetch")
+        ),
+        may_search_web=bool((frozen.get("web") or {}).get("route"))
+        and (
+            (public_web and web_authorized and not frozen.get("source"))
+            or (
+                bool(frozen.get("web"))
+                and not frozen.get("editions")
+                and not frozen.get("source")
+                and not required
+                and not searches
+                and clarification is None
+                and round_number == 0
+                and not has_web
+                and web_authorized
+            )
+        ),
+        web_authorized=web_authorized,
+        clarification=clarification is not None,
+        has_prior_web=has_web,
+        neutral_question=neutral_question,
+    )
+
+
+def _stage(
+    execution: Execution,
+    step: str,
+    stage: str,
+    context: dict,
+    *,
+    max_tokens: int,
+    reasoning_effort: ReasoningEffort | None,
+    parents: tuple[str, ...],
+    goal: dict,
+    repair: dict | None = None,
+    correction_keys: tuple[str, ...] = (),
+) -> dict:
+    sent_digest = None
+
+    def review_packet(passages):
+        # Send bounded original text, its identity and, for a table, the sheet name.
+        # Review sees the same authorized window as the writer, in first-hit order.
+        shown = _eligible_passages(passages, context)
+        packet = context | {"passages": [_model_passage(p) for p in shown]}
+        # A live paragraph can contain several valid sentences. Identify the one originally
+        # published only if that exact slice is in the current authorized model window.
+        saved_quotes = packet.pop("previous_quotes", [])
+        by_id = {p["id"]: p["text"] for p in packet["passages"]}
+        previous = [q for q in saved_quotes if q["quote"] in by_id.get(q["passage_id"], "")]
+        if previous and context["source_required"]:
+            packet["previous_quotes"] = previous
+        packet = tool_steps.fit_packet(packet, stage)
+        if not chat_evidence.in_window(packet, packet["citations"]):
+            raise Failure("uncited_answer")
+
+        if len(encode_context(packet)) > MAX_CONTEXT_CHARS:
+            raise Failure("model_input_budget_exhausted")
+        return packet
+
+    def invoke(passages, *, max_tokens, before_send, on_usage):
+        nonlocal sent_digest
+        model = execution.ports.model
+        if model is None:
+            raise Failure("model_disabled")
+        packet = review_packet(passages)
+        sent_digest = _digest(packet)
+        if repair is not None and repair["review_digest"] != sent_digest:
+            raise Failure("scope_changed")
+
+        def record(db):
+            tool_steps.record_inputs(db, execution.tid, step, packet, parents=parents)
+
+        def invalid(stage, reason):
+            # No unchecked verdicts survive. Coverage and syntax are the same
+            # single opportunity for this answer, even after process recovery.
+            return dict(
+                review_error=stage,
+                review_digest=sent_digest,
+                issue=dict(stage=stage, reason=reason, used=int(repair is not None)),
+            )
+
+        try:
+            reply = model.stage(
+                stage,
+                packet if repair is None else packet | {"repair_review": repair["review_error"]},
+                max_tokens=max_tokens,
+                before_send=partial(before_send, record=record),
+                on_usage=on_usage,
+                **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}),
+            )
+        except ModelFailure as exc:
+            if exc.issue == "json/shape" and exc.reason == "model_output_invalid":
+                return invalid("verify_shape", exc.reason)
+            if repair is not None and exc.reason in {
+                "model_refused",
+                "model_output_truncated",
+                "model_output_invalid",
+            }:
+                raise Failure(exc.reason, stage="verify_shape", used=1) from None
+            raise Failure(
+                "external_result_unknown" if exc.reason == "model_result_unknown" else exc.reason,
+                stage="verify_shape" if exc.reason == "model_output_invalid" else None,
+            ) from None
+        try:
+            result = _validated(stage, reply, packet)
+        except Failure as exc:
+            if exc.stage != "verify_shape":
+                raise
+            return invalid("verify_shape", exc.reason)
+        review = SupportReview.model_validate(result)
+        if not review.covers(len(packet["claims"]), len(packet["citations"])):
+            return invalid("verify_coverage", "incomplete")
+        return result | {"review_digest": sent_digest}
+
+    result = execution.model(
+        step,
+        invoke,
+        max_tokens=max_tokens,
+        authorized=lambda db: execution.review_goal(db) == goal,
+        correction_keys=correction_keys,
+    )
+    execution.require_settled()
+    if "review_error" in result and (
+        result["review_error"] not in ("verify_shape", "verify_coverage")
+        or result.keys() - {"issue"} != {"review_error", "review_digest"}
+    ):
+        raise Failure("model_output_invalid")
+    if sent_digest is None and "review_digest" in result:
+        # A completed slot bypasses invoke. Validate its original inputs before
+        # reusing either the verdict or a saved correction request.
+        sent_digest = _digest(review_packet(execution.passages(for_model=True)))
+        if sent_digest != result["review_digest"]:
+            raise Failure("scope_changed")
+    return result
+
+
+def _file_evidence(packet):
+    return any(
+        o["data"].get("kind") == "file" and o["data"].get("text")
+        for o in packet.get("tool_results", ())
+    )
+
+
+def _finish(
+    execution: Execution,
+    packet: dict,
+    *,
+    output_cap: int,
+    reasoning_effort: ReasoningEffort | None,
+    answer_policy: str,
+    draft: dict,
+    goal: dict,
+    parent: str,
+) -> Outcome:
+    def source_gap(reason: str):
+        execution.record_issue(parent, "source", reason)
+        return _gap(_UNSUPPORTED)
+
+    material_required = packet["source_required"]
+    public_hits = list(chat_web.observations(packet))
+    passages = _eligible_passages(execution.passages(), packet)
+    observations = [o["data"] for o in packet.get("tool_results", [])]
+    if observations:
+        issue = observations[-1].get("page_error")
+        if issue:
+            return _gap(_PAGE_NO_TEXT if issue == "no_text" else _PAGE_MISSING)
+    text_only = [o for o in observations if o.get("status") == "vision_unavailable"]
+    if text_only:
+        if not passages or not any(o.get("passage_count") for o in text_only):
+            return _gap(page_vision.UNAVAILABLE)
+        packet = packet | {"source_required": True}
+    if any(o.get("interpretation") and o.get("page_ref") for o in observations) and not passages:
+        packet = packet | {"source_required": False}
+    if packet["source_required"] and not passages:
+        return _gap()
+    file_evidence = _file_evidence(packet)
+    # A failed native summary has no data payload. Preserve its verified
+    # status even when the model follows up with an unsupported direct answer.
+    web_failure = next(
+        (
+            item["status"]
+            for item in reversed(packet.get("tool_results", ()))
+            if item["slot"].startswith("external.")
+            and item.get("status") in {"empty", "unavailable"}
+        ),
+        None,
+    )
+    web_gap = not public_hits and (
+        web_failure is not None
+        or any(
+            item["slot"].startswith("external.")
+            and ("reason" in item["data"] or "hits" in item["data"])
+            for item in packet.get("tool_results", ())
+        )
+    )
+    if (
+        web_gap
+        and not file_evidence
+        and not passages
+        and not packet.get("attachments")
+        and not packet.get("external_conversation")
+    ):
+        if web_failure:
+            return _web_gap(f"web_search_{web_failure}")
+        return _gap(_WEB_NO_EVIDENCE)
+    if public_hits or file_evidence:
+        packet = packet | {"source_required": True, "material_required": material_required}
+    if draft["kind"] == "insufficient":
+        return _gap()
+    if web_gap:
+        # Attachments and imported conversations can be answered without formal
+        # citations. Filter unverified web claims before that path can publish.
+        available = {"material"} if passages else set()
+        if file_evidence:
+            available.add("file")
+        retained = [
+            claim
+            for claim in answer_claims(draft["text"])
+            if not chat_web.contains_model_link(claim) and matches_evidence(claim, available)
+        ]
+        if not retained:
+            return _gap(_WEB_NO_EVIDENCE)
+        draft = draft | {"text": "\n".join(retained)}
+    if not packet["source_required"]:
+        if any(o.get("kind") in {"file_list", "file_status", "file"} for o in observations) and any(
+            claims_file_content(claim) for claim in answer_claims(draft["text"])
+        ):
+            return source_gap("missing")
+        if draft["citations"]:
+            return source_gap("invalid")
+        text = draft["text"] + ("\n" + _WEB_NO_EVIDENCE if web_gap else "")
+        return Outcome(
+            reply={"kind": "general", "text": text, "citations": []},
+            completion_reason="partial" if web_gap else None,
+        )
+
+    # Normalize quotes against the same visible text that the model saw. Publication
+    # independently reopens the original rows and rechecks the final reference identities.
+    try:
+        text = draft["text"]
+        if not draft["citations"] or (public_hits and chat_web.contains_model_link(text)):
+            return source_gap("invalid" if draft["citations"] else "missing")
+        with closing(execution.open_db()) as db:
+            db.execute("BEGIN")
+            pinned = tool_scope.pin(
+                db, execution.pid, execution.tid, execution.ports.model.route_id
+            )
+            checked = chat_evidence.verify_refs(db, pinned, draft["citations"], action="send")
+        if material_required and not checked.sources:
+            return source_gap("missing")
+        if not chat_evidence.in_window(packet, checked.citations):
+            return source_gap("outside_window")
+    except Failure as exc:
+        if exc.reason not in {"model_output_invalid", "uncited_answer"}:
+            execution.record_issue(parent, "source", "unavailable")
+            raise
+        return source_gap("invalid")
+    citations = checked.citations
+    claims = answer_claims(text, legacy=answer_policy == "legacy")
+    if not 1 <= len(claims) <= 32:
+        execution.record_issue(parent, "answer_shape", "claim_count")
+        return _gap(_UNSUPPORTED)
+    review_step = "verify." + parent
+    check = partial(
+        _stage,
+        execution,
+        stage="verify",
+        context=packet | {"claims": claims, "citations": citations},
+        parents=(parent,),
+        goal=goal,
+        max_tokens=output_cap,
+        reasoning_effort=reasoning_effort,
+    )
+    decision = check(review_step)
+    used_repair = 0
+    if "review_error" in decision:
+        key = corrections.key(goal["task_id"], goal["revision"], "verify", "", "invalid")
+        review_step += ".repair"
+        if key in execution.spent_corrections():
+            # A completed repair can be read again only from its own linked
+            # receipt. A key spent in another segment grants no further send.
+            if not execution.checkpoint(review_step, correction_key=key):
+                return unverified("verify")
+        decision = check(review_step, repair=decision, correction_keys=(key,))
+        used_repair = 1
+        if "review_error" in decision:
+            return unverified("verify")
+    decision.pop("review_digest", None)
+    review = SupportReview.model_validate(decision)
+    if not review.covers(len(claims), len(citations)):
+        # An older checkpoint lacks a fingerprint. Never send a replacement
+        # review without proof that it would see precisely the original input.
+        execution.record_issue(review_step, "verify_coverage", "incomplete", used_repair)
+        return unverified("verify")
+    supported = supported_claims(review, len(claims), len(citations))
+    levels = checked.levels()
+    supported = {
+        i: refs
+        for i, refs in supported.items()
+        if matches_evidence(claims[i], {levels[n] for n in refs})
+    }
+    if not supported:
+        verdict = "unsupported" if review.answers_question else "off_topic"
+        execution.record_issue(review_step, "verdict", verdict, used_repair)
+        return _gap(_UNSUPPORTED)
+    used = {i for indices in supported.values() for i in indices}
+    if material_required and not any(levels[n] == "material" for n in used):
+        execution.record_issue(review_step, "verdict", "unsupported", used_repair)
+        return _gap(_UNSUPPORTED)
+    is_partial = draft["partial"] or web_gap
+    web_only = public_hits and not material_required and not file_evidence
+    limitation = _WEB_NO_EVIDENCE if web_gap else _WEB_PARTIAL if web_only else _PARTIAL
+    if len(supported) < len(claims):
+        execution.record_issue(review_step, "verdict", "partial", used_repair)
+        text = "\n".join(claim for i, claim in enumerate(claims) if i in supported)
+        is_partial = True
+    return Outcome(
+        reply={
+            "text": ("当前无法看图，以下仅根据可读文字作答。\n" if text_only else "")
+            + text
+            + ("\n" + limitation if is_partial else ""),
+            "citations": [citation for i, citation in enumerate(citations) if i in used],
+            "indices": sorted(used),
+            "material_required": material_required,
+        },
+        completion_reason="partial" if is_partial else None,
+    )
+
+
+def workflow(execution: Execution, request: StepInput) -> Outcome:
+    """Only server-frozen chat context is combined with the kernel's acknowledged user reply."""
+    from . import chat_context
+
+    with closing(execution.open_db()) as db:
+        frozen = chat_context.load(db, execution.pid, execution.tid)
+    from study_route.agent.loop import run
+
+    return run(execution, request, frozen)
+
+
+@dataclass(frozen=True)
+class NativeWindow:
+    """The authorized observations actually supplied to a decision or final review."""
+
+    host: _ToolHost
+    snapshot: dict
+    packet: dict
+    facts: tuple
+    parents: tuple[str, ...]
+    trimmed: bool
+    permitted_feedback: tuple[dict, ...] = ()
+    feedback_keys: frozenset[str] = frozenset()
+    repair_materials: frozenset[str] = frozenset()
+
+    @property
+    def digest(self):
+        return _digest(self.packet)
+
+    @property
+    def answer_key(self):
+        return corrections.key(
+            self.snapshot["task_id"], self.snapshot["revision"], "answer", "", "shape"
+        )
+
+    @property
+    def verify(self):
+        return bool(
+            self.packet["source_required"]
+            or _file_evidence(self.packet)
+            or any(chat_web.observations(self.packet))
+        )
+
+
+def _draft(window: NativeWindow, text: str, *, repair: bool = False) -> dict:
+    """Keep plain chat as prose. The correction must be a strict final answer."""
+    plan = dict(
+        tool_protocol=NATIVE_TOOL_PROTOCOL,
+        goal_revision=window.snapshot["revision"],
+        source_required=window.packet["source_required"],
+    )
+    duplicate = False
+
+    def fields(pairs):
+        nonlocal duplicate
+        try:
+            return unique_fields(pairs)
+        except ValueError:
+            # An example of an action in ordinary prose remains inert text.
+            # Never use this lossy parse as an answer or a correction.
+            duplicate = True
+            return dict(pairs)
+
+    try:
+        parsed = json.loads(text, object_pairs_hook=fields)
+        structured = isinstance(parsed, dict) and (
+            parsed.get("kind") in ("answer", "insufficient")
+            or "text" in parsed
+            or "citations" in parsed
+        )
+    except json.JSONDecodeError:
+        parsed = None
+        structured = re.match(r'^\s*\{\s*"', text) is not None
+    except (ValueError, RecursionError):
+        raise Failure("model_output_invalid", stage="native") from None
+    if not repair and not structured:
+        parsed = {"text": text, "citations": []}
+    elif duplicate:
+        raise Failure("model_output_invalid", stage="native")
+    try:
+        draft = _validated("answer", parsed, plan)
+    except Failure as exc:
+        if exc.stage != "answer_shape":
+            raise
+        # Same atomic receipt as other normalized proposals, with no failed
+        # draft, validation details or arbitrary model text.
+        return plan | dict(
+            answer_error="format",
+            window_digest=window.digest,
+            issue=dict(stage=exc.stage, reason=exc.reason, used=int(repair)),
+        )
+    return plan | {"draft": draft}
+
+
+class NativeHost:
+    """Activity adapters for a single execution. No provider call may hold a DB handle."""
+
+    def __init__(self, execution, frozen):
+        self.execution = execution
+        self.frozen = frozen
+        self.ports = execution.ports
+        self.catalog = self.ports.tool_catalog
+        self.model = self.ports.model
+
+    def resume(self):
+        from . import task_inputs
+
+        ex = self.execution
+        with closing(ex.open_db()) as db:
+            db.execute("BEGIN")
+            goal = ex.review_goal(db)
+            history = ex.native_history(db, goal["task_id"])
+            recovery = task_inputs.recover(db, goal["task_id"])
+            return goal, history, recovery
+
+    def scope_revision(self, goal):
+        data = [
+            goal["task_id"],
+            goal["revision"],
+            self.ports.route_id,
+            self.frozen.get("tool_scope"),
+            self.frozen.get("library_pin"),
+            self.frozen.get("web"),
+            self.frozen["editions"],
+        ]
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+    def resource(self, call, state):
+        """Identify a correction by an in-scope server ID, never by arbitrary model text."""
+        mid = call.arguments.get("material_id")
+        if call.name == "read_material_page" and isinstance(mid, str) and mid in state.editions:
+            return "material:" + mid
+        fid = call.arguments.get("file_id")
+        files = (self.frozen.get("tool_scope") or {}).get("files")
+        if call.name == "read_file" and files and isinstance(fid, str):
+            ex = self.execution
+            with closing(ex.open_db()) as db:
+                db.execute("BEGIN")
+                ex.review_goal(db)
+                grant = tool_scope.pin(db, ex.pid, ex.tid, self.model.route_id)
+                if target := file_store.scoped_file_id(db, grant, fid):
+                    return "file:" + target
+        return None
+
+    @staticmethod
+    def page_target(mid, version, page):
+        return _digest(dict(material_id=mid, version=version, page=page))
+
+    def rejected_page(self, call, state):
+        """A page can narrow what counts as a receipt, never enlarge the repair budget."""
+        mid = call.arguments.get("material_id")
+        if (
+            call.name != "read_material_page"
+            or not isinstance(mid, str)
+            or mid not in state.editions
+        ):
+            return None
+        page = call.arguments.get("page")
+        version = state.editions[mid]
+        ex = self.execution
+        with closing(ex.open_db()) as db:
+            db.execute("BEGIN")
+            editions = self.ports.guard(db, ex.pid, ex.tid, action="send")
+            if not editions or editions.get(mid) != version:
+                raise Failure("scope_changed")
+            chat_context.check_current_editions(db, editions, {mid})
+            if type(page) is int and page >= 1:
+                try:
+                    info = library.edition_info(db, editions, mid, version)
+                except FileNotFoundError:
+                    raise Failure("scope_changed") from None
+                if page <= info["pages"]:
+                    return self.page_target(mid, version, page)
+        # A missing or unverifiable number cannot identify a sibling's page.
+        return self.page_target(mid, version, None)
+
+    def tools(self, state, prior, results, required, prompt):
+        web = bool(self.frozen.get("web")) and _web_authorized_now(self.execution)
+        public = self.ports.public_web(self.frozen)
+        searches = [r.bound.arguments["query"] for r in results if r.bound.channel == "local"]
+        view = _tool_view(
+            self.frozen, state, searches, prior, required, None, len(prior), web, public
+        )
+        return _ToolHost(
+            catalog=self.catalog,
+            # Model may declare compound work on its first decision. Only accepted
+            # requirements (including deterministic domain obligations) are binding.
+            view=replace(view, compound=True),
+            prompt=prompt,
+            required=required,
+            prior=prior,
+            results=[r.observation for r in results],
+            max_local_starts=sum(b.channel == "local" for b in prior) + state.remaining_searches,
+            max_actions=len(prior) + state.remaining_actions,
+            max_external=state.limits.max_external if public else min(1, state.limits.max_external),
+            public_web=public,
+            public_sources=chat_web.public_sources(self.execution, prior) if public else None,
+            web_authorized=web,
+            authorized=lambda db: self.ports.web_authorized(
+                db, self.execution.pid, self.execution.tid
+            ),
+        )
+
+    def window(
+        self, state, prior, results, required, missing, problem, feedback=(), sent_feedback=0
+    ):
+        from study_route.agent.completion import review_input
+
+        from . import task_inputs
+
+        ex = self.execution
+        with closing(ex.open_db()) as db:
+            db.execute("BEGIN")
+            snapshot = ex.review_goal(db)
+            recovery = task_inputs.recover(db, snapshot["task_id"])
+            if recovery.pending or recovery.needs_revision:
+                raise Failure("scope_changed")
+        # A retired file can invalidate a search phrase, a summary or an earlier
+        # question. Rebuild from live inputs, preserving only verified effects.
+        original_count = len(results)
+        results = [
+            r
+            for r in results
+            if r.node in recovery.reused or (r.fact.kind == "effect" and r.fact.status == "applied")
+        ]
+        confirmed = {
+            ref.removeprefix("effect:")
+            for r in results
+            if r.fact.kind == "effect"
+            for ref in r.fact.refs
+            if ref.startswith("effect:")
+        }
+        if confirmed != recovery.applied:
+            raise Failure("external_result_unknown")
+        host = self.tools(state, prior, results, required, snapshot["current"])
+        packet = {
+            k: self.frozen[k]
+            for k in (
+                "history",
+                "previous_quotes",
+                "memories",
+                "goal",
+                "question",
+                "style",
+                "attachments",
+                "external_conversation",
+            )
+            if k in self.frozen
+        } | dict(
+            prompt=host.prompt,
+            source_required=required,
+            selected_passage=self.frozen["source"]["passage_id"] if self.frozen["source"] else None,
+            selected_materials=len(state.editions),
+            searches=list(host.view.searches),
+            tool_protocol=NATIVE_TOOL_PROTOCOL,
+            tool_results=host.results,
+            missing=list(missing),
+            public_web=host.public_web and host.web_authorized,
+        )
+        if problem:
+            packet["blocked"] = problem
+        # Earlier feedback can still authorize a complete in-memory pair.
+        # Only newly settled gaps belong in this decision's instructions.
+        allowed_feedback = tuple(item for node, item, _ in feedback if node in recovery.reused)
+        fresh = [
+            (item, key) for node, item, key in feedback[sent_feedback:] if node in recovery.reused
+        ]
+        if fresh:
+            packet["tool_feedback"] = [item for item, _ in fresh]
+
+        def review(facts):
+            # Only validated declarations from live parent nodes can supply
+            # model-generated fields. The private snapshot remains authoritative.
+            declarations = [
+                item
+                for entry, fact in zip(results, facts, strict=True)
+                if fact.kind == "goal" and fact.complete and entry.revision == snapshot["revision"]
+                for item in entry.bound.arguments["items"]
+            ]
+            return review_input(snapshot, facts, declarations=declarations)
+
+        original = review(tuple(r.fact for r in results))
+        if original is None:
+            raise Failure("egress_denied")
+        packet.update(original)
+        # Fit after adding the same capped originals the gateway reads at send time.
+        passages = _eligible_passages(ex.passages(), packet)
+        eligible = {
+            ref.removeprefix("passage:")
+            for result in results
+            for ref in result.fact.refs
+            if ref.startswith("passage:")
+        }
+        eligible.add(packet["selected_passage"])
+        eligible.update(q["passage_id"] for q in packet.get("previous_quotes", ()))
+        packet["passages"] = [_model_passage(p) for p in passages if p["id"] in eligible]
+        quotes = packet.pop("previous_quotes", [])
+        texts = {p["id"]: p["text"] for p in packet["passages"]}
+        if quotes and required:
+            packet["previous_quotes"] = [
+                q for q in quotes if q["quote"] in texts.get(q["passage_id"], "")
+            ]
+        fitted, facts = tool_steps.fit_facts(packet, results)
+        fitted.update(review(facts))
+        if len(encode_context(fitted)) > MAX_CONTEXT_CHARS:
+            raise Failure("model_input_budget_exhausted")
+        parents = tuple(r.node for r in results if r.node in recovery.reused)
+        trimmed = (
+            fitted != packet
+            or len(parents) != original_count
+            or len(allowed_feedback) != len(feedback)
+            or any(result.get("truncated") for result in fitted["tool_results"])
+        )
+        feedback_keys = frozenset(key for _, key in fresh if key)
+        return NativeWindow(
+            host, snapshot, fitted, facts, parents, trimmed, allowed_feedback, feedback_keys
+        )
+
+    def decide(
+        self,
+        step,
+        window,
+        tools,
+        seen,
+        exchange,
+        pairs,
+        normalize,
+        cap,
+        verify,
+        *,
+        correction_keys: tuple[str, ...] = (),
+        repair: bool = False,
+    ):
+        ex = self.execution
+
+        def invoke(passages, *, max_tokens, before_send, on_usage):
+            if repair:
+                live = [_model_passage(p) for p in _eligible_passages(passages, window.packet)]
+                expected = window.packet["passages"]
+                # A library dispatch may additionally resolve model-only locators.
+                if len(live) != len(expected) or any(
+                    not original.items() <= current.items()
+                    for original, current in zip(expected, live, strict=True)
+                ):
+                    raise Failure("scope_changed")
+
+            def record(db):
+                # A rejected read may have no directory or passage dependencies.
+                # Recheck its own edition in the same transaction as dispatch.
+                if window.repair_materials:
+                    chat_context.check_current_editions(
+                        db, self.frozen["editions"], window.repair_materials
+                    )
+                tool_steps.record_inputs(db, ex.tid, step, window.packet, parents=window.parents)
+
+            try:
+                proposal = self.model.decide(
+                    dict(
+                        facts=window.packet,
+                        repair_answer=repair,
+                        tools=tools,
+                        requires_tools=bool(tools),
+                        seen=seen,
+                        scope_revision=self.scope_revision(window.snapshot),
+                        exchange=exchange,
+                        registered=frozenset(t.name for t in self.catalog.definitions)
+                        if tools
+                        else frozenset(),
+                        pairs=None if window.trimmed else pairs,
+                        permitted_results=(
+                            *window.packet["tool_results"],
+                            *window.permitted_feedback,
+                        ),
+                        reasoning_effort=self.frozen.get("reasoning_effort"),
+                    ),
+                    max_tokens=max_tokens,
+                    before_send=partial(before_send, record=record),
+                    on_usage=on_usage,
+                )
+            except ModelFailure as exc:
+                if tools and exc.issue == "proposal/format":
+                    # Only the gateway can settle this attempt. The loop requires
+                    # that settlement before offering a fresh decision.
+                    return normalize({"proposal_error": "format"})
+                raise Failure(
+                    "external_result_unknown"
+                    if exc.reason == "model_result_unknown"
+                    else exc.reason,
+                    stage="native",
+                ) from None
+            if not tools and "text" not in proposal:
+                raise Failure("model_output_invalid", stage="native")
+            if proposal.get("state") == "waiting_model":
+                raise Failure("model_configuration")
+            plan = normalize(proposal)
+            # Keep a reference to the goal instead of a second copy of its
+            # original text in both first drafts and corrected answers.
+            if review := plan.get("draft", {}).get("review"):
+                current = window.snapshot["current"]
+                for item in review["items"]:
+                    quote = item["quote"]
+                    start = current.find(quote)
+                    if start >= 0:
+                        item["quote"] = [start, start + len(quote)]
+            return plan
+
+        return ex.model(
+            step,
+            invoke,
+            max_tokens=cap,
+            verify=verify,
+            authorized=lambda db: ex.review_goal(db) == window.snapshot,
+            correction_keys=correction_keys,
+        )
+
+    def repair_answer(self, window: NativeWindow, step: str, key: str) -> dict:
+        """Rebuild only from the authorized facts. Never reuse a failed exchange."""
+        return self.decide(
+            step,
+            window,
+            (),
+            frozenset(),
+            None,
+            None,
+            lambda proposal: _draft(window, proposal["text"], repair=True),
+            self.frozen["stage_output_cap"],
+            window.verify,
+            correction_keys=(key,),
+            repair=True,
+        )
+
+    def execute(self, bound, prompt, node):
+        result = self.catalog.execute(bound, self.execution)
+        if result.information and result.information.get("page_ref"):
+
+            def record(db, step):
+                ref = result.information["page_ref"]
+                refs = (f"slot:{bound.slot}", f"edition:{ref['material_id']}:{ref['version']}")
+                tool_scope.remember_inputs(db, self.execution.tid, step, refs, parents=(node,))
+
+            try:
+                data = page_vision.observation(
+                    self.execution, result.information, bound, prompt, record=record
+                )
+            except Failure as exc:
+                if exc.reason != "budget_exhausted":
+                    raise
+                data = result.information | {"status": "vision_unavailable"}
+            result = replace(result, information=data)
+        return result
+
+    def finish(self, window, draft, step, *, unread=False):
+        try:
+            outcome = _finish(
+                self.execution,
+                window.packet,
+                output_cap=self.frozen["stage_output_cap"],
+                reasoning_effort=self.frozen.get("reasoning_effort"),
+                answer_policy=self.frozen["answer_policy"],
+                draft=draft,
+                parent=step,
+                goal=window.snapshot,
+            )
+            if unread and outcome.reply and outcome.reply.get("citations"):
+                # Retain only claims that passed the ordinary independent review.
+                outcome = replace(
+                    outcome,
+                    reply=outcome.reply | {"text": outcome.reply["text"] + "\n" + _UNREAD},
+                    completion_reason="partial",
+                )
+            # Recheck declined originals inside the final publication transaction.
+            return replace(
+                outcome, answer_step=step, declined=window.snapshot.get("declined") or None
+            )
+        except Failure as exc:
+            if exc.reason == "uncited_answer":
+                self.execution.record_issue(step, "source", "outside_window")
+                return _gap(_UNSUPPORTED)
+            raise
+
+    def retire(self, results, receipt):
+        self.frozen = self.frozen | {"history": [], "previous_quotes": []}
+        projected = tool_scope.after_file_change([r.observation for r in results], receipt)
+        return [
+            replace(
+                entry,
+                fact=replace(
+                    entry.fact, refs=(), data=item["data"], status=item["status"], complete=False
+                ),
+            )
+            if item != entry.observation
+            else entry
+            for entry, item in zip(results, projected, strict=True)
+        ]
+
+    def historical(self, row, bound):
+        """Read a completed receipt. No replay of a tool or earlier approval."""
+        from study_route.runtime import interactions
+        from study_route.tools import ToolResult
+
+        from . import effect_visibility
+
+        tid = row["turn_id"]
+        ex = self.execution
+        with closing(ex.open_db()) as db:
+            db.execute("BEGIN")
+            ex.review_goal(db)
+            raw = json.loads(row["result"])
+            previous = (
+                scope.load_pin(db, ex.pid, tid)
+                if tid != ex.tid and not row.get("before_consent")
+                else None
+            )
+            viewer = None
+            if previous and previous.editions != self.frozen["editions"]:
+                # The decision window and its result have different dependencies.
+                # A search can have been issued before the first sight of a retired page.
+                if bound.channel not in ("local", "read", "write"):
+                    return None
+                from . import task_inputs
+
+                if bound.channel != "write" and not task_inputs.current_result(
+                    raw, self.frozen["editions"]
+                ):
+                    return None
+                viewer = tool_scope.stored_scope(db, ex.tid)
+                task_inputs.check_decision(db, viewer, tid, row["step"])
+            else:
+                self.ports.guard(db, ex.pid, tid, action="send")
+            if bound.channel == "write":
+                receipt = raw["receipt"]
+                if (
+                    receipt.get("area") == "file"
+                    and not effect_visibility.project(
+                        db, ex.pid, tid, row["effect_id"], viewer=viewer
+                    )["visible"]
+                ):
+                    raise Failure("scope_changed")
+                return ToolResult(
+                    "write",
+                    status=raw["status"],
+                    receipt=receipt,
+                    effect_id=row["effect_id"],
+                    refs=("declined:" + row["effect_id"],)
+                    if raw.get("declined") and raw["status"] == "rejected"
+                    else (),
+                )
+            if bound.channel == "interaction":
+                if "handoff" in raw:
+                    if (
+                        raw.get("binding") != bound.digest()
+                        or raw.get("goal_revision")
+                        != json.loads(row["checkpoint"])["goal_revision"]
+                    ):
+                        raise Failure("model_output_invalid")
+                    if wait := raw["handoff"].get("wait"):
+                        if tid != ex.tid or bound.tool != "resume_learning":
+                            raise Failure("model_output_invalid")
+                        return ToolResult("interaction", wait=wait)
+                    return ToolResult("interaction", information=raw["handoff"])
+                if raw.get("binding"):
+                    args = bound.plan_arguments
+                    binding = interactions.binding(
+                        args if "steps" in raw else None,
+                        args if "count" in raw else None,
+                    )
+                    if (
+                        binding != raw["binding"]
+                        or raw.get("goal_revision")
+                        != json.loads(row["checkpoint"])["goal_revision"]
+                    ):
+                        raise Failure("model_output_invalid")
+                    return ToolResult("interaction", information=raw)
+                response = interactions.responses(db, tid).get(bound.slot)
+                if response and response.get("kind") == "answer":
+                    return ToolResult(
+                        "interaction",
+                        information={
+                            "answers": response["answers"],
+                            "questions": bound.arguments["questions"],
+                        },
+                    )
+                return None
+            if bound.channel == "external":
+                if tid != ex.tid:
+                    return None
+                if not self.ports.web_authorized(db, ex.pid, tid):
+                    raise Failure("scope_changed")
+                return ToolResult(
+                    "external",
+                    receipt=raw,
+                    status=raw["status"],
+                    information={"reason": raw["reason"]} if "reason" in raw else {},
+                )
+            if bound.channel == "local":
+                return ToolResult(
+                    "local",
+                    refs=tuple(r["passage_id"] for r in raw),
+                    search_query=bound.arguments["query"],
+                )
+            if bound.channel == "read":
+                info = raw.get("information", {})
+                return ToolResult(
+                    "read",
+                    information=info,
+                    status=info.get("status", "ok"),
+                    refs=tuple(r["passage_id"] for r in raw["refs"]),
+                )
+            return None

@@ -1,0 +1,17 @@
+.source-library { max-width: 58rem; display:grid; gap:1.1rem; }
+.source-library :is(h1,h2,p) { margin:0 0 .3rem; }
+.source-library fieldset {min-width:0;}
+.source-new,.source-option,.source-row {display:flex; flex-wrap:wrap; align-items:center; gap:1rem;}
+.source-new {align-items:flex-end;}
+.source-new label,.source-option strong,.source-row>div {flex:1; min-width:9rem; overflow-wrap:anywhere;}
+.source-option,.source-row {padding:.7rem 0;border-bottom:1px solid var(--line);}
+.source-option label {display:flex; align-items:center;gap:.35rem;}
+.source-option input {width:auto;}
+.source-controls {border:0;padding:0;margin:0;display:grid;gap:.65rem;}
+.source-row small {display:block; color:var(--muted);}
+.source-files {overflow-wrap:anywhere;}
+.source-files .source-danger {color:#a32920;justify-self:start;}
+.source-confirm {margin-top:1rem; border:1px solid #dfb8b1;background:#fff7f5;padding:1rem;border-radius:.7rem;}
+.source-library .actions {display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;}
+.source-library details {padding:.7rem 0;}
+.source-library summary {cursor:pointer;font-weight:600;}

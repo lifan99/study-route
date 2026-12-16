@@ -85,10 +85,11 @@ test('从总览进入路径与复习，恢复草稿并从后端读取到期复�
   });
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/');
-  await expect(page.locator('.activity')).toHaveCount(4);
+  await expect(page.locator('.activity')).toHaveCount(2);
   await page.screenshot({ path: info.outputPath('overview.png') });
   await page.getByRole('searchbox').fill('运动');
-  await expect(page.locator('.activity')).toHaveCount(2);
+  await expect(page.locator('.activity')).toHaveCount(1);
+  await page.getByRole('button', { name: '掌握路径', exact: true }).click();
   await page.locator('.activity').filter({ hasText: '掌握路径' }).click();
   await page.screenshot({ path: info.outputPath('path.png') });
   await page.getByRole('link', { name: '开始学习', exact: true }).click();

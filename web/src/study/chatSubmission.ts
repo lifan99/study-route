@@ -1,3 +1,5 @@
+import type { TaskCommand } from '../api/client';
+
 /** A tab-local receipt survives reloads until the submitted chat is linked to its saved activity. */
 export type ChatSubmission = {
   id: string;
@@ -8,6 +10,12 @@ export type ChatSubmission = {
 
 const projectPrefix = (projectId: string) => 'zhibu.chat.submission:' + encodeURIComponent(projectId) + ':';
 const sessionKey = (projectId: string, sessionId: string) => projectPrefix(projectId) + encodeURIComponent(sessionId);
+
+// Old tabs used just the session key. Only the matching request may consume it.
+function receiptKey(storage: Storage, project: string, sent: ChatSubmission) {
+  const old = sessionKey(project, sent.sessionId);
+  return read(storage, old)?.id === sent.id ? old : old + ':' + encodeURIComponent(sent.id);
+}
 
 function read(storage: Storage, key: string): ChatSubmission | null {
   try {
@@ -28,7 +36,7 @@ export function listChatSubmissions(storage: Storage, projectId: string): ChatSu
     const key = storage.key(i);
     if (!key?.startsWith(projectPrefix(projectId))) continue;
     const saved = read(storage, key);
-    if (saved && key === sessionKey(projectId, saved.sessionId)) pending.push(saved);
+    if (saved && key === receiptKey(storage, projectId, saved)) pending.push(saved);
   }
   return pending;
 }
@@ -41,9 +49,8 @@ export function startChatSubmission(
   if (body.activity !== 'chat' || typeof sessionId !== 'string' || !sessionId) {
     throw new Error('缺少聊天会话，未发送');
   }
-  const key = sessionKey(projectId, sessionId);
-  if (read(storage, key)) throw new Error('上一条发送仍待确认，请先查看或处理该消息');
   const saved = {id: crypto.randomUUID(), sessionId, body};
+  const key = receiptKey(storage, projectId, saved);
   const encoded = JSON.stringify(saved);
   storage.setItem(key, encoded);
   return JSON.parse(encoded);
@@ -52,7 +59,7 @@ export function startChatSubmission(
 export function acceptChatReceipt(
   storage: Storage, projectId: string, sent: ChatSubmission, runId: string,
 ): ChatSubmission | null {
-  const key = sessionKey(projectId, sent.sessionId);
+  const key = receiptKey(storage, projectId, sent);
   const current = read(storage, key);
   if (current?.id !== sent.id || !runId || (current.runId && current.runId !== runId)) return null;
   const received = {...current, runId};
@@ -61,6 +68,103 @@ export function acceptChatReceipt(
 }
 
 export function clearChatSubmission(storage: Storage, projectId: string, sent: ChatSubmission) {
-  const key = sessionKey(projectId, sent.sessionId);
+  const key = receiptKey(storage, projectId, sent);
   if (read(storage, key)?.id === sent.id) storage.removeItem(key);
+}
+
+// Task commands have their own idempotency keys. Only the user can retry a
+// command. Tool responses (including write approvals) are never stored here.
+export function taskCommands(project: string, session: string) {
+  const key = 'zhibu.chat.commands.' + JSON.stringify([project,session]);
+  function list(): TaskCommand[] {
+    try {
+      const value = JSON.parse(sessionStorage.getItem(key) ?? '[]');
+      return Array.isArray(value) ? value.filter(c => c && typeof c.task_id === 'string'
+        && typeof c.command_id === 'string' && Number.isInteger(c.expected_revision)) : [];
+    } catch { return []; }
+  }
+  function save(commands: TaskCommand[]) {
+    if (commands.length) sessionStorage.setItem(key, JSON.stringify(commands));
+    else sessionStorage.removeItem(key);
+  }
+  return {
+    list,
+    remember(cmd: TaskCommand) {
+      const prior = list();
+      if (!prior.some(c => c.command_id === cmd.command_id)) save([...prior, cmd]);
+    },
+    forget(id: string) { save(list().filter(c => c.command_id !== id)); },
+  };
+}
+
+export type ChatDraft = {
+  prompt:string;
+  memory?:boolean;
+  recipientRevision?:string;
+  limits?:NonNullable<TaskCommand['limits']>;
+  editions?:Record<string,string>;
+};
+
+type Drafts = {current:ChatDraft; saved:ChatDraft[]};
+
+// A late admission error must not discard the next draft typed in the meantime.
+// These are editable, tab-local drafts, never requests to replay on reconnect.
+export function chatDrafts(storage:Storage, project:string, session:string) {
+  const suffix = JSON.stringify([project,session]);
+  const key = 'zhibu.chat.composer.' + suffix;
+  const legacy = 'zhibu.chat.draft.' + suffix;
+  function load():Drafts {
+    const raw = storage.getItem(key);
+    if (raw) {
+      try {
+        const state:Drafts = JSON.parse(raw);
+        if (typeof state?.current?.prompt === 'string' && Array.isArray(state.saved)) return state;
+      } catch { /* A previous browser entry may not be readable. */ }
+    }
+    return {current:{prompt:storage.getItem(legacy) || ''}, saved:[]};
+  }
+  function save(value:Drafts) {
+    storage.setItem(key,JSON.stringify(value));
+    storage.removeItem(legacy);
+    return value;
+  }
+  // Always preserve drafts returned by earlier requests, even if their
+  // original chat view was replaced while the request was in flight.
+  function replace(current:ChatDraft) {
+    return save({...load(),current});
+  }
+  function discard(index:number) {
+    const state = load();
+    state.saved.splice(index,1);
+    return save(state);
+  }
+  function occupied(draft:ChatDraft) {
+    return !!(draft.prompt || draft.limits || draft.memory !== undefined || draft.editions);
+  }
+  function restore(sent:ChatSubmission) {
+    const state = load();
+    const body = sent.body;
+    const draft:ChatDraft = {
+      prompt:String(body.prompt ?? ''), memory:body.memory !== false,
+      recipientRevision:body.recipient_revision as string | undefined,
+      limits:body.limits as ChatDraft['limits'],
+      editions:body.editions as ChatDraft['editions'],
+    };
+    return save(occupied(state.current)
+      ? {...state,saved:[...state.saved,draft]}
+      : {...state,current:draft});
+  }
+  function edit(index:number) {
+    const {current,saved} = load();
+    const [draft] = saved.splice(index,1);
+    if (occupied(current)) saved.push(current);
+    return save({current:draft,saved});
+  }
+  // A storage event does not fire in the window that wrote sessionStorage.
+  // Notify only the current view of this project and session, without payloads.
+  function subscribe(update:()=>void) {
+    window.addEventListener(key,update);
+    return () => window.removeEventListener(key,update);
+  }
+  return {load,replace,restore,edit,discard,subscribe,notify:() => window.dispatchEvent(new Event(key))};
 }

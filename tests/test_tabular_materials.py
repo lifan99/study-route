@@ -7,7 +7,7 @@ import pytest
 
 
 def parse(raw, extension):
-    from zhibu.materials.tabular import parse as parse_material
+    from study_route.materials.tabular import parse as parse_material
 
     return parse_material(raw, extension)
 
@@ -210,8 +210,8 @@ def test_conditional_number_format_must_not_be_quoted_as_general():
 def test_retrieval_citation_and_preview_resolve_repeated_24_to_sheet_and_cell(tmp_path):
     import sqlite3
 
-    from zhibu.evidence.adjudication import checked_quotes
-    from zhibu.materials import library
+    from study_route.evidence.adjudication import checked_quotes
+    from study_route.materials import library
 
     def temperatures(sheet):
         sheet.append(["地点", "2024 年（℃）", "2025 年（℃）"])
@@ -245,7 +245,7 @@ def test_retrieval_citation_and_preview_resolve_repeated_24_to_sheet_and_cell(tm
 @pytest.mark.parametrize("extension", [".xlsx", ".csv"])
 @pytest.mark.parametrize("second_key", ["地点", "测站"])
 def test_projected_value_does_not_borrow_header_from_preceding_table(extension, second_key):
-    from zhibu.materials.ingest import prepare_material
+    from study_route.materials.ingest import prepare_material
 
     rows = [["地点", "温度（℃）"], ["A", 24], [second_key, "降水量（mm）"], ["B", 11]]
     if extension == ".xlsx":

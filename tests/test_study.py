@@ -15,8 +15,8 @@ TRANSFER = "自编情境：跑步者沿圆形跑道匀速跑动，怎样解释�
 
 @pytest.fixture
 def study(tmp_path):
-    from zhibu.materials import library
-    from zhibu.turns import service
+    from study_route.materials import library
+    from study_route.turns import service
 
     def connect():
         conn = sqlite3.connect(tmp_path / "study.sqlite", timeout=1)
@@ -43,7 +43,7 @@ class FixedModel:
 def reply(
     answer, passages, *, sufficient=False, kind="clarification", citations=None, basis=DEFINITION
 ):
-    from zhibu.agent.runtime import TutorReply
+    from study_route.agent.runtime import TutorReply
 
     support = [{"passage_id": p["id"], "quote": basis} for p in passages if basis in p["text"]]
     return TutorReply(
@@ -162,7 +162,7 @@ def test_concurrent_submit_does_not_hold_writer_or_start_second_model_call(study
 
 
 def test_model_failure_retains_original_and_retry_replaces_only_failed_execution(study):
-    from zhibu.agent.runtime import ModelUnavailable
+    from study_route.agent.runtime import ModelUnavailable
 
     service, connect, project, material = study
 
@@ -252,7 +252,7 @@ def test_unknown_judgment_and_backstage_support_remain_distinct_from_help(study)
 def test_expired_execution_replays_original_and_cannot_overwrite_completed_retry(
     study, monkeypatch
 ):
-    from zhibu.turns import store
+    from study_route.turns import store
 
     service, connect, project, material = study
     clock = [100.0]
@@ -350,7 +350,7 @@ def test_review_checks_the_public_source_active_question_and_prior_display_reque
 
 
 def test_withdrawn_source_in_transfer_question_stays_local(study, tmp_path):
-    from zhibu.materials import library
+    from study_route.materials import library
 
     service, connect, project, a = study
     second_basis = "比较速度时，即使快慢相同，方向不同也说明速度不同。"

@@ -25,7 +25,7 @@ test('进度断线与刷新只续读，点击停止才结束原回合', async ({
         answer, text: '', status: null, citations: [], stage: 'initial', prompt: '说明顺序。',
         material_ids: [], in_reply_to: null, error_code: stops ? 'canceled' : null,
       };
-      return json({ project, study_state: 'awaiting_answer', stage: 'initial',
+      return json({ project, objective: {id: 'goal', goal: project.goal}, study_state: 'awaiting_answer', stage: 'initial',
         prompt: turn.prompt, turns: starts ? [turn] : [], in_reply_to: null });
     }
     if (url.pathname === path && req.method() === 'POST') {

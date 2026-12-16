@@ -45,8 +45,8 @@ import json, sys
 from test_app import api
 from test_short_answer_flow import Tutor
 from test_study_runs import submission
-from zhibu.db import connect
-from zhibu.turns import service
+from study_route.db import connect
+from study_route.turns import service
 root=Path(sys.argv[1])
 rows=[]
 with api(root,Tutor()) as c:
@@ -88,8 +88,8 @@ print(json.dumps({'identical':len(fixtures)}))"""
 import json, sys
 from fastapi.testclient import TestClient
 from test_study_runs import submission
-from zhibu.app import create_app
-from zhibu.agent.runtime import OpenAICompatibleModel
+from study_route.app import create_app
+from study_route.agent.runtime import OpenAICompatibleModel
 root=Path(sys.argv[1]); app=create_app(root,OpenAICompatibleModel(base_url='',model=''),study_v2=True)
 c=TestClient(app,base_url='http://127.0.0.1')
 prior=json.loads((root.parent/'receipts.json').read_text())[-1]
@@ -103,8 +103,8 @@ print(json.dumps({'run':url+'/runs/study/'+page['run_id'],'page':page,'body':bod
     standby = """from pathlib import Path
 import json, sys
 from fastapi.testclient import TestClient
-from zhibu.app import create_app
-from zhibu.agent.runtime import OpenAICompatibleModel
+from study_route.app import create_app
+from study_route.agent.runtime import OpenAICompatibleModel
 root=Path(sys.argv[1]); q=json.loads((root.parent/'queued.json').read_text())
 with TestClient(create_app(root,OpenAICompatibleModel(base_url='',model=''),study_installed=False),base_url='http://127.0.0.1') as c:
     assert c.get(q['run']).json()==q['page']

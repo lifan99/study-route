@@ -10,7 +10,7 @@ from reportlab.pdfgen.canvas import Canvas
 
 
 def inspect_pages(*draw_pages):
-    from zhibu.materials.layout import inspect_pdf
+    from study_route.materials.layout import inspect_pdf
 
     raw = BytesIO()
     canvas = Canvas(raw, pagesize=(400, 600), invariant=True)
@@ -168,7 +168,7 @@ def test_rotation_reports_one_unreadable_line_in_displayed_crop_coordinates():
     from pypdf import PdfWriter
     from pypdf.generic import RectangleObject
 
-    from zhibu.materials.layout import inspect_pdf
+    from study_route.materials.layout import inspect_pdf
 
     raw = BytesIO()
     c = Canvas(raw, pagesize=(400, 600))

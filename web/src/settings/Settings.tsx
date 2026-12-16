@@ -1,16 +1,81 @@
 import { useEffect, useRef, useState } from 'react';
-import { projectUrl, request, type ModelStatus, type Project } from '../api/client';
+import { ApiError, chatHistoryUrl, modelConfigurationText, projectUrl, request, type ModelStatus, type Project } from '../api/client';
+import type { components } from '../api/generated';
 import { Icon } from '../ui/Icon';
+import { VisionSetting } from './VisionSetting';
 import { WebSearchSetting } from './WebSearchSetting';
 
 type ChatStatus = { modern: boolean; can_send: boolean };
-type Capability = { name: string; enabled: boolean; tools: string[] };
+type Capability = { native_tools?: boolean; name: string; enabled: boolean; tools: string[] };
 
 type ProjectContext = {
   project: Project;
   session: string | null;
   returnHref: string;
 };
+
+type Recipient = components['schemas']['RecipientStatus'];
+
+export function ChatRecipient({project}: {project:string}) {
+  const endpoint = projectUrl(project) + '/chat-recipient';
+  const [status, setStatus] = useState<Recipient>();
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const controller = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const scope = new AbortController();
+    controller.current = scope;
+    const {signal} = scope;
+    void request<Recipient>(endpoint, {signal}).then(value => {
+      if (!signal.aborted) setStatus(value);
+    }).catch(() => {
+      if (!signal.aborted) setNotice('无法核对本区聊天模型接收方。');
+    });
+    return () => scope.abort();
+  }, [endpoint]);
+
+  async function change() {
+    const signal = controller.current?.signal;
+    if (!signal || signal.aborted || busy || !status || (!status.enabled && !status.recipient)) return;
+    setBusy(true);
+    setNotice('');
+    const body: components['schemas']['RecipientChoice'] = {enabled:!status.enabled, revision:status.revision};
+    try {
+      const next = await request<Recipient>(endpoint, {method:'PUT', signal,
+        headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+      if (!signal.aborted) setStatus(next);
+    } catch (error) {
+      if (signal.aborted) return;
+      const latest = await request<Recipient>(endpoint, {signal}).catch(() => undefined);
+      if (signal.aborted) return;
+      setStatus(latest);
+      setNotice(!latest ? '无法确认保存结果，请刷新后核对。'
+        : error instanceof ApiError && error.status === 409 ? '设置已变更，请重新核对接收方。'
+        : '未能确认保存结果，已重新读取当前设置。');
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
+  }
+
+  return <div className="chat-recipient">
+    {status ? <>
+      <p><strong>聊天模型</strong> · {status.recipient || '尚无可核对的接收方'}</p>
+      {status.task_limits && <p>默认任务额度为模型调用 {status.task_limits.max_model_calls} 次、本地搜索 {status.task_limits.max_searches} 次、
+        外部调用 {status.task_limits.max_external} 次、工具行动 {status.task_limits.max_actions} 次。调整额度只影响指定任务。
+        {!status.cost_limit_available && '当前接收方没有可确认的计费上界。'}</p>}
+      <p>授权后，本区聊天可按需向该模型发送已授权的资料、工作区文件和记忆，以及历史消息、附件或导入内容。各来源的限制仍然有效。搜索服务、目标网站和独立视觉模型不在此授权范围内。</p>
+      <div className="actions">
+        <span role="status">{status.enabled ? '允许发送私有内容' : '未授权发送私有内容'}</span>
+        {(status.enabled || status.recipient) && <button type="button" className="quiet" disabled={busy}
+          onClick={event => { if (event.detail < 2) void change(); }}>
+          {status.enabled ? '停止发送私有内容' : '确认接收方并允许发送'}
+        </button>}
+      </div>
+    </> : !notice && <p role="status">正在核对接收方…</p>}
+    {notice && <p role="status">{notice}</p>}
+  </div>;
+}
 
 export function Settings({ status, statusFailed, projectContext, waitingForProject, projectListFailed }: {
   status: ModelStatus | null;
@@ -21,6 +86,7 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   const [chatStatus, setChatStatus] = useState<string>();
+  const [native, setNative] = useState<boolean>();
   const [webStatus, setWebStatus] = useState<string>();
   const projectId = projectContext?.project.id;
   const session = projectContext?.session;
@@ -34,18 +100,19 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
     void request<Capability[]>(base + '/capabilities', { signal }).then(capabilities => {
       if (signal.aborted) return;
       const chat = capabilities.find(capability => capability.name === 'chat');
+      setNative(chat?.native_tools);
       const advertisedWeb = chat && Array.isArray(chat.tools) && typeof chat.enabled === 'boolean'
         ? chat.enabled && chat.tools.includes('web')
         : null;
       setWebStatus(advertisedWeb === null
-        ? '未确认旧学习活动的网页检索状态'
-        : advertisedWeb ? '旧学习活动的网页检索已启用（仅配置，未试连）' : '旧学习活动的网页检索未启用');
+        ? '未确认活动页聊天的网页检索状态'
+        : advertisedWeb ? '活动页聊天的网页检索已启用（仅配置，未试连）' : '活动页聊天的网页检索未启用');
     }).catch(() => {
-      if (!signal.aborted) setWebStatus('无法读取旧学习活动的网页检索状态');
+      if (!signal.aborted) setWebStatus('无法读取活动页聊天的网页检索状态');
     });
     if (session) {
       // The first possible message is excluded, so we only use the chat endpoint's status fields.
-      void request<ChatStatus>(base + '/chats/' + encodeURIComponent(session) + '?before=1', { signal })
+      void request<ChatStatus>(chatHistoryUrl(projectId, session, {before:'1'}), { signal })
         .then(chat => {
           if (signal.aborted) return;
           setChatStatus(typeof chat.modern === 'boolean' && typeof chat.can_send === 'boolean'
@@ -58,9 +125,8 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
     return () => controller.abort();
   }, [projectId, session]);
 
-  const baseStatus = status
-    ? status.model_configured ? '模型已配置' : '模型待配置'
-    : statusFailed ? '无法读取基础模型状态' : '正在读取基础模型状态…';
+  const configuration = (configured?: boolean) => status ? modelConfigurationText(configured)
+    : statusFailed ? '无法读取模型状态' : '正在读取模型状态…';
   const projectChatStatus = projectContext
     ? session ? chatStatus ?? '正在读取聊天状态…' : '未确认该项目的聊天状态'
     : waitingForProject ? '正在查找原项目…' : projectListFailed ? '无法读取项目列表' : '未选择项目';
@@ -82,13 +148,17 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
         <h2 id="settings-connection">连接状态</h2>
         <dl className="settings-list">
           <div className="settings-row">
-            <dt>基础模型</dt>
+            <dt>教学模型</dt>
             <dd>
               <div className="settings-value" aria-live="polite">
-                <span>{baseStatus}</span>
+                <span>{configuration(status?.model_configured)}</span>
                 {status?.model && <span className="settings-detail">{status.model}</span>}
               </div>
-              <p>这里只显示基础模型配置，不代表当前项目聊天已连通。</p>
+            </dd>
+          </div>
+          <div className="settings-row">
+            <dt>聊天模型</dt>
+            <dd><div className="settings-value" aria-live="polite">{configuration(status?.chat_model_configured)}</div>
             </dd>
           </div>
           <div className="settings-row">
@@ -98,6 +168,7 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
             </dt>
             <dd>
               <div className="settings-value" aria-live="polite">{projectChatStatus}</div>
+              {native === false && <p>当前模型仅支持普通聊天，不能调用工具检索资料或修改文件。</p>}
               <p>{session
                 ? '只读取服务器的发送状态，不试连模型。'
                 : '从已有聊天会话打开设置，才会读取该项目的发送状态。'}</p>
@@ -106,22 +177,30 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
         </dl>
       </section>
 
-      <section className="settings-panel" aria-labelledby="settings-tools">
+      {(status || statusFailed) && !status?.shared_demo && <section className="settings-panel" aria-labelledby="settings-tools">
         <h2 id="settings-tools">聊天工具</h2>
         <dl className="settings-list">
+          <div className="settings-row">
+            <dt>私有内容接收方</dt>
+            <dd>{projectId ? <ChatRecipient project={projectId} key={projectId} /> : <p>从工作区打开设置，可以核对聊天模型和发送范围。</p>}</dd>
+          </div>
+          <div className="settings-row">
+            <dt>单页看图</dt>
+            <dd><VisionSetting /></dd>
+          </div>
           <div className="settings-row">
             <dt>网页搜索</dt>
             <dd>
               <WebSearchSetting />
               <p aria-live="polite">
                 {projectContext
-                  ? webStatus ?? '正在读取旧学习活动的网页检索状态…'
-                  : '从项目打开设置，可以查看旧学习活动的网页检索状态。'}
+                  ? webStatus ?? '正在读取活动页聊天的网页检索状态…'
+                  : '从项目打开设置，可以查看活动页聊天的网页检索状态。'}
               </p>
             </dd>
           </div>
         </dl>
-      </section>
+      </section>}
     </div>
   );
 }

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 
-export type ProjectView = 'chat' | 'learn' | 'path' | 'study' | 'records' | 'practice' | 'library' | 'activities' | 'organizer';
+export type ProjectView = 'chat' | 'learn' | 'path' | 'study' | 'records' | 'practice' | 'library' | 'libraries' | 'activities' | 'organizer';
 
 export const projectLink = (id: string, view: ProjectView = 'chat') =>
   '#/projects/' + encodeURIComponent(id) + '/' + view;
@@ -11,7 +11,7 @@ export function chatLink(project: string, session: string, message?: string) {
   return projectLink(project) + '?' + params;
 }
 
-export type ChatOrigin = {project: string; session: string; message?: string; topic?: string};
+export type ChatOrigin = {project: string; session: string; message?: string; topic?: string; receipt?: string};
 
 function setChatOriginParams(params: URLSearchParams, project: string, origin?: ChatOrigin) {
   if (origin?.project === project && origin.session) {
@@ -26,7 +26,10 @@ export function studyLink(project: string, view: ProjectView, origin?: ChatOrigi
   options: {handoff?: boolean; create?: boolean; pathId?: string | null} = {}) {
   const params = new URLSearchParams();
   if (view === 'path' && options.create) params.set('new', '1');
-  if (view === 'learn' && options.handoff) params.set('handoff', '1');
+  if (view === 'learn' && options.handoff) {
+    params.set('handoff', '1');
+    if (origin?.project === project && origin.receipt) params.set('receipt', origin.receipt);
+  }
   if (view === 'learn' && options.pathId) params.set('path_id', options.pathId);
   setChatOriginParams(params, project, origin);
   return projectLink(project, view) + (params.size ? '?' + params : '');
@@ -36,6 +39,7 @@ export function chatOrigin(project: string, params: URLSearchParams): ChatOrigin
   const session = params.get('fromSession');
   if (params.get('fromProject') !== project || !session) return;
   return {project, session, message: params.get('fromMessage') || undefined,
+    receipt: params.get('handoff') === '1' ? params.get('receipt') ?? undefined : undefined,
     topic: params.get('topic')?.slice(0, 120) || undefined};
 }
 
@@ -46,7 +50,7 @@ function subscribe(notify: () => void) {
 
 export function projectRoute(hash: string) {
   const [pathname, search] = hash.split('?');
-  const match = /^#\/projects\/([^/#]+)(?:\/(chat|learn|path|study|records|practice|library|activities|organizer))?$/.exec(pathname);
+  const match = /^#\/projects\/([^/#]+)(?:\/(chat|learn|path|study|records|practice|library|libraries|activities|organizer))?$/.exec(pathname);
   if (!match) return;
   try {
     const id = decodeURIComponent(match[1]);
@@ -69,7 +73,7 @@ export function projectRoute(hash: string) {
     const session = view === 'chat' ? params.get('session') : null;
     return {
       id, view, params, pathId, create, handoff, origin,
-      session: session && /^[\w-]{1,128}$/.test(session) ? session : null,
+      session: session && session.length <= 128 ? session : null,
       href,
     };
   } catch {

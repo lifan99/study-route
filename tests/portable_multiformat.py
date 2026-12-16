@@ -17,8 +17,8 @@ from PIL import Image, ImageDraw
 from pptx import Presentation
 from pptx.util import Inches
 
-from zhibu import app
-from zhibu.backup import export_backup, restore_backup
+from study_route import app
+from study_route.backup import export_backup, restore_backup
 
 
 def as_bytes(document):

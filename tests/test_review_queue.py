@@ -3,7 +3,7 @@ from contextlib import closing
 from test_app import api
 from test_quiz_workflow import FixedAuthor, setup_quiz
 
-from zhibu.db import connect
+from study_route.db import connect
 
 
 def test_due_order_is_rebuilt_from_linked_attempts_in_submission_order(tmp_path, monkeypatch):
@@ -84,7 +84,7 @@ def test_due_order_is_rebuilt_from_linked_attempts_in_submission_order(tmp_path,
 def test_default_due_dates_match_the_pinned_scheduler_on_the_same_input():
     import pytest
 
-    from zhibu.activities.review import schedule
+    from study_route.activities.review import schedule
 
     start = 1800000000.0
     events = [

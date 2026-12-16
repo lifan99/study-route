@@ -1,0 +1,20 @@
+{
+  "mode": "offline",
+  "primary": {
+    "channel": "deepseek", "endpoint": null, "model": "deepseek-flash",
+    "key_env": "EVAL_PRIMARY_KEY", "price": null, "bounds": null
+  },
+  "control": {
+    "channel": "deepseek", "endpoint": null, "model": "deepseek-v4-pro",
+    "key_env": "EVAL_CONTROL_KEY", "price": null, "bounds": null
+  },
+  "simulator": {
+    "channel": "deepseek", "endpoint": null, "model": "deepseek-flash",
+    "key_env": "EVAL_SIMULATOR_KEY", "price": null, "bounds": null
+  },
+  "judge": {
+    "channel": "qwen", "endpoint": null, "model": null,
+    "key_env": "EVAL_JUDGE_KEY", "price": null, "bounds": null
+  },
+  "grants": []
+}

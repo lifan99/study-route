@@ -5,10 +5,53 @@ from test_quiz_workflow import setup_quiz
 class Chat:
     def __init__(self):
         self.contexts = []
+        self.private_projects = set()
 
-    def compose(self, *, context, **kwargs):
-        self.contexts.append(context)
-        return {"kind": "answer", "text": "fixed", "sources": []}
+    def reply(self, context):
+        return "fixed"
+
+    def client(self, root):
+        import json
+
+        import httpx
+        from fastapi.testclient import TestClient
+
+        from scripts.verify_chat_turn import fixed_body, fixed_response
+        from scripts.verify_turn_gateway import OFFLINE
+        from study_route.activities.chat_turn import ChatGateway
+        from study_route.agent.chat_model import ChatModelGateway
+        from study_route.app import create_app
+
+        def dispatch(request):
+            packet = json.loads(json.loads(request.content)["messages"][1]["content"])
+            self.contexts.append(packet)
+            answer = fixed_body(packet, "answer")
+            if not packet.get("stage"):
+                answer["text"] = self.reply(packet)
+            return fixed_response(answer)
+
+        gateway = ChatGateway(
+            model=ChatModelGateway(
+                enabled=True,
+                base_url=OFFLINE,
+                model="fixed",
+                transport=httpx.MockTransport(dispatch),
+            ),
+            all_model_projects=True,
+            open_admission=True,
+            private_input_projects=self.private_projects,
+        )
+        return TestClient(
+            create_app(root, chat_gateway=gateway),
+            base_url="http://127.0.0.1:8787",
+        )
+
+
+def completed(client, base, tid):
+    from test_runtime_kernel import observed
+
+    observed(client, base.replace("/api/", "/api/v2/") + "/turns/" + tid, "completed")
+    return client.post(base + "/activities/" + tid + "/advance").raise_for_status().json()
 
 
 def test_workspace_organizer_pins_object_and_calendar(tmp_path):
@@ -40,9 +83,10 @@ def test_workspace_organizer_pins_object_and_calendar(tmp_path):
 
 def test_import_and_optional_memory_are_scoped_on_every_new_chat(tmp_path):
     model = Chat()
-    with api(tmp_path, model) as c:
+    with model.client(tmp_path) as c:
         a, _ = setup_quiz(c)
         b, _ = setup_quiz(c)
+        model.private_projects.update(url.rsplit("/", 1)[1] for url in (a, b))
         transcript = {"source": "合成导入", "text": "Synthetic external text"}
         imported = c.post(a + "/organizer/imports", json=transcript).raise_for_status().json()
 
@@ -52,11 +96,7 @@ def test_import_and_optional_memory_are_scoped_on_every_new_chat(tmp_path):
                 json={"activity": "chat", "request_id": key, "prompt": "继续", **extra},
             )
             job.raise_for_status()
-            return (
-                c.post(url + "/activities/" + job.json()["id"] + "/advance")
-                .raise_for_status()
-                .json()
-            )
+            return completed(c, url, job.json()["id"])
 
         initial = chat(a, "import", import_id=imported["id"], session_id="import-session")
         assert initial["state"] == "completed"
@@ -76,18 +116,27 @@ def test_import_and_optional_memory_are_scoped_on_every_new_chat(tmp_path):
         ).json()
         chat(a, "disabled")
         assert "prefer examples" not in str(model.contexts[-1])
-        c.patch(a + "/organizer/memories/" + m["id"], json={"enabled": True}).raise_for_status()
+        m = (
+            c.patch(
+                a + "/organizer/memories/" + m["id"],
+                json={"enabled": True, "version": m["version"]},
+            )
+            .raise_for_status()
+            .json()
+        )
         c.put(
             a + "/organizer/settings", json={"style": "examples", "week_start": 7}
         ).raise_for_status()
         chat(a, "enabled")
-        assert model.contexts[-1]["preferences"][
-            "style"
-        ] == "examples" and "prefer examples" in str(model.contexts[-1])
+        assert model.contexts[-1]["style"] == "examples" and "prefer examples" in str(
+            model.contexts[-1]
+        )
         chat(b, "other")
         assert "prefer examples" not in str(model.contexts[-1])
-        c.delete(a + "/organizer/memories/" + m["id"]).raise_for_status()
-    with api(tmp_path, model) as c:
+        c.delete(
+            a + "/organizer/memories/" + m["id"], params={"version": m["version"]}
+        ).raise_for_status()
+    with model.client(tmp_path) as c:
         chat(a, "cleared")
         assert "prefer examples" not in str(model.contexts[-1])
         assert (
@@ -106,16 +155,11 @@ def test_import_and_optional_memory_are_scoped_on_every_new_chat(tmp_path):
 
 def test_cleared_memory_cannot_return_through_a_saved_reply(tmp_path):
     class Echo(Chat):
-        def compose(self, *, context, **kwargs):
-            self.contexts.append(context)
-            return {
-                "kind": "answer",
-                "text": str(context["preferences"]["memories"]) or "reply",
-                "sources": [],
-            }
+        def reply(self, context):
+            return str(context["memories"]) or "reply"
 
     model = Echo()
-    with api(tmp_path, model) as c:
+    with model.client(tmp_path) as c:
         a, _ = setup_quiz(c)
         memory = c.post(
             a + "/organizer/memories",
@@ -137,14 +181,20 @@ def test_cleared_memory_cannot_return_through_a_saved_reply(tmp_path):
                 .raise_for_status()
                 .json()
             )
-            return c.post(a + "/activities/" + run["id"] + "/advance").raise_for_status().json()
+            return completed(c, a, run["id"])
 
         previous = send("first")
         assert "remember-47" in previous["output"]["text"]
-        c.delete(a + "/organizer/memories/" + memory["id"]).raise_for_status()
+        c.delete(
+            a + "/organizer/memories/" + memory["id"], params={"version": memory["version"]}
+        ).raise_for_status()
+        model.contexts.clear()
         send("second", parent_run_id=previous["id"])
-        assert "remember-47" not in str(model.contexts[-1])
-        assert "remember-47" in c.get(a + "/activities/" + previous["id"]).json()["output"]["text"]
+        assert model.contexts and "remember-47" not in str(model.contexts)
+        saved = c.get(a + "/activities/" + previous["id"]).raise_for_status().json()
+        assert "remember-47" not in str(saved)
+        assert "暂不可展示" in saved["output"]["text"]
+        assert "remember-47" not in c.get(a + "/chats/one").raise_for_status().text
 
 
 def test_replayed_create_cannot_restore_deleted_memory(tmp_path):
@@ -153,7 +203,9 @@ def test_replayed_create_cannot_restore_deleted_memory(tmp_path):
         url = a + "/organizer/memories"
         req = {"source": "fixture", "text": "forget-47", "enabled": True, "request_id": "old"}
         created = c.post(url, json=req).json()
-        c.delete(url + "/" + created["id"]).raise_for_status()
+        c.delete(
+            url + "/" + created["id"], params={"version": created["version"]}
+        ).raise_for_status()
         assert c.post(url, json=req).status_code == 409
         assert c.get(a + "/organizer").json()["memories"] == []
 
@@ -164,7 +216,9 @@ def test_lesson_aborts_if_used_memory_revoked_during_generation(tmp_path):
     class Author(LessonAuthor):
         def compose(self, **kwargs):
             response = super().compose(**kwargs)
-            c.delete(a + "/organizer/memories/" + mid).raise_for_status()
+            c.delete(
+                a + "/organizer/memories/" + mid["id"], params={"version": mid["version"]}
+            ).raise_for_status()
             return response
 
     with api(tmp_path, Author()) as c:
@@ -172,7 +226,7 @@ def test_lesson_aborts_if_used_memory_revoked_during_generation(tmp_path):
         mid = c.post(
             a + "/organizer/memories",
             json={"source": "fixture", "text": "forget-47", "enabled": True},
-        ).json()["id"]
+        ).json()
         lesson = c.post(a + "/lessons", json={k: q[k] for k in ("objective_id", "material_ids")})
         assert lesson.status_code == 409
 

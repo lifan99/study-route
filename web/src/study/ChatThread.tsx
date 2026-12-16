@@ -1,68 +1,149 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { ApiError, message, post, projectUrl, request } from '../api/client';
-import type { Material } from '../api/client';
+import { ApiError, chatHistoryUrl, message, post, projectUrl, request } from '../api/client';
+import type { ActivityDraft, Material } from '../api/client';
 import { chatLink, studyLink, type ChatOrigin } from '../learning/navigation';
+import { ChatLibrarySelection } from '../materials/ChatLibrarySelection';
 import { ChatMessage, type SavedChat } from './ChatMessage';
 import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningEffort } from './ChatReasoningChoice';
-import { acceptChatReceipt, clearChatSubmission, listChatSubmissions, startChatSubmission, type ChatSubmission } from './chatSubmission';
+import { acceptChatReceipt, chatDrafts, clearChatSubmission, listChatSubmissions, startChatSubmission, type ChatDraft, type ChatSubmission } from './chatSubmission';
 import { useActivityView } from './activitySession';
+import { TaskPanel } from './TaskPanel';
+import { LimitInputs } from './TaskOptions';
+import { useTaskQueue } from './useRunProgress';
 import type { RunPage } from './runProgress';
 
-type History = {messages: SavedChat[]; before: number | null; modern: boolean; can_send: boolean};
-type Capability = {name: string; reasoning_efforts?: ReasoningEffort[]};
+type History = {messages: SavedChat[]; before: number | null; modern: boolean; can_send: boolean; send_blocker?: string | null};
+type Capability = {name: string; native_tools?: boolean; reasoning_efforts?: ReasoningEffort[]};
 
-export function ChatThread({project, session, anchor, onSent, onPosition}: {
+export function ChatThread({project, session, anchor, onSent, onPosition, readOnly}: {
+  readOnly?: boolean;
   project: string; session: string; anchor: string; onSent: () => void; onPosition: (value: ChatOrigin) => void;
 }) {
   const base = projectUrl(project);
-  const endpoint = base + '/chats/' + encodeURIComponent(session);
+  const endpoint = chatHistoryUrl(project,session);
   const view = useActivityView();
   const [history, setHistory] = useState<History | null>(null);
   const [archivedPage, setArchivedPage] = useState(false);
   const [materials, setMaterials] = useState<Material[]>([]);
-  const [selected, setSelected] = useState<string[]>([]);
+  const [native, setNative] = useState<boolean>();
   const [options, setOptions] = useState<ReasoningEffort[]>([]);
   const effortKey = reasoningKey(project, session);
   const [choice, setChoice] = useState(() => localStorage.getItem(effortKey));
-  const draftKey = 'zhibu.chat.draft.' + JSON.stringify([project, session]);
-  const [prompt, setPrompt] = useState(() => sessionStorage.getItem(draftKey) || '');
+  const drafts = useMemo(() => chatDrafts(sessionStorage,project,session),[project,session]);
+  const [composer,setComposer] = useState(drafts.load);
+  const draft = composer.current;
+  const {prompt,limits,editions = {}} = draft;
+  const selected = Object.keys(editions);
   const readPending = useCallback(() => listChatSubmissions(sessionStorage, project)
-    .find(sent => sent.sessionId === session), [project, session]);
+    .filter(sent => sent.sessionId === session), [project, session]);
   const [pending, setPending] = useState(readPending);
+  // Pending messages keep their immutable choices. Until a new draft has a
+  // choice of its own, preserve any unacknowledged memory opt-out on reload.
+  const memory = draft.memory ?? !pending.some(sent => !sent.runId && sent.body.memory === false);
   const [error, setError] = useState('');
+  const [scopeReady, setScopeReady] = useState(false);
   const [busy, setBusy] = useState(false);
-  const sending = useRef(false);
+  const sending = useRef<string | undefined>(undefined);
   const [generation, setGeneration] = useState(0);
+  const refreshes = useRef(new Map<string, symbol>());
+  const scope = useRef(0);
+  const [historyError,setHistoryError] = useState('');
+  const [docsError,setDocsError] = useState('');
+  const [capsError,setCapsError] = useState('');
+  const [capsReady,setCapsReady] = useState(false);
+  const reload = useCallback((invalidate = false) => {
+    if (invalidate) {
+      // Do not keep rendering old source links while current history is in flight.
+      scope.current++;
+      refreshes.current.clear();
+      setHistory(old => old && {...old, messages:[], before:null});
+      setMaterials([]);
+    }
+    setGeneration(n => n + 1);
+  }, []);
+  const queue = useTaskQueue(project,session,!!readOnly,reload);
+  const refreshQueue = queue.refresh;
+  useEffect(() => drafts.subscribe(() => {
+    setComposer(drafts.load());
+    setPending(readPending());
+    reload();
+    void refreshQueue();
+  }),[drafts,readPending,reload,refreshQueue]);
+
+  const reconcile = useCallback(async (sent:ChatSubmission, signal:AbortSignal) => {
+    const receipt = sent.runId ? {run_id:sent.runId} : await request<{run_id:string}>(
+      base + '/runs/activity/receipts/' + encodeURIComponent(sent.id), {signal});
+    // Lookup is provisional until the history row also matches the request.
+    if (signal.aborted || !receipt.run_id) return;
+    const page = await request<History>(chatHistoryUrl(project,session,{through:receipt.run_id}), {signal});
+    if (signal.aborted) return;
+    const item = page.messages.at(-1);
+    if (item?.id !== receipt.run_id || item?.request_id !== sent.id) throw new Error('回执和聊天记录尚未匹配。');
+    clearChatSubmission(sessionStorage,project,sent);
+    setPending(readPending());
+  },[base,project,session,readPending]);
+
+  useEffect(() => {
+    const online = () => reload();
+    window.addEventListener('online',online);
+    return () => window.removeEventListener('online',online);
+  },[reload]);
 
   useEffect(() => {
     const controller = new AbortController();
     const signal = controller.signal;
+    const epoch = scope.current;
+    const current = () => !signal.aborted && epoch === scope.current;
+    // Updating the authoritative redaction cannot depend on a second endpoint.
+    void request<Capability[]>(base + '/capabilities', {signal}).then(caps => {
+      if (!current()) return;
+      const chat = caps.find(cap => cap.name === 'chat');
+      setOptions(chat?.reasoning_efforts || []);
+      setNative(chat?.native_tools);
+      setCapsError('');
+      setCapsReady(true);
+    }).catch(e => {
+      if (current()) { setCapsError(message(e)); setCapsReady(false); }
+    });
+    void request<Material[]>(base + '/materials', {signal}).then(docs => {
+      if (current()) { setMaterials(docs); setDocsError(''); }
+    }).catch(e => {
+      if (current()) { setMaterials([]); setDocsError(message(e)); }
+    });
+    let timer: ReturnType<typeof setTimeout>;
     async function load() {
-      const [latest, caps, docs] = await Promise.all([
-        request<History>(endpoint, {signal}), request<Capability[]>(base + '/capabilities', {signal}),
-        request<Material[]>(base + '/materials', {signal}),
-      ]);
+      const latest = await request<History>(endpoint, {signal, cache:'no-store'});
       const older = !!anchor && !latest.messages.some(item => item.id === anchor);
-      const page = older ? await request<History>(endpoint + '?through=' + encodeURIComponent(anchor), {signal}) : latest;
-      if (signal.aborted) return;
+      const page = older ? await request<History>(chatHistoryUrl(project, session, {through:anchor}), {signal}) : latest;
+      if (!current()) return;
+      refreshes.current.clear();
       setHistory(page);
       setArchivedPage(older);
-      setMaterials(docs);
-      setOptions(caps.find(cap => cap.name === 'chat')?.reasoning_efforts || []);
-      setError('');
-      const sent = readPending();
-      if (sent && latest.messages.some(item => item.request_id === sent.id)) {
-        clearChatSubmission(sessionStorage, project, sent);
-        if (sessionStorage.getItem(draftKey)?.trim() === sent.body.prompt) {
-          sessionStorage.removeItem(draftKey); setPrompt('');
+      setHistoryError('');
+      if (!readOnly) {
+        for (const sent of readPending()) {
+          if (sent.id === sending.current) continue;
+          if (latest.messages.some(m => m.request_id === sent.id && (!sent.runId || m.id === sent.runId))) {
+            clearChatSubmission(sessionStorage,project,sent);
+          } else {
+            // Lookup is safe on reload. A missing receipt never resubmits the request.
+            void reconcile(sent,signal).catch(() => { if (!signal.aborted) setPending(readPending()); });
+          }
         }
         setPending(readPending());
       }
     }
-    void load().catch(e => { if (!signal.aborted) setError(message(e)); });
-    return () => controller.abort();
-  }, [anchor, base, draftKey, endpoint, generation, project, readPending]);
+    function readHistory() {
+      void load().catch(e => {
+        if (!current()) return;
+        setHistoryError(message(e));
+        if (!(e instanceof ApiError) || e.status >= 500) timer = setTimeout(readHistory,1800);
+      });
+    }
+    readHistory();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [anchor, base, endpoint, generation, project, session, readPending, reconcile, readOnly]);
 
   const location = anchor || history?.messages.at(-1)?.id;
   useEffect(() => {
@@ -76,64 +157,94 @@ export function ChatThread({project, session, anchor, onSent, onPosition}: {
 
   const refresh = useCallback(async (id: string) => {
     const signal = view.current;
-    const page = await request<History>(endpoint + '?through=' + encodeURIComponent(id), {signal});
+    // A late history read must not replace a newer redaction or a resolved decision.
+    const ticket = Symbol();
+    refreshes.current.set(id, ticket);
+    const page = await request<History>(chatHistoryUrl(project,session,{through:id}), {signal, cache:'no-store'});
+    if (refreshes.current.get(id) !== ticket) return false;
+    refreshes.current.delete(id);
     const item = page.messages.at(-1);
-    if (item?.id === id && !signal.aborted) setHistory(old => old && ({
+    if (item?.id !== id || signal.aborted) return false;
+    setHistory(old => old && ({
       ...old, messages: old.messages.map(m => m.id === id ? item : m),
     }));
-  }, [endpoint, view]);
+    return true;
+  }, [project, session, view]);
 
   async function earlier() {
     if (!history?.before) return;
     const cursor = history.before;
+    const epoch = scope.current;
     try {
-      const page = await request<History>(endpoint + '?before=' + cursor, {signal: view.current});
+      const page = await request<History>(chatHistoryUrl(project,session,{before:String(cursor)}), {signal: view.current});
+      if (epoch !== scope.current) return;
       setHistory(old => old && old.before === cursor ? {
         ...old, before: page.before, messages: [...page.messages, ...old.messages],
       } : old);
     } catch (e) { if (!view.current.aborted) setError(message(e)); }
   }
-  async function recover() {
-    const sent = readPending();
-    if (!sent) return;
+  async function recover(sent:ChatSubmission) {
     const signal = view.current;
     try {
-      const receipt = await request<{run_id: string}>(base + '/runs/activity/receipts/' + encodeURIComponent(sent.id), {signal});
-      const page = await request<History>(endpoint + '?through=' + encodeURIComponent(receipt.run_id), {signal});
-      if (signal.aborted || page.messages.at(-1)?.request_id !== sent.id) return;
-      clearChatSubmission(sessionStorage, project, sent);
-      if (sessionStorage.getItem(draftKey)?.trim() === sent.body.prompt) {
-        sessionStorage.removeItem(draftKey); setPrompt('');
-      }
-      setPending(readPending());
-      setGeneration(n => n + 1);
-      onSent();
+      await reconcile(sent,signal);
+      if (!signal.aborted) { reload(); onSent(); void queue.refresh(); }
     } catch (e) {
       if (!signal.aborted) setError(e instanceof ApiError && e.status === 404 ? '尚未找到回执，请稍后再查询。' : message(e));
     }
   }
-  const active = history?.messages.some(item => ['queued', 'running', 'waiting'].includes(item.state));
+  const {recipient,recipientVerified} = queue;
+  function requestStatus(revision:unknown, requested:ChatDraft['limits']) {
+    const taskProtocol = native !== undefined || !!recipient?.task_limits || !!revision || !!requested;
+    const unverified = taskProtocol && !recipientVerified;
+    const recipientChanged = !!revision && revision !== recipient?.revision;
+    const missingPrice = requested?.max_microunits != null && !recipient?.cost_limit_available;
+    const blocked = readOnly || !history?.can_send || !scopeReady || !capsReady || unverified || recipientChanged || missingPrice;
+    return {unverified,recipientChanged,missingPrice,blocked};
+  }
+  const {unverified,recipientChanged,missingPrice,blocked} = requestStatus(draft.recipientRevision,limits);
+  const missingEdition = selected.some(id => !materials.some(m => m.id === id && m.version === editions[id]));
+  const canSend = !blocked && !missingEdition;
+  function canDispatch(sent:ChatSubmission) {
+    const {recipient_revision,limits} = sent.body;
+    const status = requestStatus(recipient_revision,limits as ChatDraft['limits']);
+    return !status.blocked && (!recipient_revision || !!recipient?.enabled);
+  }
+  function updateDraft(fields:Partial<ChatDraft>) {
+    // Bind what the user actually saw, including the last known recipient
+    // during an outage. Verification is still required at dispatch.
+    const revision = draft.recipientRevision ?? (recipient?.task_limits ? recipient.revision : undefined);
+    setComposer(drafts.replace({...draft,recipientRevision:revision,...fields}));
+  }
+  const active = queue.items.some(t => t.active || t.position !== null || !!t.pause_reason);
+  const settled = new Set(queue.items.filter(t => ['completed','failed','partial','canceled'].includes(t.state))
+    .map(t => t.current_turn_id));
+  const duplicate = pending.some(sent => sent.body.prompt === prompt.trim());
   const previous = history?.messages.filter(item => ['completed', 'partial'].includes(item.state)).at(-1);
-  const editions = Object.fromEntries(materials.filter(m => selected.includes(m.id)).map(m => [m.id, m.version]));
   const sameEditions = previous && Object.keys(previous.editions).length === selected.length
     && selected.every(id => previous.editions[id] === editions[id]);
-  const linked = previous?.can_link && sameEditions && (history?.modern || previous.engine === 1);
-  async function send(event: FormEvent) {
+  // The server resolves library membership and checks the prior turn against the current scope.
+  const serverScope = history?.modern && selected.length === 0;
+  const linked = !serverScope && previous?.can_link && sameEditions && (history?.modern || previous.engine === 1);
+  async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (sending.current || active || pending || !history?.can_send || archivedPage || !prompt.trim()) return;
+    if (sending.current || !canSend || !prompt.trim() || duplicate) return;
     const effort = supportedReasoning(options, choice);
-    const body = {activity: 'chat', session_id: session, prompt: prompt.trim(), tools: ['materials'],
+    const body: ActivityDraft = {activity: 'chat', ...(memory ? {} : {memory:false}), session_id: session, prompt: prompt.trim(), tools: ['materials'],
+      ...(limits && {limits}),
+      ...(recipient?.enabled && recipient.task_limits && {recipient_revision:recipient.revision}),
       material_ids: selected, editions, ...(linked ? {parent_run_id: previous.id} : {}),
       ...(effort === 'auto' ? {} : {reasoning_effort: effort})};
     try {
-      await dispatch(startChatSubmission(sessionStorage, project, body));
+      const sent = startChatSubmission(sessionStorage, project, body);
+      setComposer(drafts.replace({prompt:''}));
+      await dispatch(sent);
     } catch (e) { setError(message(e)); }
   }
   async function dispatch(sent: ChatSubmission) {
-    if (sending.current) return;
+    if (sending.current || !canDispatch(sent)) return;
     const signal = view.current;
-    sending.current = true;
-    setPending(sent);
+    sending.current = sent.id;
+    setPending(readPending());
     setBusy(true);
     setError('');
     try {
@@ -141,58 +252,103 @@ export function ChatThread({project, session, anchor, onSent, onPosition}: {
       try {
         receipt = await post<RunPage>(base + '/runs/activity', {...sent.body, request_id: sent.id});
       } catch (e) {
-        if (e instanceof ApiError && [400, 403, 422].includes(e.status)) clearChatSubmission(sessionStorage, project, sent);
+        if (e instanceof ApiError && [400,403,409,422].includes(e.status)) {
+          const restored = drafts.restore(sent);
+          clearChatSubmission(sessionStorage,project,sent);
+          if (!signal.aborted) setComposer(restored);
+          if (!signal.aborted && e.status === 409) { reload(); void queue.refresh(); }
+        }
         throw e;
       }
       if (!acceptChatReceipt(sessionStorage, project, sent, receipt.run_id)) return;
-      if (sessionStorage.getItem(draftKey)?.trim() === sent.body.prompt) sessionStorage.removeItem(draftKey);
       if (signal.aborted) return;
-      setPrompt('');
-      const page = await request<History>(endpoint, {signal});
-      if (signal.aborted) return;
-      setHistory(old => {
-        const latest = new Set(page.messages.map(item => item.id));
-        const kept = old?.messages.filter(item => !latest.has(item.id)) || [];
-        return {...page, before: kept.length ? old!.before : page.before, messages: [...kept, ...page.messages]};
-      });
-      clearChatSubmission(sessionStorage, project, sent);
+      reload();
+      void queue.refresh();
       onSent();
     } catch (e) {
       if (!signal.aborted) setError(message(e));
     } finally {
-      sending.current = false;
-      if (!signal.aborted) { setPending(readPending()); setBusy(false); }
+      sending.current = undefined;
+      if (signal.aborted) drafts.notify();
+      else { setPending(readPending()); setBusy(false); }
     }
   }
   return <>
-    {error && <p className="error" role="alert">{error} <button onClick={() => setGeneration(n => n + 1)}>刷新历史</button></p>}
+    {(error || historyError || capsError || docsError) && <p className="error" role="alert">
+      {error || historyError || capsError || docsError} <button onClick={() => {setError(''); reload();}}>刷新历史</button></p>}
+    {queue.error && <p role="alert" className="error">任务状态待核对。{queue.error}
+      <button onClick={() => void queue.refresh()}>刷新任务</button></p>}
+    {!readOnly && <TaskPanel items={queue.items} unverified={!!queue.error} project={project} session={session}
+      onCommand={queue.send} recipient={queue.recipientVerified ? recipient : undefined} refresh={queue.refresh} pending={queue.pending} forget={queue.forget} />}
     {history?.before && <button onClick={() => void earlier()}>更早的消息</button>}
-    {history?.messages.map(item => <ChatMessage key={item.id} project={project} item={item} refresh={refresh}
-      handoffHref={item.learning_handoff && studyLink(project, 'learn', {project, session, message: item.id},
+    {history?.messages.map(item => queue.error && item.task_id ? null : <ChatMessage key={item.id} project={project} item={item} refresh={refresh}
+      taskSettled={!!item.task_id && settled.has(item.id)}
+      handoffHref={item.learning_handoff && studyLink(project, 'learn',
+        {project, session, message: item.id, receipt: item.learning_handoff.receipt},
         {pathId: item.learning_handoff.path_id, handoff: true})}
       isOrigin={anchor === item.id} learnHref={studyLink(project, 'learn', {project, session, message: item.id})} />)}
     {archivedPage && <a href={chatLink(project, session)}>回到最新消息</a>}
-    {pending && <div role="status"> {busy ? '正在确认接收…' : '发送结果待确认。'}
-      <button disabled={busy} onClick={() => void recover()}>按原编号查询</button>
-      {!busy && !pending.runId && <button onClick={() => void dispatch(pending)}>按原编号补交</button>}
+    {!readOnly && pending.map(sent => <div key={sent.id} role="status" className="task-pending">
+      {sent.id === sending.current ? '正在确认接收…' : '发送结果待确认。'}
+      {typeof sent.body.prompt === 'string' && <p>{sent.body.prompt}</p>}
+      {sent.body.memory === false && <small>这条消息不使用记忆。</small>}
+      <button disabled={busy} onClick={() => void recover(sent)}>按原编号查询</button>
+      {!busy && !sent.runId && <button disabled={!canDispatch(sent)}
+        onClick={() => void dispatch(sent)}>按原编号补交</button>}
+      {!busy && !sent.runId && !canDispatch(sent) && <small>暂不能按原条件补交，仍可查询回执。</small>}
       {!busy && <button onClick={() => {
-        clearChatSubmission(sessionStorage, project, pending); setPending(readPending());
+        clearChatSubmission(sessionStorage, project, sent); setPending(readPending());
       }}>放弃本地回执</button>}
-    </div>}
-    {!archivedPage && history && <form onSubmit={send} className="card">
-      <label>消息<textarea value={prompt} maxLength={2000} disabled={busy || !!pending} onChange={e => {
-        setPrompt(e.target.value); sessionStorage.setItem(draftKey, e.target.value);
+    </div>)}
+    {!readOnly && composer.saved.map((other,index) => <aside key={index} className="task-pending">
+      待核对的草稿<p className="verbatim">{other.prompt}</p>
+      <button disabled={busy} onClick={() => setComposer(drafts.edit(index))}>编辑这条草稿</button>
+      <button disabled={busy} onClick={() => setComposer(drafts.discard(index))}>放弃这条草稿</button>
+    </aside>)}
+    {!readOnly && history && <form onSubmit={send} className="card chat-composer">
+      <label>消息<textarea id="chat-composer" value={prompt} maxLength={2000} onChange={e => {
+        updateDraft({prompt:e.target.value,memory});
       }} /></label>
+      {native === false && <p className="model-note">当前模型仅支持普通聊天，不能调用工具检索资料或修改文件。</p>}
+      {(recipient?.task_limits || limits) && <details className="new-task-options">
+        <summary>本次接收方与额度 · {recipient?.recipient || '待核对'}</summary>
+        <LimitInputs current={recipient?.task_limits ?? {}} priced={recipient?.cost_limit_available}
+          draft={limits} onChange={value => updateDraft({limits:value})} />
+      </details>}
+      {unverified ? <p className="model-note">暂时无法核对接收方，草稿和额度已保留。
+        <button type="button" onClick={() => void queue.refresh()}>重新核对接收方</button></p>
+        : recipientChanged && <p className="model-note">接收方已变化，请核对 {recipient?.recipient || '当前配置'}。
+          {recipient?.enabled ? <button type="button" onClick={() => updateDraft({recipientRevision:recipient.revision})}>
+            已核对新接收方</button> : '请先在设置中核对并授权。'}</p>}
+      {!unverified && missingPrice && <p className="model-note">当前接收方没有报价，无法按已填的费用上限发送。</p>}
+      <ChatLibrarySelection project={project} session={session} locked={busy} onReady={setScopeReady} />
+      <div className="memory-choice">
+        <label className="settings-checkbox"><input type="checkbox" disabled={busy}
+          checked={memory}
+          onChange={event => updateDraft({memory:event.target.checked})} />本轮允许使用记忆</label>
+        <a href={studyLink(project, 'organizer', {project, session})}>管理记忆</a>
+        <small>关闭后，本轮不读写个人和工作区记忆。</small>
+      </div>
       {materials.length > 0 && <fieldset><legend>本轮选材</legend>
         {materials.map(m => <label key={m.id}><input type="checkbox" checked={selected.includes(m.id)}
-          onChange={e => setSelected(ids => e.target.checked ? [...ids, m.id] : ids.filter(id => id !== m.id))} />{m.name}</label>)}
+          onChange={e => {
+            const next = {...editions};
+            if (e.target.checked) next[m.id] = m.version;
+            else delete next[m.id];
+            updateDraft({editions:next});
+          }} />{m.name}</label>)}
       </fieldset>}
+      {missingEdition && <p>选材已变，请重新确认。
+        <button type="button" onClick={() => updateDraft({editions:undefined})}>清除选材</button></p>}
       {options.length > 0 && <ChatReasoningChoice label="下一轮思考档位" options={options}
         value={supportedReasoning(options, choice)} onChange={value => { localStorage.setItem(effortKey, value); setChoice(value); }} />}
-      {!history.can_send && <p>聊天模型尚未配置或此项目未启用聊天。可查看历史和学习内容。</p>}
-      {previous && !linked && <p>{history.modern && previous.can_link
+      {!history.can_send && <p>{history.send_blocker || '聊天模型尚未配置或此项目未启用聊天。可查看历史和学习内容。'}</p>}
+      {previous && !linked && !(serverScope && previous.can_link) && <p>{history.modern && previous.can_link
         ? '选材已变，续聊只沿用当前授权范围内的历史。' : '上一轮的上下文无法安全续接，请在新消息中重述必要约定。'}</p>}
-      <button className="primary" disabled={!history.can_send || active || busy || !!pending || !prompt.trim()}>发送</button>
+      {active && <small>新任务会在本会话排队。要修改当前任务，请使用上方的补充或修改按钮。</small>}
+      <button className="primary" disabled={!canSend || busy || duplicate || !prompt.trim()}>
+        {active ? '发送新任务' : '发送'}
+      </button>
     </form>}
   </>;
 }

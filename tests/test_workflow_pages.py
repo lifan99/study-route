@@ -6,12 +6,12 @@ from contextlib import closing
 import httpx
 import pytest
 
-from zhibu.turns.questions import SubmissionConflict
+from study_route.turns.questions import SubmissionConflict
 
 
 def test_page_uses_consumed_event_cursor_and_allowlists_public_fields():
-    assert importlib.util.find_spec("zhibu.workflows"), "缺少双入口共用的安全事件投影"
-    from zhibu.workflows import make_page
+    assert importlib.util.find_spec("study_route.workflows"), "缺少双入口共用的安全事件投影"
+    from study_route.workflows import make_page
 
     args = dict(
         kind="activity",
@@ -37,11 +37,15 @@ def test_page_uses_consumed_event_cursor_and_allowlists_public_fields():
 def test_progress_and_diagnostics_exclude_provider_reasoning_secrets_and_prompts(
     tmp_path, caplog, kind
 ):
+    from fastapi.testclient import TestClient
     from test_app import api
     from test_study_runs import observed, submission
 
-    from zhibu.agent.runtime import OpenAICompatibleModel
-    from zhibu.db import connect
+    from study_route.activities.chat_turn import ChatGateway
+    from study_route.agent.chat_model import ChatModelGateway
+    from study_route.agent.runtime import OpenAICompatibleModel
+    from study_route.app import create_app
+    from study_route.db import connect
 
     secret = "SYNTHETIC-AUTH-DO-NOT-EXPOSE"
     reasoning = "SYNTHETIC-PRIVATE-REASONING"
@@ -67,14 +71,28 @@ def test_progress_and_diagnostics_exclude_provider_reasoning_secrets_and_prompts
             },
         )
 
-    model = OpenAICompatibleModel(
+    wire = dict(
         base_url="http://localhost/v1",
         api_key=secret,
         model="fixture",
         transport=httpx.MockTransport(respond),
     )
-    with caplog.at_level(logging.INFO), api(tmp_path, model) as client:
-        url, study = submission(client)
+    with api(tmp_path) as setup:
+        url, study = submission(setup)
+    if kind == "study":
+        harness = api(tmp_path, OpenAICompatibleModel(**wire))
+    else:
+        pid = url.rsplit("/", 1)[1]
+        gateway = ChatGateway(
+            model=ChatModelGateway(enabled=True, **wire),
+            allowed_projects=frozenset({pid}),
+            model_materials={pid: frozenset(study["material_ids"])},
+        )
+        harness = TestClient(
+            create_app(tmp_path, runtime_v2=True, chat_gateway=gateway, research_sources={}),
+            base_url="http://localhost",
+        )
+    with caplog.at_level(logging.INFO), harness as client:
         spec = (
             study | {"answer": prompt + " velocity changes when direction changes"}
             if kind == "study"
@@ -96,6 +114,14 @@ def test_progress_and_diagnostics_exclude_provider_reasoning_secrets_and_prompts
             client.get(url + "/operations").json(),
             caplog.text,
         ]
+        if kind == "activity":
+            native = (
+                url.replace("/api/projects/", "/api/v2/projects/") + "/turns/" + start["run_id"]
+            )
+            public += [
+                client.get(native + "/calls").raise_for_status().json(),
+                client.get(native + "/events").raise_for_status().json(),
+            ]
         with closing(connect(tmp_path)) as db:
             for table in (
                 ("study_run_events", "study_run_usage")

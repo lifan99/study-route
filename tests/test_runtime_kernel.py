@@ -9,8 +9,8 @@ from time import monotonic, sleep
 import pytest
 from fastapi.testclient import TestClient
 
-from zhibu.app import create_app
-from zhibu.db import connect
+from study_route.app import create_app
+from study_route.db import connect
 
 BASE = "http://127.0.0.1:8787"
 REQUEST = {"capability": "fixed", "submission_id": "fixture-send", "prompt": "synthetic input"}
@@ -23,7 +23,7 @@ LEGACY = {
 
 
 def app(root, step, *, safe=True, enabled=True, lease=10):
-    from zhibu.runtime.contracts import Capability
+    from study_route.runtime.contracts import Capability
 
     return create_app(
         root,
@@ -34,7 +34,7 @@ def app(root, step, *, safe=True, enabled=True, lease=10):
 
 
 def finish(_):
-    from zhibu.runtime.contracts import Finish
+    from study_route.runtime.contracts import Finish
 
     return Finish("fixed result")
 
@@ -109,7 +109,7 @@ def test_both_admissions_share_result_and_old_read_projection(tmp_path):
 
 
 def test_wait_slot_replays_after_restart_and_admission_rollback(tmp_path):
-    from zhibu.runtime.contracts import Finish, Wait
+    from study_route.runtime.contracts import Finish, Wait
 
     def step(context):
         return Finish(context.answer) if context.answer else Wait("synthetic question")
@@ -150,7 +150,7 @@ def test_wait_slot_replays_after_restart_and_admission_rollback(tmp_path):
 
 
 def child_with_claim(root, pipe, safe):
-    from zhibu.runtime.contracts import Finish
+    from study_route.runtime.contracts import Finish
 
     def blocked(_):
         pipe.send("entered")
@@ -251,9 +251,9 @@ def test_standby_opened_first_can_read_and_replay_later_admission(tmp_path):
 def test_reopen_without_original_handler_reaps_expired_work(tmp_path, safe, phase):
     from functools import partial
 
-    from zhibu.activities.runtime_bridge import ActivityProjection
-    from zhibu.runtime.contracts import Capability, Submission
-    from zhibu.runtime.service import TurnService
+    from study_route.activities.runtime_bridge import ActivityProjection
+    from study_route.runtime.contracts import Capability, Submission
+    from study_route.runtime.service import TurnService
 
     with TestClient(create_app(tmp_path), base_url=BASE) as c:
         pid = project(c)
@@ -304,7 +304,7 @@ def test_canceled_blocking_step_does_not_hold_up_next_turn_in_one_app(tmp_path):
 
 
 def test_expired_and_canceled_workers_cannot_publish(tmp_path):
-    from zhibu.runtime.contracts import Finish
+    from study_route.runtime.contracts import Finish
 
     entered, release = Event(), Event()
 

@@ -895,6 +895,7 @@ fieldset select, fieldset textarea, fieldset input, audio { max-width: 100%; }
 .chat-retrieval code { overflow-wrap: anywhere; }
 
 /* Workbench settings */
+.rail-models { display: grid; gap: 4px; }
 .rail-model-status {
   display: inline-flex;
   align-items: center;
@@ -1041,4 +1042,223 @@ fieldset select, fieldset textarea, fieldset input, audio { max-width: 100%; }
 }
 .chat-message:focus {
   outline: 2px solid var(--accent);
+}
+
+.library-page { max-width: 56rem; }
+.library-page > * + * { margin-top: 1.1rem; }
+.library-page form, .library-files, .upload-conflict { display: grid; gap: .75rem; }
+.library-page button, .upload-conflict button { justify-self: start; }
+.library-files .material-list li { display: flex; align-items: baseline; gap: .8rem; flex-wrap: wrap; }
+.library-files .material-list strong { overflow-wrap: anywhere; }
+.chat-library-selection .material-choice, .library-page .material-choice { display: flex; align-items: center; gap: .5rem; }
+
+.tool-progress {
+  display: grid;
+  gap: .85rem;
+  min-width: 0;
+  margin-block: 1rem;
+  overflow-wrap: anywhere;
+  font-size: .93rem;
+}
+.tool-progress summary { width: fit-content; cursor: pointer; font-weight: 600; }
+.tool-plan summary span, .tool-plan p, .tool-option small, .tool-card legend small {
+  color: #5b605f;
+  font-weight: 400;
+  font-size: .84rem;
+}
+.tool-plan summary span { margin-left: .65rem; }
+.tool-plan ol { display: grid; gap: .3rem; padding: 0; margin-top: .5rem; }
+.tool-plan li { display: grid; grid-template-columns: 5.6em minmax(0, 1fr); gap: .5rem; align-items: baseline; }
+.tool-plan li > span { color: #5b605f; font-size: .84rem; }
+.tool-plan [data-state="completed"] > span { color: #17654b; }
+.tool-plan [data-state="running"] > span { color: #1d4ed8; font-weight: 600; }
+.tool-plan [data-state="unknown"] > span { color: #8c4b08; font-weight: 600; }
+.tool-card {
+  margin: 0;
+  padding: .8rem 1rem 1rem;
+  min-width: 0;
+  border: 1px solid #cad7f6;
+  border-radius: 12px;
+  background: var(--tint);
+}
+.tool-card legend { padding-inline: .3rem; font-weight: 600; }
+.tool-card > legend { color: #1d4ed8; }
+.tool-card > * + * { margin-top: .5rem; }
+.tool-card fieldset { border: 0; padding: 0; margin: 0 0 .8rem; min-width: 0; }
+.tool-card fieldset legend { padding: 0; }
+.tool-card .tool-option { display: flex; gap: .5rem; align-items: baseline; padding-block: .45rem; cursor: pointer; }
+.tool-option input { margin: 0; accent-color: var(--accent); }
+.tool-option small { display: block; }
+.tool-card textarea { margin-top: .35rem; min-height: 4rem; }
+.tool-card pre {
+  margin: .5rem 0;
+  padding: .7rem;
+  border-radius: 7px;
+  max-height: min(32vh, 18rem);
+  overflow-y: auto;
+  background: var(--surface);
+  font-size: .87rem;
+}
+.tool-actions, .tool-receipt { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+.tool-actions { margin-top: 1rem; }
+.tool-card .quiet { background: var(--surface); border-color: #ced5e3; }
+.tool-card .danger { color: #a03224; }
+.tool-receipt { border-block-start: 1px solid var(--line); padding-top: .7rem; }
+.tool-receipt a { padding: .4rem .1rem; }
+.tool-receipt span { min-width: 0; }
+.tool-progress :is(input, button, textarea, summary, a) { scroll-margin-top: 8rem; }
+@media (max-width: 560px) {
+  .chat-navigation { position: static; }
+  .tool-card { padding-inline: .75rem; }
+  .tool-actions > button { flex: 1 0 auto; }
+}
+.chat-message:has(.tool-progress) > :is(button, a, small) { margin: .6rem .5rem 0 0; }
+
+/* Local files, recipient consent and memory management. */
+.sample-notice {
+  background: var(--tint);
+  border-inline-start: 3px solid var(--accent);
+  padding: .65rem .9rem;
+  margin-bottom: 1rem;
+}
+.workspace-files, .memory-manager, .chat-recipient {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: .92rem;
+}
+.workspace-files {
+  border-block: 1px solid var(--line);
+  scroll-margin-block-start: 9rem;
+}
+.workspace-files > summary {
+  padding: .77rem 0;
+  width: fit-content;
+  cursor: pointer;
+  font-weight: 600;
+}
+.workspace-files > summary svg { margin: 0 .3rem; }
+.file-manager, .file-controls, .memory-manager, .memory-edit, .chat-recipient {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .75rem;
+}
+.file-manager, .memory-manager { padding: .25rem 0 1.2rem; }
+.file-controls { margin: 0; border: none; padding: 0; }
+.file-controls legend { font-weight: 650; padding: 0 0 .5rem; }
+.chat-recipient { gap: .4rem; }
+.file-manager .chat-recipient {
+  padding: .85rem 1rem;
+  border-radius: .65rem;
+  background: var(--tint);
+}
+.chat-recipient .actions, .memory-manager .actions, .memory-row, .memory-choice, .file-line, .file-location {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: .85rem;
+  row-gap: .5rem;
+  margin: 0;
+}
+.memory-manager .actions { justify-content: flex-start; }
+.file-manager small, .memory-manager small, .memory-choice small, .chat-recipient p + p {
+  color: #595e5e;
+  font-size: .87rem;
+  font-weight: 400;
+}
+.file-manager form { display: grid; align-items: end; gap: .65rem; }
+.file-filter { grid-template-columns: minmax(0, 1fr) auto; }
+.file-upload { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+.file-manager form label, .memory-manager label:not(.settings-checkbox) {
+  display: grid;
+  min-width: 0;
+  gap: .22rem;
+  margin: 0;
+  font-weight: 600;
+  font-size: .89rem;
+}
+.file-manager form input, .memory-manager :is(input:not([type=checkbox]), select) {
+  min-width: 0;
+  min-height: 40px;
+  padding: .35rem .65rem;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid #c8cacd;
+  border-radius: .48rem;
+  font: inherit;
+  font-weight: 400;
+}
+.file-manager .upload-control { min-width: 0; min-height: 40px; padding: .35rem .65rem; }
+.file-manager .upload-control > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-manager :is(input, button, a, pre) { scroll-margin-block-start: 9rem; }
+.file-location, .file-line, .memory-row { justify-content: space-between; }
+.file-line > strong, .memory-row > div:first-child { flex: 1 1 15rem; min-width: 0; }
+.file-line a { padding: .4rem; }
+.workspace-list { list-style: none; margin: 0; padding: 0; }
+.workspace-list li { border-top: 1px solid var(--line); padding: .8rem 0; }
+.file-preview pre {
+  max-height: min(42vh, 25rem);
+  overflow: auto;
+  background: var(--rail);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: .9rem;
+  font: inherit;
+}
+.remove-preview { margin-top: .65rem; padding: .8rem; border-radius: .6rem; background: #fff5ed; }
+.remove-preview p { margin-bottom: .6rem; }
+.workspace-list .danger { color: #a32a21; }
+.settings-checkbox input { flex: none; }
+.memory-choice { margin-block: .9rem; font-size: .87rem; }
+.memory-choice .settings-checkbox { display: flex; margin: 0; }
+.memory-choice .settings-checkbox input { padding: 0; }
+.memory-row .settings-checkbox { display: flex; align-items: baseline; }
+.memory-manager { border-bottom: 1px solid var(--line); margin: .6rem 0 1rem; }
+.memory-edit { margin-top: .65rem; }
+@media (max-width: 760px) {
+  .file-upload { grid-template-columns: minmax(0, 1fr); }
+  .chat-recipient .actions { justify-content: flex-start; }
+  .memory-manager .actions button { white-space: normal; }
+  .file-line > strong { flex-basis: 100%; }
+}
+/* Session tasks share the chat typography and existing tool previews. */
+.chat-home { grid-template-columns:minmax(0,1fr); }
+.chat-home select { max-width:100%; }
+.chat-home .actions > label { min-width:0; }
+.chat-composer { display:grid; gap:.7rem; min-width:0; }
+.chat-composer > button { justify-self:start; }
+.chat-composer textarea { scroll-margin-top:9rem; }
+.chat-composer fieldset { margin:0; padding:.6rem .9rem; border:1px solid var(--line); border-radius:.55rem; }
+.chat-composer :is(input[type="checkbox"],input[type="radio"]) { width:auto; }
+.task-panel, .task-pending, .new-task-options { min-width:0; overflow-wrap:anywhere; }
+.task-row, .task-options { display:grid; grid-template-columns:minmax(0,1fr); gap:.55rem; }
+.task-row { padding:1rem 1.2rem; background:var(--rail); border-inline-start:3px solid var(--line); font-size:.93rem; }
+.task-row[data-active="true"] { border-color:var(--accent); }
+.task-row + .task-row { border-block-start:1px solid var(--line); }
+.task-row > header { display:flex; flex-wrap:wrap; align-items:baseline; gap:.35rem .8rem; }
+.task-row > header strong { font-weight:650; color:var(--accent); }
+.task-row > header h3 { flex:1 1 12rem; }
+.task-row h4 { margin:.25rem 0 0; font-size:.91rem; }
+.task-row .tool-progress { margin:0; }
+.task-row .tool-card { background:var(--surface); }
+.task-row > a { justify-self:start; }
+.task-row summary, .new-task-options summary { width:fit-content; cursor:pointer; font-weight:550; }
+.task-usage, .task-limits { display:grid; gap:.4rem .9rem; grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr)); }
+.task-usage, .new-task-options { font-size:.86rem; }
+.task-usage { grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr)); }
+.task-usage, .task-limits { margin-block:.5rem; }
+.task-options { padding-top:.65rem; border-top:1px solid var(--line); }
+.task-options button { justify-self:start; }
+.task-options select { display:block; max-width:100%; padding:.4rem; margin-top:.25rem; }
+.task-controls { display:flex; flex-wrap:wrap; align-items:center; gap:.35rem .6rem; margin:0; padding:0; border:0; }
+.task-controls button, .task-pending button {
+  background:var(--surface); border:1px solid var(--line); border-radius:.45rem; font-size:.86rem;
+  font-weight:550; padding:.42rem .7rem; min-height:2.25rem;
+}
+.task-controls button:hover:not(:disabled), .task-pending button:hover:not(:disabled) { background:var(--tint); border-color:#ced5e3; }
+.task-missing { color:#8c4b08; }
+@media (max-width:560px) {
+  .task-row { padding:.75rem; }
+  .task-limits { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .task-limits label { display:flex; flex-direction:column; justify-content:space-between; }
+  .task-controls button { min-height:2.6rem; }
 }

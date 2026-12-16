@@ -5,8 +5,8 @@ import pytest
 
 
 def test_text_formats_keep_original_line_positions_and_non_utf8_is_explained():
-    from zhibu.materials.formats import material_format, supported_extensions
-    from zhibu.materials.ingest import prepare_material
+    from study_route.materials.formats import material_format, supported_extensions
+    from study_route.materials.ingest import prepare_material
 
     assert {".pdf", ".docx", ".md", ".pptx", ".xlsx", ".epub", ".jpg", ".tsv"} <= set(
         supported_extensions()
@@ -24,7 +24,7 @@ def test_text_formats_keep_original_line_positions_and_non_utf8_is_explained():
 
 
 def test_markdown_code_preserves_whitespace_and_does_not_change_heading():
-    from zhibu.materials.ingest import prepare_material
+    from study_route.materials.ingest import prepare_material
 
     _, passages, _ = prepare_material(
         b"# Notes\n\n```python\n# no heading\n    x = 2\n```\n\nNext.", "n.md"
@@ -34,7 +34,7 @@ def test_markdown_code_preserves_whitespace_and_does_not_change_heading():
 
 
 def test_renamed_or_incomplete_binary_files_have_explanatory_errors():
-    from zhibu.materials.ingest import prepare_material
+    from study_route.materials.ingest import prepare_material
 
     with pytest.raises(ValueError):
         prepare_material(b"%PDF-1.4\n", "lecture.docx")
@@ -50,7 +50,7 @@ def test_renamed_or_incomplete_binary_files_have_explanatory_errors():
 
 
 def test_large_plain_text_line_has_small_original_spans_without_losing_content():
-    from zhibu.materials.ingest import prepare_material
+    from study_route.materials.ingest import prepare_material
 
     original = "线" * 680 + "速率"
     _, passages, _ = prepare_material(original.encode(), "long.txt")
@@ -60,7 +60,7 @@ def test_large_plain_text_line_has_small_original_spans_without_losing_content()
 
 
 def test_incomplete_ooxml_with_matching_type_returns_a_material_error():
-    from zhibu.materials.ingest import prepare_material
+    from study_route.materials.ingest import prepare_material
 
     package = BytesIO()
     with ZipFile(package, "w") as archive:
@@ -77,7 +77,7 @@ def test_office_library_structural_errors_are_reported_as_an_invalid_document(mo
     from docx import Document
     from docx.oxml.exceptions import InvalidXmlError
 
-    from zhibu.materials import docx, ingest
+    from study_route.materials import docx, ingest
 
     data = BytesIO()
     Document().save(data)
@@ -91,7 +91,7 @@ def test_office_library_structural_errors_are_reported_as_an_invalid_document(mo
 
 
 def test_markdown_unread_visuals_and_hidden_markup_are_not_teaching_text():
-    from zhibu.materials.ingest import prepare_material
+    from study_route.materials.ingest import prepare_material
 
     note = """# 图像
 

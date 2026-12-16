@@ -8,10 +8,10 @@ import httpx
 from portable_multiformat import OfflineProvider, fixtures, project, upload
 from test_app import api
 
-from zhibu.agent.runtime import OpenAICompatibleModel
-from zhibu.db import connect
-from zhibu.materials import library
-from zhibu.turns import store
+from study_route.agent.runtime import OpenAICompatibleModel
+from study_route.db import connect
+from study_route.materials import library
+from study_route.turns import store
 
 GOAL = "在采样结果找到火山组乙 2025 温度及单位。"
 ANSWER = "火山组乙 2025 温度看起来是 24℃。"
@@ -113,7 +113,11 @@ def check_model_materials(root, *, new_file=None):
             base = project(client, GOAL)
             upload(client, base, "trials.xlsx", new_file).raise_for_status()
         with closing(connect(root)) as db:
-            [p] = store.list_projects(db)
+            [p] = [
+                row
+                for row in store.list_projects(db)
+                if row["id"] != db.execute("SELECT project_id FROM home_workspace").fetchone()[0]
+            ]
             [material] = library.list_materials(db, p["id"])
         target, preview = check_turn(client, root, p["id"], material)
 
@@ -142,6 +146,9 @@ def test_5420cb9_excel_before_reimport(tmp_path):
         db.executescript(
             (Path(__file__).parent / "fixtures/xlsx_5420cb9.sql").read_text(encoding="utf-8")
         )
+        from library_fixture import mark_project_materials
+
+        mark_project_materials(db)
         ids = db.execute(
             """SELECT p.id FROM material_passages p JOIN material_passage_locations l USING(passage_rowid)
                WHERE (p.page=1 AND json_extract(l.locator,'$.range')='C2')

@@ -10,9 +10,9 @@ from test_agent import envelope, output
 from test_study_engine import client
 from test_study_runs import observed, submission
 
-from zhibu.agent.routing import RoutedModel, validate
-from zhibu.agent.runtime import OpenAICompatibleModel
-from zhibu.db import connect
+from study_route.agent.routing import RoutedModel, validate
+from study_route.agent.runtime import OpenAICompatibleModel
+from study_route.db import connect
 
 OFFICIAL = "https://api.deepseek.com/v1"
 GENERIC = "http://127.0.0.1:9999/v1"

@@ -23,7 +23,7 @@ def pdf_bytes(*pages):
 
 @pytest.fixture
 def db(tmp_path):
-    from zhibu.materials import library
+    from study_route.materials import library
 
     with sqlite3.connect(tmp_path / "library.sqlite") as conn:
         conn.row_factory = sqlite3.Row
@@ -32,7 +32,7 @@ def db(tmp_path):
 
 
 def test_search_only_returns_selected_current_project_and_physical_page(db, tmp_path):
-    from zhibu.materials.library import ingest, page_issues, search
+    from study_route.materials.library import ingest, page_issues, search
 
     definition = "凝华是物质从气态直接变成固态的过程。"
     selected = ingest(db, tmp_path, "p", "物态.pdf", pdf_bytes("", definition))
@@ -62,7 +62,7 @@ def test_search_only_returns_selected_current_project_and_physical_page(db, tmp_
 
 
 def test_replacement_pins_original_files_and_preserves_passage_id_on_retry(db, tmp_path):
-    from zhibu.materials.library import ingest, list_materials, resolve_pdf, search
+    from study_route.materials.library import ingest, list_materials, resolve_pdf, search
 
     old = pdf_bytes("凝华是气态直接变成固态。")
     new = pdf_bytes("蒸发是液体表面发生的汽化。")
@@ -95,7 +95,7 @@ def test_replacement_pins_original_files_and_preserves_passage_id_on_retry(db, t
 
 @pytest.mark.parametrize("kind", ["empty", "broken", "blank", "unsafe-name"])
 def test_invalid_import_cannot_replace_published_material(db, tmp_path, kind):
-    from zhibu.materials.library import ingest, list_materials
+    from study_route.materials.library import ingest, list_materials
 
     original = pdf_bytes("初始讲义写有可读的文字。")
     first = ingest(db, tmp_path, "p", "讲义.pdf", original)
@@ -112,7 +112,7 @@ def test_invalid_import_cannot_replace_published_material(db, tmp_path, kind):
 
 
 def test_failed_original_write_leaves_no_searchable_version(db, tmp_path):
-    from zhibu.materials.library import ingest, list_materials
+    from study_route.materials.library import ingest, list_materials
 
     blocked = tmp_path / "file"
     blocked.write_text("not a directory")
@@ -122,7 +122,7 @@ def test_failed_original_write_leaves_no_searchable_version(db, tmp_path):
 
 
 def test_damaged_original_is_unavailable_instead_of_displaying_changed_text(db, tmp_path):
-    from zhibu.materials.library import ingest, resolve_pdf
+    from study_route.materials.library import ingest, resolve_pdf
 
     doc = ingest(db, tmp_path, "p", "记录.pdf", pdf_bytes("原始版本。"))
     path = resolve_pdf(db, tmp_path, "p", doc["id"], doc["version"])
@@ -136,7 +136,7 @@ def test_two_imports_of_same_name_keep_both_addressable_versions(db, tmp_path):
     from contextlib import closing
     from threading import Barrier
 
-    from zhibu.materials.library import ingest, list_materials, resolve_pdf
+    from study_route.materials.library import ingest, list_materials, resolve_pdf
 
     originals = [pdf_bytes("水滴发生蒸发。"), pdf_bytes("冰晶发生升华。")]
     start = Barrier(2)
@@ -164,7 +164,7 @@ def test_image_only_version_remains_available_with_scoped_ocr_issue(
     from PIL import Image
     from reportlab.pdfgen.canvas import Canvas
 
-    from zhibu.materials import library
+    from study_route.materials import library
 
     buffer = io.BytesIO()
     canvas = Canvas(buffer, invariant=True)
@@ -200,7 +200,7 @@ def test_image_only_version_remains_available_with_scoped_ocr_issue(
 
 
 def test_failed_replace_preserves_old_version_and_can_retry(db, tmp_path, monkeypatch):
-    from zhibu.materials.library import ingest, list_materials, resolve_pdf
+    from study_route.materials.library import ingest, list_materials, resolve_pdf
 
     old = pdf_bytes("冰晶上的凝华。")
     new = pdf_bytes("海面的蒸发。")
@@ -227,7 +227,7 @@ def test_original_can_publish_with_windows_open_file_semantics(db, tmp_path, mon
     import os
     from pathlib import Path
 
-    from zhibu.materials.library import ingest, resolve_pdf
+    from study_route.materials.library import ingest, resolve_pdf
 
     # Linux permits renaming an open source. Apply the Windows sharing constraint
     # here as well, while keeping actual file writes and the real atomic rename.
@@ -247,7 +247,7 @@ def test_original_can_publish_with_windows_open_file_semantics(db, tmp_path, mon
 
 
 def test_source_reads_only_scoped_matching_locators_in_requested_order(db, tmp_path):
-    from zhibu.materials.library import ingest, read_passages, search_candidates
+    from study_route.materials.library import ingest, read_passages, search_candidates
 
     def add(project, title, sentence):
         return ingest(db, tmp_path, project, title, pdf_bytes(sentence))["id"]
@@ -284,7 +284,7 @@ def test_source_reads_only_scoped_matching_locators_in_requested_order(db, tmp_p
 def test_table_kind_follows_the_sourced_passage_through_search_and_read(db, tmp_path):
     from reportlab.pdfgen.canvas import Canvas
 
-    from zhibu.materials import library
+    from study_route.materials import library
 
     buffer = io.BytesIO()
     doc = Canvas(buffer, pagesize=(400, 600), invariant=True)
@@ -316,8 +316,8 @@ def test_old_flat_text_is_retired_while_its_original_and_history_survive_reimpor
     import json
     from contextlib import closing
 
-    from zhibu.materials import library
-    from zhibu.turns.basis import issued_passages
+    from study_route.materials import library
+    from study_route.turns.basis import issued_passages
 
     raw = pdf_bytes("准确的描述。", "独立的新章节。")
     edition = hashlib.sha256(raw).hexdigest()
@@ -406,7 +406,7 @@ def test_old_flat_text_is_retired_while_its_original_and_history_survive_reimpor
 
 
 def test_search_keeps_a_nearby_matching_definition_with_its_own_location(db, tmp_path):
-    from zhibu.materials.library import ingest, search
+    from study_route.materials.library import ingest, search
 
     samples = Path(__file__).resolve().parents[1] / "examples" / "materials"
     selected = [
@@ -427,7 +427,7 @@ def test_search_keeps_a_nearby_matching_definition_with_its_own_location(db, tmp
 def test_text_edition_keeps_its_source_and_location_after_replacement(db, tmp_path):
     import hashlib
 
-    from zhibu.materials import library
+    from study_route.materials import library
 
     raw = "原先的定义包含紫晶。".encode()
     first = library.ingest(db, tmp_path, "p", "笔记.TXT", raw)
@@ -472,7 +472,7 @@ def test_text_edition_keeps_its_source_and_location_after_replacement(db, tmp_pa
 def test_parser_upgrade_is_scoped_to_format_and_old_structured_reference_survives(
     db, tmp_path, monkeypatch
 ):
-    from zhibu.materials import library
+    from study_route.materials import library
 
     raw = "紫晶的物理性质。".encode()
     note = library.ingest(db, tmp_path, "p", "笔记.txt", raw)
@@ -498,7 +498,7 @@ def test_parser_upgrade_is_scoped_to_format_and_old_structured_reference_survive
 
 
 def test_identical_reimport_restores_original_without_reparsing(db, tmp_path, monkeypatch):
-    from zhibu.materials import library
+    from study_route.materials import library
 
     raw = "同一份讲义。".encode()
     doc = library.ingest(db, tmp_path, "p", "甲.txt", raw)
@@ -515,7 +515,7 @@ def test_identical_reimport_restores_original_without_reparsing(db, tmp_path, mo
 
 
 def test_historical_edition_keeps_its_unit_count_and_quality_report(db, tmp_path, monkeypatch):
-    from zhibu.materials import library
+    from study_route.materials import library
 
     raw = "开头。\n\n结尾。".encode()
     note = library.ingest(db, tmp_path, "p", "档案.md", raw)
@@ -541,8 +541,8 @@ def test_historical_edition_keeps_its_unit_count_and_quality_report(db, tmp_path
 def test_preview_only_table_has_structure_but_cannot_be_used_as_teaching_evidence(
     db, tmp_path, monkeypatch
 ):
-    from zhibu.materials import library
-    from zhibu.materials.ingest import IndexedPassage
+    from study_route.materials import library
+    from study_route.materials.ingest import IndexedPassage
 
     location = {"kind": "cells", "unit": 1}
     grid = IndexedPassage(
@@ -560,7 +560,7 @@ def test_preview_only_table_has_structure_but_cannot_be_used_as_teaching_evidenc
 
 
 def test_reading_materials_while_iterating_same_database_connection(db, tmp_path):
-    from zhibu.materials import library
+    from study_route.materials import library
 
     for name in ("甲.txt", "乙.txt"):
         library.ingest(db, tmp_path, "p", name, "速度沿切线方向。".encode())

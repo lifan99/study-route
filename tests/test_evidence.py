@@ -1,4 +1,4 @@
-from zhibu.evidence.rules import assess_answer
+from study_route.evidence.rules import assess_answer
 
 
 def test_rule_owns_which_hints_support_the_decision():

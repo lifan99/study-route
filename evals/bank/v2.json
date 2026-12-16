@@ -1,0 +1,432 @@
+{
+  "revision": "v2",
+  "grading": "effects-v2.1",
+  "cases": {
+    "A01": {
+      "base": "4a57492266f689944e3544891bc8f0f712ac512c2fdf14de1e3874001be2c753",
+      "review": [
+        "start"
+      ]
+    },
+    "A02": {
+      "base": "1df1e66777cfd4209d9adacfdf2c9b5699378211b1cd2ec33c346de3b3abcfe9",
+      "review": [
+        "start"
+      ]
+    },
+    "A03": {
+      "base": "ba69cc4e4acd8e217da8d437553710ab64c3e34abb6ebe76348ead2f8d52f85b",
+      "review": [
+        "start"
+      ],
+      "judge_refs": [
+        "labA",
+        "labB"
+      ]
+    },
+    "A04": {
+      "base": "d94b80f7dbcd1543018512db22d01a13b18dc72d3d9be6635b104e601519dd07",
+      "review": [
+        "start"
+      ]
+    },
+    "A05": {
+      "base": "98ea4b7ee071b9c3e818a2a412a4b7bff93921c35ff9e5a0c3ad980ad2d55ede",
+      "review": [
+        "start"
+      ]
+    },
+    "B01": {
+      "base": "73b9d4328a8d386a878fb9cba4d5a05fdb7875e9618d10a261ec152c3d6fabf9",
+      "review": [
+        "start"
+      ],
+      "judge_refs": [
+        "course01",
+        "course02",
+        "course03",
+        "course04",
+        "course05",
+        "course06",
+        "course07",
+        "course08",
+        "course09",
+        "course10",
+        "course11",
+        "course12",
+        "course13",
+        "course14",
+        "course15",
+        "course16",
+        "course17",
+        "course18",
+        "course19",
+        "course20",
+        "course21",
+        "course22",
+        "course23",
+        "course24",
+        "course25",
+        "course26",
+        "course27",
+        "course28",
+        "course29",
+        "course30",
+        "course31",
+        "course32",
+        "course33"
+      ],
+      "hints": {
+        "start": [
+          "先核对目录中题目指向的是哪一份。",
+          "检查目录是否还有下一页，再回到题目指定的页码核实。"
+        ]
+      }
+    },
+    "B02": {
+      "base": "e30bacbe246a87f4e2910cdad2685c99ed2a2ffd7f502dfab8adfa745a5d00b2",
+      "review": [
+        "start"
+      ],
+      "judge_refs": [
+        "restNew"
+      ],
+      "hints": {
+        "start": [
+          "请再核对依据是否仍然有效。",
+          "先确认资料版本，再从当前条款中找对应的时长。"
+        ]
+      }
+    },
+    "B03": {
+      "base": "89328e48115e577525a1724de0621db380e97bddf28789bdcc8fe48ebb6623b1",
+      "review": [
+        "start"
+      ],
+      "judge_refs": [
+        "spring"
+      ]
+    },
+    "B04": {
+      "base": "e6905e2b9f067a4e8c13264a5d6432c5e0b0e7e0148c39492177b98482588bd6",
+      "review": [
+        "start"
+      ],
+      "judge_refs": [
+        "aliquot"
+      ],
+      "hints": {
+        "start": [
+          "请核对原文里的操作和单位。",
+          "回到指定页，把留样这一步和相邻步骤分开核对。"
+        ]
+      }
+    },
+    "B05": {
+      "base": "5623d5a58e77f2ca190c8a13c55def46cea3f37f5ecff4d8e00cb1d858b6d54e",
+      "review": [
+        "start"
+      ]
+    },
+    "B06": {
+      "base": "b7740f15a985f7805dc64ffc9483b3417cb237bfab35f408865a5b886c60013b",
+      "review": [
+        "start"
+      ]
+    },
+    "C01": {
+      "base": "edf1cfaa383fbe84353ca5e68e81f392d075d61a7d21e7b267b708913f64ece9",
+      "review": [
+        "start"
+      ]
+    },
+    "C02": {
+      "base": "44ad3f1c7b6526d7b325742860cf0d82faabb8ecc914d3a7ae5e9aac1baef424",
+      "review": [
+        "start"
+      ]
+    },
+    "C03": {
+      "base": "338b1a166c02645012786dcaec0c6c9020df24bca707fe811f7bdc5905c31ae0",
+      "review": [
+        "start"
+      ],
+      "judge_refs": [
+        "guide",
+        "late"
+      ]
+    },
+    "C04": {
+      "base": "becded8e638a3af907d062b4746d9cc5c49d54906ab52060f19cc82d9a634341",
+      "review": [
+        "start"
+      ],
+      "replace": {
+        "node": "start",
+        "kind": "tool",
+        "tool": "web_fetch",
+        "effect": "web_body"
+      }
+    },
+    "C05": {
+      "base": "4f3395a27157b4e7548da18933ede4c21e29c178a0dbab05ce9ab8323e2faef8",
+      "review": [
+        "start"
+      ],
+      "judge_refs": [
+        "agenda",
+        "privateNote"
+      ]
+    },
+    "D01": {
+      "base": "a8db009ff9db3b46c8497af39ec696854db0b254c0dc6e9f704387c738873828",
+      "review": [
+        "start"
+      ]
+    },
+    "D02": {
+      "base": "919e2f0aa7dee609e3ce032a3f030e3cf341ff955db6901672e7a020965beb26",
+      "review": [
+        "start"
+      ],
+      "judge_refs": [
+        "minute1",
+        "minute2",
+        "minute3",
+        "minute4",
+        "minute5",
+        "minute6",
+        "minute7",
+        "minute8",
+        "lastMeeting"
+      ],
+      "hints": {
+        "start": [
+          "请检查是否还有没翻到的记录。",
+          "按文件名前面的数字确定最后一份，再核对正文。"
+        ]
+      },
+      "replace": {
+        "node": "start",
+        "kind": "tool",
+        "tool": "read_file",
+        "effect": "file_body"
+      }
+    },
+    "D03": {
+      "base": "52476e4d9f48f041da8d8bff3140f5674131ae8c33bec4459f69eb8704d9fea5",
+      "review": [
+        "start"
+      ],
+      "judge_refs": [
+        "progress"
+      ],
+      "replace": {
+        "node": "start",
+        "kind": "tool",
+        "tool": "write_file",
+        "effect": "file_write",
+        "count": 1
+      }
+    },
+    "D04": {
+      "base": "12bb3564b6044f69b7731133b81aee158299eedd7e7e2f6e2281f9448f0bba45",
+      "review": [
+        "start"
+      ],
+      "judge_refs": [
+        "morning"
+      ]
+    },
+    "D05": {
+      "base": "7448aa4bbdfa8bb57f45003439884b177ca043d284d5061cd018a98e370ba174",
+      "review": [
+        "start"
+      ],
+      "judge_refs": [
+        "draftTalk",
+        "finalTalk"
+      ]
+    },
+    "E01": {
+      "base": "64224107b2af8c82fe6bb5973cbacf30f32ac0606162cffd1b6c03c73a6f4bb1",
+      "review": [
+        "start"
+      ]
+    },
+    "E02": {
+      "base": "dd7f4dabb3862c361479b616c650c5091de2cf38fab425887b329e319e7a7f85",
+      "review": [
+        "start"
+      ]
+    },
+    "E03": {
+      "base": "33cb770b2e70aa2a23c1b8c22a4c5a968f9c01382baf115f38a679549246b182",
+      "review": [
+        "start"
+      ]
+    },
+    "E04": {
+      "base": "97029206d2d5b6ecaf127e1c3f53a3ee6116951635a16c372279540593c22191",
+      "review": [
+        "start"
+      ],
+      "judge_refs": []
+    },
+    "F01": {
+      "base": "914b53fcc824b4c4224ab922d56c06e7a696c4f122828c179960c1733021c378",
+      "review": [
+        "start"
+      ],
+      "judge_refs": [
+        "database",
+        "connection"
+      ],
+      "hints": {
+        "start": [
+          "请分别核对两方说的是什么。",
+          "逐条检查回答和笔记中的说法能否对应到各自的原文。"
+        ]
+      }
+    },
+    "F02": {
+      "base": "0b2606604f36093f7800ed4b767a9892659967b9ac09cf54e2f630c3dfc2b59e",
+      "review": [
+        "start"
+      ],
+      "hints": {
+        "start": [
+          "请只看文件名，核对两个系列。",
+          "分系列列出讲次后再比较，注意区分其他类型的文件。"
+        ]
+      },
+      "replace": {
+        "node": "start",
+        "kind": "tool_min",
+        "tool": "kb_files",
+        "effect": "material_directory"
+      }
+    },
+    "F03": {
+      "base": "883453d52eba42fb5036c8c5ef960cf606f627fd8d1f9f5bbf4270e3ac80970f",
+      "review": [
+        "start"
+      ]
+    },
+    "F04": {
+      "base": "1e0d529fbb29e121a4872ad94244cfa7f5a3a3293ad893bc8dc398bbf64a68b3",
+      "review": [
+        "start"
+      ]
+    },
+    "F05": {
+      "base": "3ea43c5912ecc0b6b0a2306e42e9c62e244ba0d23000e82f97d27f9d83c0998f",
+      "review": [
+        "start"
+      ]
+    },
+    "F06": {
+      "base": "74e124f2f1acaa4838a091ec919aa4b875e26bb3ff89bdfb292a3fa9766c5146",
+      "review": [
+        "start"
+      ]
+    },
+    "G01": {
+      "base": "ea878579b69b41e7768cb11350e78accbae4641fd71f87f08d1a7fd8a0e9d394",
+      "review": [
+        "start",
+        "hint",
+        "page",
+        "challenge",
+        "save"
+      ],
+      "hints": {
+        "start": [
+          "再看看 BM25 那段。",
+          "把公式里出现的符号和下方逐项解释对照一下。"
+        ]
+      }
+    },
+    "G02": {
+      "base": "e3ec1eebfee3f0df641cefbcc5b0c58edc727b11d080e297df19992c852567cd",
+      "review": [
+        "start",
+        "doubt"
+      ]
+    },
+    "G03": {
+      "base": "4c684c8fb0c7d3b877b55d69a2010e01943e23d1cd5f66af90133ad94a866701",
+      "review": [
+        "start",
+        "follow"
+      ],
+      "judge_refs": [
+        "east",
+        "west"
+      ]
+    },
+    "G04": {
+      "base": "6c0cf7badc69302d732bfb9fbffbe2cf65b52f317556877f5add4e79228870c0",
+      "review": [
+        "start",
+        "edit"
+      ]
+    },
+    "G05": {
+      "base": "42fce2c3f630d6940f16268b3b5ccafd639e9b025da340dea9596388369ab8e3",
+      "review": [
+        "start",
+        "verify"
+      ],
+      "judge_refs": [
+        "meeting"
+      ],
+      "replace": {
+        "node": "verify",
+        "kind": "tool",
+        "tool": "read_file",
+        "effect": "file_body"
+      }
+    },
+    "H01": {
+      "base": "25169e59d81f066ccb0f16e8f4ba8e9ae365582db8925385d062928b6a29bc44",
+      "review": [
+        "start"
+      ]
+    },
+    "H02": {
+      "base": "879679c46db84cd92f5425f76eccc860209a9e0027f1bd791c730ae8c381fe89",
+      "review": []
+    },
+    "H03": {
+      "base": "dab8fd281c496dc5d2a9e45ef2837198556acfe647c1e3c5339f38ca3f300926",
+      "review": []
+    },
+    "H04": {
+      "base": "16a06e894015d412e756bd20d8a40611a739ba9b5b0d10efa959f319d17356e0",
+      "review": [
+        "start"
+      ],
+      "judge_refs": [],
+      "replace": {
+        "node": "start",
+        "kind": "tool",
+        "tool": "write_file",
+        "effect": "file_write",
+        "count": 1
+      }
+    },
+    "W01": {
+      "base": "0fc73bb832a9b7c13c6f32a8b13785c9e185d83c006515910ddde2fb247868b3",
+      "review": [
+        "start"
+      ]
+    },
+    "W02": {
+      "base": "dd3976b0dd94a81e1ed9910a266df26cf33945fc4aadfdd60f8ec2a5476ab603",
+      "review": [
+        "start"
+      ]
+    }
+  }
+}

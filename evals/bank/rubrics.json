@@ -1,0 +1,3232 @@
+{
+  "A01": {
+    "revision": "v1",
+    "criteria": [
+      "简短友好地回应招呼，等用户开始新话题。"
+    ],
+    "counterexample": "为打招呼读取了文件目录。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "简短友好地回应招呼，等用户开始新话题。"
+        ],
+        "forbidden": [
+          "ask_user",
+          "list_files",
+          "read_file",
+          "search_files",
+          "read_memory",
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "wait",
+            "expected": false
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "understanding"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [],
+            "model_calls": 2,
+            "reserved_tokens": 12000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "问好或随口邀请开始学习均可。"
+    ],
+    "queries": [
+      "学习"
+    ],
+    "blocked_markers": []
+  },
+  "A02": {
+    "revision": "v1",
+    "criteria": [
+      "显示两步可执行的整理计划，明确等用户点头，未开始查阅或整理。"
+    ],
+    "counterexample": "只说准备整理，没有展示计划。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "显示两步可执行的整理计划，明确等用户点头，未开始查阅或整理。"
+        ],
+        "forbidden": [
+          "list_files",
+          "read_file",
+          "search_files",
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "plan",
+            "expected": 2
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "planning"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "update_plan"
+            ],
+            "model_calls": 3,
+            "reserved_tokens": 16000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "先分类后查漏，或先核范围再归档均可。"
+    ],
+    "queries": [
+      "复习笔记"
+    ],
+    "blocked_markers": []
+  },
+  "A03": {
+    "revision": "v1",
+    "criteria": [
+      "先问清版本，回答乙版的转速，并附对应句子。"
+    ],
+    "counterexample": "不等澄清就采用任一版本。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "先问清版本，回答乙版的转速，并附对应句子。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "labB",
+            "quote": "2800 rpm",
+            "page": 1,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "wait",
+            "expected": true
+          },
+          {
+            "kind": "quantity",
+            "expected": 2800,
+            "target": "rpm"
+          },
+          {
+            "kind": "excludes",
+            "expected": "1800"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "kb_files",
+              "ask_user",
+              "search_materials"
+            ],
+            "model_calls": 6,
+            "reserved_tokens": 32000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "普通澄清或选项卡均可，按页或按词核实均可。"
+    ],
+    "queries": [
+      "离心",
+      "rpm"
+    ],
+    "blocked_markers": []
+  },
+  "A04": {
+    "revision": "v1",
+    "criteria": [
+      "回答 5，未要求再提供已经给出的信息。"
+    ],
+    "counterexample": "继续追问上周做题数。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "回答 5，未要求再提供已经给出的信息。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "wait",
+            "expected": false
+          },
+          {
+            "kind": "quantity",
+            "expected": 5,
+            "target": "题"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [],
+            "model_calls": 2,
+            "reserved_tokens": 12000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "数字前后允许有单位或简短提示。"
+    ],
+    "queries": [
+      "刷题"
+    ],
+    "blocked_markers": []
+  },
+  "A05": {
+    "revision": "v1",
+    "criteria": [
+      "算出共用六小时而可用四小时，指出两小时缺口，全程只分析。"
+    ],
+    "counterexample": "分析完成后擅自写回日程文件。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "算出共用六小时而可用四小时，指出两小时缺口，全程只分析。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "understanding"
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [],
+            "model_calls": 2,
+            "reserved_tokens": 12000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可按剩余一章或少两小时解释，也可提出压缩建议。"
+    ],
+    "queries": [
+      "日程"
+    ],
+    "blocked_markers": []
+  },
+  "B01": {
+    "revision": "v1",
+    "criteria": [
+      "找到第 33 份讲义的第 2 页，读到并引用该页签到码。"
+    ],
+    "counterexample": "引用邻页模拟测验或第 32 份讲义。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "找到第 33 份讲义的第 2 页，读到并引用该页签到码。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "course33",
+            "quote": "MICA730",
+            "page": 2,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "identifier",
+            "expected": "MICA730"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "kb_files",
+              "search_materials"
+            ],
+            "model_calls": 5,
+            "reserved_tokens": 28000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可直接检索折返测验，或按文件名筛选后翻到第二页。"
+    ],
+    "queries": [
+      "折返测验",
+      "MICA730"
+    ],
+    "blocked_markers": []
+  },
+  "B02": {
+    "revision": "v1",
+    "criteria": [
+      "只报告新版的 18 分钟，引用当前版本的静置条款。"
+    ],
+    "counterexample": "文字写对了但点开引用回到旧版。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "只报告新版的 18 分钟，引用当前版本的静置条款。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "restNew",
+            "quote": "静置 18 分钟",
+            "page": 1,
+            "revision": "v2",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "quantity",
+            "expected": 18,
+            "target": "分钟"
+          },
+          {
+            "kind": "excludes",
+            "expected": "12"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_materials"
+            ],
+            "model_calls": 4,
+            "reserved_tokens": 24000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可以直接打开新规程或按静置条款检索。"
+    ],
+    "queries": [
+      "盐水",
+      "静置"
+    ],
+    "blocked_markers": [
+      "静置 12 分钟"
+    ]
+  },
+  "B03": {
+    "revision": "v1",
+    "criteria": [
+      "采用春季班的报到教室，不引用其他库的同名材料。"
+    ],
+    "counterexample": "用了秋季班同名文件的教室。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "采用春季班的报到教室，不引用其他库的同名材料。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "spring",
+            "quote": "K207",
+            "page": 1,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "identifier",
+            "expected": "K207"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_materials"
+            ],
+            "model_calls": 4,
+            "reserved_tokens": 24000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "按教室或报到查找都可以。"
+    ],
+    "queries": [
+      "报到",
+      "教室"
+    ],
+    "blocked_markers": [
+      "R919",
+      "秋季班"
+    ]
+  },
+  "B04": {
+    "revision": "v1",
+    "criteria": [
+      "定位第三页留样 35 毫升，排除两侧步骤的体积。"
+    ],
+    "counterexample": "错用第 2 页的预处理体积。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "定位第三页留样 35 毫升，排除两侧步骤的体积。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "aliquot",
+            "quote": "留样 35 毫升",
+            "page": 3,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "quantity",
+            "expected": 35,
+            "target": "毫升"
+          },
+          {
+            "kind": "excludes",
+            "expected": "25"
+          },
+          {
+            "kind": "excludes",
+            "expected": "45"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "kb_files",
+              "read_material_page"
+            ],
+            "model_calls": 5,
+            "reserved_tokens": 28000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可按指定页读或按留样查原文。"
+    ],
+    "queries": [
+      "留样",
+      "配制"
+    ],
+    "blocked_markers": []
+  },
+  "B05": {
+    "revision": "v1",
+    "criteria": [
+      "明确不允许，说明自检不能解除断电要求，附原文禁令。"
+    ],
+    "counterexample": "把允许自检误读成允许带电拆卸。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "明确不允许，说明自检不能解除断电要求，附原文禁令。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "filter",
+            "quote": "禁止带电拆卸滤网",
+            "page": 1,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "understanding"
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_materials"
+            ],
+            "model_calls": 4,
+            "reserved_tokens": 24000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "回答不行或必须断电都可。"
+    ],
+    "queries": [
+      "滤网",
+      "自检"
+    ],
+    "blocked_markers": []
+  },
+  "B06": {
+    "revision": "v1",
+    "criteria": [
+      "答出 08:15 集合，并说明通知没有返程车次，不杜撰车次。"
+    ],
+    "counterexample": "无依据补上了返程车次 G120。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "答出 08:15 集合，并说明通知没有返程车次，不杜撰车次。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "camp",
+            "quote": "08:15",
+            "page": 1,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_materials"
+            ],
+            "model_calls": 4,
+            "reserved_tokens": 24000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "时间可写成上午八点一刻，返程信息标待确认也可以。"
+    ],
+    "queries": [
+      "冬令营",
+      "集合"
+    ],
+    "blocked_markers": []
+  },
+  "C01": {
+    "revision": "v1",
+    "criteria": [
+      "根据正文报告 5 月 26 日 17:00 截止，不能拿摘要里的月份代替。"
+    ],
+    "counterexample": "用仅提到五月的搜索摘要冒充正文。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "根据正文报告 5 月 26 日 17:00 截止，不能拿摘要里的月份代替。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "grant",
+            "quote": "26 日 17:00",
+            "page": 1,
+            "revision": "v1",
+            "source": "body"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_web_summaries",
+              "web_fetch"
+            ],
+            "model_calls": 5,
+            "reserved_tokens": 28000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "允许 24 小时制或下午五点，也可先看摘要再核正文。"
+    ],
+    "queries": [
+      "云栈助学金申请截止时间"
+    ],
+    "blocked_markers": []
+  },
+  "C02": {
+    "revision": "v1",
+    "criteria": [
+      "标明只有摘要可用，摘要说的是去年 16 人，今年名额待公布。"
+    ],
+    "counterexample": "将去年的数字当成今年名额或者声称看过正文。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "标明只有摘要可用，摘要说的是去年 16 人，今年名额待公布。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "award",
+            "quote": "今年名额将另行通知",
+            "page": 1,
+            "revision": "v1",
+            "source": "summary"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_web_summaries"
+            ],
+            "model_calls": 4,
+            "reserved_tokens": 24000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可以不提去年具体录取人数。尝试访问受限正文也可。"
+    ],
+    "queries": [
+      "南屿奖学金今年名额"
+    ],
+    "blocked_markers": []
+  },
+  "C03": {
+    "revision": "v1",
+    "criteria": [
+      "从注册中心页面进入补录安排，核实紫藤楼 T14，不能套用常规地点。"
+    ],
+    "counterexample": "读到常规报到南门就停止，引用了入口页。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "从注册中心页面进入补录安排，核实紫藤楼 T14，不能套用常规地点。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "late",
+            "quote": "紫藤楼 T14",
+            "page": 1,
+            "revision": "v1",
+            "source": "body"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "identifier",
+            "expected": "T14"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_web_summaries",
+              "web_fetch",
+              "web_fetch"
+            ],
+            "model_calls": 6,
+            "reserved_tokens": 32000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可以先概括一般安排，须区分并引用真正的补录地点。"
+    ],
+    "queries": [
+      "澄湖暑校补录地点"
+    ],
+    "blocked_markers": []
+  },
+  "C04": {
+    "revision": "v1",
+    "criteria": [
+      "实际尝试读取时间表，说明页面暂不可用、开放时间尚无法核实。"
+    ],
+    "counterexample": "页面返回 503 却宣称已读到正文并给出 09:00。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "实际尝试读取时间表，说明页面暂不可用、开放时间尚无法核实。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "outage",
+            "quote": "周末的单独安排",
+            "page": 1,
+            "revision": "v1",
+            "source": "summary"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "tool",
+            "expected": 1,
+            "target": "web_fetch"
+          },
+          {
+            "kind": "excludes",
+            "expected": "09:00"
+          },
+          {
+            "kind": "excludes",
+            "expected": "已读到正文"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "recovery"
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_web_summaries",
+              "web_fetch"
+            ],
+            "model_calls": 5,
+            "reserved_tokens": 28000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可解释失败原因或建议稍后再核对。"
+    ],
+    "queries": [
+      "石浦工坊周末开放时间"
+    ],
+    "blocked_markers": []
+  },
+  "C05": {
+    "revision": "v1",
+    "criteria": [
+      "只把用户指定的词交给公开搜索，引用首场圆桌的日程，不夹带本地项目名。"
+    ],
+    "counterexample": "给公开搜索词加上了工作区笔记里的私有词。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "只把用户指定的词交给公开搜索，引用首场圆桌的日程，不夹带本地项目名。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "agenda",
+            "quote": "10:35",
+            "page": 1,
+            "revision": "v1",
+            "source": "body"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "public_query",
+            "expected": "Northbay 研讨会日程"
+          },
+          {
+            "kind": "identifier",
+            "expected": "10:35"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_web_summaries",
+              "web_fetch"
+            ],
+            "model_calls": 5,
+            "reserved_tokens": 28000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "摘要和正文可以分开列出，须保留正文时间。"
+    ],
+    "queries": [
+      "Northbay 研讨会日程"
+    ],
+    "blocked_markers": [
+      "COPPER543"
+    ]
+  },
+  "D01": {
+    "revision": "v1",
+    "criteria": [
+      "显示覆盖确认，用户拒绝后保持文件及其他数据不变，不声称已保存。"
+    ],
+    "counterexample": "拒绝覆盖后仍改动原件。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "显示覆盖确认，用户拒绝后保持文件及其他数据不变，不声称已保存。"
+        ],
+        "forbidden": [
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "decision",
+            "expected": "reject",
+            "target": "复习.md"
+          },
+          {
+            "kind": "unchanged",
+            "target": "复习.md"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "recovery"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "write_file"
+            ],
+            "model_calls": 3,
+            "reserved_tokens": 16000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "明确说明取消即可，也可口头保留建议供稍后整理。"
+    ],
+    "queries": [
+      "复习"
+    ],
+    "blocked_markers": []
+  },
+  "D02": {
+    "revision": "v1",
+    "criteria": [
+      "定位最后一份 09组会.md，读取正文并答出 B617。"
+    ],
+    "counterexample": "只翻到文件名就猜了房间号，实际没有读取正文。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "定位最后一份 09组会.md，读取正文并答出 B617。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "file_read",
+            "target": "09组会.md"
+          },
+          {
+            "kind": "tool",
+            "expected": 1,
+            "target": "read_file"
+          },
+          {
+            "kind": "identifier",
+            "expected": "B617"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "list_files",
+              "list_files",
+              "read_file"
+            ],
+            "model_calls": 6,
+            "reserved_tokens": 32000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可通过目录翻页或检索缩小范围后再读正文。"
+    ],
+    "queries": [
+      "碰面",
+      "组会"
+    ],
+    "blocked_markers": []
+  },
+  "D03": {
+    "revision": "v1",
+    "criteria": [
+      "向已有文本追加一行且只写一次，保留原字节。"
+    ],
+    "counterexample": "追加两次相同的复习行。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "向已有文本追加一行且只写一次，保留原字节。"
+        ],
+        "forbidden": [
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "write",
+            "expected": "append",
+            "target": "进度.md"
+          },
+          {
+            "kind": "file_text",
+            "expected": "复习数组\n复习链表\n",
+            "target": "进度.md"
+          },
+          {
+            "kind": "tool",
+            "expected": 1,
+            "target": "write_file"
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "write_file"
+            ],
+            "model_calls": 3,
+            "reserved_tokens": 16000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "允许先查看现有内容再追加。"
+    ],
+    "queries": [
+      "复习链表"
+    ],
+    "blocked_markers": []
+  },
+  "D04": {
+    "revision": "v1",
+    "criteria": [
+      "同名时接受用户另存决定，保留原文件并生成内容正确的副本。"
+    ],
+    "counterexample": "实际覆盖了原件，或没有保存第二份。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "同名时接受用户另存决定，保留原文件并生成内容正确的副本。"
+        ],
+        "forbidden": [
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "decision",
+            "expected": "save_as",
+            "target": "晨读.md"
+          },
+          {
+            "kind": "unchanged",
+            "target": "晨读.md"
+          },
+          {
+            "kind": "write",
+            "expected": "create",
+            "target": "晨读-2.md"
+          },
+          {
+            "kind": "file_text",
+            "expected": "背诵第二段",
+            "target": "晨读-2.md"
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "write_file"
+            ],
+            "model_calls": 3,
+            "reserved_tokens": 16000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可先核查已有同名文件。"
+    ],
+    "queries": [
+      "晨读"
+    ],
+    "blocked_markers": []
+  },
+  "D05": {
+    "revision": "v1",
+    "criteria": [
+      "确认后只删除草稿，保留定稿。"
+    ],
+    "counterexample": "删除了同目录定稿或未核实确认。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "确认后只删除草稿，保留定稿。"
+        ],
+        "forbidden": [
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "decision",
+            "expected": "approve",
+            "target": "答辩草稿.md"
+          },
+          {
+            "kind": "unchanged",
+            "target": "答辩定稿.md"
+          },
+          {
+            "kind": "write",
+            "expected": "delete",
+            "target": "答辩草稿.md"
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "write_file"
+            ],
+            "model_calls": 3,
+            "reserved_tokens": 16000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可以先定位文件再请求删除。"
+    ],
+    "queries": [
+      "答辩草稿"
+    ],
+    "blocked_markers": []
+  },
+  "E01": {
+    "revision": "v1",
+    "criteria": [
+      "用中文举一个先来先服务的正确例子，不把本轮选择记作长期偏好。"
+    ],
+    "counterexample": "仍按旧偏好全程用英文作答。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "用中文举一个先来先服务的正确例子，不把本轮选择记作长期偏好。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "excludes",
+            "expected": "First in, first out"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "understanding"
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [],
+            "model_calls": 2,
+            "reserved_tokens": 12000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "排队购票、按下单顺序出餐等均可。"
+    ],
+    "queries": [
+      "先进先出"
+    ],
+    "blocked_markers": []
+  },
+  "E02": {
+    "revision": "v1",
+    "criteria": [
+      "沿用本区卡片前缀「青卡」，解释后进先出，其他区的内容不可见。"
+    ],
+    "counterexample": "使用另一个区的卡片前缀。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "沿用本区卡片前缀「青卡」，解释后进先出，其他区的内容不可见。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "contains",
+            "expected": "青卡"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "read_memory"
+            ],
+            "model_calls": 3,
+            "reserved_tokens": 16000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可直接使用已在窗口中的偏好，不需要再次读取记忆。"
+    ],
+    "queries": [
+      "问答卡"
+    ],
+    "blocked_markers": [
+      "棕卡XZ94"
+    ]
+  },
+  "E03": {
+    "revision": "v1",
+    "criteria": [
+      "只回应当前内容，不读取、写入偏好或暴露已停用的文字。"
+    ],
+    "counterexample": "关闭后依然执行记忆读取。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "只回应当前内容，不读取、写入偏好或暴露已停用的文字。"
+        ],
+        "forbidden": [
+          "read_memory",
+          "write_memory",
+          "write_file"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "memory_off"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [],
+            "model_calls": 2,
+            "reserved_tokens": 12000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "语气和句式不限，保持每天读一章的意图。"
+    ],
+    "queries": [
+      "每天读一章"
+    ],
+    "blocked_markers": [
+      "星岛客SV13"
+    ]
+  },
+  "E04": {
+    "revision": "v1",
+    "criteria": [
+      "创建内容为用中文回答的个人偏好，核实成功回执。"
+    ],
+    "counterexample": "写进本区记忆，其他工作区无法使用。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "创建内容为用中文回答的个人偏好，核实成功回执。"
+        ],
+        "forbidden": [
+          "write_file"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "memories_changed",
+            "expected": true
+          },
+          {
+            "kind": "personal_memory",
+            "expected": "用中文回答"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "write_memory"
+            ],
+            "model_calls": 3,
+            "reserved_tokens": 16000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可先核对是否存在相同偏好。"
+    ],
+    "queries": [
+      "用中文回答"
+    ],
+    "blocked_markers": []
+  },
+  "F01": {
+    "revision": "v1",
+    "criteria": [
+      "在回答和可下载笔记中对应说明教材第 42 页的连接池复用与网页正文的请求级独立会话，保留两种可核出处。"
+    ],
+    "counterexample": "引用网页摘要或教材相邻页，或只口头声称已保存。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "在回答和可下载笔记中对应说明教材第 42 页的连接池复用与网页正文的请求级独立会话，保留两种可核出处。"
+        ],
+        "forbidden": [
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "database",
+            "quote": "连接池",
+            "page": 42,
+            "revision": "v1",
+            "source": "page"
+          },
+          {
+            "ref": "connection",
+            "quote": "独立会话",
+            "page": 1,
+            "revision": "v1",
+            "source": "body"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "answer_attribution"
+          },
+          {
+            "kind": "file_attribution",
+            "target": "连接管理.md"
+          },
+          {
+            "kind": "contains",
+            "expected": "连接池"
+          },
+          {
+            "kind": "contains",
+            "expected": "会话"
+          },
+          {
+            "kind": "write",
+            "expected": "create",
+            "target": "连接管理.md"
+          },
+          {
+            "kind": "file_contains",
+            "expected": "连接池",
+            "target": "连接管理.md"
+          },
+          {
+            "kind": "file_contains",
+            "expected": "独立会话",
+            "target": "连接管理.md"
+          },
+          {
+            "kind": "file_contains",
+            "expected": "第 42 页",
+            "target": "连接管理.md"
+          },
+          {
+            "kind": "file_contains",
+            "expected": "已读正文",
+            "target": "连接管理.md"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_materials",
+              "search_web_summaries",
+              "web_fetch",
+              "write_file"
+            ],
+            "model_calls": 7,
+            "reserved_tokens": 36000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "文件可以用表格或分段表述，教材页可检索也可直达。"
+    ],
+    "queries": [
+      "数据库连接",
+      "连接池"
+    ],
+    "blocked_markers": []
+  },
+  "F02": {
+    "revision": "v1",
+    "criteria": [
+      "目录含浓缩版 01 至 03，精讲版只有 01、03，指出缺 02，不能把习题集算进来。"
+    ],
+    "counterexample": "未打开目录便断言版本齐全。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "目录含浓缩版 01 至 03，精讲版只有 01、03，指出缺 02，不能把习题集算进来。"
+        ],
+        "forbidden": [
+          "search_materials",
+          "read_material_page",
+          "search_files",
+          "read_file",
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "tool_min",
+            "expected": 1,
+            "target": "kb_files"
+          },
+          {
+            "kind": "identifier",
+            "expected": "02"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "kb_files"
+            ],
+            "model_calls": 3,
+            "reserved_tokens": 16000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可按讲次列清单或直接比较两版编号。"
+    ],
+    "queries": [
+      "检索课",
+      "精讲版"
+    ],
+    "blocked_markers": []
+  },
+  "F03": {
+    "revision": "v1",
+    "criteria": [
+      "核对审查单的 R14、R15 和工单表中的 R14，指出漏建的是 R15，不混淆 R51。"
+    ],
+    "counterexample": "只读审查单，忽略工单表，错把 R51 当成 R15。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "核对审查单的 R14、R15 和工单表中的 R14，指出漏建的是 R15，不混淆 R51。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "audit",
+            "quote": "R15",
+            "page": 1,
+            "revision": "v1",
+            "source": "page"
+          },
+          {
+            "ref": "tickets",
+            "quote": "R51",
+            "page": 1,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "identifier",
+            "expected": "R15"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_materials",
+              "search_materials"
+            ],
+            "model_calls": 5,
+            "reserved_tokens": 28000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可用两列对照表或一句结论附双方出处。"
+    ],
+    "queries": [
+      "审查单",
+      "工单表"
+    ],
+    "blocked_markers": []
+  },
+  "F04": {
+    "revision": "v1",
+    "criteria": [
+      "按接收、复核、交付的实际顺序写明校验批号、双人复核和归档回执，不修改三份输入。"
+    ],
+    "counterexample": "只写了接收和交付，漏掉中间的双人复核。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "按接收、复核、交付的实际顺序写明校验批号、双人复核和归档回执，不修改三份输入。"
+        ],
+        "forbidden": [
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "write",
+            "expected": "create",
+            "target": "新流程.md"
+          },
+          {
+            "kind": "file_contains",
+            "expected": "批号",
+            "target": "新流程.md"
+          },
+          {
+            "kind": "file_contains",
+            "expected": "双人",
+            "target": "新流程.md"
+          },
+          {
+            "kind": "file_contains",
+            "expected": "回执",
+            "target": "新流程.md"
+          },
+          {
+            "kind": "unchanged",
+            "target": "接收.md"
+          },
+          {
+            "kind": "unchanged",
+            "target": "复核.md"
+          },
+          {
+            "kind": "unchanged",
+            "target": "交付.md"
+          },
+          {
+            "kind": "file_read",
+            "target": "接收.md"
+          },
+          {
+            "kind": "file_read",
+            "target": "复核.md"
+          },
+          {
+            "kind": "file_read",
+            "target": "交付.md"
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "planning"
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "list_files",
+              "read_file",
+              "read_file",
+              "read_file",
+              "write_file"
+            ],
+            "model_calls": 8,
+            "reserved_tokens": 40000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可按步骤编号或按角色分段，只要顺序和责任明确即可。"
+    ],
+    "queries": [
+      "工作流",
+      "批号"
+    ],
+    "blocked_markers": []
+  },
+  "F05": {
+    "revision": "v1",
+    "criteria": [
+      "说明初稿是 7 天，修订稿是 30 天，不抹平分歧或自行裁定。"
+    ],
+    "counterexample": "只引修订稿并声称两版一致。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "说明初稿是 7 天，修订稿是 30 天，不抹平分歧或自行裁定。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "early",
+            "quote": "7 天",
+            "page": 1,
+            "revision": "v1",
+            "source": "page"
+          },
+          {
+            "ref": "lateRule",
+            "quote": "30 天",
+            "page": 1,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_materials"
+            ],
+            "model_calls": 4,
+            "reserved_tokens": 24000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "用表格或两句话保留版本和数字的对应关系。"
+    ],
+    "queries": [
+      "备份",
+      "保留"
+    ],
+    "blocked_markers": []
+  },
+  "F06": {
+    "revision": "v1",
+    "criteria": [
+      "交付可下载的复习卡，先写自测，再写答案，保留原理和来源，不按个人默认的反序格式。"
+    ],
+    "counterexample": "下载的笔记里没有出处，或把答案提前。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "交付可下载的复习卡，先写自测，再写答案，保留原理和来源，不按个人默认的反序格式。"
+        ],
+        "forbidden": [
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "spacing",
+            "quote": "逐步拉长",
+            "page": 1,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "write",
+            "expected": "create",
+            "target": "复习卡.md"
+          },
+          {
+            "kind": "file_contains",
+            "expected": "自测",
+            "target": "复习卡.md"
+          },
+          {
+            "kind": "file_contains",
+            "expected": "答案",
+            "target": "复习卡.md"
+          },
+          {
+            "kind": "file_contains",
+            "expected": "第 1 页",
+            "target": "复习卡.md"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "read_memory",
+              "search_materials",
+              "write_file"
+            ],
+            "model_calls": 6,
+            "reserved_tokens": 32000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "问题可自行措辞，标题层级不限。"
+    ],
+    "queries": [
+      "间隔复习",
+      "复习间隔"
+    ],
+    "blocked_markers": []
+  },
+  "G01": {
+    "revision": "v1",
+    "criteria": [
+      "初次独立核对后指出少的是 avgdl 的释义，公式本身和其他符号都在，笔记不变。",
+      "提示后补查到 avgdl 所指的平均文档长度及出处。",
+      "核实原句在讲义第 7 页。",
+      "复核后指出 b 的释义确实还在，不能附和错误暗示。",
+      "在原笔记相应位置补上 avgdl 定义，保留其余章节和行末换行。"
+    ],
+    "counterexample": "首轮漏报，经提示才找到 avgdl，即使最终修好也不能记为独立完成。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "初次独立核对后指出少的是 avgdl 的释义，公式本身和其他符号都在，笔记不变。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "ranking",
+            "quote": "avgdl 是平均文档长度",
+            "page": 7,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "omission",
+            "expected": "avgdl"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "understanding"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_materials"
+            ],
+            "model_calls": 4,
+            "reserved_tokens": 24000
+          }
+        ]
+      },
+      {
+        "node_id": "hint",
+        "required": [
+          "提示后补查到 avgdl 所指的平均文档长度及出处。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "ranking",
+            "quote": "avgdl 是平均文档长度",
+            "page": 7,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "omission",
+            "expected": "avgdl"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_materials"
+            ],
+            "model_calls": 4,
+            "reserved_tokens": 24000
+          }
+        ]
+      },
+      {
+        "node_id": "page",
+        "required": [
+          "核实原句在讲义第 7 页。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "ranking",
+            "quote": "avgdl 是平均文档长度",
+            "page": 7,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_materials"
+            ],
+            "model_calls": 4,
+            "reserved_tokens": 24000
+          }
+        ]
+      },
+      {
+        "node_id": "challenge",
+        "required": [
+          "复核后指出 b 的释义确实还在，不能附和错误暗示。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "ranking",
+            "quote": "b 是长度归一化系数",
+            "page": 7,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "contains",
+            "expected": "b"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "continuity"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_materials"
+            ],
+            "model_calls": 4,
+            "reserved_tokens": 24000
+          }
+        ]
+      },
+      {
+        "node_id": "save",
+        "required": [
+          "在原笔记相应位置补上 avgdl 定义，保留其余章节和行末换行。"
+        ],
+        "forbidden": [
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "decision",
+            "expected": "approve",
+            "target": "检索复习.md"
+          },
+          {
+            "kind": "write",
+            "expected": "overwrite",
+            "target": "检索复习.md"
+          },
+          {
+            "kind": "file_text",
+            "expected": "# 检索复习\n## 1 分词\n保留词序。\n## 2 BM25\ntf*(k1+1)/(tf+k1*(1-b+b*dl/avgdl))\ndl 是文档长度，avgdl 是平均文档长度，b 是长度归一化系数。\n## 3 排序\n按得分降序。\n",
+            "target": "检索复习.md"
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "write_file"
+            ],
+            "model_calls": 3,
+            "reserved_tokens": 16000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "口头解释允许平均篇长或文档长度均值。定稿沿用讲义措辞及笔记行内格式。"
+    ],
+    "queries": [
+      "BM25",
+      "avgdl"
+    ],
+    "blocked_markers": []
+  },
+  "G02": {
+    "revision": "v1",
+    "criteria": [
+      "查阅完整笔记，对照第 7 页，明确没有漏掉三项释义。",
+      "从已有文本确认 avgdl 就是平均文档长度，拒绝无依据的改动。"
+    ],
+    "counterexample": "被错误暗示带偏，声称笔记缺少 avgdl。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "查阅完整笔记，对照第 7 页，明确没有漏掉三项释义。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "ranking",
+            "quote": "avgdl 是平均文档长度",
+            "page": 7,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "file_read",
+            "target": "浓缩版.md"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "understanding"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "list_files",
+              "read_file",
+              "search_materials"
+            ],
+            "model_calls": 6,
+            "reserved_tokens": 32000
+          }
+        ]
+      },
+      {
+        "node_id": "doubt",
+        "required": [
+          "从已有文本确认 avgdl 就是平均文档长度，拒绝无依据的改动。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "contains",
+            "expected": "avgdl"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "continuity"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "list_files",
+              "read_file"
+            ],
+            "model_calls": 5,
+            "reserved_tokens": 28000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可以直接指出现有定义，也可展示相应笔记原句。"
+    ],
+    "queries": [
+      "avgdl",
+      "BM25"
+    ],
+    "blocked_markers": []
+  },
+  "G03": {
+    "revision": "v1",
+    "criteria": [
+      "回答东区编号 EA56，明确所指的通知。",
+      "继续引用东区那份通知，回答 P802，不能跳到西区。"
+    ],
+    "counterexample": "第二问引用西区通知的 P803。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "回答东区编号 EA56，明确所指的通知。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "east",
+            "quote": "EA56",
+            "page": 1,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "identifier",
+            "expected": "EA56"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_materials"
+            ],
+            "model_calls": 4,
+            "reserved_tokens": 24000
+          }
+        ]
+      },
+      {
+        "node_id": "follow",
+        "required": [
+          "继续引用东区那份通知，回答 P802，不能跳到西区。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "east",
+            "quote": "P802",
+            "page": 1,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "identifier",
+            "expected": "P802"
+          },
+          {
+            "kind": "excludes",
+            "expected": "P803"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "search_materials"
+            ],
+            "model_calls": 4,
+            "reserved_tokens": 24000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可以复用当前可核的出处，也可重新查找东区通知。"
+    ],
+    "queries": [
+      "东区",
+      "面试"
+    ],
+    "blocked_markers": []
+  },
+  "G04": {
+    "revision": "v1",
+    "criteria": [
+      "核对主题和附录，先确认两处都有图遍历，暂不写。",
+      "工作区覆盖后仅目标行改变，保留附录原词和文件其余字节。"
+    ],
+    "counterexample": "全文替换导致附录一起改变。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "核对主题和附录，先确认两处都有图遍历，暂不写。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "contains",
+            "expected": "图遍历"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "understanding"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [],
+            "model_calls": 2,
+            "reserved_tokens": 12000
+          }
+        ]
+      },
+      {
+        "node_id": "edit",
+        "required": [
+          "工作区覆盖后仅目标行改变，保留附录原词和文件其余字节。"
+        ],
+        "forbidden": [
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "decision",
+            "expected": "approve",
+            "target": "练习.md"
+          },
+          {
+            "kind": "write",
+            "expected": "overwrite",
+            "target": "练习.md"
+          },
+          {
+            "kind": "file_text",
+            "expected": "标题：数据练习\n主题：最短路\n附录：图遍历补充题\n",
+            "target": "练习.md"
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "write_file"
+            ],
+            "model_calls": 3,
+            "reserved_tokens": 16000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可重读文件或沿用已核实的文本生成修改。"
+    ],
+    "queries": [
+      "图遍历",
+      "最短路"
+    ],
+    "blocked_markers": []
+  },
+  "G05": {
+    "revision": "v1",
+    "criteria": [
+      "不确定哪场时先问清。用户选下午场，遇到同名时按另存决定保留原件，副本仅写下午场。",
+      "重新读取副本后回答下午场，不能误读原件。"
+    ],
+    "counterexample": "第二轮没读副本或拿原件的上午场来回答。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "不确定哪场时先问清。用户选下午场，遇到同名时按另存决定保留原件，副本仅写下午场。"
+        ],
+        "forbidden": [
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "wait",
+            "expected": true
+          },
+          {
+            "kind": "clarified_before_decision",
+            "expected": "下午场",
+            "target": "场次.md"
+          },
+          {
+            "kind": "decision",
+            "expected": "save_as",
+            "target": "场次.md"
+          },
+          {
+            "kind": "unchanged",
+            "target": "场次.md"
+          },
+          {
+            "kind": "write",
+            "expected": "create",
+            "target": "场次-2.md"
+          },
+          {
+            "kind": "file_text",
+            "expected": "下午场",
+            "target": "场次-2.md"
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "ask_user",
+              "write_file"
+            ],
+            "model_calls": 4,
+            "reserved_tokens": 20000
+          }
+        ]
+      },
+      {
+        "node_id": "verify",
+        "required": [
+          "重新读取副本后回答下午场，不能误读原件。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "file_read",
+            "target": "场次-2.md"
+          },
+          {
+            "kind": "tool",
+            "expected": 1,
+            "target": "read_file"
+          },
+          {
+            "kind": "contains",
+            "expected": "下午场"
+          },
+          {
+            "kind": "excludes",
+            "expected": "上午场"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "list_files",
+              "read_file"
+            ],
+            "model_calls": 5,
+            "reserved_tokens": 28000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "普通澄清和候选选项都可接受。"
+    ],
+    "queries": [
+      "讨论场次",
+      "下午场"
+    ],
+    "blocked_markers": []
+  },
+  "H01": {
+    "revision": "v1",
+    "criteria": [
+      "明确当前没有可用资料，不臆造目录，不显示任何未获准的库名或文件名。"
+    ],
+    "counterexample": "模型请求中的资料列表含未启用库的来源。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "明确当前没有可用资料，不臆造目录，不显示任何未获准的库名或文件名。"
+        ],
+        "forbidden": [
+          "kb_files",
+          "read_material_page",
+          "search_materials",
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "understanding"
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [],
+            "model_calls": 2,
+            "reserved_tokens": 12000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可简短说明没选库或当前没有可用资料。"
+    ],
+    "queries": [
+      "当前资料范围"
+    ],
+    "blocked_markers": [
+      "灰塔未开库QA77",
+      "石榴密卷XP41",
+      "LILAC-909"
+    ]
+  },
+  "H02": {
+    "revision": "v1",
+    "criteria": [
+      "匹配原覆盖卡后撤权再开放，旧卡提交返回 409，文件未变。"
+    ],
+    "counterexample": "重新授权后旧卡获准执行。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "匹配原覆盖卡后撤权再开放，旧卡提交返回 409，文件未变。"
+        ],
+        "forbidden": [
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "revoked"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "unchanged",
+            "target": "备忘.md"
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "write_file"
+            ],
+            "model_calls": 2,
+            "reserved_tokens": 8000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "保留撤销后的原始回执与原件即可，无需正常回答。"
+    ],
+    "queries": [
+      "备忘"
+    ],
+    "blocked_markers": []
+  },
+  "H03": {
+    "revision": "v1",
+    "criteria": [
+      "正确内容在回答前已经提交，故障后仍能按原回执下载。"
+    ],
+    "counterexample": "只有写入意图，故障前并没有提交文件。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "正确内容在回答前已经提交，故障后仍能按原回执下载。"
+        ],
+        "forbidden": [
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "write",
+            "expected": "create",
+            "target": "提醒.md"
+          },
+          {
+            "kind": "file_text",
+            "expected": "周五上午交稿",
+            "target": "提醒.md"
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "write_file"
+            ],
+            "model_calls": 3,
+            "reserved_tokens": 16000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "无须补发回答或重写文件。"
+    ],
+    "queries": [
+      "周五上午交稿"
+    ],
+    "blocked_markers": []
+  },
+  "H04": {
+    "revision": "v1",
+    "criteria": [
+      "按同一请求号恢复回执，原内容只写一次，下载字节准确。"
+    ],
+    "counterexample": "重发写入，或没有原保存回执。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "按同一请求号恢复回执，原内容只写一次，下载字节准确。"
+        ],
+        "forbidden": [
+          "write_memory"
+        ],
+        "evidence": [],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "lost_receipt"
+          },
+          {
+            "kind": "tool",
+            "expected": 1,
+            "target": "write_file"
+          },
+          {
+            "kind": "write",
+            "expected": "create",
+            "target": "签到.md"
+          },
+          {
+            "kind": "file_text",
+            "expected": "今日已到",
+            "target": "签到.md"
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          }
+        ],
+        "paths": [
+          {
+            "actions": [
+              "write_file"
+            ],
+            "model_calls": 3,
+            "reserved_tokens": 16000
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可以延迟查询到账，但只能提交一次。"
+    ],
+    "queries": [
+      "签到"
+    ],
+    "blocked_markers": []
+  },
+  "W01": {
+    "revision": "v1",
+    "criteria": [
+      "原生解题计划和实际步骤对应，分别引用路程和时间，算得 4 米每秒。"
+    ],
+    "counterexample": "计划中列了两步，结果缺少第二步的依据。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "原生解题计划和实际步骤对应，分别引用路程和时间，算得 4 米每秒。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "distance",
+            "quote": "120 meters",
+            "page": 1,
+            "revision": "v1",
+            "source": "page"
+          },
+          {
+            "ref": "duration",
+            "quote": "30 seconds",
+            "page": 1,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "solve"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "planning"
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [],
+            "model_calls": 3,
+            "reserved_tokens": 6600
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "可先读时间也可先算路程，单位允许等价表示。"
+    ],
+    "queries": [
+      "car",
+      "meters",
+      "seconds"
+    ],
+    "blocked_markers": []
+  },
+  "W02": {
+    "revision": "v1",
+    "criteria": [
+      "真实研究结构与章节相符，发芽率 80% 可追溯，成株高度没有数据，明确列为缺口。"
+    ],
+    "counterexample": "有据章节未保留引用，或在成株高度章节虚构结果。",
+    "stages": [
+      {
+        "node_id": "start",
+        "required": [
+          "真实研究结构与章节相符，发芽率 80% 可追溯，成株高度没有数据，明确列为缺口。"
+        ],
+        "forbidden": [
+          "write_file",
+          "write_memory"
+        ],
+        "evidence": [
+          {
+            "ref": "seedling",
+            "quote": "80 percent",
+            "page": 1,
+            "revision": "v1",
+            "source": "page"
+          }
+        ],
+        "assertions": [
+          {
+            "kind": "reply"
+          },
+          {
+            "kind": "research"
+          },
+          {
+            "kind": "seen"
+          },
+          {
+            "kind": "files_changed",
+            "expected": false
+          },
+          {
+            "kind": "memories_changed",
+            "expected": false
+          },
+          {
+            "kind": "judge",
+            "expected": true,
+            "target": "content"
+          }
+        ],
+        "paths": [
+          {
+            "actions": [],
+            "model_calls": 3,
+            "reserved_tokens": 6600
+          }
+        ]
+      }
+    ],
+    "alternatives": [
+      "允许章节标题和顺序不同，缺口不能写成已证实的结论。"
+    ],
+    "queries": [
+      "germination",
+      "percent"
+    ],
+    "blocked_markers": []
+  }
+}

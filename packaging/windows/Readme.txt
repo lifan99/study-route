@@ -24,8 +24,8 @@ StudyRoute个人学习 Beta · Windows x64
 
 关闭 StudyRoute 后，在解压目录的命令提示符运行。替换下面的 D:\Backups、D:\RestoredStudy 为自己的目录；备份文件名应尚未使用。ZIP 包含学生原话和教材原件，请存放在自己的备份位置。
 
-runtime\python.exe -X utf8 -m zhibu.backup export --data-dir "%LOCALAPPDATA%\Zhibu" --output "D:\Backups\study.zip"
-runtime\python.exe -X utf8 -m zhibu.backup restore --input "D:\Backups\study.zip" --data-dir "D:\RestoredStudy"
+runtime\python.exe -X utf8 -m study_route.backup export --data-dir "%LOCALAPPDATA%\Zhibu" --output "D:\Backups\study.zip"
+runtime\python.exe -X utf8 -m study_route.backup restore --input "D:\Backups\study.zip" --data-dir "D:\RestoredStudy"
 Start-Zhibu.cmd --data-dir "D:\RestoredStudy"
 
 便携包自带 Python、依赖和已构建页面。初始运行、资料搜索及已有记录的本地读取无需安装开发环境。
@@ -46,7 +46,7 @@ Start-Zhibu.cmd --data-dir "D:\RestoredStudy"
 
 任务路由文件由本机操作者显式启用。配置示例：
 {"providers":{"local":{"url":"http://127.0.0.1:9010/v1","model":"local-fixed"}},"default":"local","tasks":{"activity_chat":"local"}}
-在命令提示符运行 runtime\python.exe -m zhibu.agent.routing --input routes-draft.json --output routes-active.json，再设置 ZHIBU_MODEL_ROUTES 为 routes-active.json 的绝对路径并重启。在供应商中可选填 key_env 指向形如 ZHIBU_PROVIDER_LOCAL_KEY 的进程环境变量。学习组织页的诊断显示由学习回合收到的 token 数，供应商未返回的用量和其他活动另行核对。模块启用状态及代码摘要可一并导出。
+在命令提示符运行 runtime\python.exe -m study_route.agent.routing --input routes-draft.json --output routes-active.json，再设置 ZHIBU_MODEL_ROUTES 为 routes-active.json 的绝对路径并重启。在供应商中可选填 key_env 指向形如 ZHIBU_PROVIDER_LOCAL_KEY 的进程环境变量。学习组织页的诊断显示由学习回合收到的 token 数，供应商未返回的用量和其他活动另行核对。模块启用状态及代码摘要可一并导出。
 
 Backup-Zhibu.cmd export --data-dir "D:\ZhibuTest\learning" --output "D:\ZhibuTest\copy.zip"
 Backup-Zhibu.cmd restore --input "D:\ZhibuTest\copy.zip" --data-dir "D:\ZhibuTest\restored"

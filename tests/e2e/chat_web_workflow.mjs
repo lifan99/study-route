@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -18,13 +18,14 @@ await mkdir(artifacts, {recursive: true});
 const data = await mkdtemp(join(tmpdir(), 'zhibu-chat-web-data-'));
 const quote = '回环观测站今天开馆时间为九点。';
 const title = '回环观测站公告';
-const query = '观测站今天几点开放？';
+const query = '观测站今天几点开放';
+const noticeUrl = 'https://example.org/public/notice';
 const searches = [];
 const visits = [];
 const scenarios = [];
 const layouts = [];
 let mode = 'normal';
-const engine = createServer((req, res) => {
+const engine = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname === '/notice') {
     visits.push(url.pathname);
@@ -32,16 +33,19 @@ const engine = createServer((req, res) => {
     res.end(quote);
     return;
   }
-  if (url.pathname !== '/search' || url.searchParams.get('format') !== 'json') {
+  const chunks = [];
+  for await (const part of req) chunks.push(part);
+  const form = new URLSearchParams(Buffer.concat(chunks).toString());
+  if (url.pathname !== '/search' || req.method !== 'POST' || url.search || form.get('format') !== 'json') {
     res.writeHead(404).end();
     return;
   }
-  searches.push({query: url.searchParams.get('q'), mode});
+  searches.push({query: form.get('q'), mode});
   if (mode === 'unavailable') {
     res.writeHead(503).end();
     return;
   }
-  const rows = mode === 'empty' ? [] : [{title, url: engineUrl + '/notice', content: quote}];
+  const rows = mode === 'empty' ? [] : [{title, url: noticeUrl, content: quote}];
   res.writeHead(200, {'content-type': 'application/json'});
   res.end(JSON.stringify({results: rows}));
 });
@@ -50,8 +54,8 @@ await once(engine, 'listening');
 const engineUrl = 'http://127.0.0.1:' + engine.address().port;
 const api = spawn(process.env.ZHIBU_PYTHON || join(repo, '.venv/bin/python'), [
   '-B', join(repo, 'tests/e2e/chat_web_fixture.py'), data, engineUrl,
-], {cwd: repo, env: {PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: data,
-  PYTHONPATH: join(repo, 'src'), ZHIBU_WEB_DIR: process.env.ZHIBU_WEB_DIR || join(repo, 'web/dist')},
+], {cwd: repo, env: {PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: data, TMPDIR: data,
+  PYTHONPATH: [join(repo, 'src'), join(repo, 'tests')].join(delimiter), ZHIBU_WEB_DIR: process.env.ZHIBU_WEB_DIR || join(repo, 'web/dist')},
   stdio: ['ignore', 'pipe', 'inherit']});
 const closed = once(api, 'exit');
 let browser;
@@ -68,10 +72,19 @@ try {
     const context = await browser.newContext({viewport});
     await context.route(url => ![base, engineUrl].includes(url.origin),
       route => route.abort('blockedbyclient'));
+    // The runtime accepts only public source URLs. Fulfil this one from our loopback fixture.
+    await context.route(noticeUrl, async route => route.fulfill({response: await context.request.get(engineUrl + '/notice')}));
     const page = await context.newPage();
     activePage = page;
+    const settings = await (await page.request.get(base + '/api/chat-settings')).json();
+    if (!settings.web_search_enabled) {
+      const saved = await page.request.put(base + '/api/chat-settings',
+        {data:{web_search_enabled:true,revision:settings.revision}});
+      assert.ok(saved.ok());
+    }
     await page.goto(base);
-    await page.getByRole('navigation', {name: '当前位置'}).getByRole('link', {name: '新建学习活动'}).click();
+    if (label === 'narrow') await page.getByRole('button', {name: '项目菜单'}).click();
+    await page.getByRole('navigation', {name: '学习导航'}).getByRole('link', {name: '新建学习活动'}).click();
     const projectTitle = '合成观测站 ' + label;
     await page.getByLabel('项目名称').fill(projectTitle);
     await page.getByLabel('学习目标').fill('核对公告');
@@ -109,12 +122,18 @@ try {
       const request = response.request().postDataJSON();
       assert.equal(request.activity, 'chat');
       assert.equal(request.tools.includes('web'), expectedWeb);
-      const runId = (await response.json()).run_id;
+      const receipt = await response.json();
+      const runId = receipt.run_id;
+      assert.ok(receipt.task_id);
+      const lookup = await page.request.get(base + root + '/runs/activity/receipts/' + request.request_id);
+      assert.equal(lookup.status(), 200);
+      assert.equal((await lookup.json()).task_id, receipt.task_id);
       let run;
       await expect.poll(async () => {
         const details = await page.request.get(base + root + '/activities/' + runId);
         assert.equal(details.status(), 200);
         run = await details.json();
+        if (run.state === 'failed') throw Error('Fixed chat failed: ' + JSON.stringify(run).slice(0,550));
         return run.state;
       }, {timeout: 12000}).toBe('completed');
       await expect(page.getByLabel('已保存活动')).toHaveValue(runId);
@@ -123,7 +142,7 @@ try {
       return run;
     }
     const newTurn = async (text, allow) => {
-      await prompt.fill(text);
+      await prompt.fill(text + '？');
       await optIn.setChecked(allow);
       return send(createForm.getByRole('button', {name: '创建活动', exact: true}), allow);
     };
@@ -136,7 +155,7 @@ try {
     assert.equal(online.output.external_sources.length, 1);
     const citation = online.output.external_sources[0];
     assert.equal(citation.title, title);
-    assert.equal(citation.url, engineUrl + '/notice');
+    assert.equal(citation.url, noticeUrl);
     assert.equal(citation.quote, quote);
     assert.equal(citation.version, createHash('sha256').update(quote).digest('hex'));
     assert.equal(citation.provider, 'web');

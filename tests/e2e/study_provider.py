@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
-from zhibu.agent.runtime import OpenAICompatibleModel
+from study_route.agent.runtime import OpenAICompatibleModel
 
 
 @contextmanager

@@ -24,13 +24,16 @@ test('丢了回执也保留发送编号和原参数，直到关联到已保存�
   const sent = startChatSubmission(saved, 'project', input);
   input.tools.push('web');
   assert.deepEqual(listChatSubmissions(saved, 'project'), [{...sent, body}]);
-  assert.throws(() => startChatSubmission(saved, 'project', {...body, prompt: '别的问题'}));
+  const next = startChatSubmission(saved, 'project', {...body, prompt: '别的问题'});
+  assert.notEqual(next.id, sent.id);
   assert.deepEqual(listChatSubmissions(saved, 'project')[0].body, body);
   const linked = acceptChatReceipt(saved, 'project', sent, 'server-run');
   assert.equal(linked?.runId, 'server-run');
   assert.equal(listChatSubmissions(saved, 'project')[0].runId, 'server-run');
   assert.equal(acceptChatReceipt(saved, 'project', sent, 'different-run'), null);
   clearChatSubmission(saved, 'project', sent);
+  assert.deepEqual(listChatSubmissions(saved, 'project'), [next]);
+  clearChatSubmission(saved, 'project', next);
   assert.deepEqual(listChatSubmissions(saved, 'project'), []);
 });
 

@@ -8,9 +8,9 @@ from pathlib import Path
 
 import uvicorn
 
-from zhibu.activities.media import VoiceUnavailable, synthesize
-from zhibu.agent.runtime import TutorReply
-from zhibu.app import create_app
+from study_route.activities.media import VoiceUnavailable, synthesize
+from study_route.agent.runtime import TutorReply
+from study_route.app import create_app
 
 
 class FixtureTutor:
@@ -88,7 +88,7 @@ if __name__ == "__main__":
         from study_provider import provider
         from test_agent import envelope, output
 
-        from zhibu.agent.runtime import OpenAICompatibleModel
+        from study_route.agent.runtime import OpenAICompatibleModel
 
         if args.real_model:
             parser.error("正式学习回归只使用本机固定响应")

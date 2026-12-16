@@ -8,7 +8,7 @@ from test_short_answer_flow import Tutor
 
 
 def test_task_route_is_used_and_invalid_replacement_preserves_file(tmp_path):
-    from zhibu.agent import routing
+    from study_route.agent import routing
 
     data = {
         "providers": {
@@ -67,7 +67,7 @@ def test_turn_usage_replay_and_diagnostic_allowlist(tmp_path):
 
 
 def test_reported_usage_survives_a_failed_execution_and_successful_retry(tmp_path):
-    from zhibu.agent.model import ModelUnavailable
+    from study_route.agent.model import ModelUnavailable
 
     class Retry(Tutor):
         def reply(self, **kwargs):
@@ -102,7 +102,7 @@ def test_reported_usage_survives_a_failed_execution_and_successful_retry(tmp_pat
 def test_truncated_supplier_reply_keeps_reported_usage():
     import time
 
-    from zhibu.agent.model import ModelUnavailable, complete
+    from study_route.agent.model import ModelUnavailable, complete
 
     transport = httpx.MockTransport(
         lambda request: httpx.Response(
@@ -155,7 +155,7 @@ def test_expired_retry_keeps_usage_when_another_submission_takes_over(tmp_path):
 def test_two_requests_include_usage_from_truncated_second_reply():
     from test_agent import arguments, model
 
-    from zhibu.agent.model import ModelUnavailable
+    from study_route.agent.model import ModelUnavailable
 
     tutor = model(
         lambda request: httpx.Response(

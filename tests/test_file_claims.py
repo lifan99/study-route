@@ -1,0 +1,108 @@
+"""Numbered Markdown in cited file drafts, through the activity API and claim checks."""
+
+import pytest
+from chat_activity_client import chat_client
+from native_chat import NativeScript
+from test_activity_runs import observed, submit
+from test_agent_loop import answer, call
+from test_chat_tool_planning import setup
+from test_chat_web_sources import spec
+from test_group_execution import batch, rows
+from test_tool_effects import choice
+from test_workspace_files import base, item, seed
+
+from study_route.activities.chat_support import file_claims_match
+
+
+@pytest.mark.parametrize(
+    "first,offset,valid",
+    [
+        ("1. 接收时先校验批号[1]。", 0, True),
+        ("1. 接收时先校验批号，重复 8 次[1]。", 0, False),
+        ("1. 接收时不得校验批号[1]。", 0, False),
+        ("1. 接收时先校验批号[2]。", 0, False),
+        ("1. 接收时先校验批号[4]。", 0, False),
+        ("1. 接收时先校验批号[1]。", 1, False),
+    ],
+)
+@pytest.mark.parametrize("numbered", [False, True])
+def test_numbered_draft_checks_sources_before_approval(tmp_path, first, offset, valid, numbered):
+    pid, _, _ = setup(tmp_path, None)
+    quotes = ["接收时先校验批号。", "审批改为双人复核。", "交付后归档回执。"]
+    if numbered:
+        quotes = [f"{i}) {quote}" for i, quote in enumerate(quotes, 1)]
+    files = [seed(tmp_path, pid, f"{i}.md", quote) for i, quote in enumerate(quotes)]
+    citations = [
+        dict(file_id=fid, version=1, offset=0, quote=quote)
+        for fid, quote in zip(files, quotes, strict=True)
+    ]
+    citations[0]["offset"] = offset
+    body = f"# 新流程\n\n{first}\n2. 审批改为双人复核[2]。\n3. 交付后归档回执[3]。"
+    script = NativeScript(
+        [
+            batch(*(call(fid, "read_file", file_id=fid, version=1) for fid in files)),
+            call(
+                "save",
+                "write_file",
+                operation="create",
+                path="新流程.md",
+                content=body,
+                citations=citations,
+            ),
+            answer("已保存。"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("steps", "请合并三份流程，保存为新流程.md"))
+        if not valid:
+            assert observed(client, run, "failed")["reason"] == "model_output_invalid"
+            assert not rows(tmp_path, "SELECT step FROM runtime_effects")
+            assert not rows(tmp_path, "SELECT effect_id FROM workspace_file_commits")
+            return
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert not rows(tmp_path, "SELECT effect_id FROM workspace_file_commits")
+        client.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        (effect,) = observed(client, run, "completed")["chat_runtime"]["effects"]
+        saved = client.get(item(pid, effect["file_id"], 1)).raise_for_status().text
+        assert saved.startswith(body)
+        assert all(quote in saved[len(body) :] for quote in quotes)
+        assert rows(tmp_path, "SELECT count(*) FROM workspace_file_commits") == [(1,)]
+
+
+@pytest.mark.parametrize("prefix", ["1. ", "  12) ", "   3.\t"])
+def test_only_list_marker_is_formatting(prefix):
+    assert file_claims_match(
+        prefix + "每批核对 2 次。[1]", {0: "file", 1: "file"}, ["每批核对 2 次。", "确认签名。"]
+    )
+
+
+@pytest.mark.parametrize(
+    "draft",
+    [
+        "1.5 升[1]。",
+        "2026. 校验批号[1]。",
+        "版本 2.1 校验批号[1]。",
+        "1. 2026 年校验批号[1]。",
+        "1. 校验 8. 再核对批号[1]。",
+        "1. 校验批号[1]，2) 再核对批号[1]。",
+        "1. 重复8次",
+        "    2. 校验批号[1]。",
+    ],
+)
+def test_numbers_in_prose_still_need_support(draft):
+    assert not file_claims_match(draft, {0: "file", 1: "file"}, ["校验批号。", "确认签名。"])
+
+
+@pytest.mark.parametrize(
+    "body,valid",
+    [
+        ("1) 接收时先校验批号[1]。\n2) 审批改为双人复核[2]。", True),
+        ("1) 接收时先校验批号[2]。\n2) 审批改为双人复核[1]。", False),
+        ("接收时先校验批号[2]。", False),
+        ("1) 接收时先校验批号 1 次[1]。", False),
+        ("1) 接收时不得校验批号[1]。", False),
+    ],
+)
+def test_numbered_quotes_do_not_supply_list_numbers_or_hide_swaps(body, valid):
+    quotes = ["1) 接收时先校验批号。", "2) 审批改为双人复核。"]
+    assert file_claims_match(body, {0: "file", 1: "file"}, quotes) is valid

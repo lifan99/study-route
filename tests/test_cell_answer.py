@@ -5,7 +5,7 @@ from portable_multiformat import fixtures, project, upload
 from test_app import api
 from test_passage_evidence import GOAL
 
-from zhibu.agent.runtime import TutorReply
+from study_route.agent.runtime import TutorReply
 
 
 class ConfidentTutor:
@@ -76,8 +76,8 @@ def test_grade_year_and_unit_against_issued_cells(tmp_path, cell, answer, status
 
 
 def test_measurement_check_follows_other_source_and_rejects_unverified_prompt():
-    from zhibu.evidence.cell_answer import check_cell_answer
-    from zhibu.materials.tabular import parse
+    from study_route.evidence.cell_answer import check_cell_answer
+    from study_route.materials.tabular import parse
 
     # A different row, year, column, signed decimal and unit go through the actual table parser.
     raw = "地点,2031 水位（m）,2030 水位（m）\n南闸,-1.5,-1.5\n".encode()
@@ -104,7 +104,7 @@ def test_measurement_check_follows_other_source_and_rejects_unverified_prompt():
 
 
 def test_an_explicit_sheet_lookup_with_only_unstructured_support_is_unconfirmed():
-    from zhibu.evidence.cell_answer import check_cell_answer
+    from study_route.evidence.cell_answer import check_cell_answer
 
     goal = "请从工作表查找南闸 2031 年水位及单位。"
     source = {"id": "note", "kind": "text", "text": "南闸 2031 年水位为 1.5m。"}

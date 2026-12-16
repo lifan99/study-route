@@ -19,9 +19,9 @@ import uvicorn
 from fastapi.testclient import TestClient
 from test_runtime_kernel import BASE, observed, project, urls
 
-from zhibu.agent.runtime import OpenAICompatibleModel
-from zhibu.app import create_app
-from zhibu.db import connect
+from study_route.agent.runtime import OpenAICompatibleModel
+from study_route.app import create_app
+from study_route.db import connect
 
 CTX = multiprocessing.get_context("spawn")
 NOTE = "合成观测中，绒球的编号为青七。\n\n合成观测中，绒球的储盒为紫箱。"
@@ -100,8 +100,8 @@ def count_retrievals(starts):
 def serve_app(
     root, pid, allowed_materials, allow_project, sock, lease, hold, provider, returned, starts
 ):
-    from zhibu.activities.turn_tools import TurnGateway
-    from zhibu.agent.turn_gateway import ModelGateway
+    from study_route.activities.turn_tools import TurnGateway
+    from study_route.agent.turn_gateway import ModelGateway
 
     model = (
         ModelGateway(enabled=True, base_url=provider, model="fixture")

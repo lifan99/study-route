@@ -12,9 +12,9 @@ from test_agent import envelope
 from test_quiz_workflow import TEXT, setup_quiz
 from test_runtime_kernel import BASE, observed, urls
 
-from zhibu.agent.runtime import OpenAICompatibleModel
-from zhibu.app import create_app
-from zhibu.db import connect
+from study_route.agent.runtime import OpenAICompatibleModel
+from study_route.app import create_app
+from study_route.db import connect
 
 
 def application(root, model, permits=lambda *_: True, **options):
@@ -60,7 +60,7 @@ def seed(c):
 def crashed(root, endpoint, pipe):
     from unittest.mock import patch
 
-    from zhibu.activities.durable import Author
+    from study_route.activities.durable import Author
 
     compose = Author.compose
 

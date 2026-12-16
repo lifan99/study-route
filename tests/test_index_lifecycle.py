@@ -3,8 +3,8 @@ from contextlib import closing
 from test_app import api
 from test_quiz_workflow import TEXT, setup_quiz
 
-from zhibu.db import connect
-from zhibu.materials import library, sync
+from study_route.db import connect
+from study_route.materials import library, sync
 
 
 def test_rebuilding_and_reactivating_cached_edition_restores_fts(tmp_path):
@@ -19,7 +19,9 @@ def test_rebuilding_and_reactivating_cached_edition_restores_fts(tmp_path):
             assert library.search(db, pid, q["material_ids"], "label")
 
 
-def test_due_poll_and_archive_preserve_history(tmp_path):
+def test_due_poll_and_archive_preserve_history(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "1")
+    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", str(tmp_path))
     root = tmp_path / "app"
     folder = tmp_path / "source"
     folder.mkdir()

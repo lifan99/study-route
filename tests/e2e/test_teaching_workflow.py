@@ -3,7 +3,7 @@
 from time import monotonic, sleep
 
 import pytest
-from test_migration_workflows import get, open_app, post, upload
+from test_migration_workflows import get, open_app, post, start_chat, upload
 
 
 @pytest.mark.parametrize(
@@ -116,17 +116,10 @@ def test_project_default_chat_display_counts_on_the_first_unissued_study_card(tm
         material = upload(client, url, "观察.txt", fact)
         card = get(client, url)["question"]
         scope = {"material_ids": [material["id"]], "objective_id": card["objective_id"]}
-        # The legacy chat and study APIs both accept an omitted session, using this project's defaults.
-        chat = post(
-            client,
-            url + "/activities",
-            activity="chat",
-            prompt="记录叶片",
-            request_id="chat",
-            **scope,
-        )
-        route = url + "/activities/" + chat["id"]
-        assert post(client, route + "/advance")["output"]["kind"] == "answer"
+    with open_app(tmp_path, chat_scope=(pid, scope["material_ids"])) as client:
+        # Omitting the session on either current user flow retains the project default.
+        route = start_chat(client, url, prompt="记录叶片", request_id="chat", **scope)
+        assert get(client, route)["output"]["kind"] == "answer"
         opened = post(client, route + "/display", delivery="uncertain")
         assert post(client, route + "/display", delivery="delivered")["id"] == opened["id"]
         assert get(client, url)["turns"] == []
@@ -141,8 +134,8 @@ def test_project_default_chat_display_counts_on_the_first_unissued_study_card(tm
 @pytest.mark.parametrize(
     ("activity", "linked", "commands"),
     [
-        ("chat", False, ["advance"]),
-        ("chat", True, ["advance"]),
+        ("chat", False, []),
+        ("chat", True, []),
         ("solve", True, ["advance", "advance"]),
         ("diagram", True, ["advance"]),
         ("audio", True, ["advance"]),
@@ -171,18 +164,22 @@ def test_each_activity_open_has_its_own_help_delivery(tmp_path, activity, linked
             "material_ids": [material["id"]],
             "session_id": "观察会话",
         }
-        job = post(
-            client,
-            url + "/activities",
-            activity=activity,
+    chat_scope = (url.rsplit("/", 1)[1], scope["material_ids"]) if activity == "chat" else None
+    with open_app(tmp_path, chat_scope=chat_scope) as client:
+        request = dict(
             prompt="观测叶片",
             request_id=activity,
             question_id=initial["question_id"] if linked else None,
             **scope,
         )
-        route = url + "/activities/" + job["id"]
-        for cmd in commands:
-            post(client, route + "/" + cmd)
+        if activity == "chat":
+            route = start_chat(client, url, **request)
+            assert get(client, route)["output"]["kind"] == "answer"
+        else:
+            job = post(client, url + "/activities", activity=activity, **request)
+            route = url + "/activities/" + job["id"]
+            for cmd in commands:
+                post(client, route + "/" + cmd)
 
         def display(open_id, delivery):
             return post(

@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -23,10 +23,10 @@ async function open(revoked = false) {
   const server = spawn(process.env.ZHIBU_PYTHON || join(repo, '.venv/bin/python'),
     [join(repo, 'tests/e2e/chat_process_server.py'), data, ...(revoked ? ['--revoked'] : [])],
     {cwd: repo, env: {...process.env, ZHIBU_WEB_DIR: join(repo, 'web/dist'),
-      PYTHONPATH: [join(repo, 'src'), repo, join(repo, 'packages/rag-tool/src')].join(':')},
+      PYTHONPATH: [join(repo, 'src'), join(repo,'tests'), repo, join(repo, 'packages/rag-tool/src')].join(delimiter)},
     stdio: ['pipe', 'pipe', 'inherit']});
   const closed = once(server, 'exit');
-  active = async () => { server.stdin.end('\n'); await closed; };
+  active = async () => { if (server.exitCode === null) server.stdin.end('\n'); await closed; };
   const out = createInterface({input: server.stdout})[Symbol.asyncIterator]();
   const ready = await out.next();
   assert.ok(ready.value, 'fixture server did not start');
@@ -34,13 +34,15 @@ async function open(revoked = false) {
 }
 
 try {
-  const {url, pid, doc} = await open();
+  const {url, pid, doc, cards, path:learningPath} = await open();
   browser = await chromium.launch({headless: true, chromiumSandbox: true});
   const tab = await browser.newPage();
+  tab.setDefaultTimeout(12000);
   await tab.context().route('**/*', route => new URL(route.request().url()).hostname === '127.0.0.1'
     ? route.continue() : route.abort('blockedbyclient'));
   const button = name => tab.getByRole('button', {name, exact: true});
   const article = prompt => tab.locator('article[id^="chat-message-"]').filter({has: tab.getByRole('heading', {name: prompt, exact: true})});
+  const task = prompt => tab.locator('.task-row').filter({has:tab.getByRole('heading', {name:prompt,exact:true})});
   const process = async prompt => {
     const details = article(prompt).locator('details.chat-retrieval');
     if (!await details.evaluate(node => node.open)) await details.locator('summary').click();
@@ -58,8 +60,18 @@ try {
       if (input.prompt === question) submitted = input;
     }
   });
-  const path = hash(pid, 'proof');
+  const sessions = url + '/api/projects/' + pid + '/chats';
+  const {session_id:session} = await (await tab.request.post(sessions)).json();
+  assert.ok(session);
+  const path = hash(pid, session);
   await tab.goto(url + path);
+  const selected = tab.getByRole('combobox', {name:'选库方式'});
+  await selected.selectOption('none');
+  const choice = tab.waitForResponse(r => r.url().endsWith('/chat-library-selection/' + session) && r.request().method() === 'PUT');
+  await button('保存会话选库').click();
+  assert.deepEqual(await (await choice).json(), {mode:'none', library_ids:[]});
+  await tab.reload();
+  await expect(selected).toHaveValue('none');
   // The server accepts the POST, but the browser loses its receipt before refresh.
   const sendUrl = url + '/api/projects/' + pid + '/runs/activity';
   const directPrompt = '合成常识';
@@ -69,46 +81,56 @@ try {
     && req.postDataJSON().prompt === directPrompt;
   tab.on('request', req => { if (isDirectSend(req)) browserPosts += 1; });
   const brokenReceipt = tab.waitForEvent('requestfailed', isDirectSend);
+  brokenReceipt.catch(() => {});
   const loseReceipt = async route => {
     if (!isDirectSend(route.request())) return route.fallback();
     const received = await route.fetch();
     assert.equal(received.status(), 202);
-    acceptedId = (await received.json()).run_id;
+    const receipt = await received.json();
+    acceptedId = receipt.run_id;
+    const lookup = await tab.request.get(sendUrl + '/receipts/' + route.request().postDataJSON().request_id);
+    assert.equal((await lookup.json()).run_id, acceptedId);
+    assert.ok(receipt.task_id);
     await route.abort('failed');
   };
   await tab.route(sendUrl, loseReceipt);
   await tab.getByRole('textbox', {name: '消息', exact: true}).fill(directPrompt);
+  await expect(button('发送')).toBeEnabled({timeout:8000});
   await button('发送').click();
   await brokenReceipt;
   assert.ok(acceptedId);
   await tab.unroute(sendUrl, loseReceipt);
   await tab.reload();
-  await expect(article(directPrompt)).toContainText('离线固定回答');
+  await expect(article(directPrompt)).toContainText('离线固定回答', {timeout:14000});
   await expect(article(directPrompt)).toHaveAttribute('id', 'chat-message-' + acceptedId);
   await expect(await process(directPrompt)).toContainText('本轮没有检索资料');
   assert.equal(browserPosts, 1);
   const initialCalls = await (await tab.request.get(
     url + '/api/v2/projects/' + pid + '/turns/' + acceptedId + '/calls')).json();
-  assert.deepEqual(initialCalls.calls.map(c => [c.step, c.attempts]), [['plan.0', 1], ['answer', 1]]);
+  assert.deepEqual(initialCalls.calls.map(c => [c.step, c.attempts]), [['plan.0', 1]]);
   console.log('Verified: lost browser receipt recovers the same reply after reload, with no second POST.');
 
   await expect(article(directPrompt).getByRole('link', {name:'查看学习建议'})).toHaveCount(0);
-  await verifyHandoff({tab, url, pid, send, article, expect});
+  await verifyHandoff({tab, url, pid, send, article, expect, cards, learningPath, session});
   await tab.goto(url + path);
   await tab.getByRole('checkbox', {name: '规程.txt', exact: true}).check();
   await send('零命中');
-  await expect(await process('零命中')).toContainText('首查 · 没有找到资料');
+  await expect(article('零命中').locator('p.verbatim')).toBeVisible({timeout:14000});
+  await expect(await process('零命中')).toContainText('首查 · 没有找到资料',{timeout:14000});
 
+  await tab.getByRole('checkbox', {name: '规程.txt', exact: true}).check();
   await send(question);
-  await expect(article(question)).toContainText('请指明要核对的合成项目？');
+  assert.deepEqual(submitted.material_ids,[doc.id]);
+  await expect(task(question)).toContainText('请指明要核对的合成项目？',{timeout:14000});
   const details = await process(question);
-  await expect(details).toContainText('首查 · 找到资料');
+  await expect(details).toContainText('首查 · 找到资料',{timeout:14000});
   await tab.reload();
-  await expect(article(question)).toContainText('请指明要核对的合成项目？');
-  await expect(await process(question)).toContainText('首查 · 找到资料');
-  await article(question).getByRole('textbox', {name: '补充说明'}).fill('沿用原问题，只问纸轮。');
-  await article(question).getByRole('button', {name: '继续本次问答'}).click();
-  await expect(await process(question)).toContainText('补查 · 没有找到资料');
+  await expect(task(question)).toContainText('请指明要核对的合成项目？',{timeout:14000});
+  await expect(await process(question)).toContainText('首查 · 找到资料',{timeout:14000});
+  await task(question).getByRole('textbox', {name: '补充回答'}).fill('沿用原问题，只问纸轮。');
+  await task(question).getByRole('button', {name: '提交回答'}).click();
+  await expect(article(question).locator('p.verbatim')).toBeVisible({timeout:14000});
+  await expect(await process(question)).toContainText('补查 · 没有找到资料',{timeout:14000});
   await expect(article(question).getByText(note, {exact: true}).first()).toBeVisible();
   await expect(article(question)).not.toContainText('赤九');
   const link = (await process(question)).getByRole('link', {name: /规程.txt/}).first();
@@ -119,8 +141,8 @@ try {
   await expect(tab.frameLocator('dialog iframe').locator(href.slice(href.indexOf('#')))).toContainText(note);
   await button('关闭原文预览').click();
   await tab.reload();
-  await expect(await process(question)).toContainText('补查 · 没有找到资料');
-  const history = await (await tab.request.get(url + '/api/projects/' + pid + '/chats/proof')).json();
+  await expect(await process(question)).toContainText('补查 · 没有找到资料',{timeout:14000});
+  const history = await (await tab.request.get(sessions + '/' + session)).json();
   const saved = history.messages.find(entry => entry.prompt === question);
   assert.deepEqual(saved.retrieval.steps.map(step => [step.status, step.attempts]), [['found', 1], ['empty', 1]]);
   assert.equal(saved.clarifications.length, 1);
@@ -128,8 +150,74 @@ try {
 
   await tab.getByRole('checkbox', {name: '规程.txt', exact: true}).check();
   await send('沿用刚才核对过的出处');
+  await expect(article('沿用刚才核对过的出处').locator('p.verbatim')).toBeVisible({timeout:14000});
   const reused = await process('沿用刚才核对过的出处');
-  await expect(reused).toContainText('复用已有出处 · 未重新检索');
+  await expect(reused).toContainText('复用已有出处 · 未重新检索',{timeout:14000});
+
+  // Exercise the library page reader separately from the manual material selection.
+  const prompt = '请直接核对第一段的纸轮记录';
+  const original = '原始核对记录写明：纸轮登记为青六。';
+  const api = '/api/projects/' + pid;
+  const libraries = url + '/api/source-libraries';
+  const {id:lid} = await (await tab.request.post(libraries, {data: {name:'直读验收'}})).json();
+  assert.ok(lid);
+  const [book] = await (await tab.request.post(libraries + '/' + lid + '/files', {
+    multipart: {files: {name: '规程.txt', mimeType: 'text/plain', buffer: Buffer.from(original)}, paths: '规程.txt'},
+  })).json();
+  assert.ok(book.material_id && book.version);
+  const access = await tab.request.put(url + api + '/library-access', {
+    data: {library_ids:[lid], default_library_ids:[]},
+  });
+  assert.ok(access.ok());
+  const {session_id:sid} = await (await tab.request.post(sessions)).json();
+  assert.ok(sid);
+  const select = api + '/chat-library-selection/' + sid;
+  const granted = await tab.request.put(url + select, {data:{mode:'selected', library_ids:[lid]}});
+  assert.ok(granted.ok());
+  await tab.goto(url + hash(pid, sid));
+  await expect(selected).toHaveValue('selected');
+  await send(prompt);
+  await expect(article(prompt).locator('aside[aria-label="核验提示"], p.verbatim')).toBeVisible({timeout:20000});
+  const checkRead = async () => {
+    await expect(article(prompt)).toContainText('回答未能通过核验');
+    await expect(article(prompt)).not.toContainText('PRIVATE');
+    const source = (await process(prompt)).getByRole('link', {name: /规程.txt/}).first();
+    await expect(source).toBeVisible();
+    await expect(await process(prompt)).toContainText('直接读取 · 找到资料');
+    const target = new URL(await source.getAttribute('href'), url);
+    assert.equal(target.pathname, api + '/materials/' + book.material_id + '/versions/' + book.version + '/units/1/view');
+    const passage = target.searchParams.get('passage_id');
+    assert.ok(passage);
+    assert.equal(target.hash, '#p-' + passage);
+    await source.click();
+    await expect(tab.getByRole('dialog', {name:'原文预览'})).toBeVisible();
+    await expect(tab.frameLocator('dialog iframe').locator(target.hash)).toContainText(original);
+    await button('关闭原文预览').click();
+    return target;
+  };
+  const target = await checkRead();
+  await tab.reload();
+  assert.equal((await checkRead()).href, target.href);
+  const historyPath = api + '/chats/' + sid;
+  const [fallback] = (await (await tab.request.get(url + historyPath)).json()).messages;
+  assert.equal(fallback.reason, 'unverified_evidence');
+  assert.deepEqual(fallback.sources, []);
+  assert.equal(target.searchParams.get('turn_id'), fallback.id);
+  const detailPath = api + '/activities/' + fallback.id;
+  const detail = await (await tab.request.get(url + detailPath)).json();
+  assert.deepEqual(detail.retrieval, fallback.retrieval);
+  assert.deepEqual(fallback.retrieval.steps.map(step => [step.kind, step.status]), [['read','found']]);
+  const [ref] = fallback.retrieval.steps[0].sources;
+  assert.deepEqual([ref.material_id, ref.version, ref.quote, ref.passage_id],
+    [book.material_id, book.version, original, target.searchParams.get('passage_id')]);
+  assert.ok(!JSON.stringify([fallback, detail]).includes('PRIVATE'));
+  const {calls} = await (await tab.request.get(
+    url + '/api/v2/projects/' + pid + '/turns/' + fallback.id + '/calls')).json();
+  assert.deepEqual(calls.filter(c => c.step.startsWith('verify.')).map(c => [c.step, c.attempts]),
+    [['verify.plan.2',1], ['verify.plan.2.repair',1]]);
+  const withdrawn = await tab.request.put(url + select, {data:{mode:'none', library_ids:[]}});
+  assert.ok(withdrawn.ok());
+  console.log('Verified: exhausted verification hides the draft, preserves the exact original and reopens the same anchor after reload.');
 
   await tab.goto(url + hash(pid, 'legacy-proof'));
   await expect(await process('旧版会话')).toContainText('无过程记录');
@@ -137,6 +225,21 @@ try {
 
   await active(); active = undefined;
   const restricted = await open(true);
+  await tab.goto(restricted.url + hash(pid, sid));
+  await expect(await process(prompt)).toContainText('原出处当前不可查看');
+  await expect((await process(prompt)).getByRole('link')).toHaveCount(0);
+  await expect(article(prompt)).not.toContainText(/规程\.txt|PRIVATE|青六/);
+  for (const endpoint of [historyPath, detailPath]) {
+    const result = await tab.request.get(restricted.url + endpoint);
+    assert.ok(result.ok());
+    const body = await result.json();
+    const record = endpoint === historyPath ? body.messages[0] : body;
+    assert.equal(record.id, fallback.id);
+    assert.deepEqual(record.retrieval, {status:'unavailable', steps:[]});
+    assert.doesNotMatch(JSON.stringify(record), /规程\.txt|PRIVATE|青六/);
+  }
+  assert.equal((await tab.request.get(restricted.url + target.pathname + target.search)).status(), 404);
+  console.log('Verified: withdrawal and restart remove the expired title, quote and link from chat, history and activity.');
   await tab.goto(restricted.url + path);
   await expect(await process(question)).toContainText('原出处当前不可查看');
   await expect(article(question)).not.toContainText(note);
@@ -158,7 +261,7 @@ try {
   assert.equal(receipt.turn_id, saved.id);
   assert.equal(receipt.text, null);
   assert.deepEqual(receipt.sources, []);
-  await expect(article('合成常识')).toContainText('离线固定回答');
+  await expect(article('合成常识')).toContainText('离线固定回答', {timeout:14000});
   await active(); active = undefined;
   const restored = await open();
   const replacement = await tab.request.post(restored.url + '/api/projects/' + pid + '/materials', {

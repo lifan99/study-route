@@ -7,7 +7,7 @@ from PIL import Image, ImageDraw
 from test_app import api
 from test_epub_materials import book
 
-from zhibu.agent.runtime import TutorReply
+from study_route.agent.runtime import TutorReply
 
 DEFINITION = "速度同时包含速率和方向，方向变化也会导致速度变化。"
 PHOTO = "黑板.jpg"
@@ -27,7 +27,7 @@ def board_photo():
 def test_readable_chapter_can_support_its_own_claim_but_not_the_blackboard_value(
     tmp_path, monkeypatch, requires_photo
 ):
-    from zhibu.materials import ocr
+    from study_route.materials import ocr
 
     class Tutor:
         def reply(self, *, answer, passages, stage, reading_issues=None, **kwargs):

@@ -15,16 +15,16 @@ from e2e.study_provider import provider
 from test_agent import envelope, output
 from test_study_runs import observed, submission
 
-from zhibu.agent.runtime import OpenAICompatibleModel
-from zhibu.app import create_app
-from zhibu.db import connect
+from study_route.agent.runtime import OpenAICompatibleModel
+from study_route.app import create_app
+from study_route.db import connect
 
 CTX = multiprocessing.get_context("spawn")
 
 
 def serve(root, route, sock, window, reached, release):
-    from zhibu.agent import model as wire
-    from zhibu.turns import transport
+    from study_route.agent import model as wire
+    from study_route.turns import transport
 
     call = transport.complete
     read = wire._read_once

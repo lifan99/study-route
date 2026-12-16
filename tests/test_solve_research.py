@@ -2,7 +2,7 @@ from fastapi.testclient import TestClient
 from test_app import api
 from test_quiz_workflow import TEXT, setup_quiz
 
-from zhibu.app import create_app
+from study_route.app import create_app
 
 
 class Writer:
@@ -144,7 +144,7 @@ def test_research_keeps_conflicts_gaps_and_external_shutdown_separate(tmp_path):
 def test_configured_search_adapters_use_only_controlled_responses(monkeypatch):
     import httpx
 
-    from zhibu.activities import research
+    from study_route.activities import research
 
     client = httpx.Client
     seen = []

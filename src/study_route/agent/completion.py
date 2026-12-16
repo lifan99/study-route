@@ -1,0 +1,288 @@
+"""Evidence checks for the proposed answer. No storage, dispatch or authorization."""
+
+from dataclasses import dataclass
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from study_route.tools.catalog import ToolFact
+
+Quote = Annotated[str, Field(min_length=1, max_length=2000)]
+
+
+class Conclusion(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    quote: Quote
+    status: Literal["done", "missing", "partial", "wait"]
+
+
+class Review(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    revision: int = Field(default=1, ge=1)
+    items: list[Conclusion] = Field(max_length=24)
+    missing: list[Quote] = Field(max_length=24)
+
+
+@dataclass(frozen=True)
+class Decision:
+    state: Literal["complete", "continue", "partial", "wait"]
+    missing: tuple[str, ...] = ()
+
+
+def directory_complete(facts: tuple[ToolFact, ...], name: str) -> bool:
+    """Use one live scope. A terminal page never proves coverage on its own."""
+    total = None
+    cursor = 0
+    seen = set()
+    for fact in facts:
+        page = fact.data
+        if fact.kind != "directory" or page.get("name") != name:
+            continue
+        if fact.status not in ("ok", "empty") or page["offset"] != cursor:
+            return False
+        total = page["total"] if total is None else total
+        if total != page["total"]:
+            return False
+        seen.update(f["id"] for f in page["files"])
+        cursor += len(page["files"])
+        if len(seen) != cursor or cursor > total:
+            return False
+        if fact.complete:
+            return page["next_offset"] is None and cursor == total
+        if page["next_offset"] != cursor or not page["files"]:
+            return False
+    return False
+
+
+def _requires_review(goal, facts):
+    return bool(
+        goal.get("compound")
+        or goal.get("items")
+        or goal.get("required_effects")
+        or any(e["revision"] == goal["revision"] for e in goal.get("effects", ()))
+        or any(f.kind == "effect" for f in facts)
+    )
+
+
+def _available(goal):
+    return bool(goal.get("original_allowed", True) and goal.get("original"))
+
+
+def review_input(goal: dict, facts: tuple[ToolFact, ...], *, declarations=()) -> dict | None:
+    """Only authorized facts from the final window. Reuse tool_results for source text."""
+    if not _available(goal):
+        return None
+    return {
+        "original": goal["original"],
+        "current": goal.get("current", goal["original"]),
+        "revision": goal.get("revision", 1),
+        # Quotes have an independent source in the user goal. A model's kind and
+        # check can contain arbitrary private text from a now-retired input node.
+        "items": [
+            item if item in declarations else {"quote": item["quote"]}
+            for item in goal.get("items", ())
+            if item["quote"] in goal.get("current", goal["original"])
+        ],
+        "review_required": _requires_review(goal, facts),
+        "verified": [
+            dict(
+                kind=f.kind,
+                status=f.status,
+                complete=f.complete,
+                data=f.data if f.kind == "effect" and f.status == "applied" else {},
+            )
+            for f in facts
+        ],
+    }
+
+
+def _matches(required, fact):
+    return (
+        fact.kind == "effect"
+        and fact.status == "applied"
+        and fact.complete
+        and fact.refs == ("effect:" + required["effect_id"],)
+        and all(
+            required[key] == fact.data.get(key)
+            for key in ("area", "target", "operation", "version")
+        )
+    )
+
+
+def _effects_confirmed(goal, facts):
+    """Revalidate old results separately. Only an explicit retention can use an old write."""
+    revision = goal.get("revision", 1)
+    receipts = goal.get("effects", ())
+    # A declined draft is not an applied effect. Match every decision once
+    # to the private, live proof for this revision, never to an assertion of success.
+    if goal.get("declined", {}) is None:
+        return False
+    declined = {"declined:" + eid: indices for eid, indices in goal.get("declined", {}).items()}
+    closed = []
+    writes = []
+    for f in facts:
+        if f.kind != "effect":
+            continue
+        if f.status == "rejected":
+            if f.complete or f.data or len(f.refs) != 1 or f.refs[0] not in declined:
+                return False
+            closed.append(declined.pop(f.refs[0]))
+        else:
+            writes.append(f)
+    if declined:
+        return False
+    if any(not any(_matches(e, f) for e in receipts) for f in writes):
+        return False
+    verified = [e for e in receipts if any(_matches(e, f) for f in writes)]
+    if any(e["revision"] == revision and e not in verified for e in receipts):
+        return False
+    # A receipt can satisfy a host constraint and its corresponding declaration,
+    # never two independent constraints or two independent declarations.
+    matched = []
+    for index, request in enumerate(goal.get("required_effects", ())):
+        candidates = [e for e in verified if e["effect_id"] in request["candidates"]]
+        if not candidates:
+            alternatives = [indices for indices in closed if index in indices]
+            if len(alternatives) != 1:
+                return False
+            closed.remove(alternatives[0])
+            continue
+        if len(candidates) != 1:
+            return False
+        receipt = candidates[0]
+        verified.remove(receipt)
+        matched.append((request, receipt))
+    for item in goal.get("items", ()):
+        if item["kind"] != "effect":
+            continue
+        pair = next(
+            (
+                (r, e)
+                for r, e in matched
+                if item["check"] in (r["operation"], e["operation"])
+                and (r["quote"] in item["quote"] or item["quote"] in r["quote"])
+            ),
+            None,
+        )
+        if pair is None:
+            return False
+        matched.remove(pair)
+    return True
+
+
+def _file_complete(item, facts):
+    """A terminal slice proves only its own end, not a whole file."""
+    path = item["check"]
+    # File obligations quote exactly one relative path, including its directories.
+    if path != item["quote"]:
+        return False
+    cursor = 0
+    identity = None
+    for fact in facts:
+        data = fact.data
+        if fact.kind != "file_slice" or data.get("path") != path:
+            continue
+        key = f"{data['file_id']}:{data['version']}"
+        if data["offset"] == 0 and identity == key:
+            # A preview followed by a new full window is valid only for
+            # the same immutable file. Never join two editions or paths.
+            cursor = 0
+        size = len(data["text"])
+        if (
+            fact.status not in ("ok", "empty")
+            or identity not in (None, key)
+            or data["offset"] != cursor
+            or f"file:{key}" not in fact.refs
+            or (size and f"slice:{key}:{cursor}:{size}" not in fact.refs)
+        ):
+            return False
+        identity = key
+        cursor += size
+        if fact.complete:
+            return data["next_offset"] is None
+        if not size or data["next_offset"] != cursor:
+            return False
+    return False
+
+
+def _observed(item, facts):
+    kind, check = item["kind"], item["check"]
+    if kind == "directory":
+        return directory_complete(facts, "" if check == "*" else check)
+    if kind == "file_slice":
+        return _file_complete(item, facts)
+    return any(
+        f.kind == kind and f.status in ("found", "ok", "text") and f.complete and check in f.refs
+        for f in facts
+    )
+
+
+def assess(goal: dict, facts: tuple[ToolFact, ...], review: dict | None) -> Decision:
+    """The host supplies the validated answer and live facts, never a plan's checkmarks."""
+    partial = Decision("partial")
+    if not _available(goal):
+        return partial
+    if goal.get("needs_input") or any(f.kind == "wait" for f in facts):
+        return Decision("wait")
+    if goal.get("insufficient"):
+        return partial if goal.get("corrected") or goal.get("exhausted") else Decision("continue")
+    if _requires_review(goal, facts) and review is None:
+        return partial
+    items = goal.get("items", [])
+    current = goal.get("current", goal["original"])
+    missing = []
+    if review is not None:
+        try:
+            checked = Review.model_validate(review)
+        except ValidationError:
+            return partial
+        if checked.revision != goal.get("revision", 1):
+            return partial
+        if any(q not in current for q in checked.missing):
+            return Decision("wait")
+        conclusions = {x.quote: x.status for x in checked.items}
+        if len(conclusions) != len(checked.items) or any(q not in current for q in conclusions):
+            return partial
+        if "wait" in conclusions.values():
+            return Decision("wait")
+        if "partial" in conclusions.values():
+            return partial
+        if not items and not conclusions and not checked.missing:
+            return partial
+        missing.extend(q for q, status in conclusions.items() if status == "missing")
+        missing.extend(checked.missing)
+        missing.extend(item["quote"] for item in items if item["quote"] not in conclusions)
+
+    # A lost or changed effect needs reconciliation, never another write proposal.
+    if not _effects_confirmed(goal, facts):
+        return partial
+    if "directory" in goal and not directory_complete(facts, goal["directory"]):
+        missing.append(current)
+    # A verified handoff delivers exactly one local entry, never a submitted answer.
+    handoffs = dict(goal.get("handoffs", {}))
+    for item in items:
+        if item["kind"] == "learning":
+            refs = handoffs.pop(item["check"], None)
+            if not refs or not any(
+                f.kind == item["kind"] and f.status == "ok" and f.complete and f.refs == tuple(refs)
+                for f in facts
+            ):
+                return partial
+            continue
+        if item["kind"] not in ("answer", "effect") and not _observed(item, facts):
+            if item["quote"] not in missing and item["kind"] != "directory":
+                # A claim of a completed read without matching coverage is unverifiable.
+                return partial
+            missing.append(item["quote"])
+    if missing:
+        return Decision(
+            "partial" if goal.get("exhausted") or goal.get("corrected") else "continue",
+            tuple(dict.fromkeys(missing)),
+        )
+    if goal.get("compound") and not items:
+        return partial
+    if not goal.get("answer", "").strip() or goal.get("partial"):
+        return partial
+    return Decision("complete")

@@ -68,6 +68,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/materials/{material_id}/versions/{version}/pages/{page}/image": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Cited Image */
+        get: operations["cited_image_api_projects__project_id__materials__material_id__versions__version__pages__page__image_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project_id}/materials/{material_id}/versions/{version}/units/{unit}": {
         parameters: {
             query?: never;
@@ -376,6 +393,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/runs/activity/{run_id}/tool-response": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Tool Response */
+        post: operations["tool_response_api_projects__project_id__runs_activity__run_id__tool_response_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project_id}/runs/activity/{run_id}/{action}": {
         parameters: {
             query?: never;
@@ -597,6 +631,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/chats/{session_id}/tasks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Tasks */
+        get: operations["list_tasks_api_projects__project_id__chats__session_id__tasks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/chat-tasks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Tasks */
+        get: operations["list_tasks_api_projects__project_id__chat_tasks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/chats/{session_id}/tasks/{task_id}/commands": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Send Command */
+        post: operations["send_command_api_projects__project_id__chats__session_id__tasks__task_id__commands_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/chat-tasks/{task_id}/commands": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Send Command */
+        post: operations["send_command_api_projects__project_id__chat_tasks__task_id__commands_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project_id}/chats": {
         parameters: {
             query?: never;
@@ -649,6 +751,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/chat-history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Messages */
+        get: operations["messages_api_projects__project_id__chat_history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/chat-settings": {
         parameters: {
             query?: never;
@@ -660,6 +779,110 @@ export interface paths {
         get: operations["get_api_chat_settings_get"];
         /** Put */
         put: operations["put_api_chat_settings_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/chat-recipient": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Recipient */
+        get: operations["get_recipient_api_projects__project_id__chat_recipient_get"];
+        /** Set Recipient */
+        put: operations["set_recipient_api_projects__project_id__chat_recipient_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/workspace-files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Listing */
+        get: operations["listing_api_projects__project_id__workspace_files_get"];
+        put?: never;
+        /** Upload */
+        post: operations["upload_api_projects__project_id__workspace_files_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/workspace-files/{file_id}/delete-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Deletion Preview */
+        post: operations["deletion_preview_api_projects__project_id__workspace_files__file_id__delete_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/workspace-files/{file_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete */
+        delete: operations["delete_api_projects__project_id__workspace_files__file_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/workspace-files/access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Change Access */
+        put: operations["change_access_api_projects__project_id__workspace_files_access_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/workspace-files/{file_id}/versions/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Version Text */
+        get: operations["version_text_api_projects__project_id__workspace_files__file_id__versions__version__get"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -742,10 +965,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** Memories */
+        get: operations["memories_api_projects__project_id__organizer_memories_get"];
         put?: never;
-        /** Memory */
-        post: operations["memory_api_projects__project_id__organizer_memories_post"];
+        /** Preference */
+        post: operations["preference_api_projects__project_id__organizer_memories_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -783,8 +1007,8 @@ export interface paths {
         delete: operations["remove_api_projects__project_id__organizer_memories__rid__delete"];
         options?: never;
         head?: never;
-        /** Enable */
-        patch: operations["enable_api_projects__project_id__organizer_memories__rid__patch"];
+        /** Revise */
+        patch: operations["revise_api_projects__project_id__organizer_memories__rid__patch"];
         trace?: never;
     };
     "/api/projects/{project_id}/organizer/settings": {
@@ -1392,6 +1616,284 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/settings/vision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Vision */
+        get: operations["get_vision_api_settings_vision_get"];
+        /** Enable Vision */
+        put: operations["enable_vision_api_settings_vision_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/workspace-default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Initial */
+        get: operations["initial_api_workspace_default_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/source-libraries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Index */
+        get: operations["index_api_source_libraries_get"];
+        put?: never;
+        /** Create */
+        post: operations["create_api_source_libraries_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/source-libraries/{lid}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Files */
+        get: operations["files_api_source_libraries__lid__files_get"];
+        put?: never;
+        /** Upload */
+        post: operations["upload_api_source_libraries__lid__files_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/source-libraries/{lid}/files/{mid}/versions/{version}/original": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Owner Original */
+        get: operations["owner_original_api_source_libraries__lid__files__mid__versions__version__original_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/source-libraries/{lid}/files/{mid}/versions/{version}/units/{page}/view": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Owner View */
+        get: operations["owner_view_api_source_libraries__lid__files__mid__versions__version__units__page__view_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/source-libraries/{lid}/files/{mid}/versions/{version}/units/{page}/image": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Owner Image */
+        get: operations["owner_image_api_source_libraries__lid__files__mid__versions__version__units__page__image_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/source-libraries/{lid}/impact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Impact */
+        get: operations["impact_api_source_libraries__lid__impact_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/source-libraries/{lid}/files/{mid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete File */
+        delete: operations["delete_file_api_source_libraries__lid__files__mid__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/source-libraries/{lid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete Library */
+        delete: operations["delete_library_api_source_libraries__lid__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/source-libraries/{lid}/rebuild": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rebuild */
+        post: operations["rebuild_api_source_libraries__lid__rebuild_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/library-access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Access */
+        get: operations["access_api_projects__project_id__library_access_get"];
+        /** Assign */
+        put: operations["assign_api_projects__project_id__library_access_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/chat-library-selection/{sid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Selection */
+        get: operations["get_selection_api_projects__project_id__chat_library_selection__sid__get"];
+        /** Set Choice */
+        put: operations["set_choice_api_projects__project_id__chat_library_selection__sid__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/source-libraries/{lid}/folders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Bindings */
+        get: operations["bindings_api_source_libraries__lid__folders_get"];
+        put?: never;
+        /** Bind Folder */
+        post: operations["bind_folder_api_source_libraries__lid__folders_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/source-libraries/{lid}/folders/{binding_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Unbind */
+        delete: operations["unbind_api_source_libraries__lid__folders__binding_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/source-libraries/{lid}/folders/{binding_id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Synchronize */
+        post: operations["synchronize_api_source_libraries__lid__folders__binding_id__sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project_id}/materials/{material_id}/versions/{version}/pdf": {
         parameters: {
             query?: never;
@@ -1601,6 +2103,20 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** Access */
+        Access: {
+            /** Library Ids */
+            library_ids: string[];
+            /** Default Library Ids */
+            default_library_ids: string[];
+        };
+        /** AccessChoice */
+        AccessChoice: {
+            /** Enabled */
+            enabled: boolean;
+            /** Revision */
+            revision: number;
+        };
         /** ApiError */
         ApiError: {
             /** Detail */
@@ -1658,6 +2174,20 @@ export interface components {
             /** File */
             file: string;
         };
+        /** Body_upload_api_projects__project_id__workspace_files_post */
+        Body_upload_api_projects__project_id__workspace_files_post: {
+            /** File */
+            file: string;
+            /** Path */
+            path?: string | null;
+        };
+        /** Body_upload_api_source_libraries__lid__files_post */
+        Body_upload_api_source_libraries__lid__files_post: {
+            /** Files */
+            files: string[];
+            /** Paths */
+            paths: string[];
+        };
         /** BookPlace */
         BookPlace: {
             /** Chapter */
@@ -1695,6 +2225,10 @@ export interface components {
         ChatReceipt: {
             /** Run Id */
             run_id: string;
+            /** Task Id */
+            task_id?: string | null;
+            /** Current Turn Id */
+            current_turn_id?: string | null;
         };
         /** ChatRuntimeStatus */
         ChatRuntimeStatus: {
@@ -1704,25 +2238,51 @@ export interface components {
              */
             phase: "queued" | "running" | "waiting_input" | "completed" | "failed" | "canceled" | "interrupted" | "reconciliation_required";
             /** Allowed Actions */
-            allowed_actions: ("answer" | "cancel" | "retry" | "confirm-proposal" | "confirm" | "retry-partial")[];
+            allowed_actions: ("answer" | "tool-response" | "cancel" | "retry" | "confirm-proposal" | "confirm" | "retry-partial")[];
+            plan?: components["schemas"]["PlanProgress"] | null;
+            pending?: components["schemas"]["WaitCard"] | null;
+            /** Effects */
+            effects?: {
+                [key: string]: unknown;
+            }[] | null;
         };
         /** ChatWebSettings */
         ChatWebSettings: {
-            /** Web Search Enabled */
-            web_search_enabled: boolean;
             /** Revision */
             revision: number;
+            /**
+             * Web Mode
+             * @enum {string}
+             */
+            web_mode: "off" | "summary" | "public";
+            /** Web Search Enabled */
+            web_search_enabled: boolean;
             /** Web Search Configured */
             web_search_configured: boolean;
             /** Web Search Available */
             web_search_available: boolean;
+            /** Web Fetch Available */
+            web_fetch_available: boolean;
         };
         /** ChatWebSettingsUpdate */
         ChatWebSettingsUpdate: {
-            /** Web Search Enabled */
-            web_search_enabled: boolean;
+            /**
+             * Web Mode
+             * @enum {string}
+             */
+            web_mode: "off" | "summary" | "public";
             /** Revision */
             revision: number;
+        };
+        /** Choice */
+        Choice: {
+            /** Library Ids */
+            library_ids: string[];
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "none" | "selected" | "inherit";
         };
         /** ChoiceCard */
         ChoiceCard: {
@@ -1776,6 +2336,11 @@ export interface components {
             /** After */
             after: number;
         };
+        /** Confirm */
+        Confirm: {
+            /** Confirmed */
+            confirmed: string;
+        };
         /** Course */
         Course: {
             /** Name */
@@ -1793,10 +2358,37 @@ export interface components {
             /** Note Revision */
             note_revision?: number | null;
         };
-        /** Enabled */
-        Enabled: {
-            /** Enabled */
-            enabled: boolean;
+        /** EffectPreview */
+        EffectPreview: {
+            /** Effect Id */
+            effect_id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "preview" | "confirm";
+            /**
+             * Area
+             * @enum {string}
+             */
+            area: "file" | "workspace_memory" | "personal_memory";
+            /**
+             * Operation
+             * @enum {string}
+             */
+            operation: "create" | "append" | "overwrite" | "delete";
+            /** Target */
+            target: string;
+            /** Expected Version */
+            expected_version: string | null;
+            /** Digest */
+            digest: string;
+            /** Content */
+            content: string;
+            /** Diff */
+            diff: string | null;
+            /** Save As */
+            save_as: string | null;
         };
         /** Entry */
         Entry: {
@@ -1819,12 +2411,85 @@ export interface components {
             /** Request Id */
             request_id?: string | null;
         };
+        /** FileAccess */
+        FileAccess: {
+            /** Enabled */
+            enabled: boolean;
+            /** Revision */
+            revision: number;
+            /** Available */
+            available: boolean;
+            /** Notice */
+            notice: string;
+        };
+        /** FileEntry */
+        FileEntry: {
+            /** File Id */
+            file_id: string;
+            /** Path */
+            path: string;
+            /** Version */
+            version: number;
+            /** Offset */
+            offset?: number | null;
+        };
+        /** FileReceipt */
+        FileReceipt: {
+            /** File Id */
+            file_id: string;
+            /** Version */
+            version: number;
+            /** Path */
+            path: string;
+            /** Operation */
+            operation: string;
+            /** Effect Id */
+            effect_id: string;
+            /** Status */
+            status: string;
+            /** Sources */
+            sources: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** FileVersion */
+        FileVersion: {
+            /** Version */
+            version: number;
+        };
+        /** Files */
+        Files: {
+            /** Enabled */
+            enabled: boolean;
+            /** Revision */
+            revision: number;
+            /** Available */
+            available: boolean;
+            /** Notice */
+            notice: string;
+            /** Files */
+            files: components["schemas"]["FileEntry"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+        };
+        /** Folder */
+        Folder: {
+            /** Path */
+            path: string;
+        };
         /** Import */
         Import: {
             /** Cards */
             cards: components["schemas"]["Card"][];
             /** Token */
             token: string;
+        };
+        /** LegacyChatWebSettingsUpdate */
+        LegacyChatWebSettingsUpdate: {
+            /** Web Search Enabled */
+            web_search_enabled: boolean;
+            /** Revision */
+            revision: number;
         };
         /** LessonRequest */
         LessonRequest: {
@@ -1903,11 +2568,26 @@ export interface components {
              * @default false
              */
             enabled: boolean;
+            /**
+             * Scope
+             * @default workspace
+             * @enum {string}
+             */
+            scope: "workspace" | "personal";
         };
         /** ModelStatus */
         ModelStatus: {
+            /** Shared Demo */
+            shared_demo?: boolean;
+            /**
+             * Local Folders Enabled
+             * @default false
+             */
+            local_folders_enabled: boolean;
             /** Model Configured */
             model_configured: boolean;
+            /** Chat Model Configured */
+            chat_model_configured: boolean;
             /** Model */
             model: string;
             /** Message */
@@ -1919,6 +2599,11 @@ export interface components {
             name: string;
             /** Objectives */
             objectives: components["schemas"]["PathGoal"][];
+        };
+        /** Name */
+        Name: {
+            /** Name */
+            name: string;
         };
         /** Objective */
         Objective: {
@@ -2009,6 +2694,15 @@ export interface components {
             /** Modules */
             modules: components["schemas"]["Module"][];
         };
+        /** PlanProgress */
+        PlanProgress: {
+            /** Revision */
+            revision: number;
+            /** Steps */
+            steps: components["schemas"]["ProgressStep"][];
+            /** Reason */
+            reason?: string | null;
+        };
         /** Pointer */
         Pointer: {
             /** Material Id */
@@ -2030,6 +2724,16 @@ export interface components {
              */
             state: "self_reported" | "deferred" | "continue";
         };
+        /** ProgressStep */
+        ProgressStep: {
+            /** Text */
+            text: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "running" | "completed" | "failed" | "unknown";
+        };
         /** Project */
         Project: {
             /** Id */
@@ -2048,7 +2752,7 @@ export interface components {
         };
         /** Proposal */
         Proposal: {
-            edit: components["schemas"]["zhibu__activities__editions__Edit"];
+            edit: components["schemas"]["study_route__activities__editions__Edit"];
             /** Revision */
             revision: number;
             /** Token */
@@ -2127,8 +2831,57 @@ export interface components {
             /** Questions */
             questions: (components["schemas"]["ChoiceCard"] | components["schemas"]["TextCard"])[];
         };
+        /** RecipientChoice */
+        RecipientChoice: {
+            /** Enabled */
+            enabled: boolean;
+            /** Revision */
+            revision: string;
+        };
+        /** RecipientStatus */
+        RecipientStatus: {
+            /** Enabled */
+            enabled: boolean;
+            /** Revision */
+            revision: string;
+            /** Recipient */
+            recipient: string | null;
+            /** Task Limits */
+            task_limits?: {
+                [key: string]: number;
+            } | null;
+            /** Cost Limit Available */
+            cost_limit_available?: boolean | null;
+        };
+        /** Record */
+        Record: {
+            /** Id */
+            id: string;
+            /** Text */
+            text: string;
+            /** Source */
+            source: string;
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "enabled" | "disabled";
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "workspace" | "personal";
+            /** Version */
+            version: number;
+        };
         /** Request */
         Request: {
+            limits?: components["schemas"]["TaskLimits"] | null;
+            selection?: components["schemas"]["TaskSelection"] | null;
+            /** Recipient Revision */
+            recipient_revision?: string | null;
             /** Activity */
             activity: string;
             /** Request Id */
@@ -2144,6 +2897,10 @@ export interface components {
                 [key: string]: string;
             } | null;
             source?: components["schemas"]["Pointer"] | null;
+            /** Web Requested */
+            web_requested?: boolean | null;
+            /** Memory */
+            memory?: boolean;
             /** Import Id */
             import_id?: string | null;
             /** Parent Run Id */
@@ -2229,10 +2986,14 @@ export interface components {
             /** Has More */
             has_more: boolean;
             chat_runtime?: components["schemas"]["ChatRuntimeStatus"] | null;
+            /** Task Id */
+            task_id?: string | null;
+            /** Current Turn Id */
+            current_turn_id?: string | null;
             /** Engine Version */
             engine_version?: 2 | null;
             /** Allowed Actions */
-            allowed_actions?: ("answer" | "cancel" | "retry" | "confirm-proposal" | "confirm" | "retry-partial")[] | null;
+            allowed_actions?: ("answer" | "tool-response" | "cancel" | "retry" | "confirm-proposal" | "confirm" | "retry-partial")[] | null;
         };
         /** Settings */
         Settings: {
@@ -2328,6 +3089,117 @@ export interface components {
             /** Material Ids */
             material_ids: string[];
         };
+        /** TaskCommand */
+        TaskCommand: {
+            limits?: components["schemas"]["TaskLimits"] | null;
+            selection?: components["schemas"]["TaskSelection"] | null;
+            /** Recipient Revision */
+            recipient_revision?: string | null;
+            /** Command Id */
+            command_id: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Task Id */
+            task_id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "explain" | "clarify" | "amend" | "pause" | "resume" | "prioritize" | "cancel";
+            /** Text */
+            text?: string | null;
+            /** Other Task Id */
+            other_task_id?: string | null;
+        };
+        /** TaskLimits */
+        TaskLimits: {
+            /** Max Model Calls */
+            max_model_calls?: number | null;
+            /** Max Searches */
+            max_searches?: number | null;
+            /** Max External */
+            max_external?: number | null;
+            /** Max Actions */
+            max_actions?: number | null;
+            /** Stage Output Tokens */
+            stage_output_tokens?: number | null;
+            /** Turn Output Tokens */
+            turn_output_tokens?: number | null;
+            /** Max Microunits */
+            max_microunits?: number | null;
+        };
+        /** TaskList */
+        TaskList: {
+            /** Tasks */
+            tasks: components["schemas"]["TaskView"][];
+        };
+        /** TaskSelection */
+        TaskSelection: {
+            /** Mode */
+            mode?: ("none" | "selected" | "inherit") | null;
+            /** Library Ids */
+            library_ids?: string[];
+            /** Web Requested */
+            web_requested?: boolean;
+            /** Memory */
+            memory?: boolean;
+            /** Digest */
+            digest?: string | null;
+        };
+        /** TaskView */
+        TaskView: {
+            /** Task Id */
+            task_id: string;
+            /** Revision */
+            revision: number;
+            /** Goal Revision */
+            goal_revision: number;
+            /** Original Turn Id */
+            original_turn_id: string;
+            /** Goal */
+            goal?: string | null;
+            /** Current Turn Id */
+            current_turn_id: string;
+            /** State */
+            state: string;
+            /** Reason */
+            reason: string | null;
+            /** Pause Reason */
+            pause_reason: string | null;
+            /** Active */
+            active: boolean;
+            /** Position */
+            position: number | null;
+            /** Plan */
+            plan: {
+                [key: string]: unknown;
+            }[];
+            /** Progress */
+            progress: {
+                [key: string]: unknown;
+            }[];
+            /** Results */
+            results: {
+                [key: string]: unknown;
+            }[];
+            /** Missing */
+            missing: string[];
+            /** Budget */
+            budget: {
+                [key: string]: unknown;
+            };
+            /** Scope Diff */
+            scope_diff: string[];
+            /** Scope Digest */
+            scope_digest: string;
+            /** Recipient Revision */
+            recipient_revision: string;
+            /** Allowed */
+            allowed: string[];
+            pending?: components["schemas"]["WaitCard"] | null;
+            /** Explanation */
+            explanation?: string | null;
+        };
         /** TextCard */
         TextCard: {
             /** Question Id */
@@ -2341,6 +3213,36 @@ export interface components {
              * @enum {string}
              */
             question_type: "short_answer" | "concept" | "fill_in_blank" | "written" | "coding";
+        };
+        /** ToolAnswer */
+        ToolAnswer: {
+            /** Question Id */
+            question_id: string;
+            /** Option Ids */
+            option_ids?: string[];
+            /**
+             * Text
+             * @default
+             */
+            text: string;
+        };
+        /** ToolResponse */
+        ToolResponse: {
+            /** Command Id */
+            command_id: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Wait Id */
+            wait_id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "answer" | "decision";
+            /** Answers */
+            answers?: components["schemas"]["ToolAnswer"][] | null;
+            /** Choice */
+            choice?: ("approve" | "reject" | "save_as") | null;
         };
         /** Turn */
         Turn: {
@@ -2448,8 +3350,58 @@ export interface components {
                 number
             ] | null;
         };
+        /** VisionChoice */
+        VisionChoice: {
+            /** Enabled */
+            enabled: boolean;
+            /** Revision */
+            revision: string;
+        };
+        /** WaitCard */
+        WaitCard: {
+            /** Wait Id */
+            wait_id: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "answer" | "decision";
+            /** Questions */
+            questions?: components["schemas"]["WaitQuestion"][] | null;
+            preview?: components["schemas"]["EffectPreview"] | null;
+        };
+        /** WaitOption */
+        WaitOption: {
+            /** Option Id */
+            option_id: string;
+            /** Label */
+            label: string;
+            /** Recommendation */
+            recommendation?: string | null;
+        };
+        /** WaitQuestion */
+        WaitQuestion: {
+            /** Question Id */
+            question_id: string;
+            /** Text */
+            text: string;
+            /** Options */
+            options?: components["schemas"]["WaitOption"][];
+            /**
+             * Multiple
+             * @default false
+             */
+            multiple: boolean;
+            /**
+             * Allow Text
+             * @default true
+             */
+            allow_text: boolean;
+        };
         /** Edit */
-        zhibu__activities__editions__Edit: {
+        study_route__activities__editions__Edit: {
             /** Chapter */
             chapter?: number | null;
             /** Node */
@@ -2457,8 +3409,22 @@ export interface components {
             /** Text */
             text: string;
         };
+        /** Edit */
+        study_route__activities__memory__Edit: {
+            /** Version */
+            version: number;
+            /** Text */
+            text?: string;
+            /** Enabled */
+            enabled?: boolean;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope?: "workspace" | "personal";
+        };
         /** Display */
-        zhibu__activities__reading__Display: {
+        study_route__activities__reading__Display: {
             source: components["schemas"]["Pointer"];
             /** Objective Id */
             objective_id: string;
@@ -2468,7 +3434,7 @@ export interface components {
             open_id?: string | null;
         };
         /** Edit */
-        zhibu__activities__reading__Edit: {
+        study_route__activities__reading__Edit: {
             /** Title */
             title: string;
             /** Blocks */
@@ -2477,7 +3443,7 @@ export interface components {
             revision: number;
         };
         /** Display */
-        zhibu__api__activity_views__Display: {
+        study_route__api__activity_views__Display: {
             /** Open Id */
             open_id?: string | null;
             /** Revision */
@@ -2496,7 +3462,7 @@ export interface components {
             delivery: "uncertain" | "delivered";
         };
         /** Display */
-        zhibu__api__path_views__Display: {
+        study_route__api__path_views__Display: {
             /**
              * Delivery
              * @enum {string}
@@ -2664,7 +3630,9 @@ export interface operations {
     };
     original_api_projects__project_id__materials__material_id__versions__version__original_get: {
         parameters: {
-            query?: never;
+            query?: {
+                turn_id?: string | null;
+            };
             header?: never;
             path: {
                 project_id: string;
@@ -2713,12 +3681,65 @@ export interface operations {
             };
         };
     };
+    cited_image_api_projects__project_id__materials__material_id__versions__version__pages__page__image_get: {
+        parameters: {
+            query: {
+                turn_id: string;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                material_id: string;
+                version: string;
+                page: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     unit_json_api_projects__project_id__materials__material_id__versions__version__units__unit__get: {
         parameters: {
             query?: {
                 parser?: string | null;
                 passage_id?: string | null;
                 issue?: string | null;
+                turn_id?: string | null;
             };
             header?: never;
             path: {
@@ -2776,6 +3797,7 @@ export interface operations {
                 parser?: string | null;
                 passage_id?: string | null;
                 issue?: string | null;
+                turn_id?: string | null;
             };
             header?: never;
             path: {
@@ -2829,6 +3851,7 @@ export interface operations {
     image_preview_api_projects__project_id__materials__material_id__versions__version__image_get: {
         parameters: {
             query?: {
+                turn_id?: string | null;
                 left?: number | null;
                 top?: number | null;
                 right?: number | null;
@@ -2885,6 +3908,7 @@ export interface operations {
     image_ocr_api_projects__project_id__materials__material_id__versions__version__image_ocr_post: {
         parameters: {
             query?: {
+                turn_id?: string | null;
                 left?: number | null;
                 top?: number | null;
                 right?: number | null;
@@ -3632,6 +4656,51 @@ export interface operations {
             };
         };
     };
+    tool_response_api_projects__project_id__runs_activity__run_id__tool_response_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ToolResponse"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunPage"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     resume_run_api_projects__project_id__runs_activity__run_id___action__post: {
         parameters: {
             query: {
@@ -3778,7 +4847,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["zhibu__activities__editions__Edit"];
+                "application/json": components["schemas"]["study_route__activities__editions__Edit"];
             };
         };
         responses: {
@@ -3997,7 +5066,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["zhibu__api__activity_views__Display"];
+                "application/json": components["schemas"]["study_route__api__activity_views__Display"];
             };
         };
         responses: {
@@ -4207,6 +5276,236 @@ export interface operations {
             };
         };
     };
+    list_tasks_api_projects__project_id__chats__session_id__tasks_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskList"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    list_tasks_api_projects__project_id__chat_tasks_get: {
+        parameters: {
+            query: {
+                session_id: string;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskList"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    send_command_api_projects__project_id__chats__session_id__tasks__task_id__commands_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                session_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaskCommand"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    send_command_api_projects__project_id__chat_tasks__task_id__commands_post: {
+        parameters: {
+            query: {
+                session_id: string;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaskCommand"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     sessions_api_projects__project_id__chats_get: {
         parameters: {
             query?: {
@@ -4294,6 +5593,7 @@ export interface operations {
             query: {
                 session_id: string;
                 path_id: string;
+                receipt?: string | null;
             };
             header?: never;
             path: {
@@ -4377,6 +5677,50 @@ export interface operations {
             };
         };
     };
+    messages_api_projects__project_id__chat_history_get: {
+        parameters: {
+            query: {
+                session_id: string;
+                before?: number | null;
+                through?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     get_api_chat_settings_get: {
         parameters: {
             query?: never;
@@ -4424,7 +5768,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ChatWebSettingsUpdate"];
+                "application/json": components["schemas"]["ChatWebSettingsUpdate"] | components["schemas"]["LegacyChatWebSettingsUpdate"];
             };
         };
         responses: {
@@ -4448,6 +5792,363 @@ export interface operations {
             };
             /** @description Conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_recipient_api_projects__project_id__chat_recipient_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecipientStatus"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    set_recipient_api_projects__project_id__chat_recipient_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecipientChoice"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecipientStatus"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    listing_api_projects__project_id__workspace_files_get: {
+        parameters: {
+            query?: {
+                folder?: string;
+                cursor?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Files"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    upload_api_projects__project_id__workspace_files_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_api_projects__project_id__workspace_files_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileReceipt"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    deletion_preview_api_projects__project_id__workspace_files__file_id__delete_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FileVersion"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EffectPreview"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    delete_api_projects__project_id__workspace_files__file_id__delete: {
+        parameters: {
+            query: {
+                version: number;
+                approval: string;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileReceipt"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    change_access_api_projects__project_id__workspace_files_access_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccessChoice"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileAccess"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    version_text_api_projects__project_id__workspace_files__file_id__versions__version__get: {
+        parameters: {
+            query?: {
+                download?: boolean;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                file_id: string;
+                version: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4640,7 +6341,47 @@ export interface operations {
             };
         };
     };
-    memory_api_projects__project_id__organizer_memories_post: {
+    memories_api_projects__project_id__organizer_memories_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Record"][];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    preference_api_projects__project_id__organizer_memories_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -4661,7 +6402,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Record"];
                 };
             };
             /** @description Forbidden */
@@ -4731,7 +6472,10 @@ export interface operations {
     };
     remove_api_projects__project_id__organizer_memories__rid__delete: {
         parameters: {
-            query?: never;
+            query: {
+                version: number;
+                effect_id?: string | null;
+            };
             header?: never;
             path: {
                 project_id: string;
@@ -4768,7 +6512,7 @@ export interface operations {
             };
         };
     };
-    enable_api_projects__project_id__organizer_memories__rid__patch: {
+    revise_api_projects__project_id__organizer_memories__rid__patch: {
         parameters: {
             query?: never;
             header?: never;
@@ -4780,7 +6524,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Enabled"];
+                "application/json": components["schemas"]["study_route__activities__memory__Edit"];
             };
         };
         responses: {
@@ -4790,7 +6534,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Record"];
                 };
             };
             /** @description Forbidden */
@@ -4952,7 +6696,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["zhibu__activities__reading__Display"];
+                "application/json": components["schemas"]["study_route__activities__reading__Display"];
             };
         };
         responses: {
@@ -5462,7 +7206,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["zhibu__activities__reading__Edit"];
+                "application/json": components["schemas"]["study_route__activities__reading__Edit"];
             };
         };
         responses: {
@@ -6290,7 +8034,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["zhibu__api__path_views__Display"];
+                "application/json": components["schemas"]["study_route__api__path_views__Display"];
             };
         };
         responses: {
@@ -6729,7 +8473,10 @@ export interface operations {
     };
     upload_api_projects__project_id__materials_post: {
         parameters: {
-            query?: never;
+            query?: {
+                protect_name?: boolean;
+                replace_version?: string | null;
+            };
             header?: never;
             path: {
                 project_id: string;
@@ -6789,9 +8536,927 @@ export interface operations {
             };
         };
     };
-    preview_api_projects__project_id__materials__material_id__versions__version__pdf_get: {
+    get_vision_api_settings_vision_get: {
         parameters: {
             query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    enable_vision_api_settings_vision_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VisionChoice"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    initial_api_workspace_default_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    index_api_source_libraries_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    create_api_source_libraries_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Name"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    files_api_source_libraries__lid__files_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    upload_api_source_libraries__lid__files_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lid: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_api_source_libraries__lid__files_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    owner_original_api_source_libraries__lid__files__mid__versions__version__original_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lid: string;
+                mid: string;
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    owner_view_api_source_libraries__lid__files__mid__versions__version__units__page__view_get: {
+        parameters: {
+            query?: {
+                part?: number;
+            };
+            header?: never;
+            path: {
+                lid: string;
+                mid: string;
+                version: string;
+                page: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    owner_image_api_source_libraries__lid__files__mid__versions__version__units__page__image_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lid: string;
+                mid: string;
+                version: string;
+                page: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    impact_api_source_libraries__lid__impact_get: {
+        parameters: {
+            query?: {
+                mid?: string | null;
+            };
+            header?: never;
+            path: {
+                lid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    delete_file_api_source_libraries__lid__files__mid__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lid: string;
+                mid: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Confirm"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    delete_library_api_source_libraries__lid__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lid: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Confirm"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    rebuild_api_source_libraries__lid__rebuild_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    access_api_projects__project_id__library_access_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    assign_api_projects__project_id__library_access_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Access"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_selection_api_projects__project_id__chat_library_selection__sid__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                sid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    set_choice_api_projects__project_id__chat_library_selection__sid__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                sid: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Choice"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    bindings_api_source_libraries__lid__folders_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    bind_folder_api_source_libraries__lid__folders_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lid: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Folder"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    unbind_api_source_libraries__lid__folders__binding_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lid: string;
+                binding_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    synchronize_api_source_libraries__lid__folders__binding_id__sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lid: string;
+                binding_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    preview_api_projects__project_id__materials__material_id__versions__version__pdf_get: {
+        parameters: {
+            query?: {
+                turn_id?: string | null;
+                page?: number | null;
+            };
             header?: never;
             path: {
                 project_id: string;
@@ -6845,6 +9510,7 @@ export interface operations {
             query?: {
                 offset?: number;
                 limit?: number;
+                turn_id?: string | null;
             };
             header?: never;
             path: {
@@ -6901,6 +9567,7 @@ export interface operations {
                 top: number;
                 right: number;
                 bottom: number;
+                turn_id?: string | null;
             };
             header?: never;
             path: {
@@ -6958,6 +9625,7 @@ export interface operations {
                 top?: number | null;
                 right?: number | null;
                 bottom?: number | null;
+                turn_id?: string | null;
             };
             header?: never;
             path: {

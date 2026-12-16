@@ -1,0 +1,407 @@
+{
+  "source_commit": "d0a90e9bcd1544b41484dbef11a91cfc82dd7388",
+  "generated_by": "scripts/make_chat_legacy_fixture.py",
+  "note": "Produced by the original chat gateway with the tool-planning candidate off.",
+  "project_id": "ef8ffebe00494360853e1bf36ec74b33",
+  "material": {
+    "id": "5e9765af4b29401bbb3f273e1b22ad32",
+    "name": "月标.txt",
+    "version": "fadf33accf414c7a85ba9ee6ba1be69c5b7995688a5c26b8287d0233c52b04b5",
+    "pages": 1,
+    "format": "txt"
+  },
+  "web": {
+    "prompt": "请帮我查：SQLite 最新稳定版。",
+    "query": "SQLite 最新稳定版",
+    "hit": {
+      "title": "SQLite releases",
+      "url": "https://sqlite.org/wiki.php?id=releases#stable",
+      "text": "SQLite 9 is the latest stable release."
+    }
+  },
+  "turns": {
+    "local-completed": {
+      "turn_id": "2788cab5d89b4dfb9e58a1041aec872c",
+      "entry": "POST /api/projects/ef8ffebe00494360853e1bf36ec74b33/runs/activity",
+      "request": {
+        "activity": "chat",
+        "request_id": "local-completed",
+        "prompt": "请说明指定规程里纸轮的启动条件。",
+        "session_id": "local-completed",
+        "tools": [
+          "materials"
+        ],
+        "material_ids": [
+          "5e9765af4b29401bbb3f273e1b22ad32"
+        ],
+        "editions": {
+          "5e9765af4b29401bbb3f273e1b22ad32": "fadf33accf414c7a85ba9ee6ba1be69c5b7995688a5c26b8287d0233c52b04b5"
+        }
+      },
+      "phase": "completed",
+      "reason": null,
+      "allowed_actions": [],
+      "calls": [
+        {
+          "step": "plan.0",
+          "state": "completed",
+          "attempts": 1,
+          "max_tokens": 8000,
+          "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "total_tokens": 18
+          }
+        },
+        {
+          "step": "search.1",
+          "state": "completed",
+          "attempts": 1,
+          "max_tokens": 0,
+          "usage": {}
+        },
+        {
+          "step": "plan.1",
+          "state": "completed",
+          "attempts": 1,
+          "max_tokens": 8000,
+          "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "total_tokens": 18
+          }
+        },
+        {
+          "step": "answer",
+          "state": "completed",
+          "attempts": 1,
+          "max_tokens": 8000,
+          "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "total_tokens": 18
+          }
+        },
+        {
+          "step": "verify",
+          "state": "completed",
+          "attempts": 1,
+          "max_tokens": 8000,
+          "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "total_tokens": 18
+          }
+        }
+      ],
+      "sources": [
+        {
+          "passage_id": "45e8b6e615db488e99bf1a5a9c62400b",
+          "material_id": "5e9765af4b29401bbb3f273e1b22ad32",
+          "version": "fadf33accf414c7a85ba9ee6ba1be69c5b7995688a5c26b8287d0233c52b04b5",
+          "page": 1,
+          "name": "月标.txt",
+          "kind": "text",
+          "box": null,
+          "parser_version": "txt-1",
+          "locator": {
+            "kind": "lines",
+            "unit": 1,
+            "label": "第 1 行",
+            "start_line": 1,
+            "end_line": 1,
+            "start_column": 1,
+            "heading": []
+          },
+          "quote": "月标规程规定，积水时不得启动纸轮。"
+        }
+      ],
+      "external_sources": [],
+      "old_output": {
+        "kind": "answer",
+        "text": "月标规程规定，积水时不得启动纸轮。",
+        "sources": [
+          {
+            "passage_id": "45e8b6e615db488e99bf1a5a9c62400b",
+            "material_id": "5e9765af4b29401bbb3f273e1b22ad32",
+            "version": "fadf33accf414c7a85ba9ee6ba1be69c5b7995688a5c26b8287d0233c52b04b5",
+            "page": 1,
+            "name": "月标.txt",
+            "kind": "text",
+            "box": null,
+            "parser_version": "txt-1",
+            "locator": {
+              "kind": "lines",
+              "unit": 1,
+              "label": "第 1 行",
+              "start_line": 1,
+              "end_line": 1,
+              "start_column": 1,
+              "heading": []
+            },
+            "quote": "月标规程规定，积水时不得启动纸轮。"
+          }
+        ]
+      }
+    },
+    "local-waiting": {
+      "turn_id": "57f9356ead5745d59ff0bd8b09fbce46",
+      "entry": "POST /api/projects/ef8ffebe00494360853e1bf36ec74b33/runs/activity",
+      "request": {
+        "activity": "chat",
+        "request_id": "local-waiting",
+        "prompt": "请说明指定规程里纸轮的启动条件。",
+        "session_id": "local-waiting",
+        "tools": [
+          "materials"
+        ],
+        "material_ids": [
+          "5e9765af4b29401bbb3f273e1b22ad32"
+        ],
+        "editions": {
+          "5e9765af4b29401bbb3f273e1b22ad32": "fadf33accf414c7a85ba9ee6ba1be69c5b7995688a5c26b8287d0233c52b04b5"
+        }
+      },
+      "phase": "waiting_input",
+      "reason": "clarification_required",
+      "allowed_actions": [
+        "answer",
+        "cancel"
+      ],
+      "calls": [
+        {
+          "step": "plan.0",
+          "state": "completed",
+          "attempts": 1,
+          "max_tokens": 8000,
+          "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "total_tokens": 18
+          }
+        },
+        {
+          "step": "search.1",
+          "state": "completed",
+          "attempts": 1,
+          "max_tokens": 0,
+          "usage": {}
+        },
+        {
+          "step": "plan.1",
+          "state": "completed",
+          "attempts": 1,
+          "max_tokens": 8000,
+          "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "total_tokens": 18
+          }
+        }
+      ],
+      "sources": [],
+      "external_sources": [],
+      "old_output": {
+        "kind": "clarification",
+        "text": "请指明要核对哪一版合成规程？"
+      }
+    },
+    "local-retryable": {
+      "turn_id": "39bed78930b24b7f9d1fffebd1c1f685",
+      "entry": "POST /api/projects/ef8ffebe00494360853e1bf36ec74b33/runs/activity",
+      "request": {
+        "activity": "chat",
+        "request_id": "local-retryable",
+        "prompt": "请说明指定规程里纸轮的启动条件。",
+        "session_id": "local-retryable",
+        "tools": [
+          "materials"
+        ],
+        "material_ids": [
+          "5e9765af4b29401bbb3f273e1b22ad32"
+        ],
+        "editions": {
+          "5e9765af4b29401bbb3f273e1b22ad32": "fadf33accf414c7a85ba9ee6ba1be69c5b7995688a5c26b8287d0233c52b04b5"
+        }
+      },
+      "phase": "failed",
+      "reason": "execution_failed",
+      "allowed_actions": [
+        "retry",
+        "cancel"
+      ],
+      "calls": [
+        {
+          "step": "plan.0",
+          "state": "completed",
+          "attempts": 1,
+          "max_tokens": 8000,
+          "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "total_tokens": 18
+          }
+        },
+        {
+          "step": "search.1",
+          "state": "failed",
+          "attempts": 1,
+          "max_tokens": 0,
+          "usage": {}
+        }
+      ],
+      "sources": [],
+      "external_sources": [],
+      "old_output": {}
+    },
+    "web-completed": {
+      "turn_id": "9c882e0785db4da7ad6f73a12b0ead46",
+      "entry": "POST /api/v2/projects/ef8ffebe00494360853e1bf36ec74b33/turns",
+      "request": {
+        "capability": "chat",
+        "submission_id": "web-completed",
+        "prompt": "请帮我查：SQLite 最新稳定版。",
+        "session_id": "web-completed"
+      },
+      "phase": "completed",
+      "reason": null,
+      "allowed_actions": [],
+      "calls": [
+        {
+          "step": "plan.0",
+          "state": "completed",
+          "attempts": 1,
+          "max_tokens": 8000,
+          "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "total_tokens": 18
+          }
+        },
+        {
+          "step": "external.1",
+          "state": "completed",
+          "attempts": 1,
+          "max_tokens": 0,
+          "usage": {}
+        },
+        {
+          "step": "answer",
+          "state": "completed",
+          "attempts": 1,
+          "max_tokens": 8000,
+          "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "total_tokens": 18
+          }
+        },
+        {
+          "step": "verify",
+          "state": "completed",
+          "attempts": 1,
+          "max_tokens": 8000,
+          "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "total_tokens": 18
+          }
+        }
+      ],
+      "sources": [],
+      "external_sources": [
+        {
+          "provider": "web",
+          "title": "SQLite releases",
+          "url": "https://sqlite.org/wiki.php?id=releases#stable",
+          "version": "6381f1d720bf8ba3abed0f470bcd171fecfd6d1ea83f23f0eb4c46490b15f97c",
+          "quote": "SQLite 9 is the latest stable release."
+        }
+      ],
+      "old_output": {
+        "kind": "answer",
+        "text": "SQLite 9 is the latest stable release.",
+        "sources": [],
+        "external_sources": [
+          {
+            "provider": "web",
+            "title": "SQLite releases",
+            "url": "https://sqlite.org/wiki.php?id=releases#stable",
+            "version": "6381f1d720bf8ba3abed0f470bcd171fecfd6d1ea83f23f0eb4c46490b15f97c",
+            "quote": "SQLite 9 is the latest stable release."
+          }
+        ]
+      }
+    },
+    "web-unknown": {
+      "turn_id": "10bf17a060ef4a6e8f29dc7f4704699d",
+      "entry": "POST /api/v2/projects/ef8ffebe00494360853e1bf36ec74b33/turns",
+      "request": {
+        "capability": "chat",
+        "submission_id": "web-unknown",
+        "prompt": "请帮我查：SQLite 最新稳定版。",
+        "session_id": "web-unknown"
+      },
+      "phase": "reconciliation_required",
+      "reason": "external_result_unknown",
+      "allowed_actions": [
+        "cancel"
+      ],
+      "calls": [
+        {
+          "step": "plan.0",
+          "state": "completed",
+          "attempts": 1,
+          "max_tokens": 8000,
+          "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "total_tokens": 18
+          }
+        },
+        {
+          "step": "external.1",
+          "state": "unknown",
+          "attempts": 1,
+          "max_tokens": 0,
+          "usage": {}
+        }
+      ],
+      "sources": [],
+      "external_sources": [],
+      "old_output": {}
+    },
+    "local-queued": {
+      "turn_id": "b056f1ad8bdf446d967bae76aea7c6d1",
+      "entry": "POST /api/projects/ef8ffebe00494360853e1bf36ec74b33/runs/activity",
+      "request": {
+        "activity": "chat",
+        "request_id": "local-queued",
+        "prompt": "请说明指定规程里纸轮的启动条件。",
+        "session_id": "local-queued",
+        "tools": [
+          "materials"
+        ],
+        "material_ids": [
+          "5e9765af4b29401bbb3f273e1b22ad32"
+        ],
+        "editions": {
+          "5e9765af4b29401bbb3f273e1b22ad32": "fadf33accf414c7a85ba9ee6ba1be69c5b7995688a5c26b8287d0233c52b04b5"
+        }
+      },
+      "phase": "queued",
+      "reason": null,
+      "allowed_actions": [
+        "cancel"
+      ],
+      "calls": [],
+      "sources": [],
+      "external_sources": [],
+      "old_output": {}
+    }
+  },
+  "web_calls": [
+    "SQLite 最新稳定版",
+    "SQLite 最新稳定版"
+  ]
+}

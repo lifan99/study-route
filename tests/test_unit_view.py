@@ -1,4 +1,4 @@
-from zhibu.api.unit_view import render_unit
+from study_route.api.unit_view import render_unit
 
 
 def test_long_worksheet_opens_at_quoted_cell_and_pages_remain_navigable():

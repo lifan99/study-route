@@ -12,7 +12,7 @@ def command(operation, folder, archive):
         [
             sys.executable,
             "-m",
-            "zhibu.backup",
+            "study_route.backup",
             operation,
             "--data-dir",
             str(folder),
@@ -137,7 +137,7 @@ def test_export_missing_version_or_changed_original_publishes_nothing(tmp_path):
 def test_mixed_originals_and_historical_versions_survive_backup(tmp_path):
     from contextlib import closing
 
-    from zhibu.materials import library
+    from study_route.materials import library
 
     source, target = tmp_path / "source", tmp_path / "target"
     source.mkdir()
