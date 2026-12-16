@@ -439,3 +439,55 @@ def test_notice_absence_exclusion_needs_complete_sentence(tmp_path, first, quote
             assert not result.get("reason") and output(client, run)["text"] == claim
         else:
             assert result["reason"] == "unverified_evidence" and not output(client, run)["sources"]
+
+
+@pytest.mark.parametrize(
+    "claim,marked,expected",
+    [
+        ("物料表列了 P75，但没有注明它的部件名。", None, None),
+        ("物料表列了 P75，但没有注明它的部件名。", True, "unverified_evidence"),
+        ("手册列了 P75，但没有注明它的售价。", False, "unverified_evidence"),
+        ("物料表列了 P75，但手册未列明售价。", None, "unverified_evidence"),
+        ("notice.pdf 中列了 P75，但没有注明它的售价。", None, "unverified_evidence"),
+        ("物料表中的 P75 在资料库原文中未注明售价。", False, "unverified_evidence"),
+        ("物料表中的 P75 在讲义中未注明售价。", None, "unverified_evidence"),
+        (f"物料表中的 P75 在原件 {'f' * 32} 中未注明售价。", None, "unverified_evidence"),
+        (f"物料表中的 P75 在版本 {'d' * 64} 中未注明售价。", False, "unverified_evidence"),
+        ("物料表列了 P75，但没有注明它的部件名。手册未列明售价。", False, "partial"),
+    ],
+)
+def test_notice_absence_in_supplied_text_is_not_silence_in_source(
+    tmp_path, claim, marked, expected
+):
+    first = "清单：A10、P75、Q7。A10 是电池，P75 是灯泡，Q7 是灯座。"
+    url, _, doc = _notice(tmp_path, "P75 售价为五元。", first=first)
+    question = (
+        "用手册核对物料表，找出漏填内容。下面是我的物料表全文。\n"
+        "清单：A10、P75、Q7。\nA10 是电池，Q7 是灯座。"
+    )
+    script = _notice_script([(doc, 1)], claim)
+
+    def verify(packet):
+        checks = [
+            dict(claim=i, verdict="supported", sources=[0]) for i in range(len(packet["claims"]))
+        ]
+        if marked is not None:
+            for check in checks:
+                check["requires_full_scope"] = marked
+        return dict(answers_question=True, checks=checks)
+
+    script.verify = verify
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit_activity(client, url, spec("compare", question))
+        result = observed(client, run, "completed")
+        out = output(client, run)
+        assert script.stages == ["decide", "decide", "verify"]
+        assert script.packets[-1]["current"] == question
+        assert [p["page"] for p in script.packets[-1]["passages"]] == [1]
+        assert result.get("reason") == expected
+        if expected == "unverified_evidence":
+            assert claim not in out["text"] and not out["sources"]
+        else:
+            assert "物料表列了 P75，但没有注明它的部件名。" in out["text"]
+            assert "售价" not in out["text"]
+            assert [s["quote"] for s in out["sources"]] == [first]

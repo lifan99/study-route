@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from study_route.agent.model import check_call_allowed
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.materials.formats import supported_extensions
+from study_route.materials.ingest import tokens
 
 from .authoring import compose
 
@@ -118,9 +119,80 @@ _POSSIBLE_OMISSION = re.compile(
 )
 
 
-def claims_absence(claim: str, sources: Iterable[tuple[str, str]] = ()) -> bool:
-    if _ABSENCE.search(claim):
-        return True
+def _omitted_from_input(claim: str, omission: re.Match[str], current: str, quote: str) -> bool:
+    """Scope a comparison to supplied text only when the quote adds a detail about a shared item."""
+    request, _, body = current.partition("\n")
+    declaration = re.search(
+        r"[，,；;。！？!?]\s*(?:下面|以下|下方|这里|这)(?:是|为)"
+        r"([^，,；;。！？!?：:]+?)全文(?=[，,；;。！？!?：:]|$)",
+        request,
+    )
+    if not body or not declaration:
+        return False
+    comparison = re.fullmatch(r"(.+?)(?:核对|比对|对照|校对)(.+)", request[: declaration.start()])
+    if not comparison:
+        return False
+
+    def terms(text: str) -> list[str]:
+        return [word for word in tokens(text) if len(word) > 1]
+
+    # Bind the named object to the declaration, not a union of all nouns
+    # mentioned in the request. Coordinated targets are ambiguous.
+    main, *parts = re.split(r"[，,；;。！？!?]", comparison[2])
+    reference = set(terms(comparison[1]))
+    supplied_as = set(terms(declaration[1]))
+    owner = supplied_as.intersection(terms(main)) - reference
+    before = claim[: omission.start()]
+    prefix = terms(before)
+    # A later clause may move the same item to another object.
+    clauses = re.split(r"[，,；;]", before, maxsplit=1)
+    stated = set(terms(claim))
+    if (
+        not reference
+        or not owner
+        or not prefix
+        or (len(clauses) > 1 and terms(clauses[1]))
+        or re.search(r"[和与及或、/&]|\b(?:and|or)\b", main, re.I)
+        or reference.intersection(supplied_as | stated)
+        or not matches_evidence(claim, set())
+        or _SCOPE_ID.search(claim)
+        or _DOCUMENT_SUFFIX.search(claim)
+        or _PAGE_NUMBER.search(claim)
+        or _ABSENCE.search(claim, omission.end())
+    ):
+        return False
+    subject = prefix[0]
+    if subject not in owner:
+        # A requested part can belong to a single titled text. A second
+        # identifier cannot stand in for a part of the first object.
+        title = body.partition("\n")[0].strip("# \t")
+        if not (
+            title and title in main and subject.isalpha() and parts and subject in terms(parts[0])
+        ):
+            return False
+    supplied = set(terms(body))
+    shared = supplied.intersection(stated) - {subject}
+    for clause in re.split(r"[，,；;。、\n]", quote):
+        words = terms(clause)
+        if (
+            words
+            and words[0] in shared
+            and prefix[-1] in {subject, words[0]}
+            and any(word.isalpha() for word in set(words[1:]) - supplied)
+            and not _ABSENCE.search(clause)
+        ):
+            return True
+    return False
+
+
+def claims_absence(
+    claim: str, sources: Iterable[tuple[str, str]] = (), *, current: str = ""
+) -> bool:
+    if omission := _ABSENCE.search(claim):
+        material = tuple(sources)
+        return len(material) != 1 or not _omitted_from_input(
+            claim, omission, current, material[0][0]
+        )
     # A negative statement about inclusion may be a quoted exclusion. Without
     # that evidence, it may be reporting something omitted from a document.
     if not _POSSIBLE_OMISSION.search(claim):
@@ -134,6 +206,7 @@ def claims_absence(claim: str, sources: Iterable[tuple[str, str]] = ()) -> bool:
     )
 
 
+_SCOPE_ID = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?:[0-9a-f]{32})?(?![0-9a-f])")
 _PAGE_NUMBER = re.compile(r"第\s*([1-9]\d{0,5})\s*页|\bpage\s+([1-9]\d{0,5})\b", re.I)
 # A second page can omit "page" after a conjunction. Keep numbers attached
 # to units or IDs separate from a repeated locator or a parallel "N for ..." clause.
@@ -182,7 +255,7 @@ def requested_page(current: str) -> int | None:
 
 def conflicts_with_scope(text: str, source: dict, page: int | None = None) -> bool:
     """Reject an explicit switch of document, edition, or requested page."""
-    ids = set(re.findall(r"(?<![0-9a-f])[0-9a-f]{32}(?:[0-9a-f]{32})?(?![0-9a-f])", text))
+    ids = set(_SCOPE_ID.findall(text))
     # Chinese can put a verb directly before a filename. Anchor the entire phrase
     # so a title ending in another file's name cannot identify that shorter file.
     boundary = r"(?<![\w./\\-])(?:(?:请|请帮我|帮我)?(?:核对|核实|检查|查看|查阅|阅读|根据|关于|看|读|问|在))?"

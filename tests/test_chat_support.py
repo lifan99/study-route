@@ -1288,3 +1288,71 @@ def test_absence_after_packet_fit_summary_is_not_a_document(tmp_path):
         assert script.stages == ["decide", "decide", "verify"]
         assert result["reason"] == "unverified_evidence"
         assert not output(client, run).get("external_sources")
+
+
+@pytest.mark.parametrize(
+    "quote,claim,needs_source_scope",
+    [
+        ("P75 即照明灯。A10 为电池。", "物料表未注明 P75 的含义。", False),
+        ("A10 为电池。P75 即照明灯。", "物料表中的 P75 没有给出用途。", False),
+        ("A10 为电池。已列入 P75。", "物料表未注明 P75 的含义。", True),
+        ("P75、Q7。", "物料表未注明 P75 的含义。", True),
+        ("P75 Q7。", "物料表未注明 P75 的含义。", True),
+        ("P75 即照明灯。", "物料表中的 P75 在原文中未注明售价。", True),
+        ("P75 即照明灯。", "手册里物料表没写 P75 的售价。", True),
+        ("P75 即照明灯。", "物料表只列了 P75，手册里没有写售价。", True),
+        ("P75 即照明灯。", "物料表里列了 P75，但没有注明含义且手册未说明售价。", True),
+    ],
+)
+def test_absence_in_supplied_text_needs_positive_correspondence(quote, claim, needs_source_scope):
+    from study_route.activities.chat_support import claims_absence
+
+    current = "请用手册对照物料表，以下为物料表全文。\nA10 是供电装置。\n备件\nP75"
+    assert claims_absence(claim, [(quote, quote)], current=current) is needs_source_scope
+
+
+@pytest.mark.parametrize(
+    "request_text",
+    [
+        "用物料表核对手册，以下为物料表全文。",
+        "请仔细核对手册。下方是我的物料表全文。",
+        "用物料表核对手册。以下为手册片段。",
+        "用物料表核对手册。以下为手册全文的节选。",
+        "用物料表核对手册。以下只摘取手册全文的一部分。",
+        "用物料表核对手册。这不是手册全文。",
+    ],
+)
+def test_absence_in_supplied_text_does_not_transfer_from_other_target(request_text):
+    from study_route.activities.chat_support import claims_absence
+
+    quote = "P75 即照明灯。A10 为电池。"
+    current = request_text + "\nA10 是供电装置。\n备件\nP75"
+    assert claims_absence("手册未写 P75 的售价。", [(quote, quote)], current=current)
+
+
+@pytest.mark.parametrize(
+    "comparison,claim,needs_source_scope",
+    [
+        ("B100 和 C100，下面是 C100 全文。\nP75", "B100 未注明 P75 的售价。", True),
+        ("B100、C100，下面是 B100 全文。\nP75", "C100 未注明 P75 的售价。", True),
+        ("B100，C100，下面是 B100 全文。\nB100\nP75", "C100 未注明 P75 的售价。", True),
+        ("B100，下面是 B100 全文。\nP75", "B100 未注明 P75 的用途。", False),
+        ("B100，下面是 B100 全文。\nP75", "B100 列了 P75，C100 中的 P75 未注明售价。", True),
+        ("B100，下面是 B100 全文。\nP75", "B100 列了 P75，C100 也列了 P75，但未注明售价。", True),
+        (
+            "库存册，检查清单。这里是库存册全文。\n库存册\n清单 P75",
+            "清单中未注明 P75 的用途。",
+            False,
+        ),
+    ],
+)
+def test_absence_in_supplied_text_binds_subject_to_declaration(
+    comparison, claim, needs_source_scope
+):
+    from study_route.activities.chat_support import claims_absence
+
+    quote = "P75 即照明灯。"
+    assert (
+        claims_absence(claim, [(quote, quote)], current="用手册核对" + comparison)
+        is needs_source_scope
+    )

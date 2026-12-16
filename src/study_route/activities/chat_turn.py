@@ -1007,6 +1007,7 @@ def _finish(
                     for n in item.sources
                     if levels[n] == "material"
                 ),
+                current=reviewed["current"] if reviewed and len(item.sources) == 1 else "",
             )
         )
     }
