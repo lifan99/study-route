@@ -1079,11 +1079,15 @@ def _finish(
     # The reviewer judges the retained answer, then the host may still reject
     # additional claims on provenance or scope grounds. Neither can erase a gap.
     removed = [check for check in review.checks if check.claim not in supported]
+    material_count = len({s["material_id"] for s in checked.sources if s["citation_index"] in used})
     if review.partial or (
         removed
         and (
             len(used) != len(citations)
-            or any(not optional_comment(claims[check.claim], check) for check in removed)
+            or any(
+                not optional_comment(claims[check.claim], check, material_count=material_count)
+                for check in removed
+            )
         )
     ):
         execution.record_issue(review_step, "verdict", "partial", used_repair)

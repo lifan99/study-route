@@ -333,8 +333,21 @@ def _quantities(text):
 _ASSERTION = re.compile(r"必须|应当|规定|要求|务必|强制|一律|仅限|原文|显示|指出|已经|改为")
 
 
-def optional_comment(claim: str, check: ClaimCheck) -> bool:
+_LISTED_MATERIALS = re.compile(
+    r"^(?:这|上述)?([一二两三四五1-5])\s*份(?:文档|材料|资料)?(?:都|均|已|分别)?"
+    r"(?:列出|标注|列明|标明)(?:了)?(?:出处|来源)?(?=[，,。；;：:]|$)"
+)
+
+
+def optional_comment(claim: str, check: ClaimCheck, *, material_count: int) -> bool:
     """A discarded aside must carry neither evidence nor a material assertion."""
+    # A count of the listed documents is independently checkable. Strip only
+    # that count and the interrogative, leaving all other quantities intact.
+    if listed := _LISTED_MATERIALS.match(claim):
+        count = listed[1].replace("两", "二")
+        if _CARDINALS.get(count, count) != str(material_count):
+            return False
+        claim = claim[listed.end(1) :].replace("哪一份", "哪份")
     return (
         check.verdict == "unrelated"
         and not check.sources

@@ -153,6 +153,10 @@ def test_omitted_comment_does_not_hide_an_unverified_claim(tmp_path, trailer, ve
     "case",
     [
         "recorded",
+        "counted",
+        "wrong_count",
+        "extra_quantity",
+        "unverified_action",
         "preface",
         "draft_gap",
         "review_gap",
@@ -180,6 +184,14 @@ def test_comparison_preserves_coverage_after_pruning(tmp_path, case):
     note = "两处出处已分别标注；具体采用哪一版，由你决定。"
     if case in ("review_gap", "draft_gap", "missing_reason"):
         prompt = "两个版本的备份保留期限分别是多少？还要说明为何改动。"
+    if case == "counted":
+        note = "两份都列出，以备核对，我不替你选定采用哪一份。"
+    if case == "wrong_count":
+        note = "三份都列出，以备核对。"
+    if case == "extra_quantity":
+        note = "两份都列出，请再保留一份。"
+    if case == "unverified_action":
+        note = "两份都提交给审核人了。"
     if case == "unused_source":
         core = quotes[0]
     if case == "preface":
@@ -226,7 +238,9 @@ def test_comparison_preserves_coverage_after_pruning(tmp_path, case):
         assert [src["quote"] for src in out["sources"]] == list(
             quotes[:1] if case == "unused_source" else quotes
         )
-        assert page.get("reason") == (None if case in ("recorded", "preface") else "partial")
+        assert page.get("reason") == (
+            None if case in ("recorded", "counted", "preface") else "partial"
+        )
         assert script.stages == ["decide"] * 3 + ["verify"]
         assert "partial" in script.systems[-1]
 
