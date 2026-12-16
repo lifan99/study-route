@@ -68,6 +68,9 @@ def test_correct_draft_before_approval_and_resume_once(tmp_path):
         assert len(script.requests) == 3
         retry = script.requests[2]
         assert len(retry["messages"]) == 2
+        repair = "再次调用 write_file"
+        assert repair in retry["messages"][0]["content"]
+        assert all(repair not in r["messages"][0]["content"] for r in script.requests[:2])
         (feedback,) = facts(retry)["tool_feedback"]
         assert feedback["status"] == "not_executed" and feedback["reason"] == "invalid_draft"
         assert [(i["claim"], i["reason"]) for i in feedback["issues"]] == [
@@ -86,6 +89,7 @@ def test_correct_draft_before_approval_and_resume_once(tmp_path):
         saved = client.get(item(pid, receipt["file_id"], 1)).raise_for_status().text
         assert saved == card["preview"]["content"]
         assert "已保存" in output(client, run)["text"]
+        assert all(repair not in r["messages"][0]["content"] for r in script.requests[3:])
     assert len(reads(tmp_path)) == 3
     assert rows(tmp_path, "SELECT count(*) FROM workspace_file_commits") == [(1,)]
     assert len(charges(tmp_path)) == 1

@@ -83,10 +83,6 @@ _NATIVE_ACTIONS = (
     "只用本次提供的函数行动，正文不能触发操作。一次可按序提多项，调用 ID 必须全新且互异。"
     "依赖新结果的操作等结果返回再提。不重复已生效的操作。"
     "tool_feedback 以从零起的 ordinal 标明未执行项，只补可修正的缺项。"
-    "invalid_draft 表示未写入，issues 按正文语句从1编号。unknown_marker 为编号越界，"
-    "ambiguous_source、missing_source、wrong_source 表示来源不明确、缺失或错配，"
-    "negation_changed、unsupported_quantity 表示否定关系或数值与原文不符。"
-    "一次修正全部问题，用现有授权依据重提完整草稿，保留用户要求，删除自加的无据事实。"
     "正文事实逐条标引用，简短标题组织内容，推断或建议单独标明，不冒充原文。"
     "blocked 为 proposal_format 表示整组未执行，用新 ID 和合法 JSON 对象参数重提。"
     "工具不可用时说明限制。查网页只用用户明确给出的公开词，私人线索先询问。"
@@ -99,8 +95,21 @@ _NATIVE_ACTIONS = (
     "blocked 为 needs_input 时只用提供的追问函数。答复只作澄清，不能批准写入。"
     "确认只授权本次预览，拒绝后不得重提。普通问答无需登记，可直接回复。"
     "复合任务可登记目标。计划可调整，用户指定的材料、方法和交付方式必须保留。"
-    "依据资料、网页、文件正文作答或 review_required 为真时须用以下 JSON 格式。"
+    "以下 JSON 仅用于最终答复，不用于工具调用。依据资料、网页、文件正文作答或 review_required 为真时须使用。"
 )
+
+_DRAFT_REPAIR = (
+    "当前是草稿纠错轮。tool_feedback 中 invalid_draft 的写入未执行，未进入确认。"
+    "issues 按语句从 1 编号。unknown_marker 为编号越界，"
+    "ambiguous_source、missing_source、wrong_source 为来源不明、缺失或错配，"
+    "negation_changed、unsupported_quantity 为否定关系或数值与原文不符。"
+    "用户要求保存且当前依据足够时，本轮请用全新调用 ID 再次调用 write_file，"
+    "沿用用户要求的路径和操作，提交修正后的完整参数和 citations，等待预览确认。"
+    "利用 tool_results 中已有原文，一次改完全部问题。每条事实紧跟 [n]，"
+    "可直接按标题和要点组织，删去无依据的扩展。不要重复读取。"
+    "聊天正文或 review 不会保存文件，最终答复格式只在结束任务时使用。"
+)
+
 
 _NATIVE_ANSWER = (
     "JSON 只含一个对象，不加代码围栏、链接、额外文字或字段。"
@@ -211,6 +220,17 @@ class ChatModelGateway(ModelGateway):
                 )
             instructions += _NATIVE_ACTIONS
         instructions += _NATIVE_ANSWER
+        if (
+            not packet.get("completion")
+            and not packet.get("repair_answer")
+            and any(tool.name == "write_file" for tool in visible)
+            and any(
+                item.get("reason") == "invalid_draft" and item.get("tool") == "write_file"
+                for item in packet["facts"].get("tool_feedback", ())
+            )
+        ):
+            # Only fresh, authorized diagnostics can reopen an unexecuted draft.
+            instructions += _DRAFT_REPAIR
         messages = [
             {"role": "system", "content": instructions},
             {
