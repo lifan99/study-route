@@ -1,0 +1,199 @@
+"""Public chat requests with an isolated worker, scripted native model and real stores."""
+
+from contextlib import closing
+
+import pytest
+from chat_activity_client import chat_client
+from native_chat import NativeScript
+from test_activity_runs import observed, submit
+from test_agent_loop import answer, call, output
+from test_chat_read_tools import request_tool
+from test_chat_tool_planning import ModelScript, setup
+from test_chat_web_sources import spec
+from test_library_revocation import setup_library
+from test_materials import pdf_bytes
+from test_tool_effects import choice
+from test_workspace_files import base, item, seed
+
+from study_route.db import connect
+from study_route.materials import editions
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "append",
+        "save_as",
+        "wrong",
+        "duplicate",
+        "extra",
+        "extra_lf",
+        "plain",
+        "separate",
+        "joined",
+        "no_lf",
+    ],
+)
+def test_saved_change_survives_uncertain_model_review(tmp_path, mode):
+    copy = mode in ("save_as", "extra_lf")
+    pid, _, _ = setup(tmp_path, None)
+    url = base(pid)
+    name = "笔记.md"
+    original = "第二条\n" if mode in ("duplicate", "plain") else "第一条\n"
+    if mode in ("separate", "joined"):
+        original = original.rstrip("\n")
+    fid = seed(tmp_path, pid, name, original)
+    prompt = (
+        "新建《笔记.md》，内容就写“第二条”。"
+        if copy
+        else "请在笔记.md 末尾只加一行“第二条”，别重复前面的内容，最后保留换行。"
+    )
+    if mode == "extra":
+        prompt += "再解释一下原因。"
+    if mode == "plain":
+        prompt = '向笔记.md追加一行"第二条"。'
+    content = {
+        "wrong": "第三条\n",
+        "save_as": "第二条",
+        "plain": "第二条",
+        "no_lf": "第二条",
+        "separate": "\n第二条\n",
+    }.get(mode, "第二条\n")
+    change = call(
+        "save",
+        "write_file",
+        operation="create" if copy else "append",
+        path=name,
+        content=content,
+    )
+    partial = answer(
+        dict(
+            text="未核实。",
+            partial=True,
+            citations=[],
+            review=dict(items=[dict(quote=prompt, status="partial")], missing=[]),
+        )
+    )
+    first = [] if copy else [call("read", "read_file", file_id=fid, version=1)]
+    script = NativeScript([*first, change, partial, partial])
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("confirm", prompt))
+        pending = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        client.post(
+            run + "/tool-response", json=choice(pending, "save_as" if copy else "approve")
+        ).raise_for_status()
+        page = observed(client, run, "completed")
+        (receipt,) = page["chat_runtime"]["effects"]
+        assert receipt["can_open"]
+        if copy:
+            assert receipt["file_id"] != fid
+            assert client.get(item(pid, fid, 1)).text == original
+        saved = client.get(item(pid, receipt["file_id"], receipt["version"])).raise_for_status()
+        assert saved.text == ("" if copy else original) + content
+        text = output(client, run)["text"]
+        if mode in ("save_as", "append", "plain", "separate"):
+            assert ("另存" if copy else "追加") in text, text
+            assert "未核实" not in text and not page.get("reason")
+            assert len(script.requests) == len(first) + 1
+        else:
+            assert page.get("reason") == "partial", text
+            assert "已保存" in text, text
+            assert ("尚未核实" if mode == "extra" else "未满足") in text, text
+            if mode == "extra":
+                assert original.strip() not in str(script.requests[len(first) + 1 :])
+
+
+@pytest.mark.parametrize(
+    "trailer,verdict,expected",
+    [
+        ("两版分别如下：", "unrelated", None),
+        ("两版分别如下：", "unknown", "partial"),
+        ("补充说明如下：必须保存 90 天。", "unrelated", "partial"),
+        ("必须保存 90 天，详见如下：", "unrelated", "partial"),
+    ],
+)
+def test_only_empty_signpost_can_be_omitted(tmp_path, trailer, verdict, expected):
+    pid, lid, _ = setup_library(tmp_path)
+    with closing(connect(tmp_path)) as db, db:
+        doc = editions.put(db, tmp_path, lid, "policy.txt", b"Keep for 30 days.")
+    steps = iter([request_tool("read_material_page", material_id=doc.material_id, page=1), None])
+
+    def draft(packet):
+        return dict(
+            text="Keep for 30 days. " + trailer,
+            citations=[dict(passage_id=packet["passages"][0]["id"], quote="Keep for 30 days.")],
+        )
+
+    def verify(packet):
+        return dict(
+            answers_question=True,
+            checks=[
+                dict(claim=i, verdict=verdict if i else "supported", sources=[] if i else [0])
+                for i, _ in enumerate(packet["claims"])
+            ],
+        )
+
+    script = ModelScript(lambda *_: next(steps), answer=draft, verify=verify)
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("trailer", "按 policy.txt 说明保留期限。"))
+        page = observed(client, run, "completed")
+        assert page.get("reason") == expected
+        delivered = output(client, run)
+        assert "Keep for 30 days." in delivered["text"] and trailer not in delivered["text"]
+        assert len(delivered["sources"]) == 1
+
+
+@pytest.mark.parametrize(
+    "variant", ["complete", "explicit", "mixed", "ambiguous", "incomplete", "other"]
+)
+def test_cross_document_omission_requires_each_full_named_source(tmp_path, variant):
+    pid, lid, _ = setup_library(tmp_path)
+    with closing(connect(tmp_path)) as db, db:
+        first = editions.put(db, tmp_path, lid, "审查单.txt", b"R14 R15")
+        second = editions.put(
+            db,
+            tmp_path,
+            lid,
+            "工单表.pdf",
+            pdf_bytes("R14 R51", "R15") if variant == "incomplete" else pdf_bytes("R14 R51"),
+        )
+        if variant == "ambiguous":
+            editions.put(db, tmp_path, lid, "工单表.md", b"R14 R15")
+    steps = iter(
+        [
+            request_tool("read_material_page", material_id=doc.material_id, page=1)
+            for doc in (first, second)
+        ]
+        + [None]
+    )
+
+    def draft(packet):
+        return dict(
+            text="两份都有 R14。工单表没有列出 R15。"
+            + ("需要加签。" if variant == "mixed" else ""),
+            citations=[dict(passage_id=p["id"], quote=p["text"]) for p in packet["passages"]],
+        )
+
+    def verify(packet):
+        return dict(
+            answers_question=True,
+            checks=[
+                dict(claim=i, verdict="supported", sources=[0, 1], requires_full_scope=bool(i))
+                for i in (0, 1)
+            ]
+            + ([dict(claim=2, verdict="unknown", sources=[])] if variant == "mixed" else []),
+        )
+
+    script = ModelScript(lambda *_: next(steps), answer=draft, verify=verify)
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        names = {"explicit": "审查单.txt和工单表.pdf", "other": "审查单.txt和旧工单表.pdf"}.get(
+            variant, "审查单和工单表"
+        )
+        run = submit(client, base(pid), spec("compare", f"请核对{names}，指出工单表缺少的编号。"))
+        page = observed(client, run, "completed")
+        out = output(client, run)
+        assert "两份都有 R14" in out["text"]
+        assert len(out["sources"]) == 2
+        assert ("没有列出 R15" in out["text"]) == (variant in ("complete", "explicit", "mixed"))
+        assert "需要加签" not in out["text"]
+        assert page.get("reason") == (None if variant in ("complete", "explicit") else "partial")

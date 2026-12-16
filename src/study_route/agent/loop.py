@@ -41,7 +41,8 @@ def _limited():
 
 
 def _review_gap(window):
-    text = chat_turn.SAVED_UNVERIFIED if window.created_file else "回答是否满足全部要求尚未核实。"
+    saved = completion.applied_file(window.snapshot, window.facts)
+    text = chat_turn.SAVED_UNVERIFIED if saved else "回答是否满足全部要求尚未核实。"
     return Outcome(reply=dict(kind="general", text=text, citations=[]), completion_reason="partial")
 
 
@@ -450,6 +451,8 @@ class _Run:
             if decision.reason == "work_missing" and not cited_partial:
                 return _work_gap(window, decision.missing)
             if decision.state != "complete" and not cited_partial:
+                if completion.applied_file(window.snapshot, window.facts):
+                    return _review_gap(window)
                 return chat_turn._gap() if draft.get("kind") == "insufficient" else self.limited()
             return self.host.finish(window, draft, step, unread=self.repairs.unread)
         if blocked := plan.get("blocked"):
@@ -837,6 +840,10 @@ class _Run:
         while True:
             state = self.ex.plan_state()
             window = self._window(state)
+            if not self.repairs.unread and window.snapshot.get("effects"):
+                delivered = self.host.literal_delivery(window, self.results)
+                if delivered:
+                    return delivered
             if not supported and (
                 self.required or window.snapshot["required_effects"] or self.results
             ):

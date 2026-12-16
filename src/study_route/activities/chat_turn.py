@@ -13,7 +13,14 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from study_route.agent import vision as page_vision
-from study_route.agent.completion import Review, _file_complete, created_file, receipt_text
+from study_route.agent.completion import (
+    Review,
+    _file_complete,
+    applied_file,
+    created_file,
+    literal_edit,
+    receipt_text,
+)
 from study_route.agent.native import unique_fields
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.agent.turn_gateway import ModelFailure
@@ -54,6 +61,7 @@ from .chat_support import (
     matches_evidence,
     requested_page,
     supported_claims,
+    trailing_signpost,
 )
 from .research import Provider
 from .turn_tools import TurnGateway
@@ -776,15 +784,32 @@ def _file_evidence(packet):
     )
 
 
-def _requested_document(db, editions, source, current):
+def _requested_document(db, editions, source, current, *, comparison):
     mid, name = source["material_id"], source["name"]
     if editions.get(mid) != source["version"]:
         return False
     if mid in current or len(editions) == 1:
         return True
     if name not in current:
-        return False
-    # Names are unique in a legacy project, but can recur under several library paths.
+        # A comparison may name the documents without their extensions. Require
+        # an explicit, unambiguous title inside the same authorized catalog.
+        if not comparison or not isinstance(editions, library.LibraryEditions):
+            return False
+        stem, _, ext = name.rpartition(".")
+        if (
+            not stem
+            or not ext
+            or not re.search(
+                r"(?:^|[《“、，和与及\s]|核对|对一下|对照|比对|比较|对比)"
+                + re.escape(stem)
+                + r"(?=$|[》”、，。和与及\s])",
+                current,
+            )
+        ):
+            return False
+        matches = library.file_page(db, editions, stem, 0)
+        exact = [f["id"] for f in matches["files"] if f["name"].rsplit(".", 1)[0] == stem]
+        return matches["next_offset"] is None and exact == [mid]
     if isinstance(editions, library.LibraryEditions):
         matches = library.file_page(db, editions, name, 0)
         exact = [f["id"] for f in matches["files"] if f["name"] == name]
@@ -793,46 +818,55 @@ def _requested_document(db, editions, source, current):
 
 
 def _reviewed_sources(execution, packet, sources, page) -> dict[int, dict]:
-    """Return quote indices for one fully reviewed and still authorized edition."""
+    """Check full coverage separately for each distinct pinned edition."""
     if not packet or packet.get("selected_passage"):
         return {}
-    candidates = {
-        s["citation_index"]: s
-        for s in sources
-        if (page is None or s["page"] == page) and not conflicts_with_scope(packet["current"], s)
-    }
-    identity = {(s["material_id"], s["version"], s["parser_version"]) for s in candidates.values()}
-    if len(identity) != 1:
-        return {}
-    ((mid, version, parser),) = identity
-    first = next(iter(candidates.values()))
     shown = {p["id"]: p["text"] for p in packet["passages"]}
+    covered = {}
+    groups = {}
+    for source in sources:
+        if page is None or source["page"] == page:
+            groups.setdefault(source["material_id"], []).append(source)
     with closing(execution.open_db()) as db:
         db.execute("BEGIN")
         pinned = tool_scope.pin(db, execution.pid, execution.tid, execution.ports.model.route_id)
         ctx, verified, _ = tool_scope.require(db, pinned, "publish", ())
         editions = verified if verified is not None else ctx["editions"]
-        if not parser or not _requested_document(db, editions, first, packet["current"]):
-            return {}
         owner = verified if verified is not None else execution.pid
-        try:
-            info = library.edition_info(db, owner, mid, version, parser=parser)
-            pages = range(1, info["pages"] + 1) if page is None else (page,)
-            # Every page needs at least one visible paragraph. No unbounded document scan.
-            if not pages or len(pages) > len(shown) or info.get("historical"):
-                return {}
-            issues = library.page_issues(db, owner, mid, version, parser=parser)
-            if any(page is None or issue.get("page") in (None, page) for issue in issues):
-                return {}
-            for number in pages:
-                blocks = library.unit_contents(db, owner, mid, version, number, parser=parser)
-                if any(b["evidence_use"] != "eligible" for b in blocks):
-                    return {}
-                if not covers_scope({b["id"]: b["text"] for b in blocks}, shown):
-                    return {}
-        except (FileNotFoundError, KeyError, ValueError):
-            return {}
-    return candidates
+        for group in groups.values():
+            first = group[0]
+            if len({(s["version"], s["parser_version"]) for s in group}) != 1:
+                continue
+            if not _requested_document(
+                db, editions, first, packet["current"], comparison=len(groups) > 1
+            ):
+                continue
+            if _edition_covered(db, owner, first, page, shown):
+                covered.update((s["citation_index"], s) for s in group)
+    return covered
+
+
+def _edition_covered(db, owner, source, page, shown):
+    mid, version, parser = source["material_id"], source["version"], source["parser_version"]
+    if not parser:
+        return False
+    try:
+        info = library.edition_info(db, owner, mid, version, parser=parser)
+        pages = range(1, info["pages"] + 1) if page is None else (page,)
+        if not pages or len(pages) > len(shown) or info.get("historical"):
+            return False
+        issues = library.page_issues(db, owner, mid, version, parser=parser)
+        if any(issue.get("page") in (None, page) or page is None for issue in issues):
+            return False
+        for number in pages:
+            blocks = library.unit_contents(db, owner, mid, version, number, parser=parser)
+            if any(b["evidence_use"] != "eligible" for b in blocks):
+                return False
+            if not covers_scope({b["id"]: b["text"] for b in blocks}, shown):
+                return False
+    except (FileNotFoundError, KeyError, ValueError):
+        return False
+    return True
 
 
 def _finish(
@@ -1024,9 +1058,11 @@ def _finish(
         sources = [s for s in checked.sources if s["citation_index"] in indices]
         covered = _reviewed_sources(execution, reviewed, sources, page)
         for i in scoped:
-            if any(
-                n not in covered or conflicts_with_scope(claims[i], covered[n], page)
-                for n in supported[i]
+            refs = [covered[n] for n in supported[i] if n in covered]
+            if (
+                len(refs) != len(supported[i])
+                or conflicts_with_scope(reviewed["current"], refs)
+                or conflicts_with_scope(claims[i], refs, page)
             ):
                 del supported[i]
     if not supported:
@@ -1041,9 +1077,14 @@ def _finish(
     web_only = public_hits and not material_required and not file_evidence
     limitation = _WEB_NO_EVIDENCE if web_gap else _WEB_PARTIAL if web_only else _PARTIAL
     if len(supported) < len(claims):
-        execution.record_issue(review_step, "verdict", "partial", used_repair)
+        # Keep the original indices for the review and citations. An empty
+        # trailing heading has no delivery obligation of its own.
+        last = len(claims) - 1
+        check = next(item for item in review.checks if item.claim == last)
+        if set(supported) != set(range(last)) or not trailing_signpost(claims[last], check):
+            execution.record_issue(review_step, "verdict", "partial", used_repair)
+            is_partial = True
         text = "\n".join(claim for i, claim in enumerate(claims) if i in supported)
-        is_partial = True
     return Outcome(
         reply={
             "text": ("当前无法看图，以下仅根据可读文字作答。\n" if text_only else "")
@@ -1677,6 +1718,85 @@ class NativeHost:
             return None
         return replace(window, packet=packet, permitted_feedback=(), feedback_keys=frozenset())
 
+    def literal_delivery(self, window, results):
+        """Resolve a single literal edit locally, even if the new version is out of scope."""
+        goal = window.snapshot
+        if (
+            window.verify
+            or goal.get("items")
+            or "directory" in goal
+            or not goal.get("original_allowed")
+            or goal["current"] != goal["original"]
+        ):
+            return None
+        effect = applied_file(goal, window.facts)
+        if not effect or effect["operation"] not in ("create", "append"):
+            return None
+        entry = next(
+            (r for r in results if r.fact.refs == ("effect:" + effect["effect_id"],)), None
+        )
+        # A read of the prior version may have retired the proposal's parent.
+        # Compare the applied edit locally only. Do not restore its old inputs.
+        if (
+            not entry
+            or entry.fact not in window.facts
+            or entry.revision != goal["revision"]
+            or entry.bound.tool != "write_file"
+        ):
+            return None
+        args = entry.bound.arguments
+        if args["citations"] or args["operation"] != effect["operation"]:
+            return None
+        if args["operation"] == "append" and args["path"] != effect["target"]:
+            return None
+        expected = literal_edit(goal["current"], args["operation"], args["path"])
+        if expected is None:
+            return None
+        ex = self.execution
+        with closing(ex.open_db()) as db:
+            db.execute("BEGIN")
+            proof = self._published_file(db, goal, effect)
+            if not proof:
+                return None
+            try:
+                _, text = file_store.download(db, ex.pid, proof["file_id"], proof["version"])
+            except FileNotFoundError:
+                raise Failure("scope_changed") from None
+        if not expected.matches(args["content"], text):
+            return Outcome(
+                reply=dict(
+                    kind="general",
+                    text="文件已保存，但写入结果未满足指定的内容或格式要求。",
+                    citations=[],
+                ),
+                completion_reason="partial",
+            )
+        if effect["operation"] == "append":
+            message = "已在文件末尾按要求追加一行，内容已核对。"
+        elif effect["target"] != args["path"]:
+            message = "已按你的选择另存为新文件，内容已核对。"
+        else:
+            message = "文件已保存，内容已核对。"
+        return Outcome(reply=dict(kind="general", text=message, citations=[]))
+
+    def _published_file(self, db, goal, effect):
+        ex = self.execution
+        if ex.review_goal(db) != goal:
+            raise Failure("scope_changed")
+        proof = next(
+            (p for p in writes.committed(db, ex.tid) if p["effect_id"] == effect["effect_id"]), None
+        )
+        if (
+            not proof
+            or proof["project_id"] != ex.pid
+            or proof["operation"] != effect["operation"]
+            or proof["path"] != effect["target"]
+            or proof["version"] != effect["version"]
+        ):
+            return None
+        writes.check_published(db, proof)
+        return proof
+
     def _confirmed_create(self, window, results, sources):
         """Compare the bound body locally. Its generated reference footer is never evidence."""
         goal = window.snapshot
@@ -1711,18 +1831,8 @@ class NativeHost:
         ex = self.execution
         with closing(ex.open_db()) as db:
             db.execute("BEGIN")
-            if ex.review_goal(db) != goal:
-                raise Failure("scope_changed")
-            proof = next((p for p in writes.committed(db, ex.tid) if p["effect_id"] == eid), None)
-            if (
-                not proof
-                or proof["project_id"] != ex.pid
-                or proof["operation"] != "create"
-                or proof["path"] != effect["target"]
-                or proof["version"] != effect["version"]
-            ):
+            if not self._published_file(db, goal, effect):
                 return None
-            writes.check_published(db, proof)
         return [*ordered, entry.observation]
 
     def repair_answer(

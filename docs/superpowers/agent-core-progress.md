@@ -1,5 +1,22 @@
 # StudyRoute Agent 核心交接
 
+## 文件交付和资料核对 · 2026-12-16 UTC
+
+本次从 `codex/agent-planning-fix` 的 `c70606a` 开始。沿用原有调度、文件授权、资料版本和引用检查。未改评测题、判分或模型设置。
+
+- 用户明确指定单个文件及带引号的原文时，程序核对当前目标、有效回执、实际写入的版本和内容。追加会检查换行边界，按用户要求检查去重和末尾换行。用户选另存时核对新文件。核实成功后直接回复，不再把旧正文交给模型复查。含有其他要求的任务仍走原有流程，保存回执单独证明写入。
+- 跨资料核对缺项时，逐份核查授权范围内的版本、解析器、页面和实际送审段落。比较时允许在资料库内唯一的无扩展名标题。若重名、范围错误、缺页或段落不全，保留有证据的结论，不报告未核实的缺项。
+- 只有在其余结论都通过、末句是单独的空引导语、审核认定与问题无关、没有引文且无需核对完整范围时，才移除该引导语而不额外降级。保留原有的不完整状态和对事实存疑的判断。
+
+**验收边界**　修复前 `f7f1782` 的六题高思考样本中，F04 通过，D03、F03、F05 未完成，B01、D04 有请求结果未知。修复后仅跑隔离离线检查。使用固定模型，新增用例从聊天请求入口经过工作进程，核对用户确认、下载内容、回执、引用和最终答复。未验证修复后的真实模型成功率或网络超时。仅支持明确的单项原文指令自动核实，复杂写作仍需原有的内容核验。
+
+新增场景 20 项通过，已有相关回归 218 项通过，另有 125 项未选入。Ruff 检查通过。复跑时在隔离离线环境中执行以下两条命令。
+
+```bash
+python -m pytest -p no:cacheprovider -q tests/test_chat_delivery_regressions.py
+python -m pytest -p no:cacheprovider -q tests/test_goal_delivery.py tests/test_draft_repair.py tests/test_chat_support.py tests/test_native_acceptance.py tests/test_library_pages.py tests/test_tool_waits.py tests/test_tool_facts.py -k 'goal_delivery or draft_repair or receipt or append or unverified or pending_effect or saved or partial or absence or creation or confirmed or stale or verified_quote or scope or unrelated or unperformed_save or publish_and_disconnect'
+```
+
 ## 工具纠错与 F04 · 2026-12-16 UTC
 
 分支 `codex/agent-planning-fix`，起点 `cc8354e`，本地实现 `f7f1782`。**F04 原题补样主测通过，实测触发一次草稿纠正。** 同一提交首个样本因请求超时中断，现有结果只证明这一次完整路径可行，无法推断稳定通过率。

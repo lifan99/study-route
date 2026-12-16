@@ -256,22 +256,33 @@ def requested_page(current: str) -> int | None:
     return int(locator[1] or locator[2]) if direct else None
 
 
-def conflicts_with_scope(text: str, source: dict, page: int | None = None) -> bool:
+def trailing_signpost(claim: str, check: ClaimCheck) -> bool:
+    """Only a standalone navigation label. Never discard a factual uncertainty."""
+    return (
+        check.verdict == "unrelated"
+        and not check.sources
+        and not check.requires_full_scope
+        and bool(
+            re.fullmatch(r"(?:两(?:版|者|份)|具体|详情|对比结果|内容)?(?:分别)?如下[：:]", claim)
+        )
+    )
+
+
+def conflicts_with_scope(text: str, sources: list[dict], page: int | None = None) -> bool:
     """Reject an explicit switch of document, edition, or requested page."""
     ids = set(_SCOPE_ID.findall(text))
     # Chinese can put a verb directly before a filename. Anchor the entire phrase
     # so a title ending in another file's name cannot identify that shorter file.
     boundary = r"(?<![\w./\\-])(?:(?:请|请帮我|帮我)?(?:核对|核实|检查|查看|查阅|阅读|根据|关于|看|读|问|在))?"
-    rest = re.sub(boundary + re.escape(source["name"]), "", text)
+    allowed = {s[k] for s in sources for k in ("material_id", "version")}
+    names = sorted({s["name"] for s in sources}, key=len, reverse=True)
+    title = "(?:" + "|".join(map(re.escape, names)) + ")"
+    rest = re.sub(rf"{boundary}{title}(?:\s*[和与及、]\s*{title})*", "", text)
     if page and _PAGE_NUMBER.search(text):
         locator = _single_locator(text)
         if not locator or int(locator[1] or locator[2]) != page:
             return True
-    return bool(
-        ids - {source["material_id"], source["version"]}
-        or _DOCUMENT_SUFFIX.search(rest)
-        or (page and _WHOLE.search(text))
-    )
+    return bool(ids - allowed or _DOCUMENT_SUFFIX.search(rest) or (page and _WHOLE.search(text)))
 
 
 def matches_evidence(claim: str, levels: set[str]) -> bool:

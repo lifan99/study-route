@@ -182,14 +182,14 @@ def pending_effects(goal, facts) -> tuple[dict, ...] | None:
     return tuple(pending)
 
 
-def created_file(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:
-    """One matched creation proves the save, never the contents of the file."""
+def applied_file(goal: dict, facts: tuple[ToolFact, ...]) -> dict | None:
+    """Single live file receipt for this revision, independent of semantic completion."""
     if (
         not _available(goal)
         or goal.get("needs_input")
         or goal.get("declined")
         or len(goal.get("effects", ())) != 1
-        or len(goal.get("required_effects", ())) != 1
+        or len(goal.get("required_effects", ())) > 1
         or any(f.kind == "wait" for f in facts)
     ):
         return None
@@ -197,12 +197,75 @@ def created_file(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:
     if (
         effect["revision"] != goal["revision"]
         or effect["area"] != "file"
-        or effect["operation"] != "create"
-        or goal["required_effects"][0]["candidates"] != [effect["effect_id"]]
+        or effect["operation"] not in ("create", "append", "overwrite")
+        or (
+            goal.get("required_effects")
+            and goal["required_effects"][0]["candidates"] != [effect["effect_id"]]
+        )
         or pending_effects(goal, facts) != ()
     ):
         return None
-    return effect["target"]
+    return effect
+
+
+def created_file(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:
+    """One matched creation proves the save, never the contents of the file."""
+    effect = applied_file(goal, facts)
+    if effect and effect["operation"] == "create" and goal.get("required_effects"):
+        return effect["target"]
+    return None
+
+
+@dataclass(frozen=True)
+class LiteralEdit:
+    line: str
+    append: bool
+    unique: bool = False
+    final_newline: bool = False
+
+    def matches(self, delta: str, published: str) -> bool:
+        if not self.append:
+            return published == delta == self.line
+        if not delta or not published.endswith(delta):
+            return False
+        original = published[: -len(delta)]
+        # Append may need a separator before the requested line.
+        expected = self.line if not original or original.endswith("\n") else "\n" + self.line
+        if delta != expected + "\n" and (self.final_newline or delta != expected):
+            return False
+        return not self.unique or self.line not in original.splitlines()
+
+
+def literal_edit(prompt: str, operation: str, path: str) -> LiteralEdit | None:
+    """Exact user-supplied text for a single edit. Never infer it from a model proposal."""
+    name = re.escape(path)
+    target = rf"(?:《{name}》|{name})"
+    content = r'(?:“([^“”\r\n]+)”|"([^"\r\n]+)")'
+    if operation == "create":
+        instruction = (
+            rf"(?:新建|创建|保存为)\s*{target}\s*[，,]\s*"
+            rf"(?:文件)?(?:内容|正文)(?:就|只)?(?:写|为|是|放)\s*{content}"
+        )
+    elif operation == "append":
+        instruction = (
+            rf"(?:在\s*{target}\s*(?:的)?(?:末尾|结尾)|向\s*{target}\s*)"
+            rf"(?:只)?(?:追加|添加|加|新增)一行\s*{content}"
+            r"(?P<unique>[，,]\s*(?:不要|别|不)重复(?:前面|已有|原有)(?:的)?内容)?"
+            r"(?P<final_newline>[，,]\s*(?:最后|末尾|结尾)?保留换行(?:符)?)?"
+        )
+    else:
+        return None
+    match = re.fullmatch(rf"(?:请)?(?:帮我)?{instruction}[。！!]?", prompt.strip())
+    if match and (line := match[1] or match[2]).strip():
+        if operation == "create":
+            return LiteralEdit(line, append=False)
+        return LiteralEdit(
+            line,
+            append=True,
+            unique=bool(match["unique"]),
+            final_newline=bool(match["final_newline"]),
+        )
+    return None
 
 
 def receipt_text(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:
