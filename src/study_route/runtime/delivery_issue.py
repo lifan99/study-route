@@ -9,7 +9,7 @@ from .contracts import Conflict
 _OUTPUT_ERRORS = {"model_output_invalid", "model_output_truncated", "model_refused"}
 _REASONS = {
     "native": _OUTPUT_ERRORS,
-    "bind": {"invalid_arguments", "rejected"},
+    "bind": {"invalid_arguments", "invalid_draft", "rejected"},
     "answer_shape": {"model_output_invalid", "claim_count"},
     "completion": {
         "effect_unproven",

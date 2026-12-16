@@ -1,0 +1,237 @@
+"""Uncommitted drafts get actionable feedback, never a write receipt or replay."""
+
+import pytest
+from chat_activity_client import chat_client, continue_after_restart
+from native_chat import NativeScript
+from test_activity_runs import observed, submit
+from test_agent_loop import answer, call, facts, output
+from test_chat_tool_planning import setup
+from test_chat_web_sources import spec
+from test_group_execution import batch, charges, plan, reads, rows
+from test_tool_effects import choice
+from test_workspace_files import base, item, seed
+
+PROMPT = "把三份工作流变更按顺序合成一份说明，保存为《新流程.md》。"
+STEPS = ("接收时先校验批号。", "审批改为双人复核。", "交付后归档回执。")
+BODY = "# 操作说明\n1. 接收时先校验批号[1]。\n2. 审批改为双人复核[2]。\n3. 交付后归档回执[3]。"
+BAD = "# 操作说明\n内部草稿标记，不明来源。\n接收时先校验批号[2]。\n交付后归档回执，限24小时[3]。"
+
+
+def scenario(root):
+    pid, _, _ = setup(root, None)
+    ids = [seed(root, pid, f"{n}.md", text) for n, text in enumerate(STEPS, 1)]
+    citations = [
+        dict(file_id=fid, version=1, offset=0, quote=quote)
+        for fid, quote in zip(ids, STEPS, strict=True)
+    ]
+
+    def write(cid, body, path="新流程.md"):
+        return call(
+            cid, "write_file", path=path, operation="create", content=body, citations=citations
+        )
+
+    return (
+        pid,
+        batch(*(call(fid, "read_file", file_id=fid, version=1) for fid in ids)),
+        write,
+        citations,
+    )
+
+
+def final(citations):
+    return [
+        answer(
+            dict(
+                text="已保存，审批改为双人复核。",
+                citations=citations,
+                review=dict(items=[dict(quote=PROMPT, status="done")], missing=[]),
+            )
+        ),
+        answer(
+            dict(
+                answers_question=True,
+                checks=[dict(claim=0, verdict="supported", sources=[0, 1, 2])],
+            )
+        ),
+    ]
+
+
+def test_correct_draft_before_approval_and_resume_once(tmp_path):
+    pid, read, write, citations = scenario(tmp_path)
+    url = base(pid)
+    script = NativeScript([read, write("bad", BAD), write("fixed", BODY), *final(citations)])
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("repair", PROMPT))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["content"].startswith(BODY)
+        assert not rows(tmp_path, "SELECT effect_id FROM workspace_file_commits")
+        assert len(script.requests) == 3
+        retry = script.requests[2]
+        assert len(retry["messages"]) == 2
+        (feedback,) = facts(retry)["tool_feedback"]
+        assert feedback["status"] == "not_executed" and feedback["reason"] == "invalid_draft"
+        assert [(i["claim"], i["reason"]) for i in feedback["issues"]] == [
+            (2, "ambiguous_source"),
+            (3, "wrong_source"),
+            (4, "unsupported_quantity"),
+        ]
+        assert "内部草稿标记" not in str(retry) + str(plan(tmp_path, 1))
+        assert "slot" not in plan(tmp_path, 1)["items"][0]
+        assert rows(tmp_path, "SELECT step FROM runtime_effects") == [("write.1",)]
+        assert [len(keys) for keys in charges(tmp_path)] == [1]
+    with chat_client(tmp_path, url, script=script) as client:
+        continue_after_restart(client, url, run=run)
+        client.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        (receipt,) = observed(client, run, "completed")["chat_runtime"]["effects"]
+        saved = client.get(item(pid, receipt["file_id"], 1)).raise_for_status().text
+        assert saved == card["preview"]["content"]
+        assert "已保存" in output(client, run)["text"]
+    assert len(reads(tmp_path)) == 3
+    assert rows(tmp_path, "SELECT count(*) FROM workspace_file_commits") == [(1,)]
+    assert len(charges(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("second", ["审批改为双人复核[8]。", "交付后24小时[3]。"])
+def test_same_draft_new_error_stops_without_writing(tmp_path, second):
+    pid, read, write, _ = scenario(tmp_path)
+    url = base(pid)
+    script = NativeScript([read, write("first", BAD), write("changed", second)])
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("repeat", PROMPT))
+        observed(client, run, "completed")
+        assert "未保存" in output(client, run)["text"]
+    assert len(script.requests) == 3
+    assert [len(keys) for keys in charges(tmp_path)] == [1]
+    assert not rows(tmp_path, "SELECT step FROM runtime_effects")
+    assert not rows(tmp_path, "SELECT step FROM runtime_calls WHERE step GLOB 'write.*'")
+    assert not rows(tmp_path, "SELECT effect_id FROM workspace_file_commits")
+
+
+def test_no_repeat_after_recovery(tmp_path, monkeypatch):
+    from test_chat_support import _capture_services, _take_over
+
+    pid, read, write, _ = scenario(tmp_path)
+    script = NativeScript([read, write("first", BAD), write("new", "复核需要9人[2]。")])
+    services = _capture_services(monkeypatch)
+    with chat_client(tmp_path, base(pid), script=script, start_worker=False) as client:
+        submit(client, base(pid), spec("recover", PROMPT))
+        (service,) = services
+        old = service.claim()
+        first = service.execute(old)
+        current = _take_over(service, old)
+        restored = service.execute(current)
+        assert restored == first and restored.completion_reason == "partial"
+        assert service.finish(current, restored)
+    assert len(script.requests) == 3 and len(charges(tmp_path)) == 1
+    assert not rows(tmp_path, "SELECT step FROM runtime_effects")
+
+
+def test_two_named_drafts_share_one_request_not_one_allowance(tmp_path):
+    pid, read, write, _ = scenario(tmp_path)
+    script = NativeScript(
+        [
+            read,
+            batch(write("a", BAD, "甲.md"), write("b", BAD, "乙.md")),
+            batch(write("b2", BAD, "乙.md"), write("a2", BAD, "甲.md")),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("two", "整理记录，保存为甲.md，保存为乙.md"))
+        assert observed(client, run, "completed")["reason"] == "partial"
+    assert len(script.requests) == 3 and [len(keys) for keys in charges(tmp_path)] == [2]
+    assert [f["ordinal"] for f in facts(script.requests[-1])["tool_feedback"]] == [0, 1]
+    assert not rows(tmp_path, "SELECT step FROM runtime_effects")
+
+
+@pytest.mark.parametrize(
+    ("line", "allowed"),
+    [
+        ("以下按接收、复核和交付三个阶段说明新流程。", True),
+        ("以下按接收、复核和交付四个阶段说明新流程。", False),
+        ("我的建议：单独保留复核清单。", True),
+        ("建议：必须在24小时内完成审批。", False),
+        ("建议：审批改为三人复核。", False),
+        ("审批改为三人复核[2]。", False),
+        ("## 交付后24小时内完成", False),
+        ("请注意，额外审批由经理负责。", False),
+    ],
+)
+def test_organization_never_waives_factual_checks(line, allowed):
+    from study_route.activities.chat_support import file_claims_match
+
+    assert (
+        file_claims_match(line + "\n" + BODY, dict.fromkeys(range(3), "file"), list(STEPS))
+        is allowed
+    )
+
+
+def test_revocation_before_correcting_draft_never_sends(tmp_path, monkeypatch):
+    from test_workspace_files import set_access
+
+    from study_route.runtime.gateway import Execution
+
+    pid, read, write, _ = scenario(tmp_path)
+    script = NativeScript([read, write("bad", BAD)])
+    original = Execution.record_issue
+    reached = []
+
+    def revoke(self, step, stage, reason, used=0):
+        original(self, step, stage, reason, used)
+        if reason == "invalid_draft":
+            reached.append(step)
+            set_access(client, pid, False)
+
+    monkeypatch.setattr(Execution, "record_issue", revoke)
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("revoke", PROMPT))
+        observed(client, run, "interrupted")
+    assert reached == ["plan.1"]
+    assert len(script.requests) == 2 and not charges(tmp_path)
+    assert not rows(tmp_path, "SELECT step FROM runtime_effects")
+
+
+def test_declined_repair_never_retries_or_resends_draft(tmp_path):
+    pid, read, write, _ = scenario(tmp_path)
+    script = NativeScript([read, write("bad", BAD), write("fix", BODY), answer("停止。")])
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("decline-fix", PROMPT))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        client.post(run + "/tool-response", json=choice(card, "reject")).raise_for_status()
+        observed(client, run, "completed")
+    assert len(charges(tmp_path)) == 1
+    assert "内部草稿标记" not in str(script.requests[2:])
+    assert not rows(tmp_path, "SELECT effect_id FROM workspace_file_commits")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        [{"claim": True, "reason": "wrong_source"}],
+        [{"claim": 1, "reason": "untrusted text"}],
+        [{"claim": 1, "reason": "wrong_source", "text": "untrusted"}],
+        [{"claim": 1, "reason": "ambiguous_source"}] * 13,
+    ],
+)
+def test_untrusted_draft_diagnostics_rejected_on_restore(bad):
+    from study_route.runtime import decision_items
+    from study_route.runtime.gateway import Failure
+    from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
+
+    child = dict(
+        state="blocked",
+        ordinal=0,
+        native_id="id",
+        tool="write_file",
+        blocked="invalid_draft",
+        correction_key="a" * 64,
+        issues=bad,
+    )
+    with pytest.raises(Failure, match="model_output_invalid"):
+        decision_items.items(
+            dict(
+                tool_protocol=NATIVE_TOOL_PROTOCOL,
+                goal_revision=1,
+                source_required=False,
+                items=[child],
+            )
+        )

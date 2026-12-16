@@ -4,10 +4,10 @@ import pytest
 from chat_activity_client import chat_client
 from native_chat import NativeScript
 from test_activity_runs import observed, submit
-from test_agent_loop import answer, call
+from test_agent_loop import answer, call, facts, output
 from test_chat_tool_planning import setup
 from test_chat_web_sources import spec
-from test_group_execution import batch, rows
+from test_group_execution import batch, charges, rows
 from test_tool_effects import choice
 from test_workspace_files import base, item, seed
 
@@ -55,7 +55,16 @@ def test_numbered_draft_checks_sources_before_approval(tmp_path, first, offset, 
     with chat_client(tmp_path, base(pid), script=script) as client:
         run = submit(client, base(pid), spec("steps", "请合并三份流程，保存为新流程.md"))
         if not valid:
-            assert observed(client, run, "failed")["reason"] == "model_output_invalid"
+            if offset:
+                assert observed(client, run, "failed")["reason"] == "model_output_invalid"
+                assert len(script.requests) == 2 and not charges(tmp_path)
+            else:
+                # The model says "saved" instead of fixing it. Never trust that claim.
+                assert observed(client, run, "completed")["reason"] == "partial"
+                assert "已保存" not in output(client, run)["text"]
+                (retry,) = facts(script.requests[2])["tool_feedback"]
+                assert retry["reason"] == "invalid_draft" and retry["issues"][0]["claim"] == 2
+                assert len(script.requests) == 3 and len(charges(tmp_path)) == 1
             assert not rows(tmp_path, "SELECT step FROM runtime_effects")
             assert not rows(tmp_path, "SELECT effect_id FROM workspace_file_commits")
             return

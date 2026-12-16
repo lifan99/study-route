@@ -780,6 +780,8 @@ class _Run:
             tool, reason = self.tool_corrections[key]
             if not self.offered or (tool and tool not in self.offered):
                 unavailable.add(key)
+            elif reason == "invalid_draft" and key not in window.feedback_keys:
+                unavailable.add(key)
             elif (
                 tool
                 and reason == "invalid_arguments"

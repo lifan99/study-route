@@ -277,7 +277,15 @@ def test_commit_rechecks_material_and_web_then_revalidates_offline(tmp_path, inv
         mode(c, "public")
         run = submit(c, base(pid), spec("mixed", PROMPT, web_requested=True))
         if invalid in ("wrong_quote", "invented_link", "swapped", "summary_as_page"):
-            observed(c, run, "failed")
+            if invalid in ("wrong_quote", "invented_link"):
+                observed(c, run, "failed")
+                assert script.plan_calls == 4
+            else:
+                assert observed(c, run, "completed")["reason"] == "partial"
+                assert script.plan_calls == 5
+                (feedback,) = script.packets[-1]["tool_feedback"]
+                assert feedback["issues"][0]["reason"] == "wrong_source"
+                assert "PRIVATE-RESULT" not in str(feedback)
             assert c.get(endpoint(pid)).json()["files"] == []
             return
         receipt = get_effect(c, run)

@@ -6,9 +6,10 @@ import json
 from typing import TYPE_CHECKING
 
 from study_route.activities import task_inputs
-from study_route.runtime import corrections, decision_items
+from study_route.runtime import corrections, decision_items, effects
 from study_route.runtime.gateway import Failure, Outcome
 from study_route.tools import ToolInputInvalid, ToolRejected, interaction_tools
+from study_route.tools.draft import InvalidDraft
 
 from .native import NativeCall
 
@@ -37,6 +38,11 @@ def prepare(run: _Run, proposal, plan):
 
 def _key(run, tool, target):
     return corrections.key(run.task, run.revision, "bind", tool + ":" + target, "arguments")
+
+
+def _draft_key(run, bound):
+    target = effects.draft_target(run.prompt, bound.arguments["path"])
+    return corrections.key(run.task, run.revision, "draft", bound.tool + ":" + target, "content")
 
 
 def _anonymous(run, tool):
@@ -266,6 +272,13 @@ def _binding(run, call, item, state, host, after_read, window):
         and interaction_tools.plan_content(bound.arguments) in run.plans[bound.tool]
     ):
         return refused("duplicate_plan", tool=bound.tool, replayable=True)
+    if bound.tool == "write_file":
+        draft_key = _draft_key(run, bound)
+        if draft_key in run.repairs.exhausted:
+            return refused("correction_exhausted")
+        if draft_key in run.pending_corrections:
+            # A second proposal in this same batch has not seen the rejection yet.
+            return refused("needs_results")
     if bound in run.prior:
         return refused("duplicate_read", replayable=True, tool=bound.tool)
     if run._applied(bound):
@@ -305,6 +318,17 @@ def blocked(run: _Run, node, item, *, step=None):
         if not used:
             key = item.get("correction_key")
             retry = run._progress(reason, key=key, tool=item.get("tool"))
+    elif reason == "invalid_draft":
+        key = item["correction_key"]
+        used = key in run.corrections
+        if step is not None:
+            run.ex.record_issue(step, "bind", reason, int(used))
+        if used:
+            run.repairs.exhausted.add(key)
+            feedback["reason"] = "correction_exhausted"
+        else:
+            feedback.update(tool=item["tool"], issues=item["issues"])
+            retry = run._progress(reason, key=key, tool=item["tool"])
     elif reason == "duplicate_plan":
         run.paused_plans.add(item["tool"])
         retry = True
@@ -341,7 +365,38 @@ def blocked(run: _Run, node, item, *, step=None):
         "duplicate_read",
         "budget_exhausted",
     }
+    if reason == "invalid_draft" and not retry:
+        return Outcome(
+            reply=dict(
+                kind="general", text="草稿的引用或内容仍未通过核对，本次修改未保存。", citations=[]
+            ),
+            completion_reason="partial",
+        ), None
     return (None if retry else run.limited()), (feedback if safe_pair else None)
+
+
+def _register(run, step, item, window, binding):
+    """Attach a valid call or a safe, unexecuted refusal, never both."""
+    child, bound, replayable = binding
+    if bound is not None and bound.tool == "write_file":
+        try:
+            run.ex.bind_item(step, item["ordinal"], child, write=bound)
+            return binding
+        except InvalidDraft as exc:
+            # Drafting failed before staging. Rollback removed the slot, arguments
+            # and debit. Do not retain a raw call pair or synthesize a receipt.
+            if window.snapshot.get("declined", {}) != {}:
+                raise Failure("model_output_invalid") from None
+            child = item | dict(
+                state="blocked",
+                tool=bound.tool,
+                blocked="invalid_draft",
+                correction_key=_draft_key(run, bound),
+                issues=exc.issues,
+            )
+            bound, replayable = None, False
+    run.ex.bind_item(step, item["ordinal"], child)
+    return child, bound, replayable
 
 
 def advance(run: _Run, plan: dict, step: str, window: NativeWindow) -> Outcome | None:
@@ -359,8 +414,8 @@ def advance(run: _Run, plan: dict, step: str, window: NativeWindow) -> Outcome |
         host = run.host.tools(state, run.prior, run.results, run.required, run.prompt)
         if window.host.web_authorized and not host.web_authorized:
             raise Failure("scope_changed")
-        child, bound, replayable = _binding(run, call, item, state, host, after_read, window)
-        run.ex.bind_item(step, item["ordinal"], child)
+        binding = _binding(run, call, item, state, host, after_read, window)
+        child, bound, replayable = _register(run, step, item, window, binding)
         # A failed or disabled read is not evidence either. The model must
         # see what happened before asking to publish a dependent draft.
         if run.catalog.get(call.name).channel in {"read", "local", "external"}:

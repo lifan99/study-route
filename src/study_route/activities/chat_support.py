@@ -10,6 +10,7 @@ from study_route.agent.model import check_call_allowed
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.materials.formats import supported_extensions
 from study_route.materials.ingest import tokens
+from study_route.tools.draft import MAX_DRAFT_ISSUES
 
 from .authoring import compose
 
@@ -309,7 +310,7 @@ _NEGATION = re.compile(
 _NUMBER = re.compile(
     r"(?<![a-z0-9_第])(?<![a-z0-9_][-./])[0-9]+(?:\.[0-9]+)?(?![a-z0-9_页章]|\.\d)"
     r"|\b(?:one|two|three|four|five|six|seven|eight|nine|ten)\b"
-    r"|(?<![第一二三四五六七八九十百])[一二三四五六七八九十](?=[个次种项条份组])",
+    r"|(?<![第一二三四五六七八九十百])[一二三四五六七八九十](?=[个次种项条份组人天步]|小时|分钟)",
     re.I,
 )
 _CARDINALS = {
@@ -325,21 +326,13 @@ _CARDINALS = {
 def _quantities(text):
     return {
         _CARDINALS.get(value, value)
-        for value in _NUMBER.findall(text.casefold().replace("两", "二"))
+        for value in _NUMBER.findall(text.casefold().replace("两", "二").replace("双人", "二人"))
     }
 
 
-def file_claims_match(body: str, levels: dict[int, str], quotes: list[str]) -> bool:
-    """Check references against the numbered footer before any side effect.
-
-    Exact excerpts, explicit negations and quantities can expose a switch even
-    when both sources have the same grade. This does not prove free paraphrases.
-    """
-    if not levels:
-        return all(matches_evidence(claim, set()) for claim in answer_claims(body))
-    # Treat list ordinals like bullets before sentence splitting, only in the review copy.
+def file_claim_issues(body: str, levels: dict[int, str], quotes: list[str]) -> list[dict]:
+    """Check the numbered body only. Never include draft text in feedback."""
     text = _ORDERED_ITEM.sub("- ", body)
-    # A source's list prefix is neither part of the excerpt nor evidence of a count.
     quotes = [_ORDERED_ITEM.sub("", quote) for quote in quotes]
     # Both “claim[1]。” and “claim。[1]” cite the preceding claim.
     text = _POSTFIX.sub(r"\2\1", text.replace("【", "[").replace("】", "]"))
@@ -347,42 +340,91 @@ def file_claims_match(body: str, levels: dict[int, str], quotes: list[str]) -> b
     numbers = {str(i + 1): i for i in levels}
     excerpts = [q.rstrip("。.!?！？").casefold() for q in quotes]
     quantities = [_quantities(q) for q in quotes]
-    for line in answer_claims(text):
+
+    def problem(line):
         markers = [n.strip() for group in _MARKER.findall(line) for n in re.split("[,，、]", group)]
         if any(n not in numbers for n in markers):
-            return False
+            return "unknown_marker"
         claim = _MARKER.sub("", line).casefold()
         explicit = not matches_evidence(claim, set())
+        if not levels:
+            return "missing_source" if explicit else None
         actual = {i for i, quote in enumerate(excerpts) if quote and quote in claim}
         selected = {numbers[n] for n in markers}
         if not selected:
-            # A single attributable source is enough for older unnumbered drafts.
-            # Titles and section labels do not claim evidence.
+            # Formatting and explicit author commentary cannot excuse a copied fact,
+            # a quantity, a prohibition or an attributed claim.
             if (
                 not explicit
                 and not actual
-                and (
-                    line.startswith("#")
-                    or (len(line) <= 40 and not re.search(r"[。！？.!?，, ]", line))
-                )
+                and not _NEGATION.search(claim)
+                and _editorial_line(line, excerpts)
             ):
-                continue
+                return None
             selected = {i for i, grade in levels.items() if matches_evidence(claim, {grade})}
             if actual:
                 selected &= actual
             if len(selected) != 1:
-                return False
+                return "ambiguous_source" if selected else "wrong_source"
         if not all(matches_evidence(claim, {levels[i]}) for i in selected):
-            return False
+            return "wrong_source"
         if {excerpts[i] for i in actual} - {excerpts[i] for i in selected}:
-            return False
+            return "wrong_source"
         if bool(_NEGATION.search(claim)) != any(_NEGATION.search(quotes[i]) for i in selected):
-            return False
-        # An invented count is absent from every quote. Compare it directly
-        # against these sources instead of first intersecting with all quotes.
+            return "negation_changed"
         if _quantities(claim) - set().union(*(quantities[i] for i in selected)):
+            return "unsupported_quantity"
+        return None
+
+    issues = []
+    for index, line in enumerate(answer_claims(text), 1):
+        if reason := problem(line):
+            issues.append(dict(claim=index, reason=reason))
+            if len(issues) == MAX_DRAFT_ISSUES:
+                break
+    return issues
+
+
+def _editorial_line(line: str, excerpts: list[str]) -> bool:
+    """Permit signposting and advice, without opting an entire section out of checks."""
+    if re.search(r"必须|应当|规定|要求|务必|强制|一律|仅限|原文|显示|指出|已经|改为", line):
+        return False
+    # A count in a navigation sentence describes the list, not a source quantity.
+    # All named subjects must actually occur in the verified excerpts.
+    outline = re.fullmatch(
+        r"(?:以下|下文|本文)按(?:照)?(?P<subjects>[^。！？!?；;]{1,64}?)"
+        r"(?P<count>[一二三四五六七八九十1-9])个(?:阶段|方面|部分|步骤)"
+        r"(?:说明|介绍|概述|整理|列出|汇总)[\w]{0,12}[。:：]?",
+        line,
+    )
+    if outline:
+        subjects = re.split("[、和及与]", outline["subjects"])
+        count = outline["count"]
+        if len(subjects) != int(_CARDINALS.get(count, count)) or not all(
+            part and any(part in excerpt for excerpt in excerpts) for part in subjects
+        ):
             return False
-    return True
+        start, end = outline.span("count")
+        return not _quantities(line[:start] + line[end:])
+    if _quantities(line):
+        return False
+    return bool(
+        line.startswith("#")
+        or (len(line) <= 40 and not re.search(r"[。！？.!?，, ]", line))
+        or re.fullmatch(
+            r"(?:以下|下文|本文)(?:将|依次)?(?:介绍|说明|列出|概述|汇总)[\w]{0,16}[。:：]?", line
+        )
+        or re.fullmatch(
+            r"(?:以下是|以下为|整理)(?:本次|合并后的|完整的)?(?:说明|步骤|流程|要点)[：:。]?", line
+        )
+        or re.fullmatch(
+            r"(?:我的建议|个人建议|建议|补充建议|我的理解)[：:]\s*[^。！？!?；;]{1,100}[。]?", line
+        )
+    )
+
+
+def file_claims_match(body: str, levels: dict[int, str], quotes: list[str]) -> bool:
+    return not file_claim_issues(body, levels, quotes)
 
 
 def supporting_citations(
