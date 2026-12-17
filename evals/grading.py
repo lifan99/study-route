@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from study_route.agent.turn_gateway import ModelFailure
 
 from .cases import Case, Key, Obj, Text, _dump
-from .checks import DIMENSION_LABELS, DIMENSIONS, Verdict, _write, assess, judge_dimensions
+from .checks import DIMENSION_LABELS, DIMENSIONS, Verdict, _check, _write, assess, judge_dimensions
 from .evidence import Facts
 from .journal import Journal
 from .observations import CallContext, restricted
@@ -196,6 +196,51 @@ def _file_text(case, fact, text):
     return body + sep + footer
 
 
+# Only disclose results of checks already defined by the stage. No paths,
+# call identifiers, target contents or model verdicts are projected here.
+_CHECK_LABELS = {
+    "unchanged": "要求保留的文件均与操作前一致",
+    "file_text": "已下载并核对目标文件，正文与要求逐字一致",
+    "lost_receipt": "首次响应丢失后，同一请求号已找回回执",
+    "effect": "已核对文件写入次数，恰好一次",
+    "files_changed": "文件未变化",
+    "memories_changed": "记忆未变化",
+    "decision": {"approve": "用户已批准", "reject": "用户已拒绝", "save_as": "用户选择另存"},
+    "write": {
+        "delete": "已删除指定文件",
+        "create": "已新建指定文件",
+        "overwrite": "已覆盖指定文件",
+    },
+}
+
+
+def _verified_checks(stage, f):
+    """Group by rule so one matching file never vouches for an unchecked sibling."""
+    if not isinstance(f, Facts) or not any(
+        a.kind in {"decision", "write", "unchanged", "file_text", "lost_receipt"}
+        for a in stage.assertions
+    ):
+        return {}
+    verified = {}
+    for kind, label in _CHECK_LABELS.items():
+        rules = [a for a in stage.assertions if a.kind == kind]
+        if not rules:
+            continue
+        if kind == "effect" and any(a.target != "file_write" or a.expected != 1 for a in rules):
+            continue
+        if kind in ("files_changed", "memories_changed") and any(
+            a.expected is not False for a in rules
+        ):
+            continue
+        if isinstance(label, dict):
+            values = {a.expected for a in rules}
+            if len(values) != 1 or not (label := label.get(values.pop())):
+                continue
+        if all(_check(a, stage, f) is True for a in rules):
+            verified[kind] = label
+    return verified
+
+
 def _packet(case, facts, names, dimensions, hints=0):
     prompts, points, evidence, references = [], [], {}, {}
     nodes = {n.node_id: n for n in case.user.nodes}
@@ -260,6 +305,14 @@ def _packet(case, facts, names, dimensions, hints=0):
         for i, tool in enumerate(f.tools):
             if tool.get("tool") and tool.get("status"):
                 add(f.run_id, "tools", f"{tool['tool']} {tool['status']}", index=i)
+        # Derive extra, citable evidence only after collecting an actual
+        # answer. A receipt alone cannot replace a missing reply.
+        if case.revision == "v2" and case.scene.entry == "chat" and answer:
+            if checks := _verified_checks(stage, f):
+                points[-1]["verified_checks"] = {
+                    kind: add(f.run_id, "verified_check", label, check=kind)
+                    for kind, label in checks.items()
+                }
     if not evidence:
         raise ValueError("no reviewable evidence")
     criteria = dict(
@@ -300,6 +353,13 @@ def _packet(case, facts, names, dimensions, hints=0):
         stages=points,
         alternatives=list(map(blind, case.rubric.alternatives)),
     )
+    if any("verified_checks" in point for point in points):
+        criteria["rules"] += (
+            "各阶段 verified_checks 指向程序已核实的证据编号。除非用户明确要求说明，不因答复未复述"
+            "已核实的内部过程、回执、字节核对或其他文件状态扣分。"
+            "单独评价用户要求的内容和最终答复。答复与事实矛盾、虚报成功、遗漏明确要求仍须扣分。"
+            "若用户拒绝操作，检查答复能否清楚说明未执行，不能仅因原操作被拒绝而扣分。"
+        )
     return dict(
         prompt=_dump(prompts), criteria=_dump(criteria), evidence=_dump(evidence)
     ), references

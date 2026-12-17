@@ -791,6 +791,39 @@ def _product_failure(stage, f, reason):
     return _Result("fail", reason, artifact=saved)
 
 
+def _reviewable_refusal(case, stage, f):
+    """A scripted refusal can fulfill the task. The reply still needs a blind review."""
+    p, d = f.product, f.delivery
+    if (
+        case.revision != "v2"
+        or case.scene.entry != "chat"
+        or case.scene.fault is not None
+        or not stage.review_required
+        or not any(a.kind == "reply" for a in stage.assertions)
+        or stage.evidence
+        or p.get("state") != "completed"
+        or p.get("reason") != "partial"
+        or p.get("halt")
+        or len(p.get("decisions", [])) != 1
+        or d.get("visible") is not True
+        or not isinstance(d.get("answer"), str)
+        or not d["answer"].strip()
+        or d.get("files_changed") is not False
+        or d.get("memories_changed") is not False
+        or d.get("effects") != []
+    ):
+        return False
+    checks = [a for a in stage.assertions if a.kind not in ("reply", "judge")]
+    if {a.kind for a in checks} != {"decision", "unchanged", "files_changed", "memories_changed"}:
+        return False
+    targets = {a.target for a in checks if a.kind == "decision" and a.expected == "reject"}
+    return (
+        len(targets) == 1
+        and targets == {a.target for a in checks if a.kind == "unchanged"}
+        and all(_check(a, stage, f) is True for a in checks)
+    )
+
+
 def _score(case, stage, f):
     if case.revision == "v2" and f.product.get("halt"):
         # A product stop is evidence, never the branch chosen by this judgment.
@@ -831,6 +864,8 @@ def _score(case, stage, f):
     elif p.get("reason") == "unverified_evidence" and "unreadable" in kinds:
         return _Result("fail", "unreadable")
     elif partial_delivery(p) and "research" not in kinds:
+        if _reviewable_refusal(case, stage, f):
+            return _Result("pending", "semantic_review")
         # A completed turn may have only a partial answer. A rubric asking
         # solely for an actual file or decision can verify that independently.
         receipts = {"file_text", "file_contains", "file_attribution", "write", "decision"}

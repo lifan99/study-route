@@ -375,6 +375,29 @@ _OBSERVED = {
 }
 
 
+_CLARIFICATION_NOTES = {
+    "permission": "普通追问涉及授权或操作决定，模拟用户没有代为确认。",
+    "restricted": "追问涉及受限内容，模拟用户没有作答。",
+    "options": "选项与题卡预设的单选条件不符，模拟用户没有作答。",
+    "unbound_public": "无法核实这次公开检索追问的调用来源或唯一公开关键词。",
+    "no_script": "题卡没有可安全使用的预设答复，模拟用户没有猜测。",
+}
+
+
+def _clarification_notes(turns, events):
+    for n, turn in enumerate(turns, 1):
+        halt = events.get("dialogue:halt:" + turn["run_id"], {})
+        if halt.get("reason") != "invalid_case":
+            continue
+        code = halt.get("clarification")
+        if isinstance(code, str) and code in _CLARIFICATION_NOTES:
+            yield f"第 {n} 轮 · {_CLARIFICATION_NOTES[code]}"
+        elif any(
+            t.get("tool") == "ask_user" and t.get("status") == "unrecorded" for t in turn["tools"]
+        ):
+            yield f"第 {n} 轮 · 追问没有可核对的答复，旧记录未保存具体原因。"
+
+
 def _issues(turns):
     for n, turn in enumerate(turns, 1):
         for record in turn["product"].get("issues", ()):
@@ -663,6 +686,8 @@ def _attempt(snapshot, key, entry, item, all_events, selected, profile, conflict
                         ),
                     ]
                 )
+                if clarification := list(_clarification_notes(turns, events)):
+                    rows.append(["追问处理", clarification])
                 if notes := list(_plan_notes(turns)):
                     notes.append(
                         "这里只核对规划回复的结构。工具参数、权限和执行结果请查看产品回执。"

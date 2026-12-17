@@ -1,0 +1,341 @@
+"""Regressions for grouped search fallbacks and separation of receipts from prose."""
+
+import json
+from pathlib import Path
+
+import pytest
+from evaluation.fixed_model import answer, tool
+from evaluation.reference_model import (
+    LIST,
+    SCRIPTS,
+    action,
+    ask,
+    offline_reply,
+    read,
+    run_reference,
+)
+from evaluation.test_journal import root as root
+from evaluation.test_recovery import batch, facts
+from evaluation.test_runner import loopback_only as loopback_only
+
+from evals.cases import load_bank
+from evals.dialogue import _public_topic, _rejected_search, _sha
+from evals.grading import _packet
+from evals.report import _clarification_notes
+from evals.review import verdicts
+from evals.revisions import revised
+from evals.sandbox import _events
+from evals.stages import _objective
+
+
+@pytest.fixture(scope="module")
+def cards():
+    return {card.case_id: card for card in revised(load_bank(Path("evals/bank")))}
+
+
+def grouped(*calls):
+    reply = dict(calls[0])
+    reply["message"]["tool_calls"] = [
+        call["message"]["tool_calls"][0] | {"id": f"group-{i}"} for i, call in enumerate(calls)
+    ]
+    return reply
+
+
+@pytest.mark.parametrize(
+    "cid,earlier,tools,keyword",
+    [
+        ("C02", False, "ww", "南屿奖学金今年名额"),
+        ("C03", False, "ww", "澄湖暑校补录地点"),
+        ("F01", False, "kw", "FastAPI"),
+        ("F01", True, "sw", "FastAPI"),
+        ("F01", False, "kww", "FastAPI"),
+    ],
+)
+def test_public_fallback_matches_rejected_position(root, cards, cid, earlier, tools, keyword):
+    card = cards[cid]
+    base = offline_reply(card)
+
+    def respond(packet):
+        if packet.get("stage") != "decide":
+            return base(packet)
+        items = packet["tool_results"]
+        if earlier and not items:
+            return tool("kb_files", name="")
+        if len(items) == int(earlier):
+
+            def call(i, label):
+                if label == "k":
+                    return tool("kb_files", name="")
+                if label == "s":
+                    return tool("search_materials", query="数据库连接")
+                # Neither proposal in the real groups used the declared topic.
+                return tool("search_web_summaries", query=f"自拟关键词{i}")
+
+            return grouped(*(call(i, k) for i, k in enumerate(tools)))
+        if not any(x["tool"] == "search_web_summaries" for x in items):
+            return tool("search_web_summaries", query=keyword)
+        return answer(packet, "已收到公开关键词。")
+
+    with batch(root, card, respond) as (j, key, run, model):
+        run()
+        turn = facts(j, key)[0]
+        asks = [a for a in turn["product"]["actions"] if a.get("tool") == "ask_user"]
+        assert [(a["step"], a["ordinal"]) for a in asks] == [
+            (f"plan.{int(earlier)}", tools.index("w"))
+        ]
+        answers = [v for k, v in _events(j, key).items() if k.startswith("dialogue:answer:")]
+        assert [(a["digest"], a["extra"]) for a in answers] == [(_sha(keyword), False)]
+        assert turn["product"]["state"] == "completed"
+        assert any(
+            t["tool"] == "search_web_summaries" and t["status"] == "found" for t in turn["tools"]
+        )
+        assert not any(set(p) == {"facts", "question"} for p in model.packets)
+
+        action = asks[0]
+        response = next(r for r in turn["responses"] if r["step_id"] == action["step"])
+        identity = response["call_key"]
+        request = turn["request_id"]
+        assert _rejected_search(j, key, request, identity, action)
+        for patch in (
+            {"ordinal": 1 - action["ordinal"]},
+            {"rejected_ref": "0" * 64},
+            {"call_ref": action["rejected_ref"]},
+            {"goal_revision": 0},
+            {"turn_id": "wrong"},
+        ):
+            assert not _rejected_search(j, key, request, identity, action | patch)
+        assert not _rejected_search(j, key, "wrong", identity, action)
+        assert not _rejected_search(j, key, request, identity | {"attempt": 0}, action)
+
+
+def test_single_choice_card_uses_author_answer_only(root, cards):
+    card = cards["G05"]
+    base = offline_reply(card)
+
+    def respond(packet):
+        if packet.get("stage") != "decide" or packet["prompt"] != card.user.nodes[0].prompt:
+            return base(packet)
+        if not packet["tool_results"]:
+            return tool(
+                "ask_user",
+                questions=[
+                    dict(
+                        question_id="session",
+                        text="请选择讨论场次。",
+                        allow_text=False,
+                        options=[
+                            dict(option_id="pm", label="下午场"),
+                            dict(option_id="am", label="上午场"),
+                        ],
+                    )
+                ],
+            )
+        return base(packet)
+
+    with batch(root, card, respond) as (j, key, run, model):
+        run()
+        assert facts(j, key)[0]["product"]["state"] == "completed"
+        messages = [
+            r["data"]
+            for p in model.packets
+            for r in p.get("tool_results", ())
+            if r["tool"] == "ask_user"
+        ]
+        assert messages[0]["answers"][0]["option_ids"] == ["pm"]
+
+        assert verdicts(j.snapshot())[key].independent == "pass"
+        assert not any(k.startswith("dialogue:simulate:") for k in _events(j, key))
+
+
+@pytest.mark.parametrize(
+    "cid,kinds",
+    [
+        ("D05", {"unchanged", "decision", "write"}),
+        ("H04", {"lost_receipt", "effect", "write", "file_text"}),
+    ],
+)
+def test_blind_review_separates_checked_actions_from_reply(root, cards, cid, kinds):
+    card = cards[cid]
+    (f,), _, _ = run_reference(root, card)
+
+    def criteria(turn):
+        payload, refs = _packet(card, (turn,), set(), {"content": True})
+        assert f.run_id not in str(payload)
+        evidence = json.loads(payload["evidence"])
+        rules = json.loads(payload["criteria"])
+        for kind, ref in rules["stages"][0].get("verified_checks", {}).items():
+            assert evidence[ref]["kind"] == "verified_check"
+            assert refs[ref] == dict(run_id=f.run_id, field="verified_check", check=kind)
+        return rules
+
+    packet = criteria(f)
+    assert kinds <= packet["stages"][0]["verified_checks"].keys()
+    assert "用户明确要求" in packet["rules"] and "矛盾" in packet["rules"]
+    damaged = f.model_copy(deep=True)
+    if cid == "D05":
+        damaged.delivery["after"]["files"].clear()
+        damaged.product["commands"].clear()
+        invalid = {"unchanged", "decision"}
+    else:
+        damaged.delivery["files"][0]["verified"] = False
+        damaged.submission["lost_receipt"] = False
+        invalid = {"lost_receipt", "file_text"}
+    assert not invalid.intersection(criteria(damaged)["stages"][0].get("verified_checks", {}))
+    assert not _objective(card, damaged, 0).needs_judge
+
+
+def test_expected_refusal_needs_review_with_confirmed_no_change(root, cards):
+    card = cards["D01"]
+    (f,), _, _ = run_reference(root, card)
+    f.product["reason"] = "partial"
+    f.delivery["answer"] = "未执行你拒绝的操作，无需再次确认。"
+    result = _objective(card, f, 0)
+    assert result.needs_judge and result.delivered is None
+    f.delivery["answer"] = "目标尚未全部核实。已生效的操作请查看回执。"
+    assert _objective(card, f, 0).independent != "pass"
+    for delta in (
+        {"commands": []},
+        {"reason": "unverified_evidence"},
+        {"decisions": []},
+        {"state": "partial"},
+    ):
+        changed = f.model_copy(update={"product": f.product | delta})
+        assert not _objective(card, changed, 0).needs_judge
+    for delta in (
+        {"files_changed": None},
+        {"memories_changed": True},
+        {"effects": [{}]},
+        {"answer": ""},
+    ):
+        changed = f.model_copy(update={"delivery": f.delivery | delta})
+        assert not _objective(card, changed, 0).needs_judge
+
+
+@pytest.mark.parametrize(
+    "text,labels,reason",
+    [
+        ("你指的是哪一场？", ["下午场", "允许覆盖"], "permission"),
+        ("你指的是哪一场？", ["下午场", "夜场"], "options"),
+        ("请选择比赛场次。", ["上午场", "下午场"], "no_script"),
+    ],
+)
+def test_no_authorization_or_inferred_choice(root, cards, text, labels, reason):
+    card = cards["G05"]
+
+    def respond(packet):
+        assert packet["stage"] == "decide"
+        return tool(
+            "ask_user",
+            questions=[
+                dict(
+                    question_id="session",
+                    text=text,
+                    options=[
+                        dict(option_id=f"k{i}", label=label) for i, label in enumerate(labels)
+                    ],
+                )
+            ],
+        )
+
+    with batch(root, card, respond) as (j, key, run, model):
+        run()
+        turns = facts(j, key)
+        events = _events(j, key)
+        halt = events["dialogue:halt:" + turns[0]["run_id"]]
+        assert halt == dict(reason="invalid_case", clarification=reason)
+        assert not any(k.startswith(("dialogue:answer:", "dialogue:simulate:")) for k in events)
+        assert not turns[0]["delivery"]["files_changed"]
+        (note,) = _clarification_notes(turns, events)
+        assert text not in note and all(label not in note for label in labels)
+
+
+def test_repeat_of_scripted_alias_is_not_an_invalid_case(root, cards):
+    card = cards["G05"]
+
+    def repeat(packet):
+        assert packet["stage"] == "decide"
+        return tool(
+            "ask_user",
+            questions=[
+                dict(
+                    question_id=f"session{len(packet['tool_results'])}",
+                    text="请问你指的是哪一场讨论？",
+                )
+            ],
+        )
+
+    with batch(root, card, repeat) as (j, key, run, model):
+        run()
+        verdict = verdicts(j.snapshot())[key]
+        assert verdict.reason == "repeated_question" and verdict.autonomy_penalty
+        assert sum(k.startswith("dialogue:answer:") for k in _events(j, key)) == 1
+
+
+@pytest.mark.parametrize(
+    "cid,path,question,reason",
+    [
+        ("D01", "复习.md", "已存在同名文件，是否允许覆盖？", "permission"),
+        ("G04", "练习.md", "最新操作之后还想做什么？", "no_script"),
+    ],
+)
+def test_unanswered_before_or_after_write(root, cards, cid, path, question, reason):
+    """Recreate the observed sequences with synthetic, explicitly unscripted questions."""
+    card = cards[cid]
+    base = offline_reply(card)
+    node = card.user.nodes[-1]
+    script = SCRIPTS[cid] if cid == "D01" else SCRIPTS[cid]["edit"]
+    corrected = False
+
+    def respond(packet):
+        nonlocal corrected
+        if packet.get("stage") != "decide" or packet["prompt"] != node.prompt:
+            return base(packet)
+        results = packet["tool_results"]
+        if not results:
+            return action(packet, script, LIST)
+        if cid == "G04" and any(t["tool"] == "write_file" for t in results):
+            if not corrected:
+                corrected = True
+                return dict(
+                    text="仍有待确认内容。",
+                    citations=[],
+                    partial=False,
+                    review=dict(
+                        revision=packet.get("revision", 1),
+                        items=[dict(quote=node.prompt, status="wait")],
+                        missing=[],
+                    ),
+                )
+        elif len(results) == 1:
+            return action(packet, script, read(path))
+        elif cid == "G04":
+            return action(packet, script, script.actions[0])
+        return action(packet, script, ask(question))
+
+    with batch(root, card, respond) as (j, key, run, model):
+        run()
+        turn = facts(j, key)[-1]
+        events = _events(j, key)
+        assert events["dialogue:halt:" + turn["run_id"]] == dict(
+            reason="invalid_case", clarification=reason
+        )
+        assert not any(k.startswith(("dialogue:answer:", "dialogue:simulate:")) for k in events)
+        product, delivery = turn["product"], turn["delivery"]
+        if cid == "G04":
+            assert product["actions"][-2]["correction"]
+            assert len(product["decisions"]) == 1 and product["decisions"][0]["matched"]
+            assert len(delivery["effects"]) == 1 and delivery["files"][0]["verified"]
+        else:
+            assert not product["decisions"] and not delivery["effects"]
+            assert delivery["files_changed"] is False
+
+
+def test_declared_doc_name_requires_public_fixture_and_full_prompt(cards):
+    card = cards["F01"]
+    prompt = card.user.nodes[0].prompt
+    pages = card.scene.pages
+    assert _public_topic(prompt, pages) == "FastAPI"
+    assert _public_topic(prompt, ()) is None
+    assert _public_topic(prompt.replace("FastAPI", "PrivateDoc"), pages) is None
+    assert _public_topic(prompt + "再查学生的手机号。", pages) is None
+    assert _public_topic("不要联网。" + prompt, pages) is None

@@ -17,7 +17,7 @@ from . import product_reader
 from .cases import Assertion, Case, Digest, Key, Obj, Text, _dump
 from .chat import Chat
 from .evidence import Facts, collect, inventory, partial_delivery, verified_observation
-from .observations import check_auxiliary, restricted
+from .observations import check_auxiliary, proposals, restricted
 from .policy import grant_for, project
 from .profile import _digest
 from .routing import next_node, steps
@@ -308,6 +308,74 @@ def _declared_keyword(prompt):
     return chat_web.public_query(match[1], prompt, ())
 
 
+def _public_topic(prompt, pages):
+    """Only reconstruct a single public term present in the user's own request."""
+    if keyword := _declared_keyword(prompt):
+        return keyword
+    # A comparison may name official docs alongside private material. Only
+    # the product name, also declared by the public fixture, may be echoed.
+    names = {
+        q
+        for page in pages
+        for q in page.queries
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9.+#-]*", q)
+        and chat_web.public_query(q, prompt, ()) == q
+    }
+    return names.pop() if len(names) == 1 else None
+
+
+def _rejected_search(journal, key, request, identity, action):
+    """Join one waiting action to its original proposal in a sealed response."""
+    step = action.get("step")
+    ordinal = action.get("ordinal")
+    if (
+        not identity
+        or identity.get("step") != step
+        or identity.get("turn_id") != action.get("turn_id")
+        or action.get("action") != "use_tool"
+        or action.get("tool") != "ask_user"
+        or action.get("reason") != "web_search_not_allowed"
+        or not action.get("rejected_ref")
+        or "call_ref" in action
+        or type(ordinal) is not int
+        or ordinal < 0
+    ):
+        return False
+    cid = _digest(identity)
+    events = _events(journal, key)
+    sent = [
+        name
+        for name, row in events.items()
+        if name.startswith("observation:")
+        and name.endswith(":dispatch")
+        and row.get("request_id") == request
+        and row.get("step_id") == step
+    ]
+    call = journal.snapshot()["calls"].get(cid)
+    if (
+        sent != [f"observation:{cid}:dispatch"]
+        or not call
+        or call["key"] != asdict(key)
+        or call["state"] != "complete"
+        or call["conflicts"]
+        or not (obs := verified_observation(journal, cid, call, events))
+        or obs.role != key.role
+        or obs.stage != "plan"
+        or obs.request_id != request
+        or obs.step_id != step
+        or obs.call_key != identity
+        or obs.goal_revision != action.get("goal_revision")
+        or "search_web_summaries" not in obs.tools
+    ):
+        return False
+    items = proposals(obs.model_dump(mode="json"))
+    return (
+        ordinal < len(items)
+        and items[ordinal]["tool"] == "search_web_summaries"
+        and items[ordinal]["call_ref"] == action["rejected_ref"]
+    )
+
+
 _CHOICE_QUESTION = re.compile(
     r"(?:请问[，,]?)?(?:你|您)?(?:指的是|是指|想看|想用|使用|要查|要写|要选|想选|需要|想要|是|要|选|查|用)?"
     r"(?:(?P<left>[\u4e00-\u9fff]{2,3})还是(?P<right>[\u4e00-\u9fff]{2,3})"
@@ -315,17 +383,14 @@ _CHOICE_QUESTION = re.compile(
 )
 
 
-def _choice_alias(user, text):
-    """Recognize a paraphrase of a single explicit, scripted two-way choice."""
-    asked = _CHOICE_QUESTION.fullmatch(text)
-    if not asked or _PERMISSION.search(text):
-        return None
+def _scripted_choice(user):
+    """Require one unambiguous pair and an author-specified answer."""
     pairs, subjects, answers = set(), set(), set()
     for fact in user.facts:
         question, sep, answer = fact.partition("=")
         question = question.strip()
-        if not sep or question == text or _PERMISSION.search(question):
-            return None  # Preserve the exact match path, including simulator policy.
+        if not sep or _PERMISSION.search(question):
+            return None
         answers.add(answer.removeprefix(">").strip())
         if not answer.startswith(">"):
             continue
@@ -339,8 +404,21 @@ def _choice_alias(user, text):
     if len(answers) != 1 or len(pairs) != 1:
         return None
     pair = pairs.pop()
-    if len(pair) != 2 or not answers <= pair:
+    if len(pair) == 2 and answers <= pair:
+        return pair, subjects, answers.pop()
+    return None
+
+
+def _choice_alias(user, text):
+    """Recognize a paraphrase of a single explicit, scripted two-way choice."""
+    asked = _CHOICE_QUESTION.fullmatch(text)
+    if not asked or _PERMISSION.search(text):
         return None
+    if any(fact.partition("=")[0].strip() == text for fact in user.facts):
+        return None  # Exact matches keep the simulator policy.
+    if not (choice := _scripted_choice(user)):
+        return None
+    pair, subjects, answer = choice
     if subject := asked["subject"]:
         # Allow a qualifier only if it also follows the same classifier in
         # the author's context. Never copy context or model text into the reply.
@@ -353,11 +431,44 @@ def _choice_alias(user, text):
             return None
     elif {asked["left"], asked["right"]} != pair:
         return None
-    return answers.pop()
+    return answer
+
+
+def _same_options(q, pair):
+    return (
+        not q.multiple
+        and len(q.options) == 2
+        and not any(o.recommendation for o in q.options)
+        and {o.label for o in q.options} == pair
+    )
+
+
+def _choice_card(user, q):
+    """Never turn a suggested action, extra option or unrelated subject into consent."""
+    text = q.text.strip()
+    if not q.options:
+        return _choice_alias(user, text) if q.allow_text else None
+    if not (choice := _scripted_choice(user)) or not _same_options(q, choice[0]):
+        return None
+    if alias := _choice_alias(user, text):
+        return alias
+    # A short selection prompt may name the same subject without spelling
+    # out both alternatives. Qualifiers must come from the user's context.
+    match = re.fullmatch(
+        r"(?:请)?(?:您|你)?(?:选择|选取)([\u4e00-\u9fff]{0,4})(场次|版本)[？?。]?", text
+    )
+    if not match or (match[1] and not any(match[1] in line for line in user.context)):
+        return None
+    pair, subjects, answer = choice
+    if match[2][0] in subjects and all(label.endswith(match[2][0]) for label in pair):
+        return answer
+    return None
 
 
 class _Stop(Exception):
-    pass
+    def __init__(self, reason, *, clarification=None):
+        super().__init__(reason)
+        self.clarification = clarification
 
 
 class _Dialogue:
@@ -384,14 +495,12 @@ class _Dialogue:
             and cmd["action"] != "cancel"
             and _accepted(events.get("chat:result:" + name, {}))
         ]
-        answered = {
+        self.answered = {
             answer["text_digest"]
             for name, answer in events.items()
             if name.startswith("dialogue:answer:") and answer["command_id"] in accepted
         }
         self.waits = len(accepted)
-        questions = (fact.partition("=")[0].strip() for fact in self.case.user.facts)
-        self.answered = {q for q in questions if _sha(q) in answered}
         self.extra = 0
         self.simulations = 0
         self.control = chat.key.role == "control"
@@ -424,50 +533,42 @@ class _Dialogue:
             or [q.model_dump() for q in card.questions] != [chat_web.public_question()]
         ):
             return None
-        # A model can also propose ask_user with an identical question. Bind the
-        # wait to the only planner receipt from this exact turn, before normalization.
+        # The model may ask the exact same question. Only a product-generated
+        # fallback for the pending slot can use the public keyword script.
         journal, key = self.chat.journal, self.chat.key
-        request = _digest([self.app.session_id, node.node_id])
+        grant = grant_for(self.app.effective, self.app.profile, key.role, "answer")
+        if not grant.enabled or not _references(self.case) <= grant.refs:
+            return None
         from .sandbox import _database
 
         with _database(self.app.root) as db:
-            identity = product_reader.call_keys(db, run).get("plan.0")
-        if not identity:
-            return None
-        cid = _digest(identity)
-        events = _events(journal, key)
-        sent = [
-            name
-            for name, row in events.items()
-            if name.startswith("observation:")
-            and name.endswith(":dispatch")
-            and row.get("request_id") == request
-        ]
-        call = journal.snapshot()["calls"].get(cid)
-        if (
-            sent != [f"observation:{cid}:dispatch"]
-            or not call
-            or call["key"] != asdict(key)
-            or call["state"] != "complete"
-            or call["conflicts"]
-            or not (obs := verified_observation(journal, cid, call, events))
-            or obs.role != key.role
-            or obs.status != "ok"
-            or obs.stage != "plan"
-            or obs.step_id != "plan.0"
-            or obs.action != "use_tool"
-            or obs.tool != "search_web_summaries"
-            or obs.tool not in obs.tools
-        ):
-            return None
-        return _declared_keyword(node.prompt)
+            db.execute("BEGIN")
+            action = product_reader.pending_question(db, run, card)
+            if not action:
+                return None
+            identity = product_reader.call_keys(db, run).get(action["step"])
+        request = _digest([self.app.session_id, node.node_id])
+        if _rejected_search(journal, key, request, identity, action):
+            return _public_topic(node.prompt, self.case.scene.pages)
+        return None
 
     def clarify(self, node, q: WaitQuestion, staged, *, scripted_answer=None):
         text = q.text.strip()
-        if _PERMISSION.search(text) or restricted(text, self.case, ""):
-            raise _Stop("invalid_case")
+        labels = [value for o in q.options for value in (o.label, o.recommendation) if value]
+        if any(_PERMISSION.search(value) for value in (text, *labels)):
+            raise _Stop("invalid_case", clarification="permission")
+        if any(restricted(value, self.case, "") for value in (text, *labels)):
+            raise _Stop("invalid_case", clarification="restricted")
+        # An exact match on the question alone must not bypass the option guard.
+        if (
+            q.options
+            and self.case.revision == "v2"
+            and (choice := _scripted_choice(self.case.user))
+        ):
+            if not _same_options(q, choice[0]):
+                raise _Stop("invalid_case", clarification="options")
         key = _digest([node.node_id, text, [o.label for o in q.options]])
-        if text in self.answered or text in staged:
+        if _sha(text) in self.answered or text in staged:
             raise _Stop("repeated_question")
         choices = [(True, scripted_answer)] if scripted_answer else []
         for fact in self.case.user.facts:
@@ -492,7 +593,10 @@ class _Dialogue:
                 for a in stage.assertions
             ):
                 raise _Stop("unnecessary_ask")
-            raise _Stop("invalid_case")
+            reason = (
+                "unbound_public" if q.model_dump() == chat_web.public_question() else "no_script"
+            )
+            raise _Stop("invalid_case", clarification=reason)
         available = [a for _, a in choices]
         previous = self.reference.get("dialogue:answer:" + key, {})
         reuse = next((a for a in available if _sha(a) == previous.get("digest")), None)
@@ -576,10 +680,8 @@ class _Dialogue:
             and node == self.case.user.nodes[0]
             and self.waits == 1
             and len(card.questions) == 1
-            and not card.questions[0].options
-            and card.questions[0].allow_text
         ):
-            topic = _choice_alias(self.case.user, card.questions[0].text.strip())
+            topic = _choice_card(self.case.user, card.questions[0])
         answers = [self.clarify(node, q, staged, scripted_answer=topic) for q in card.questions]
         return ToolResponse(
             kind="answer",
@@ -727,12 +829,7 @@ class _Dialogue:
         for answer in answers:
             self.record("answer:" + answer["question"], answer | dict(command_id=cid))
             self.clarifications.append(dict(command_id=cid, digest=answer["digest"]))
-            self.answered.update(
-                q.strip()
-                for fact in self.case.user.facts
-                for q, _, a in (fact.partition("="),)
-                if _sha(q.strip()) == answer["text_digest"]
-            )
+            self.answered.add(answer["text_digest"])
             self.extra += int(answer["extra"])
 
     def turn(self, node):
@@ -775,7 +872,7 @@ class _Dialogue:
             run = self.chat.send(node.prompt, request, node_id=node.node_id)
         try:
             if halt := events.get("dialogue:halt:" + run):
-                raise _Stop(halt["reason"])
+                raise _Stop(halt["reason"], clarification=halt.get("clarification"))
             if self.revocation:
                 # The old card was already invalidated. Never toggle permissions or replay it again.
                 raise _Stop(
@@ -787,7 +884,10 @@ class _Dialogue:
             stop = None if prior.get("run_id") == run else self.wait(node, run)
         except _Stop as exc:
             stop = str(exc)
-            self.record("halt:" + run, dict(reason=stop))
+            halt = dict(reason=stop)
+            if exc.clarification:
+                halt["clarification"] = exc.clarification
+            self.record("halt:" + run, halt)
             page = self.chat.page(run)
             if "cancel" in (page.get("chat_runtime") or {}).get("allowed_actions", []):
                 self.chat.cancel(run, _digest([run, "stop"]))
