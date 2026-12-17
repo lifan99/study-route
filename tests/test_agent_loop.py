@@ -3,6 +3,7 @@
 import json
 from contextlib import closing
 
+import pytest
 from chat_activity_client import chat_client
 from native_chat import NativeScript
 from test_activity_runs import observed, submit
@@ -1424,3 +1425,441 @@ def test_recovered_repeated_binding_failure_cannot_start_a_third_request(tmp_pat
         assert len(script.requests) == 2
         assert recovered == initial
         assert service.finish(current, recovered)
+
+
+@pytest.mark.parametrize("required", [None, "配图", "按时间顺序", "讲义.md", "保存为成果.md"])
+def test_required_delivery_survives_replanning(tmp_path, required):
+    from test_goal_delivery import PLAN
+
+    pid, _, _ = setup(tmp_path, None)
+    prompt = "整理计划"
+    items = [PLAN]
+    if required:
+        prompt += "，" + required
+        kind = {"讲义.md": "file_slice", "保存为成果.md": "effect"}.get(required, "answer")
+        items.append(
+            dict(quote=required, kind=kind, check="create" if kind == "effect" else required)
+        )
+    script = NativeScript(
+        [
+            call("goals", "declare_goal", items=items),
+            call("plan", "update_plan", steps=["整理计划", "配图"]),
+            call("change", "update_plan", steps=["整理计划"]),
+            review("整理计划"),
+            review("整理计划"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("replan", prompt))
+        page = observed(client, run, "completed")
+        text = output(client, run)["text"]
+    assert facts(script.requests[3])["items"] == items
+    if not required:
+        assert not page.get("reason") and "周二" in text and len(script.requests) == 4
+        return
+    assert page["reason"] == "partial" and "周二" not in text
+    if kind == "effect":
+        assert len(script.requests) == 4 and not page["chat_runtime"].get("effects")
+    else:
+        assert len(script.requests) == 5 and facts(script.requests[-1])["missing"] == [required]
+        if kind == "answer":
+            assert "第 2 项的文字答复" in text and required not in text and "无需" in text
+        else:
+            assert "文件" in text and required not in text
+
+
+@pytest.mark.parametrize("settled", [True, False])
+def test_repair_only_unfinished_item(tmp_path, settled):
+    from test_goal_delivery import APPEND, ORIGINAL, PLAN
+    from test_group_execution import charges
+    from test_tool_effects import choice as approve
+    from test_workspace_files import item, seed
+
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, "笔记.md", "起点")
+    script = NativeScript(
+        [
+            call("goals", "declare_goal", items=[APPEND, PLAN]),
+            append("first"),
+            review("追加一行", missing=["追加", "计划", "整理计划"]),
+            review("追加一行", "整理计划") if settled else review("追加一行", missing=["计划"]),
+            review("追加一行", "整理计划"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("unfinished", ORIGINAL))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        client.post(run + "/tool-response", json=approve(card)).raise_for_status()
+        page = observed(client, run, "completed")
+        text = output(client, run)["text"]
+        assert client.get(item(pid, fid, 2)).raise_for_status().text == "起点增加"
+        assert len(page["chat_runtime"]["effects"]) == 1
+    assert facts(script.requests[3])["missing"] == ["整理计划"]
+    assert len(script.requests) == 4 and [len(group) for group in charges(tmp_path)] == [1]
+    assert page.get("reason") == (None if settled else "partial")
+    assert ("周二" in text) == settled
+    if not settled:
+        assert "第 2 项的文字答复" in text and "整理计划" not in text and "回执" in text
+    with closing(connect(tmp_path)) as db:
+        assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("remaining", [["教材", "计划"], ["整理计划"], ["整理计划", "另列时间"]])
+def test_stalled_item_after_reordered_review_and_restart(tmp_path, remaining):
+    from test_group_execution import charges
+    from test_tool_waits import ask, reply
+
+    pid, _, _ = setup(tmp_path, None)
+    script = NativeScript(
+        [
+            review("开始", missing=["整理计划", "选择教材"]),
+            call("ask", "ask_user", **ask()["arguments"]),
+            review("开始", missing=remaining),
+            review("开始", missing=["选择教材"]),
+            review("开始", "整理计划", "选择教材", "另列时间"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("same-task", "开始整理计划，选择教材，另列时间"))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert [len(group) for group in charges(tmp_path)] == [1]
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        resume(tmp_path, pid)
+        client.post(run + "/tool-response", json=reply(card)).raise_for_status()
+        page = observed(client, run, "completed")
+    assert page["reason"] == "partial"
+    assert facts(script.requests[2])["missing"] == ["整理计划", "选择教材"]
+    if "另列时间" in remaining:
+        assert facts(script.requests[3])["missing"] == ["另列时间"]
+        assert len(script.requests) == 4 and len(charges(tmp_path)) == 2
+    else:
+        assert len(script.requests) == 3 and len(charges(tmp_path)) == 1
+
+
+def test_stalled_item_keeps_plan_paused_until_relevant_progress(tmp_path):
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    a, b = [seed(tmp_path, pid, key + ".md", "内容" + key) for key in "AB"]
+    script = NativeScript(
+        [
+            call(
+                "declare",
+                "declare_goal",
+                items=[dict(quote="B.md", kind="file_slice", check="B.md")],
+            ),
+            call("first", "update_plan", steps=["阅读全文", "解释"]),
+            call("second", "update_plan", steps=["通读全文", "解释内容"]),
+            call("other", "read_file", file_id=a, version=1),
+            call("target", "read_file", file_id=b, version=1),
+            review("B.md"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("relevant", "通读 B.md 再解释"))
+        observed(client, run, "completed")
+    offered = [
+        {t["function"]["name"] for t in request.get("tools", ())} for request in script.requests
+    ]
+    assert "update_plan" not in offered[3] and "update_plan" not in offered[4]
+    assert "update_plan" in offered[5]
+
+
+def test_stalled_item_stops_without_an_independent_target(tmp_path):
+    from test_group_execution import batch, charges, reads
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    a, b = [seed(tmp_path, pid, k + ".md", "内容" + k) for k in "AB"]
+    goals = [dict(quote=q, kind="file_slice", check=q) for q in ("A.md", "B.md")]
+    script = NativeScript(
+        [
+            batch(
+                call("declare", "declare_goal", items=goals),
+                call("done", "read_file", file_id=b, version=1),
+            ),
+            call("miss", "read_file", file_id=a),
+            call("again", "read_file", file_id=a, version=-1),
+            answer("不应再问"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("last-stall", "读 A.md 和 B.md"))
+        assert observed(client, run, "completed")["reason"] == "partial"
+    assert len(script.requests) == 3 and len(charges(tmp_path)) == 1
+    assert reads(tmp_path) == [("read.1", b)]
+
+
+def test_stalled_item_substring_can_be_an_independent_requirement(tmp_path):
+    from test_group_execution import charges
+
+    pid, _, _ = setup(tmp_path, None)
+    items = [dict(quote=q, kind="answer", check="回答") for q in ("计划", "复习计划")]
+    script = NativeScript(
+        [
+            call("declare", "declare_goal", items=items),
+            review("复习计划"),
+            review("计划"),
+            review("计划", "复习计划"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("two", "先说明计划，再给出复习计划"))
+        page = observed(client, run, "completed")
+    assert not page.get("reason")
+    assert [facts(r)["missing"] for r in script.requests[2:]] == [["计划"], ["复习计划"]]
+    assert len(charges(tmp_path)) == 2
+
+
+def test_stalled_item_all_reads_exhausted_together(tmp_path):
+    from test_group_execution import batch, charges, reads
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    a, b = [seed(tmp_path, pid, k + ".md", "内容" + k) for k in "AB"]
+    goals = [dict(quote=q, kind="file_slice", check=q) for q in ("A.md", "B.md")]
+    script = NativeScript(
+        [
+            batch(
+                call("declare", "declare_goal", items=goals),
+                call("a1", "read_file", file_id=a),
+                call("b1", "read_file", file_id=b),
+            ),
+            batch(call("b2", "read_file", file_id=b), call("a2", "read_file", file_id=a)),
+            answer("不应再问"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("all", "读 A.md 和 B.md"))
+        assert observed(client, run, "completed")["reason"] == "partial"
+    assert len(script.requests) == 2 and not reads(tmp_path)
+    assert [len(group) for group in charges(tmp_path)] == [2]
+
+
+def test_stalled_item_same_operation_on_another_file_is_still_pending(tmp_path):
+    from test_group_execution import batch, charges
+    from test_tool_effects import choice as approve
+    from test_workspace_files import item, seed
+
+    pid, _, _ = setup(tmp_path, None)
+    a, b, c = [seed(tmp_path, pid, k + ".md", "内容" + k) for k in "ABC"]
+    goals = [
+        dict(quote="追加到A.md", kind="effect", check="append"),
+        dict(quote="追加到B.md", kind="effect", check="append"),
+        dict(quote="C.md", kind="file_slice", check="C.md"),
+    ]
+    script = NativeScript(
+        [
+            batch(
+                call("declare", "declare_goal", items=goals),
+                call("a", "write_file", operation="append", path="A.md", content="甲"),
+            ),
+            call("c1", "read_file", file_id=c),
+            call("c2", "read_file", file_id=c),
+            call("b", "write_file", operation="append", path="B.md", content="乙"),
+            review("追加到A.md", "追加到B.md", missing=["C.md"]),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("write-two", "追加到A.md，追加到B.md，核对 C.md"))
+        for target in ("A.md", "B.md"):
+            card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+            assert card["preview"]["target"] == target
+            response = approve(card) | {"command_id": target[0]}
+            client.post(run + "/tool-response", json=response).raise_for_status()
+        page = observed(client, run, "completed")
+        assert page["reason"] == "partial" and len(page["chat_runtime"]["effects"]) == 2
+        assert client.get(item(pid, a, 2)).text == "内容A甲"
+        assert client.get(item(pid, b, 2)).text == "内容B乙"
+    assert len(script.requests) == 5 and len(charges(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("repeat", ["same_read", "invalid_arguments", "unrelated_file", "stuck"])
+def test_stalled_item_completed_file_never_blocks_its_sibling(tmp_path, repeat):
+    from test_group_execution import batch, charges, reads
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    a, b = [seed(tmp_path, pid, k + ".md", "内容" + k) for k in "AB"]
+    goals = [dict(quote=q, kind="file_slice", check=q) for q in ("A.md", "B.md")]
+    target = seed(tmp_path, pid, "C.md", "丙") if repeat == "unrelated_file" else a
+    args = {} if repeat in {"invalid_arguments", "unrelated_file"} else {"version": 1}
+    script = NativeScript(
+        [
+            batch(
+                call("declare", "declare_goal", items=goals),
+                call("a", "read_file", file_id=a, version=1),
+            ),
+            call("a2", "read_file", file_id=target, **args),
+            call("a3", "read_file", file_id=target, **args),
+            *([call("a4", "read_file", file_id=a, **args)] if repeat == "stuck" else []),
+            call("b", "read_file", file_id=b, version=1),
+            review("A.md", "B.md"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("remaining", "读 A.md 和 B.md"))
+        observed(client, run, "completed")
+    assert [len(group) for group in charges(tmp_path)] == [1]
+    if repeat == "unrelated_file":
+        # Resolving B privately is not permission to disclose its identity.
+        assert b not in json.dumps(script.requests[3])
+    if repeat == "stuck":
+        assert len(script.requests) == 4 and reads(tmp_path) == [("read.1", a)]
+    else:
+        assert reads(tmp_path) == [("read.1", a), ("read.2", b)]
+        assert len(script.requests) == 5
+
+
+def test_stalled_item_overlapping_missing_sets_restore_only_the_last_charge(tmp_path):
+    from test_group_execution import charges
+    from test_tool_waits import ask, reply
+
+    pid, _, _ = setup(tmp_path, None)
+    script = NativeScript(
+        [
+            review("开始", missing=["整理计划"]),
+            review("开始", missing=["选择教材", "整理计划"]),
+            call("question", "ask_user", **ask()["arguments"]),
+            review("开始", missing=["选择教材"]),
+            review("开始", "整理计划", "选择教材"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("overlap", "开始整理计划，选择教材"))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        before = charges(tmp_path)
+        assert [len(group) for group in before] == [1, 1]
+        assert [facts(r)["missing"] for r in script.requests[1:]] == [["整理计划"], ["选择教材"]]
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        resume(tmp_path, pid)
+        client.post(run + "/tool-response", json=reply(card)).raise_for_status()
+        assert observed(client, run, "completed")["reason"] == "partial"
+    assert charges(tmp_path) == before and len(script.requests) == 4
+    assert facts(script.requests[-1])["missing"] == ["选择教材"]
+
+
+@pytest.mark.parametrize("independent", [False, True])
+def test_stalled_item_excerpt_positions_after_takeover(tmp_path, independent):
+    from test_group_execution import charges
+    from test_tool_waits import ask, reply
+
+    pid, _, _ = setup(tmp_path, None)
+    prompt = "开始整理甲计划，整理乙计划" + ("，再列计划" if independent else "")
+    script = NativeScript(
+        [
+            review("开始", missing=["整理甲计划", "整理乙计划"]),
+            call("ask", "ask_user", **ask()["arguments"]),
+            review("开始", missing=["计划"]),
+            review("开始", "计划"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("positions", prompt))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        spent = charges(tmp_path)
+        assert [len(group) for group in spent] == [1]
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        resume(tmp_path, pid)
+        client.post(run + "/tool-response", json=reply(card)).raise_for_status()
+        page = observed(client, run, "completed")
+    if independent:
+        assert len(script.requests) == 4 and len(charges(tmp_path)) == 2
+        assert facts(script.requests[-1])["missing"] == ["计划"]
+    else:
+        assert len(script.requests) == 3 and charges(tmp_path) == spent
+        assert page["reason"] == "partial"
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_repair_only_unfinished_reads(tmp_path, complete):
+    from test_group_execution import charges, reads
+    from test_workspace_files import seed
+
+    pid, _, _ = setup(tmp_path, None)
+    a, b = [seed(tmp_path, pid, k + ".md", "内容" + k) for k in "AB"]
+    paths = ["A.md", "B.md"]
+    goals = [dict(quote=q, kind="file_slice", check=q) for q in paths]
+    script = NativeScript(
+        [
+            call("declare", "declare_goal", items=goals),
+            review(missing=paths),
+            call("a", "read_file", file_id=a, version=1, limit=10 if complete else 1),
+            call("b", "read_file", file_id=b, version=1),
+            review(*paths),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("pending-reads", "通读 A.md 和 B.md"))
+        observed(client, run, "completed")
+    assert facts(script.requests[2])["missing"] == paths
+    assert facts(script.requests[3])["missing"] == (["B.md"] if complete else paths)
+    assert reads(tmp_path) == [("read.1", a), ("read.2", b)]
+    assert [len(group) for group in charges(tmp_path)] == [1]
+
+
+@pytest.mark.parametrize(
+    "quote,operation,other_tool",
+    [
+        ("追加到B.md", "append", False),
+        ("删除文件B.md", "delete", False),
+        ("删除记忆B.md", "delete", True),
+    ],
+)
+def test_stalled_item_disabled_write_checks_remaining_area(tmp_path, quote, operation, other_tool):
+    from test_group_execution import batch, charges, reads
+    from test_workspace_files import item, seed
+
+    pid, _, _ = setup(tmp_path, None)
+    a, b = [seed(tmp_path, pid, k + ".md", "内容" + k) for k in "AB"]
+    goals = [
+        dict(quote="A.md", kind="file_slice", check="A.md"),
+        dict(quote=quote, kind="effect", check=operation),
+    ]
+    script = NativeScript(
+        [
+            batch(
+                call("declare", "declare_goal", items=goals),
+                call("done", "read_file", file_id=a, version=1),
+            ),
+            call("bad", "write_file", operation="append", path="B.md"),
+            call("again", "write_file", path="B.md", content="乙"),
+            answer("暂未完成"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("write-disabled", "通读 A.md，" + quote, memory=True))
+        page = observed(client, run, "completed")
+        assert client.get(item(pid, b)).raise_for_status().text == "内容B"
+        assert page["reason"] == "partial" and not page["chat_runtime"].get("effects")
+    assert reads(tmp_path) == [("read.1", a)]
+    assert len(script.requests) == (4 if other_tool else 3)
+    assert len(charges(tmp_path)) == 1
+    assert all("required_effects" not in facts(request) for request in script.requests)
+    if other_tool:
+        offered = {t["function"]["name"] for t in script.requests[-1]["tools"]}
+        assert "write_file" not in offered and "write_memory" in offered
+
+
+def test_gap_labels_follow_user_order_without_copying_quotes(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    items = [
+        dict(quote="整理计划", kind="answer", check="安排"),
+        dict(quote="讲义.md", kind="file_slice", check="讲义.md"),
+        dict(quote="介绍", kind="answer", check="概况"),
+    ]
+    missing = ["整理计划", "讲义.md"]
+    script = NativeScript(
+        [
+            call("goals", "declare_goal", items=items),
+            review("介绍", missing=missing),
+            review("介绍", missing=missing),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("order", "先介绍，通读讲义.md，再整理计划"))
+        assert observed(client, run, "completed")["reason"] == "partial"
+        text = output(client, run)["text"]
+    assert len(script.requests) == 3 and facts(script.requests[-1])["missing"] == missing
+    assert "第 2 项的文件内容核对、第 3 项的文字答复" in text
+    assert not any(q in text for q in missing)

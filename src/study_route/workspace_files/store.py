@@ -95,6 +95,18 @@ def scoped_file_id(db, scope, file_id):
     return row[0] if row else None
 
 
+def scoped_file_ids(db, scope, paths):
+    """Resolve declared paths together, without reading any file or listing siblings."""
+    require_access(db, scope)
+    return dict(
+        db.execute(
+            """SELECT path,file_id FROM workspace_files
+               WHERE project_id=? AND seq<=? AND path IN (SELECT value FROM json_each(?))""",
+            (scope.pid, scope.files["through"], json.dumps(tuple(paths))),
+        )
+    )
+
+
 def _read(db, row):
     try:
         with paths.directory(db, row["project_id"]) as folder:

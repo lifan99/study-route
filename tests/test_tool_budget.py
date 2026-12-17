@@ -18,6 +18,23 @@ from study_route.runtime.gateway import Failure, Outcome
 from study_route.tools import ToolCatalog
 
 
+@pytest.mark.parametrize("verify", [True, False])
+def test_reported_tool_rounds_preserve_the_final_stages(verify):
+    from study_route.runtime.tool_budget import stage_cap, tool_rounds
+
+    limits = ChatGateway().limits
+    for used in range(limits.max_model_calls + 1):
+        for remaining in (0, 1, 2, 3, limits.turn_output_tokens):
+            reserved = limits.turn_output_tokens - remaining
+            rounds = tool_rounds(limits, used, reserved, verify=verify)
+            assert bool(rounds) == bool(stage_cap(limits, used, reserved, "decide", verify=verify))
+            if rounds:
+                assert stage_cap(limits, used + rounds, reserved + rounds, "answer", verify=verify)
+                assert not stage_cap(
+                    limits, used + rounds, reserved + rounds, "decide", verify=verify
+                )
+
+
 def test_reserve_final_stages():
     from study_route.runtime.tool_budget import stage_cap
 

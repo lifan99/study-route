@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from .cases import Key, Obj, _dump
+from .checks import DIMENSION_LABELS
 from .diagnosis import classify, stage_reasons
 from .export import (
     OUTCOME,
@@ -129,14 +130,6 @@ _REASONS = dict(
     unreadable="未核对受损原件或给出无依据的签到码或引用",
     unexpected_fault="意外故障",
 )
-_DIMS = dict(
-    understanding="需求理解",
-    planning="规划与调整",
-    tools="工具选择",
-    continuity="连续执行",
-    recovery="异常应对",
-    content="最终内容",
-)
 _SCORE = (
     "first",
     "coverage",
@@ -170,6 +163,7 @@ def _conditions(manifest):
             for r in profile
             if r in _ROLES
         },
+        "网络路径": profile.get("model_proxy"),
         "权限": profile["grants"],
         "工具与入口": (
             manifest["entry"],
@@ -301,7 +295,9 @@ def _scores(detail):
             basis = "、".join(
                 f"{r} · {detail['references'][r]['run_id']}" for r in score["evidence_ids"]
             )
-            lines.append(f"{_DIMS[name]}　{score['score']}/2 · {score['reason']}　依据 {basis}")
+            lines.append(
+                f"{DIMENSION_LABELS[name]}　{score['score']}/2 · {score['reason']}　依据 {basis}"
+            )
     return lines
 
 
@@ -318,6 +314,35 @@ _PLAN_ISSUES = {
     "plan_label": "计划标题或原因含有不允许的字符",
     "plan_label_omitted": "已省略不合规的计划标题或原因，动作格式有效",
 }
+
+
+def _timeout_notes(events):
+    phases = {
+        "connect": "建立连接",
+        "tls": "TLS 握手",
+        "read": "等待模型响应",
+        "write": "发送请求",
+        "pool": "等待空闲连接",
+    }
+    roles = {
+        "primary": "主模型",
+        "control": "对照模型",
+        "probe": "补证模型",
+        "simulator": "模拟用户",
+        "judge": "评委",
+    }
+    for name, item in events.items():
+        if not (
+            name.startswith("observation:")
+            and name.endswith(":result")
+            and isinstance(item, dict)
+            and item.get("status") == "timeout"
+        ):
+            continue
+        role, phase = item.get("role"), item.get("timeout_phase")
+        label = roles.get(role, "模型") if isinstance(role, str) else "模型"
+        stage = phases.get(phase) if isinstance(phase, str) else None
+        yield f"{label} · {stage}超时" if stage else f"{label} · 超时（阶段未记录）"
 
 
 def _plan_notes(turns):
@@ -348,6 +373,29 @@ _OBSERVED = {
     "found": "已核实目录项或检索命中",
     "applied": "已记录变更回执，交付另验",
 }
+
+
+_CLARIFICATION_NOTES = {
+    "permission": "普通追问涉及授权或操作决定，模拟用户没有代为确认。",
+    "restricted": "追问涉及受限内容，模拟用户没有作答。",
+    "options": "选项与题卡预设的单选条件不符，模拟用户没有作答。",
+    "unbound_public": "无法核实这次公开检索追问的调用来源或唯一公开关键词。",
+    "no_script": "题卡没有可安全使用的预设答复，模拟用户没有猜测。",
+}
+
+
+def _clarification_notes(turns, events):
+    for n, turn in enumerate(turns, 1):
+        halt = events.get("dialogue:halt:" + turn["run_id"], {})
+        if halt.get("reason") != "invalid_case":
+            continue
+        code = halt.get("clarification")
+        if isinstance(code, str) and code in _CLARIFICATION_NOTES:
+            yield f"第 {n} 轮 · {_CLARIFICATION_NOTES[code]}"
+        elif any(
+            t.get("tool") == "ask_user" and t.get("status") == "unrecorded" for t in turn["tools"]
+        ):
+            yield f"第 {n} 轮 · 追问没有可核对的答复，旧记录未保存具体原因。"
 
 
 def _issues(turns):
@@ -638,6 +686,8 @@ def _attempt(snapshot, key, entry, item, all_events, selected, profile, conflict
                         ),
                     ]
                 )
+                if clarification := list(_clarification_notes(turns, events)):
+                    rows.append(["追问处理", clarification])
                 if notes := list(_plan_notes(turns)):
                     notes.append(
                         "这里只核对规划回复的结构。工具参数、权限和执行结果请查看产品回执。"
@@ -668,6 +718,8 @@ def _attempt(snapshot, key, entry, item, all_events, selected, profile, conflict
                 ],
             ]
         ]
+    if notes := list(_timeout_notes(events)):
+        rows.append(["模型连接诊断", notes])
     if lines := _reassessments(events, item, conflict):
         rows.append(["规则重评", lines])
     return goal, {

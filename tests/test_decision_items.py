@@ -543,3 +543,23 @@ def test_interrupted_dispatch_marks_invalidation_without_replay(task, external):
         with pytest.raises(Failure):
             ex.bind_item("plan.0", 1, child(1, slot="read.1", state="bound"))
     assert starts == [True]
+
+
+def test_completion_repair_marker():
+    from study_route.runtime import decision_items
+
+    marker = HEADER | dict(answer_error="completion", window_digest="a" * 64)
+    assert decision_items.items(marker) == ()
+    for damage in (
+        dict(draft={}),
+        dict(native_id="again"),
+        dict(items=[pending(0)]),
+        dict(proposal_error="completion"),
+        dict(answer_error="unknown"),
+        dict(window_digest="G" * 64),
+        dict(window_digest="bad"),
+    ):
+        with pytest.raises(Failure, match="model_output_invalid"):
+            decision_items.items(marker | damage)
+    with pytest.raises(Failure, match="model_output_invalid"):
+        decision_items.items(HEADER | dict(proposal_error="completion"))

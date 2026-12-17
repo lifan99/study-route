@@ -1,5 +1,6 @@
 """Evidence checks for the proposed answer. No storage, dispatch or authorization."""
 
+import re
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
@@ -29,6 +30,7 @@ class Review(BaseModel):
 class Decision:
     state: Literal["complete", "continue", "partial", "wait"]
     missing: tuple[str, ...] = ()
+    reason: str | None = None
 
 
 def directory_complete(facts: tuple[ToolFact, ...], name: str) -> bool:
@@ -111,14 +113,26 @@ def _matches(required, fact):
     )
 
 
-def _effects_confirmed(goal, facts):
-    """Revalidate old results separately. Only an explicit retention can use an old write."""
+def _declares_action(item, request, receipt):
+    if item["check"] != request["operation"] and (
+        not receipt or item["check"] != receipt["operation"]
+    ):
+        return False
+    # Declarations are verbatim spans. The host strips sentence endings when
+    # extracting a request. Normalize only for matching, never for authorization.
+    quote = item["quote"].rstrip("。！! ").strip()
+    action = request["quote"].rstrip("。！! ").strip()
+    return bool(quote and action and (quote in action or action in quote))
+
+
+def _effect_links(goal, facts):
+    """Match host requests to current receipts before considering the model's labels."""
     revision = goal.get("revision", 1)
     receipts = goal.get("effects", ())
     # A declined draft is not an applied effect. Match every decision once
     # to the private, live proof for this revision, never to an assertion of success.
     if goal.get("declined", {}) is None:
-        return False
+        return None
     declined = {"declined:" + eid: indices for eid, indices in goal.get("declined", {}).items()}
     closed = []
     writes = []
@@ -127,49 +141,222 @@ def _effects_confirmed(goal, facts):
             continue
         if f.status == "rejected":
             if f.complete or f.data or len(f.refs) != 1 or f.refs[0] not in declined:
-                return False
+                return None
             closed.append(declined.pop(f.refs[0]))
         else:
             writes.append(f)
     if declined:
-        return False
+        return None
     if any(not any(_matches(e, f) for e in receipts) for f in writes):
-        return False
+        return None
     verified = [e for e in receipts if any(_matches(e, f) for f in writes)]
     if any(e["revision"] == revision and e not in verified for e in receipts):
-        return False
+        return None
     # A receipt can satisfy a host constraint and its corresponding declaration,
     # never two independent constraints or two independent declarations.
+    pending = []
     matched = []
     for index, request in enumerate(goal.get("required_effects", ())):
         candidates = [e for e in verified if e["effect_id"] in request["candidates"]]
         if not candidates:
             alternatives = [indices for indices in closed if index in indices]
-            if len(alternatives) != 1:
-                return False
-            closed.remove(alternatives[0])
+            if request["candidates"] or len(alternatives) > 1:
+                return None
+            if alternatives:
+                closed.remove(alternatives[0])
+            else:
+                pending.append(request)
+                matched.append((request, None))
             continue
         if len(candidates) != 1:
-            return False
+            return None
         receipt = candidates[0]
         verified.remove(receipt)
         matched.append((request, receipt))
+    # An unmatched receipt may be the very operation reported as missing.
+    if pending and (verified or goal.get("declined")):
+        return None
+    return tuple(pending), matched
+
+
+def pending_effects(goal, facts) -> tuple[dict, ...] | None:
+    """Unattempted requests only. None means an operation could not be reconciled."""
+    links = _effect_links(goal, facts)
+    if links is None:
+        return None
+    pending, matched = links
     for item in goal.get("items", ()):
         if item["kind"] != "effect":
             continue
-        pair = next(
-            (
-                (r, e)
-                for r, e in matched
-                if item["check"] in (r["operation"], e["operation"])
-                and (r["quote"] in item["quote"] or item["quote"] in r["quote"])
-            ),
-            None,
-        )
+        pair = next(((r, e) for r, e in matched if _declares_action(item, r, e)), None)
         if pair is None:
-            return False
+            return None
         matched.remove(pair)
-    return True
+    return pending
+
+
+def applied_file(goal: dict, facts: tuple[ToolFact, ...]) -> dict | None:
+    """Single live file receipt for this revision, independent of semantic completion."""
+    if (
+        not _available(goal)
+        or goal.get("needs_input")
+        or goal.get("declined")
+        or len(goal.get("effects", ())) != 1
+        or len(goal.get("required_effects", ())) > 1
+        or any(f.kind == "wait" for f in facts)
+    ):
+        return None
+    effect = goal["effects"][0]
+    if (
+        effect["revision"] != goal["revision"]
+        or effect["area"] != "file"
+        or effect["operation"] not in ("create", "append", "overwrite")
+        or (
+            goal.get("required_effects")
+            and goal["required_effects"][0]["candidates"] != [effect["effect_id"]]
+        )
+    ):
+        return None
+    links = _effect_links(goal, facts)
+    if links is None or links[0]:
+        return None
+    return effect
+
+
+def created_file(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:
+    """One matched creation proves the save, never the contents of the file."""
+    effect = applied_file(goal, facts)
+    if (
+        effect
+        and effect["operation"] == "create"
+        and goal.get("required_effects")
+        and pending_effects(goal, facts) == ()
+    ):
+        return effect["target"]
+    return None
+
+
+def saved_answer_blocker(goal: dict, facts: tuple[ToolFact, ...], draft: dict) -> str | None:
+    """None permits independent source review only. Never log a draft or its quotes."""
+    effect = applied_file(goal, facts)
+    if not effect or effect["operation"] != "create" or not goal.get("required_effects"):
+        return "effect_unproven"
+    if draft.get("kind") != "answer" or draft.get("partial"):
+        return "answer_incomplete"
+    if not draft.get("citations"):
+        return "citations_missing"
+    if goal["current"] != goal["original"] or "directory" in goal:
+        return "goal_mismatch"
+    (request,) = goal["required_effects"]
+    if (
+        request["operation"] != "create"
+        or effect["target"] not in request["quote"]
+        or request["quote"] not in goal["current"]
+    ):
+        return "target_mismatch"
+    items = goal.get("items", ())
+    actions = [i for i in items if i["kind"] != "answer"]
+    if actions:
+        if len(actions) != 1 or actions[0]["kind"] != "effect":
+            return "extra_obligation"
+        # A shorter verbatim span must still identify the complete, unique target
+        # in this save clause. A generic verb or a comparison never suffices.
+        quote = actions[0]["quote"].rstrip("。！! ").strip()
+        if quote != request["quote"] and not (
+            effect["target"] in quote and matches_action(goal["current"], request, quote)
+        ):
+            return "declaration_mismatch"
+    try:
+        review = Review.model_validate(draft.get("review"))
+    except ValidationError:
+        return "review_invalid"
+    if review.revision != goal["revision"]:
+        return "review_stale"
+    expected = {i["quote"] for i in items} or {goal["current"]}
+    if (
+        len(review.items) != len(expected)
+        or {i.quote for i in review.items if i.status == "done"} != expected
+        or any(q in goal["current"] for q in review.missing)
+    ):
+        return "review_incomplete"
+    return None
+
+
+@dataclass(frozen=True)
+class LiteralEdit:
+    line: str
+    append: bool
+    unique: bool = False
+    final_newline: bool = False
+
+    def matches(self, delta: str, published: str) -> bool:
+        if not self.append:
+            return published == delta == self.line
+        if not delta or not published.endswith(delta):
+            return False
+        original = published[: -len(delta)]
+        # Append may need a separator before the requested line.
+        expected = self.line if not original or original.endswith("\n") else "\n" + self.line
+        if delta != expected + "\n" and (self.final_newline or delta != expected):
+            return False
+        return not self.unique or self.line not in original.splitlines()
+
+
+def literal_edit(prompt: str, operation: str, path: str) -> LiteralEdit | None:
+    """Exact user-supplied text for a single edit. Never infer it from a model proposal."""
+    name = re.escape(path)
+    target = rf"(?:《{name}》|{name})"
+    content = r'(?:“([^“”\r\n]+)”|"([^"\r\n]+)")'
+    if operation == "create":
+        instruction = (
+            rf"(?:新建|创建|保存为)\s*{target}\s*[，,]\s*"
+            rf"(?:文件)?(?:内容|正文)(?:就|只)?(?:写|为|是|放)\s*{content}"
+        )
+    elif operation == "append":
+        instruction = (
+            rf"(?:在\s*{target}\s*(?:的)?(?:末尾|结尾)|向\s*{target}\s*)"
+            rf"(?:只)?(?:追加|添加|加|新增)一行\s*{content}"
+            r"(?P<unique>[，,]\s*(?:不要|别|不)重复(?:前面|已有|原有)(?:的)?内容)?"
+            r"(?P<final_newline>[，,]\s*(?:最后|末尾|结尾)?保留换行(?:符)?)?"
+        )
+    else:
+        return None
+    match = re.fullmatch(rf"(?:请)?(?:帮我)?{instruction}[。！!]?", prompt.strip())
+    if match and (line := match[1] or match[2]).strip():
+        if operation == "create":
+            return LiteralEdit(line, append=False)
+        return LiteralEdit(
+            line,
+            append=True,
+            unique=bool(match["unique"]),
+            final_newline=bool(match["final_newline"]),
+        )
+    return None
+
+
+def receipt_text(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:
+    """A named deletion has no body to verify. A write never proves its contents."""
+    required = goal.get("required_effects")
+    if (
+        not _available(goal)
+        or not required
+        or goal.get("needs_input")
+        or goal.get("declined")
+        or "directory" in goal
+        or any(item["kind"] != "effect" for item in goal.get("items", ()))
+        or any(f.kind == "wait" for f in facts)
+        or pending_effects(goal, facts) != ()
+    ):
+        return None
+    # Only the host's matched clauses can account for the current request.
+    # An omitted method or follow-up still leaves words outside those clauses.
+    remaining = goal.get("current", goal["original"]).strip()
+    for request in required:
+        quote = request["quote"]
+        if request["operation"] != "delete" or not remaining.startswith(quote):
+            return None
+        remaining = remaining[len(quote) :].lstrip(" ，。；、,;\n！!")
+    return None if remaining else "已按要求完成操作。"
 
 
 def _file_complete(item, facts):
@@ -219,6 +406,18 @@ def _observed(item, facts):
     )
 
 
+def matches_action(current, request, quote):
+    """Match a unique omission only against the final action, not preceding comparisons."""
+    clause = re.split(r"[，。；,;\n]", request["quote"])[-1].strip()
+    quote = quote.rstrip("。！! ").strip()
+    return (
+        request["quote"] in current
+        and bool(quote)
+        and quote in clause
+        and current.find(quote) == current.rfind(quote)
+    )
+
+
 def assess(goal: dict, facts: tuple[ToolFact, ...], review: dict | None) -> Decision:
     """The host supplies the validated answer and live facts, never a plan's checkmarks."""
     partial = Decision("partial")
@@ -226,61 +425,98 @@ def assess(goal: dict, facts: tuple[ToolFact, ...], review: dict | None) -> Deci
         return partial
     if goal.get("needs_input") or any(f.kind == "wait" for f in facts):
         return Decision("wait")
+    # A missing or mismatched receipt must never lead to a second write or a
+    # new self-assessment. A request alone may still be waiting for input.
+    pending = pending_effects(goal, facts)
+    if (pending is None or (pending and goal.get("insufficient"))) and (
+        goal.get("effects")
+        or goal.get("declined", {}) is None
+        or any(f.kind == "effect" for f in facts)
+    ):
+        return Decision("partial", reason="effect_unproven")
     if goal.get("insufficient"):
         return partial if goal.get("corrected") or goal.get("exhausted") else Decision("continue")
-    if _requires_review(goal, facts) and review is None:
-        return partial
+
     items = goal.get("items", [])
     current = goal.get("current", goal["original"])
     missing = []
+    conclusions = {}
+    # A declined preview is closed, never an invitation to reassess the write.
+    unreported = partial if goal.get("declined") else Decision("partial", reason="review_missing")
+    invalid = partial if goal.get("declined") else Decision("partial", reason="review_invalid")
     if review is not None:
         try:
             checked = Review.model_validate(review)
         except ValidationError:
-            return partial
+            return invalid
         if checked.revision != goal.get("revision", 1):
-            return partial
+            return invalid
         if any(q not in current for q in checked.missing):
             return Decision("wait")
         conclusions = {x.quote: x.status for x in checked.items}
         if len(conclusions) != len(checked.items) or any(q not in current for q in conclusions):
-            return partial
+            return invalid
         if "wait" in conclusions.values():
             return Decision("wait")
         if "partial" in conclusions.values():
             return partial
-        if not items and not conclusions and not checked.missing:
-            return partial
         missing.extend(q for q, status in conclusions.items() if status == "missing")
         missing.extend(checked.missing)
-        missing.extend(item["quote"] for item in items if item["quote"] not in conclusions)
+    # Never infer permission to retry from a missing receipt. The model must
+    # explicitly identify each open clause, with no ambiguity about its target.
+    if pending is None or any(
+        not any(matches_action(current, request, q) for q in missing) for request in pending
+    ):
+        return Decision("partial", reason="effect_unproven")
+    if review is None and _requires_review(goal, facts):
+        return unreported
+    if review is not None and not items and not conclusions and not missing:
+        return unreported
 
-    # A lost or changed effect needs reconciliation, never another write proposal.
-    if not _effects_confirmed(goal, facts):
-        return partial
+    needs_review = False
     if "directory" in goal and not directory_complete(facts, goal["directory"]):
         missing.append(current)
-    # A verified handoff delivers exactly one local entry, never a submitted answer.
     handoffs = dict(goal.get("handoffs", {}))
     for item in items:
-        if item["kind"] == "learning":
+        kind, quote = item["kind"], item["quote"]
+        omitted = quote not in conclusions
+        if kind == "learning":
             refs = handoffs.pop(item["check"], None)
             if not refs or not any(
-                f.kind == item["kind"] and f.status == "ok" and f.complete and f.refs == tuple(refs)
+                f.kind == kind and f.status == "ok" and f.complete and f.refs == tuple(refs)
                 for f in facts
             ):
-                return partial
+                return Decision("partial", reason="evidence_gap")
+        elif kind == "answer":
+            if omitted:
+                missing.append(quote)
             continue
-        if item["kind"] not in ("answer", "effect") and not _observed(item, facts):
-            if item["quote"] not in missing and item["kind"] != "directory":
-                # A claim of a completed read without matching coverage is unverifiable.
-                return partial
-            missing.append(item["quote"])
+        elif kind != "effect" and not _observed(item, facts):
+            if not omitted and quote not in missing and kind != "directory":
+                return Decision("partial", reason="evidence_gap")
+            missing.append(quote)
+            continue
+        if omitted:
+            needs_review = True
     if missing:
+        # A declaration may span the whole task. Even the host's write request
+        # can include preceding comparison clauses. Only suppress a gap that
+        # points unambiguously to the final, confirmed action clause.
+        closed = [r for r in goal.get("required_effects", ()) if r not in pending]
+        remaining = tuple(
+            q
+            for q in dict.fromkeys(missing)
+            if not any(matches_action(current, r, q) for r in closed)
+        )
+        if not remaining:
+            return unreported
         return Decision(
             "partial" if goal.get("exhausted") or goal.get("corrected") else "continue",
-            tuple(dict.fromkeys(missing)),
+            remaining,
+            reason="work_missing",
         )
+    if needs_review:
+        return unreported
     if goal.get("compound") and not items:
         return partial
     if not goal.get("answer", "").strip() or goal.get("partial"):

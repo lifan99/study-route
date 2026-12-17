@@ -228,7 +228,7 @@ def definitions(
             name="web_fetch",
             version="1.0.0",
             channel="external",
-            description="读取公开网页正文。二选一填写用户本轮给出的完整 url，或搜索结果及已读页面中提供的 link_id。禁止拼接网址。返回网页编号和后续链接编号。",
+            description="读取公开网页正文。只填一项。url 用用户本轮要求读取的完整网址，link_id 用摘要 data.hits[].id 或正文 data.links[].id。禁止拼接网址。",
             parameters=PageRequest,
             visible=lambda view: view.may_fetch_web and view.web_authorized,
             normalize=_normalize,

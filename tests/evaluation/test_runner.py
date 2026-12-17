@@ -68,6 +68,7 @@ def test_preflight_without_secrets(cli):
     info = json.loads(p.stdout)
     assert (info["cases"], info["attempts"], info["sends"]) == (40, 50, 0)
     assert info["missing"] and not info["live_ready"]
+    assert info["model_connection"] == "offline"
     assert info["roles"]["primary"]["blocked"]["A01"]
     assert info["cost_micro_cny"] == [0, None]
     assert info["turns"] > 50 and info["requests"]["primary"] == 8 * info["turns"]
@@ -662,6 +663,108 @@ def test_preflight_blocks_unverifiable_peak_rates_and_reports_effective_timeout(
     for role in ("primary", "control", "probe"):
         assert valid["roles"][role]["effective_timeout_s"] == 60
     assert valid["roles"]["judge"]["effective_timeout_s"] == 25
+
+
+def test_worker_uses_pinned_proxy_once_and_never_discloses_credentials(root, monkeypatch):
+    """A refusing local proxy sees CONNECT only. No provider can be contacted."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    from evaluation.test_workflow import instrument_child
+
+    from evals.chat import Chat
+    from evals.dialogue import play
+    from evals.runner import smoke
+
+    seen = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_CONNECT(self):
+            seen.append(
+                (self.path, "authorization" in self.headers, "proxy-authorization" in self.headers)
+            )
+            self.send_error(502)
+
+    with HTTPServer(("127.0.0.1", 0), Proxy) as server:
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        item = smoke()
+        p = configured(item, endpoint="https://api.deepseek.com/v1")
+        p = p.model_copy(
+            update={
+                "model_proxy": endpoint,
+                "primary": p.primary.model_copy(update={"model": "deepseek-flash"}),
+            }
+        )
+        grants = tuple(g.model_copy(update={"recipient": p.recipient(g.role)}) for g in p.grants)
+        p = Profile.model_validate_json(p.model_copy(update={"grants": grants}).model_dump_json())
+        key = Key("SMOKE", "v1", "primary", 1)
+        from evals.preflight import inspect
+
+        info = inspect((item,), p, (key,), True, 1000000)
+        assert info["model_connection"] == "local_proxy" and info["sends"] == 0
+        assert endpoint not in json.dumps(info)
+        journal = Journal.create(root, freeze(p, (item,), (key,), True), 1000000)
+        monkeypatch.setenv("ONLY_FOR_TEST", "SYNTHETIC")
+        # Independent test fence, in addition to the normal worker egress audit.
+        instrument_child(
+            monkeypatch,
+            f"""
+import socket
+resolve=socket.getaddrinfo
+def local_only(host,port,*args,**kwargs):
+    if (host,port) != ("127.0.0.1",{server.server_port}):
+        raise PermissionError("not the test proxy")
+    return resolve(host,port,*args,**kwargs)
+socket.getaddrinfo=local_only
+""",
+        )
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with instance(journal, key, item, p) as app:
+                play(Chat(app, journal, key), item, None)
+        finally:
+            server.shutdown()
+            thread.join(5)
+    assert seen == [("api.deepseek.com:443", False, False)]
+    snap = journal.snapshot()
+    assert len(snap["calls"]) == 1 and snap["held"] > 0
+    assert "SYNTHETIC" not in str(snap)
+
+
+def test_worker_tls_timeout_is_visible_without_receipt_rewrite(root, monkeypatch, bank):
+    from evaluation.test_workflow import instrument_child
+
+    from evals.chat import Chat
+    from evals.dialogue import play
+    from evals.report import _view
+
+    item = next(c for c in bank if c.case_id == "A01")
+    p = configured(item)
+    key = Key(item.case_id, item.revision, "primary", 1)
+    j = Journal.create(root, freeze(p, (item,), (key,), True), 1000000)
+    j.put(key, "batch:suite", {"suite": "quick"})
+    monkeypatch.setenv("ONLY_FOR_TEST", "SYNTHETIC")
+    instrument_child(
+        monkeypatch,
+        """
+import httpx
+def handshake(self,request):
+    request.extensions["trace"]("connection.start_tls.started",{})
+    raise httpx.ConnectTimeout("SYNTHETIC")
+httpx.HTTPTransport.handle_request=handshake
+""",
+    )
+    with instance(j, key, item, p) as app:
+        (turn,) = play(Chat(app, j, key), item, None)
+        assert turn.responses[0]["timeout_phase"] == "tls"
+    snapshot = j.snapshot()
+    assert snapshot["held"] > 0 and len(snapshot["calls"]) == 1
+    assert "SYNTHETIC" not in str(snapshot)
+    assert "TLS 握手超时" in str(_view(snapshot, None))
 
 
 def test_live_admission_without_registration_has_no_call_even_before_clock(root, monkeypatch):

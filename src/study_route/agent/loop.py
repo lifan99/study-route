@@ -8,12 +8,13 @@ from study_route.activities import chat_turn, task_inputs, tool_steps
 from study_route.runtime import corrections, decision_items
 from study_route.runtime.contracts import StepInput
 from study_route.runtime.gateway import Execution, Failure, Outcome
-from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL, stage_cap
+from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL, stage_cap, tool_rounds
 from study_route.tools import BoundTool, ToolInputInvalid, ToolRejected, interaction_tools
 from study_route.tools.catalog import ToolFact
 
 from . import completion, group_execution
 from .chat_model import supports_native
+from .model_transport import model_connections
 from .native import NativeExchange
 
 
@@ -29,11 +30,59 @@ class Observation:
         return tool_steps.fact_observation(self.bound, self.fact)
 
 
+def _writer(request):
+    return "write_file" if request["area"] == "file" else "write_memory"
+
+
 def _limited():
     return Outcome(
         reply=dict(kind="general", text="目标尚未全部核实。已生效的操作请查看回执。", citations=[]),
         completion_reason="partial",
     )
+
+
+def _review_gap(window):
+    saved = completion.applied_file(window.snapshot, window.facts)
+    text = chat_turn.SAVED_UNVERIFIED if saved else "回答是否满足全部要求尚未核实。"
+    return Outcome(reply=dict(kind="general", text=text, citations=[]), completion_reason="partial")
+
+
+def _work_gap(window, missing):
+    """A saved reply can outlive today's permission to display a title."""
+    goal = window.snapshot
+    if not goal.get("original_allowed"):
+        return _limited()
+    if goal.get("declined"):
+        return Outcome(
+            reply=dict(
+                kind="general",
+                text="未执行你拒绝的操作，无需再次确认。",
+                citations=[],
+            ),
+            completion_reason="partial",
+            declined=goal["declined"],
+        )
+    pending = set(missing)
+    if any(quote not in goal["current"] for quote in pending):
+        return _limited()
+    # The user sets the order. Neither model-selected fragments nor free-form
+    # declaration fields are safe labels for a persisted reply.
+    items = sorted(window.packet["items"], key=lambda i: goal["current"].find(i["quote"]))
+    categories = {"answer": "文字答复", "file_slice": "文件内容核对"}
+    labels = []
+    for index, item in enumerate(items, 1):
+        if item["quote"] not in pending:
+            continue
+        pending.remove(item["quote"])
+        category = categories.get(item.get("kind"))
+        labels.append(f"第 {index} 项的{category}" if category else f"第 {index} 项要求")
+    if pending:
+        labels.append("其他交付要求" if labels else "所要求的交付项")
+    text = "尚未完成" + "、".join(labels) + "。"
+    if goal["effects"]:
+        text += "已生效的操作请查看回执。"
+    text += "已停止重复尝试，当前无需你确认。"
+    return Outcome(reply=dict(kind="general", text=text, citations=[]), completion_reason="partial")
 
 
 class _Run:
@@ -50,6 +99,8 @@ class _Run:
         self.corrections = set()
         self.pending_corrections = set()
         self.tool_corrections = {}
+        # Recover the original request fragments behind each charged group.
+        self.omissions = {}
         self.repairs = group_execution.ArgumentRepairs()
         self.disabled = set()
         self.reported_limits = set()
@@ -77,11 +128,46 @@ class _Run:
             return chat_turn.unread()
         return chat_turn._gap() if missing and self.required else _limited()
 
+    def independent(self, node):
+        """Check the whole group after reconciling all of its reads, also on replay."""
+        if not self.compound or not any(
+            parent == node
+            and feedback["reason"] == "correction_exhausted"
+            and ("missing" in feedback or key in self.corrections)
+            for parent, feedback, key in self.feedback[self.sent_feedback :]
+        ):
+            return False
+        state = self.ex.plan_state()
+        window = self._window(state)
+        goal = window.snapshot
+        pending = completion.pending_effects(goal, window.facts)
+        if pending is None:
+            return False
+        available = {t.name for t in self._tools(state, window)}
+        if any(_writer(request) in available for request in pending):
+            return True
+        unavailable = {
+            kind for name, kind in group_execution.TARGET_READS.items() if name not in available
+        }
+        pending = tuple(
+            i["quote"]
+            for i in goal["items"]
+            if i["kind"] != "effect"
+            and i["kind"] not in unavailable
+            and not completion._observed(i, window.facts)
+        )
+        # A prior correction of the group does not prove that every member
+        # ran. This continuation is for an independent action, not a new debit.
+        return bool(self._actionable(window, pending))
+
     def _progress(self, reason, missing=(), *, key=None, tool=None):
         key = key or self._correction_key(reason, missing)
         if key in self.corrections or key in self.pending_corrections:
             return False
         self.pending_corrections.add(key)
+        if reason == "incomplete" and missing:
+            self.omissions[key] = missing
+            self.missing = missing
         if reason not in {"incomplete", "needs_input"}:
             self.tool_corrections[key] = (tool, reason)
         self.problem = reason
@@ -108,14 +194,92 @@ class _Run:
                 return True
         return False
 
-    @staticmethod
-    def _assess(window, draft):
+    def _covered(self, quote, clauses):
+        """Every occurrence must be contained in an already identified clause."""
+        if quote in clauses:
+            return True
+        longer = [c for c in clauses if quote in c]
+        start = self.prompt.find(quote)
+        if not longer or start < 0:
+            return False
+        while start >= 0:
+            end = start + len(quote)
+            # A containing clause starts no later than start and ends no earlier
+            # than end. Include overlapping occurrences of the same fragment.
+            if not any(
+                self.prompt.find(c, max(0, end - len(c)), start + len(c)) >= 0 for c in longer
+            ):
+                return False
+            start = self.prompt.find(quote, start + 1)
+        return True
+
+    def _tried(self, quote):
+        # Include the current dispatch so normalization and replay agree.
+        attempted = {
+            prior
+            for key in self.omissions.keys() & (self.corrections | self.pending_corrections)
+            for prior in self.omissions[key]
+        }
+        return self._covered(quote, attempted) or any(
+            self._covered(prior, (quote,)) for prior in attempted if prior in quote
+        )
+
+    def _actionable(self, window, missing):
+        goal = window.snapshot
+        closed = set()
+        if goal["required_effects"]:
+            pending = completion.pending_effects(goal, window.facts)
+            if pending is None:
+                return ()
+            available = {_writer(r) for r in pending}
+            if available:
+                available &= {t.name for t in self._tools(self.ex.plan_state(), window)}
+            for request in goal["required_effects"]:
+                if request not in pending or _writer(request) not in available:
+                    closed.update(
+                        q for q in missing if completion.matches_action(goal["current"], request, q)
+                    )
+        if goal.get("declined"):
+            # A refusal is final. Continue only distinct, declared non-write work.
+            allowed = {i["quote"] for i in goal["items"] if i["kind"] != "effect"}
+            closed.update(set(missing) - allowed)
+        if self.repairs.unread:
+            for tool, kind in group_execution.TARGET_READS.items():
+                targets = {
+                    i["quote"]: i["check"]
+                    for i in goal["items"]
+                    if i["kind"] == kind and not completion._observed(i, window.facts)
+                }
+                closed.update(self.repairs.stalled(self, tool, targets, window))
+        return tuple(q for q in missing if q not in closed)
+
+    def _assess(self, window, draft):
         goal = window.snapshot | dict(
             answer=draft.get("text", ""),
             partial=draft.get("partial", False),
             insufficient=draft.get("kind") == "insufficient",
         )
-        return completion.assess(goal, window.facts, draft.get("review"))
+        decision = completion.assess(goal, window.facts, draft.get("review"))
+        if decision.reason == "work_missing" and decision.state == "continue":
+            declared = {i["quote"] for i in goal["items"]} & set(decision.missing)
+            missing = tuple(
+                q for q in decision.missing if q in declared or not self._covered(q, declared)
+            )
+            fresh = tuple(q for q in self._actionable(window, missing) if not self._tried(q))
+            if fresh:
+                return replace(decision, missing=fresh)
+            return replace(decision, state="partial", missing=missing)
+        return decision
+
+    def _completion_used(self, decision):
+        return int(
+            decision.reason == "work_missing"
+            and (
+                all(self._tried(q) for q in decision.missing)
+                or self._correction_key("incomplete", decision.missing)
+                in self.corrections | self.pending_corrections
+            )
+        )
 
     def _normalize(self, proposal, window):
         plan = dict(
@@ -138,6 +302,24 @@ class _Run:
                 return plan
             draft = plan["draft"]
             decision = self._assess(window, draft)
+            if decision.reason:
+                plan["issue"] = dict(
+                    stage="completion", reason=decision.reason, used=self._completion_used(decision)
+                )
+            if decision.reason in {"review_missing", "review_invalid"}:
+                review = draft.get("review") or {}
+                if (
+                    not self.repairs.unread
+                    and not draft.get("partial")
+                    and review.get("revision", self.revision) == self.revision
+                    and not review.get("missing")
+                    and all(item["status"] == "done" for item in review.get("items", ()))
+                    and self.host.completion_window(window, self.results) is not None
+                ):
+                    # Retain only the request fingerprint. No draft or prior assessment
+                    # is needed to reconstruct this no-tool decision after a takeover.
+                    del plan["draft"]
+                    return plan | dict(answer_error="completion", window_digest=window.digest)
             if decision.state in {"continue", "wait"}:
                 # Record intent only. The next actual send consumes it, even
                 # across a pause, owner change or successor segment.
@@ -173,19 +355,39 @@ class _Run:
             if cid in self.seen:
                 raise Failure("model_output_invalid")
             self.seen.add(cid)
+        completion_repair = plan.get("answer_error") == "completion"
         if "answer_error" in plan:
             if plan["window_digest"] != window.digest:
                 raise Failure("scope_changed")
+            if completion_repair:
+                window = self.host.completion_window(window, self.results)
+                if window is None or self.repairs.unread:
+                    raise Failure("scope_changed")
             key = window.answer_key
-            if key in self.ex.spent_corrections():
-                return chat_turn.unverified("answer_shape")
             step = f"answer.{self.number}"
             self.number += 1
-            plan = self.host.repair_answer(window, step, key)
+            if key in self.ex.spent_corrections():
+                if not completion_repair:
+                    return chat_turn.unverified("answer_shape")
+                plan = self.ex.checkpoint(step, correction_key=key)
+                if plan is None:
+                    return _review_gap(window)
+            else:
+                try:
+                    plan = self.host.repair_answer(window, step, key, completion=completion_repair)
+                except Failure as exc:
+                    if not completion_repair or exc.reason != "budget_exhausted":
+                        raise
+                    self.ex.require_settled()
+                    return _review_gap(window)
             self.ex.require_settled()
             self.corrections.update(self.ex.spent_corrections())
             if "answer_error" in plan:
-                return chat_turn.unverified("answer_shape")
+                return (
+                    _review_gap(window)
+                    if completion_repair
+                    else chat_turn.unverified("answer_shape")
+                )
         if "draft" in plan:
             draft = plan["draft"]
             if review := draft.get("review"):
@@ -200,23 +402,71 @@ class _Run:
                             raise Failure("model_output_invalid")
                         item["quote"] = current[span[0] : span[1]]
             decision = self._assess(window, draft)
-            # A format correction can deliver a checked answer, never reopen
+            if (
+                decision.state == "complete"
+                and window.snapshot["effects"]
+                and (
+                    chat_turn.incomplete_copy(window, self.results)
+                    or (
+                        completion_repair
+                        and not any(
+                            i["quote"] == window.snapshot["current"] for i in review["items"]
+                        )
+                    )
+                )
+            ):
+                # Neither the save clause nor a self-review proves the saved contents.
+                decision = completion.Decision("partial", reason="review_missing")
+            # A correction can deliver a checked answer, never reopen
             # planning or turn missing work into a tool proposal.
             repaired = step.startswith("answer.") and window.answer_key in self.corrections
+            if decision.reason and "issue" not in plan:
+                used = 1 if repaired else self._completion_used(decision)
+                self.ex.record_issue(step, "completion", decision.reason, used)
+            if not self.repairs.unread and (
+                decision.reason == "effect_unproven" or decision.state == "wait"
+            ):
+                if result := self.host.review_saved_answer(
+                    window, self.results, draft, step, used=int(repaired)
+                ):
+                    return result
+            if decision.reason == "effect_unproven":
+                if completion.applied_file(window.snapshot, window.facts):
+                    return _review_gap(window)
+                return self.limited()
+            # Keep independently verifiable partial claims, never a stale
+            # revision or an unproven effect. The ordinary source check still runs.
+            cited_partial = (
+                draft.get("partial")
+                and draft.get("citations")
+                and (not review or review["revision"] == window.snapshot["revision"])
+            )
+            if not cited_partial and (
+                decision.reason in {"review_missing", "review_invalid"}
+                or (completion_repair and decision.state != "complete")
+            ):
+                return self.limited() if self.repairs.unread else _review_gap(window)
             if (
                 not repaired
                 and decision.state == "continue"
                 and self._progress("incomplete", decision.missing)
             ):
-                self.missing = decision.missing or self.missing
                 return None
             if decision.state == "wait":
                 # Waits require a validated interaction, never permission inferred
                 # from a textual review or a free-form follow-up.
-                return None if not repaired and self._progress("needs_input") else _limited()
+                saved = completion.applied_file(window.snapshot, window.facts)
+                if not repaired and not (saved and step.startswith("answer.")):
+                    if self._progress("needs_input"):
+                        return None
+                return _review_gap(window) if saved else _limited()
             if self.repairs.unread and not draft.get("citations"):
                 return self.limited()
-            if decision.state != "complete" and not (draft.get("partial") and draft["citations"]):
+            if decision.reason == "work_missing" and not cited_partial:
+                return _work_gap(window, decision.missing)
+            if decision.state != "complete" and not cited_partial:
+                if completion.applied_file(window.snapshot, window.facts):
+                    return _review_gap(window)
                 return chat_turn._gap() if draft.get("kind") == "insufficient" else self.limited()
             return self.host.finish(window, draft, step, unread=self.repairs.unread)
         if blocked := plan.get("blocked"):
@@ -235,6 +485,22 @@ class _Run:
             return _limited()
         # Completed legacy single actions are read only through _restore_item.
         raise Failure("model_output_invalid")
+
+    def _relevant(self, fact):
+        """A new ID alone is not evidence for a different declared target."""
+        if fact.kind == "effect" or not self.items:
+            return True
+        for item in self.items:
+            kind, check = item["kind"], item["check"]
+            if kind == "file_slice" and fact.kind in {"file_slice", "file_list"}:
+                if any(f.get("path") == check for f in fact.data.get("files", (fact.data,))):
+                    return True
+            elif kind == fact.kind:
+                if kind == "directory" and check == (fact.data.get("name") or "*"):
+                    return True
+                if check in fact.refs or kind == "learning":
+                    return True
+        return False
 
     def _act(self, bound, node, *, historical=None, revision=None):
         result = historical or self.host.execute(bound, self.prompt, node)
@@ -258,6 +524,8 @@ class _Run:
                 self.exchange.take(None, None)
         entry = Observation(bound, fact, node, revision or self.revision)
         self.results.append(entry)
+        unresolved = self.repairs.unresolved.get(bound.tool, set())
+        before = len(unresolved)
         if entry.revision == self.revision:
             self.repairs.completed(self, bound.tool, fact)
         if fact.kind == "plan" and fact.complete:
@@ -268,14 +536,17 @@ class _Run:
             if len(plans) >= 2:
                 self.paused_plans.add(bound.tool)
                 self.problem = self.problem or "plan_needs_progress"
-        elif fact.status in {"found", "ok", "applied", "text"} and (
-            set(fact.refs) - self.confirmed or (fact.kind == "question" and fact.complete)
+        elif len(unresolved) < before or (
+            fact.status in {"found", "ok", "applied", "text"}
+            and set(fact.refs) - self.confirmed
+            and self._relevant(fact)
         ):
             self.confirmed.update(fact.refs)
             self.plans.clear()
             self.paused_plans.clear()
-        if fact.kind == "goal":
-            self.compound = fact.data.get("count", 0) > 1
+        if fact.kind == "goal" and fact.complete and entry.revision == self.revision:
+            self.items = bound.arguments["items"]
+            self.compound = len(self.items) > 1
         if fact.status in {"revoked", "denied", "invalid"}:
             self.disabled.add(bound.tool)
             self.problem = fact.status
@@ -315,6 +586,12 @@ class _Run:
                 raise Failure(reason)
             elif tail["state"] != "completed" or tail["invalidated"]:
                 raise Failure("scope_changed")
+            elif decision_items.read(history[-2]["checkpoint"])["answer_error"] == "completion":
+                # Rebuild the same restricted inputs even when only source verification
+                # remains. _accept can reuse only this settled, linked correction.
+                if task_inputs.key(self.ex.tid, tail["step"]) not in recovery.reused:
+                    raise Failure("scope_changed")
+                history = history[:-1]
         for i, row in enumerate(history):
             if i == len(history) - 1:
                 # Replay earlier progress in order. Only the latest decision
@@ -392,7 +669,7 @@ class _Run:
                 else:
                     continued = True
             self.repairs.finish(self)
-            if latest and stop and not continued:
+            if latest and stop and not continued and not self.independent(node):
                 return stop
         if previous != self.ex.tid:
             self.prior = ()
@@ -481,7 +758,22 @@ class _Run:
             self.problem,
             self.feedback,
             self.sent_feedback,
+            resolve_files=not self.repairs.exhausted.isdisjoint(
+                self.repairs.unresolved.get("read_file", ())
+            ),
         )
+        if self.missing:
+            # Keep the original correction identity for replay. Only the live
+            # subset of that request can guide the next independent action.
+            completed = {
+                i["quote"]
+                for i in window.snapshot["items"]
+                if i["quote"] in self.missing and completion._observed(i, window.facts)
+            }
+            pending = tuple(q for q in self.missing if q not in completed)
+            active = self._actionable(window, pending)
+            if active != self.missing:
+                window = replace(window, packet=window.packet | {"missing": list(active)})
         materials = self.repairs.repair_materials(self, state.editions, window.feedback_keys)
         return replace(window, repair_materials=materials) if materials else window
 
@@ -492,6 +784,11 @@ class _Run:
         for key in self.pending_corrections.intersection(self.tool_corrections):
             tool, reason = self.tool_corrections[key]
             if not self.offered or (tool and tool not in self.offered):
+                unavailable.add(key)
+            elif (
+                reason in {"invalid_draft", "web_search_not_allowed"}
+                and key not in window.feedback_keys
+            ):
                 unavailable.add(key)
             elif (
                 tool
@@ -522,12 +819,35 @@ class _Run:
         # A group cannot be replayed with one of its corrections removed.
         self.pairs = None
 
+    def _tools(self, state, window):
+        """Share the same live tool and evidence budget filters with continuation."""
+        if not state.remaining_actions:
+            return ()
+        can_verify = stage_cap(
+            state.limits, state.model_calls, state.reserved_tokens, "decide", verify=True
+        )
+        # A newly published version is outside the original read/write grant.
+        # Once the one named, evidence-backed creation is proven, the model can
+        # still read and answer without proposing to overwrite the new file.
+        saved = window.saved_target
+        delivered = saved and saved in window.snapshot["required_effects"][0]["quote"]
+        return tuple(
+            t
+            for t in self.catalog.describe(window.host.view)
+            if not (delivered and t.name == "write_file")
+            and t.name not in self.disabled
+            and t.name not in self.paused_plans
+            and group_execution.has_budget(self.catalog.get(t.name), state)
+            and (can_verify or not self.catalog.get(t.name).produces_evidence)
+        )
+
     def drive(self):
         goal, history, recovery = self.host.resume()
         self.task = goal["task_id"]
         self.revision = goal["revision"]
         self.prompt = goal["current"]
-        self.compound = len(goal["items"]) > 1
+        self.items = goal["items"]
+        self.compound = len(self.items) > 1
         model = self.host.model
         supported = supports_native(model.route_id, model.model, model.config_revision)
         if history:
@@ -537,29 +857,17 @@ class _Run:
         while True:
             state = self.ex.plan_state()
             window = self._window(state)
+            if not self.repairs.unread and window.snapshot.get("effects"):
+                delivered = self.host.literal_delivery(window, self.results)
+                if delivered:
+                    return delivered
             if not supported and (
                 self.required or window.snapshot["required_effects"] or self.results
             ):
                 return Outcome(reason="waiting_model")
-            tools = (
-                tuple(
-                    t
-                    for t in self.catalog.describe(window.host.view)
-                    if t.name not in self.disabled
-                    and t.name not in self.paused_plans
-                    and group_execution.has_budget(self.catalog.get(t.name), state)
-                )
-                if supported and state.remaining_actions
-                else ()
-            )
+            tools = self._tools(state, window) if supported else ()
             limits = (state.limits, state.model_calls, state.reserved_tokens)
-            # A successful read can make a separate evidence review mandatory.
-            # When it cannot fit, keep affordable independent work available.
-            evidence = {t.name for t in tools if self.catalog.get(t.name).produces_evidence}
-            if evidence and not stage_cap(*limits, "decide", verify=True):
-                tools = tuple(t for t in tools if t.name not in evidence)
-                evidence.clear()
-            verify = window.verify or bool(evidence)
+            verify = window.verify or any(self.catalog.get(t.name).produces_evidence for t in tools)
             cap = stage_cap(*limits, "decide", verify=verify) if tools else 0
             if tools and not cap and not any(r.bound.channel == "external" for r in self.results):
                 receipts = [
@@ -592,6 +900,9 @@ class _Run:
                 partial(self._normalize, window=window),
                 cap,
                 verify,
+                tool_budget=(tool_rounds(*limits, verify=verify), state.remaining_actions)
+                if tools
+                else None,
                 correction_keys=tuple(sorted(self.pending_corrections)),
             )
             self.ex.require_settled()
@@ -605,4 +916,5 @@ class _Run:
 
 
 def run(execution: Execution, request: StepInput, frozen: dict) -> Outcome:
-    return _Run(execution, request, frozen).drive()
+    with model_connections():
+        return _Run(execution, request, frozen).drive()

@@ -21,6 +21,8 @@ ZHIBU_DATA_DIR="$HOME/.local/share/study-route-v3" .venv/bin/zhibu-study --port 
 
 不配置模型也能管理项目和材料。要启用 AI 辅导，在服务端设置 `ZHIBU_MODEL_BASE_URL`（含 `/v1`）、`ZHIBU_MODEL`，按需设置 `ZHIBU_MODEL_API_KEY` 后重启。使用外部服务前，确认允许发送所选讲义片段和作答。资料和学习记录默认存在本机，不要把密钥写入仓库。
 
+聊天模型默认直连。如果 WSL 需要通过本机代理连接远程 HTTPS 模型，先确认本机代理的 HTTP 端口，再在启动服务的同一终端设置 `export ZHIBU_MODEL_PROXY=http://127.0.0.1:7890`。示例端口请换成本机实际值。取消时执行 `unset ZHIBU_MODEL_PROXY` 并重启服务。只支持不带凭据的本机 HTTP 隧道，本地模型不走代理。代理连接失败会停止该次请求。独立测评需另行设置 [私有配置](evals/README.md#私有配置和授权)。
+
 ## 试用正式学习的共享执行服务
 
 默认启动时，正式作答沿用原执行方式。服务端启动参数 `--study-v2` 为新作答启用共享 worker。每份允许教学模型使用的材料通过 `--study-model-material 项目编号:材料编号` 指定，可重复。教学使用已配置的 study 模型路由。客观练习在本机判分。

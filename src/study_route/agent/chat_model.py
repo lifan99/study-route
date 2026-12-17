@@ -41,9 +41,19 @@ _VERIFY = (
     "另一对象或不同条件的数值不是反证；只有适用范围相同且结论互斥才算冲突。"
     "确有冲突时，区分分别报告两份原文与无条件断定其中一个值。"
     "只有至少有一项所问得到了有引句支持的回答，answers_question 才为 true；不要求答全。仅说查不到或只列同一对象的其他事实，不算作答。"
+    "只看保留的 supported 句子，逐项核对用户实际要求。若仍有任何一项漏答或未核实，"
+    "在顶层填 partial 为 true，答全则填 false。删除与任务无关的附加说明不算漏答。"
+    "用户要求的建议、理由或比较也是任务的一部分，不能当成无关说明跳过。"
+    "不要自行增加要求。例如只问开放时间并要求出处，原句支持该时间且已附对应引文就答全了。"
+    '此时返回 {"answers_question":true,"partial":false,"checks":[{"claim":0,"verdict":"supported","sources":[0]}]}。'
+    "若还问费用却只回答了时间，同一句仍是 supported，但 partial 必须为 true。"
+    "用户问指定资料或某页是否记载某事时，核对该范围所有原文后，确未记载也能作答。"
+    "这类断言逐句标 requires_full_scope 为 true，sources 给出定位到该范围的真实引句编号。"
+    "检索为空、仅有目录、摘要或片段均不足。原文明说的否定可由引句直接支持，无需此标记。"
+    "用户要求具体事实时，仅说资料没有写须标 unrelated，不能据此令 answers_question 为 true。"
     "每个 claim 返回一项，claim 和 sources 均从零开始。supported 需列出实际支持的引句序号。"
     "切题但引句不足标 unknown，被同一适用范围内的原文反驳标 contradicted。"
-    '返回一个 JSON 对象。例如仅有一条无关主张时：{"answers_question":false,"checks":[{"claim":0,"verdict":"unrelated","sources":[]}]}。'
+    '返回一个 JSON 对象。例如仅有一条无关主张时：{"answers_question":false,"partial":true,"checks":[{"claim":0,"verdict":"unrelated","sources":[]}]}。'
 )
 
 
@@ -79,16 +89,41 @@ _NATIVE_ACTIONS = (
     "只用本次提供的函数行动，正文不能触发操作。一次可按序提多项，调用 ID 必须全新且互异。"
     "依赖新结果的操作等结果返回再提。不重复已生效的操作。"
     "tool_feedback 以从零起的 ordinal 标明未执行项，只补可修正的缺项。"
+    "正文事实逐条标引用，简短标题组织内容，推断或建议单独标明，不冒充原文。"
     "blocked 为 proposal_format 表示整组未执行，用新 ID 和合法 JSON 对象参数重提。"
     "工具不可用时说明限制。查网页只用用户明确给出的公开词，私人线索先询问。"
     "读取只用本轮收到的标识，不猜测或用名称、路径代替。工作区文件用目录返回的 file_id 和 version。"
     "用户要求保存时仅按获准路径和操作写入。文件中每条引用陈述后紧跟对应编号 [1] 等，"
     "按首次出现顺序列 citations，从 1 起编号，不加无对应引文的编号。"
+    "多份原文合成文档时，直接用简短标题和逐条有引用的正文。不要另写无依据的引言、结论或来源列表。"
     "searches 是已查词。空结果只能换方法补查一次，不重复调用。优先补齐 missing，不重做已完成事项。"
+    "能从获准依据补齐的参数和内容自行修正。遇到 correction_exhausted 停止该项，继续其他独立事项。"
+    "仅缺用户才能提供的信息、决定或授权时才请求交互。文字 wait 不能暂停。"
     "blocked 为 needs_input 时只用提供的追问函数。答复只作澄清，不能批准写入。"
-    "普通问答无需登记，可直接回复。复合任务可登记目标，目标不明先询问。"
-    "依据资料、网页、文件正文作答或 review_required 为真时须用以下 JSON 格式。"
+    "确认只授权本次预览，拒绝后不得重提。普通问答无需登记，可直接回复。"
+    "复合任务可登记目标。计划可调整，用户指定的材料、方法和交付方式必须保留。"
+    "以下 JSON 仅用于最终答复，不用于工具调用。依据资料、网页、文件正文作答或 review_required 为真时须使用。"
 )
+
+_DRAFT_REPAIR = (
+    "当前是草稿纠错轮。tool_feedback 中 invalid_draft 的写入未执行，未进入确认。"
+    "issues.claim 是原草稿中从 1 起的语句序号。markers 是该句标注的有效编号，"
+    "candidates 是按来源类型和可识别原句筛出的候选编号，都对应原草稿 citations 的顺序。"
+    "混合来源时 citation_kinds 依次给出原引文类型，例如 [material,page] 表示 [1] 教材、[2] 网页正文。"
+    "候选不保证支持结论，须从当前可见原文重新核对。unknown_marker 删除越界编号并重新编号。"
+    "ambiguous_source 表示该句没有编号且可能对应多条引文。不能在句末堆上所有候选。"
+    "missing_source 要补原文。wrong_source 要核对来源、编号和页码，勿将别处的原句标为该来源。"
+    "negation_changed 恢复原文肯定或否定关系，unsupported_quantity 核对数量和单位，删除无据数字。"
+    "用户要求保存且当前依据足够时，本轮请用全新调用 ID 再次调用 write_file，"
+    "按用户要求的路径和操作提交完整参数和 citations，等待预览确认。"
+    "草稿被驳回未创建文件，新建仍用 create，不要因重试改成覆盖或追加。"
+    "利用 tool_results 中已有原文，一次改完全部问题。每条事实紧跟 [n]，"
+    "不要删掉全部引用。多来源汇总时可参考下列格式，按任务调整顺序并替换占位内容。"
+    "「# 标题\\n1. 第一项事实[1]。\\n2. 第二项事实[2]。」"
+    "按事实首次出现顺序提供原文引句，不另写引言、出处列表或无据扩展，不重复读取。"
+    "聊天正文或 review 不会保存文件，最终答复格式只在结束任务时使用。"
+)
+
 
 _NATIVE_ANSWER = (
     "JSON 只含一个对象，不加代码围栏、链接、额外文字或字段。"
@@ -98,6 +133,7 @@ _NATIVE_ANSWER = (
     '{"web_id":"网页标识","quote":"网页原句"},{"file_id":"文件标识","version":1,"offset":0,"quote":"文件原句"}]}\n'
     "只用本次收到的标识，quote 逐字取自对应 text。段落用 passages[].id。"
     "在 tool_results 中，网页正文用 data.kind=page 的 data.id，摘要用 data.hits[].id，摘要不能当正文。"
+    "聊天出处由系统按 citations 展示。除非用户另有要求，text 直接回答问题，无需复述来源标题、域名或链接。"
     "文件用 data.kind=file 的 data.file_id 和整数 data.version，整数 offset 为 data.offset 加引句在切片内从零起的字符位置。"
     '目录、链接不可引用。可选 "kind":"answer"。部分有据时只答有据部分并加 "partial":true。'
     '确实没有依据时才单独返回 {"kind":"insufficient"}。'
@@ -179,18 +215,121 @@ class ChatModelGateway(ModelGateway):
 
         features = NATIVE_COMPATIBILITY.get(key, ())
         instructions = _NATIVE_INSTRUCTIONS
-        if packet.get("repair_answer"):
+        if packet.get("completion"):
+            instructions += (
+                "只核对 current 中每项要求和本次已有依据。禁止执行任何动作或调用工具。"
+                "如有新建回执，系统已核实正文依次包含本次所列的完整原文。"
+                "仍须核对范围、顺序和交付方式是否符合用户要求，并回答所问。"
+                "只引用本次原文。缺项或不能确认时如实填写 review，不得仅凭回执宣告完成。"
+                "只按以下格式返回最终答复。"
+            )
+        elif packet.get("repair_answer"):
             instructions += (
                 "上次回答格式未通过检查。禁止调用工具，只用已有事实按以下 JSON 格式重新作答。"
             )
         else:
-            if any(tool.name == "kb_files" for tool in visible):
+            names = {tool.name for tool in visible}
+            if names and (budget := packet.get("tool_budget")):
+                rounds, actions = budget
                 instructions += (
-                    "读页缺 material_id 时可先用 kb_files 查目录，取 data.files[].id。"
-                    "可按 name 筛选，将 next_offset 传入 offset 翻页。若提供检索，也可先检索正文。"
+                    f"本段含当前轮，最多还可用工具 {rounds} 轮，共 {actions} 项。"
+                    "同轮每次调用各占一项，独立检索可同轮提出。优先补齐缺少的来源，"
+                    "如需保存，留出看完结果后再写入的一轮。"
                 )
+            if "declare_goal" in names and "write_file" in names:
+                instructions += (
+                    "用户要求查阅后保存同一答案时，可直接使用工具。若登记目标，"
+                    "把比较、附出处等内容要求归入 answer，文件操作登记为 effect，"
+                    "逐字引用含文件名的操作要求，按对应操作填写 check。"
+                )
+            if "search_materials" in names:
+                instructions += (
+                    "按主题查资料，先用 search_materials 检索正文。已命中相关原文时直接用 passages，"
+                    "仅在用户指定页码或需要补充上下文时读页，避免从首页逐页扫描。"
+                )
+            if "search_web_summaries" in names and packet["facts"].get("public_web"):
+                instructions += (
+                    "检索词从用户指定的公开主题逐字截取，保留原有空格。查官方文档时优先只取产品名。"
+                    "收到公开关键词追问 public_terms 的答复时，优先原样使用对应 data.answers[].text，"
+                    "勿拼入本地信息或自行扩写。web_search_not_allowed 表示该项未执行，"
+                    "已有相关搜索结果时优先打开链接，否则改用已获准的原词，不重复追问。"
+                )
+            if "web_fetch" in names:
+                instructions += (
+                    "摘要不足或要求正文时，将相关 data.hits[].id 原样传给 web_fetch 的 link_id。"
+                    "若正文指向下级页面，使用 data.links[].id 继续读取。网页 data.id 仅用于引用。"
+                )
+            if {"search_web_summaries", "web_fetch", "write_file"} <= names:
+                instructions += "若需检索网页、读取正文再据此写文件，三步各占一轮，及早开始检索。"
+            facts = packet["facts"]
+            if (
+                "write_file" in names
+                and facts.get("passages")
+                and any(
+                    r.get("data", {}).get("kind") == "page" for r in facts.get("tool_results", ())
+                )
+            ):
+                instructions += (
+                    "若用户要求保存且教材和网页正文已足够，直接提交草稿，留一轮纠错，不重复检索。"
+                    "跨来源比较用同一维度逐条并列，一行一种来源、一句一项事实，直接体现差别。"
+                    "格式示例「教材建议在收货时核对批号[1]。\\n网页正文建议在出库时核对批号[2]。」"
+                    "示例仅演示写法，请改成当前来源的事实。比较句也要把编号分别放到对应分句后，避免合并标注。"
+                    "不另加无引文的开场、总结、页码或链接。"
+                    "此时 write_file 的 citations 第一项用 passage_id，第二项用已读正文的 web_id，"
+                    "各附对应原句 quote。编号取自本次引文顺序，不沿用检索排名。新建用 create。"
+                )
+            if "kb_files" in names:
+                instructions += (
+                    "读页时 material_id 必须取自本轮获准的资料标识。不能用文件名中的数字、序号或页码代替。"
+                    "只有名称时先用 kb_files 按 name 筛选，匹配文件后取 data.files[].id 再读页。"
+                    "将 next_offset 传入 offset 翻页。"
+                )
+                if packet["facts"].get("blocked") == "material_page_unavailable":
+                    instructions += (
+                        "当前 material_page_unavailable，先用 kb_files 核对资料标识和页数。"
+                        "仅切换 view 无法修复标识或页码错误，不得用邻页替代。"
+                    )
             instructions += _NATIVE_ACTIONS
         instructions += _NATIVE_ANSWER
+        if packet.get("report_save"):
+            instructions += (
+                "保存状态由系统根据已匹配的回执单独报告。text 只写有原文支持的交付内容摘要和用户要求的解答，"
+                "不写操作状态、文件名或引用编号。citations 给出相应原句，review 仍须核对完整要求。"
+                "已核实的保存无需再确认或重复检索。比较时分句说清各来源的主张，"
+                "核对当前可见的原文和引用标识，不能只说文件已保存。"
+                "review.items 按登记的 quote 逐项核对，未登记则用 current 全文。"
+                "missing 只填确实漏做的用户原话。"
+            )
+        if (
+            not packet.get("completion")
+            and not packet.get("repair_answer")
+            and any(tool.name == "write_file" for tool in visible)
+            and any(
+                item.get("reason") == "invalid_draft" and item.get("tool") == "write_file"
+                for item in packet["facts"].get("tool_feedback", ())
+            )
+        ):
+            # Only fresh, authorized diagnostics can reopen an unexecuted draft.
+            instructions += _DRAFT_REPAIR
+            issues = [
+                issue
+                for f in packet["facts"].get("tool_feedback", ())
+                if f.get("reason") == "invalid_draft"
+                for issue in f.get("issues", ())
+            ]
+            if any(i.get("reason") == "ambiguous_source" for i in issues):
+                instructions += "上次有句子没有编号。旧稿不会回传，请从现有原句重新组织，不猜旧句。"
+            if any(
+                i.get("reason") in {"ambiguous_source", "wrong_source", "negation_changed"}
+                and sorted(i.get("citation_kinds", ())) == ["material", "page"]
+                for i in issues
+            ):
+                instructions += (
+                    "比较两个来源时，若当前原文已足够，这次按原句写两行对照，保留原有肯定或否定。"
+                    "按教材、已读网页正文的顺序重建 citations。正文格式为"
+                    "「教材原句[1]。\\n网页正文原句[2]。」把占位词换成对应原句，保留各自编号。"
+                    "用相同维度的两句体现区别，删去重复概括，避免合并标注。"
+                )
         messages = [
             {"role": "system", "content": instructions},
             {
@@ -280,6 +419,29 @@ class ChatModelGateway(ModelGateway):
             "同一句话可能来自不同来源，每个断言按实际来源和证据等级独立核验。"
             "引用按 citations 数组从零开始编号，核验期间不改变顺序或编号。"
         )
+        if "citation_kinds" in packet:
+            instructions += (
+                "citation_kinds 与 citations 一一对应。page 代表已读网页正文，summary 只代表搜索摘要。"
+                "只按实际支持该句的引文判断，不能因同时看到了摘要就降低正文等级，也不能用未引用的页面补证。"
+                "用户要出处时，匹配的引文由系统展示，无需正文重复标题或网址。"
+                "若答复标注了来源名称或域名，仅用同一 web_id 的 title 和 host 核对出处，不能用它们证明正文事实。"
+                "若用户明确指定来源、页码或链接，还要核对是否满足指定条件。"
+            )
+        if {"material", "page"} <= set(packet.get("citation_kinds", ())):
+            instructions += (
+                "比较时，分别说明同一问题上两份来源的主张即可体现差别，无需断言两者互相矛盾。"
+                "逐句核对指定来源和实际引句。仅能核实一方时保留该方有据的回答并标 partial。"
+            )
+        if any(
+            fact.get("kind") == "effect"
+            and fact.get("status") == "applied"
+            and fact.get("data", {}).get("area") == "file"
+            for fact in packet.get("verified", ())
+        ):
+            instructions += (
+                "文件操作由系统按回执另行核对。回答无需复述保存回执，"
+                "仍须核实用户要求的实质内容，不能凭保存成功断定答全。"
+            )
         if "repair_review" in packet:
             packet = packet.copy()
             error = packet.pop("repair_review")

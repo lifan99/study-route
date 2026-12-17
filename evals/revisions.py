@@ -17,10 +17,30 @@ from .cases import (
 from .profile import CardVersion, Manifest, _digest, require_current
 
 _BANK = Path(__file__).with_name("bank")
-_DELTA = "49a9a2deb8fdc4f0730d07f4c9378e35800f342f1fe2121435ff1f3099a8eb73"
+_DELTA = "a60bc701cde9bbfc39c61ba98daf0da6182fd25e7ac34ea34590caacca43d932"
 
 
-def revised(bank: tuple[Case, ...]) -> tuple[Case, ...]:
+def _identify_page(card, change):
+    """Give a synthetic document an explicit identity without rewriting its evidence."""
+    scene = card["scene"]
+    old, new = change["previous"], change["ref"]
+    (page,) = [p for p in scene["pages"] if p["ref"] == old]
+    if new == old or page["revision"] == change["revision"]:
+        raise ValueError("a revised page needs a fresh reference and revision")
+    page.update(ref=new, title=change["title"], revision=change["revision"])
+    page["sha256"] = _digest(
+        {k: v for k, v in page.items() if k not in ("ref", "sha256") and v is not None}
+    )
+    # The scene describes eligibility. Private profile grants stay on the old ref.
+    for grant in scene["grants"]:
+        grant["refs"] = [new if ref == old else ref for ref in grant["refs"]]
+    for stage in card["rubric"]["stages"]:
+        for source in stage["evidence"]:
+            if source["ref"] == old:
+                source.update(ref=new, revision=page["revision"])
+
+
+def revised(bank: tuple[Case, ...], *, page_pins: dict[str, str] | None = None) -> tuple[Case, ...]:
     data = json.loads(_read(_BANK, "v2.json"), object_pairs_hook=_object)
     if _digest(data) != _DELTA or set(data["cases"]) != CASE_IDS:
         raise ValueError("unpublished evaluation delta")
@@ -40,6 +60,11 @@ def revised(bank: tuple[Case, ...]) -> tuple[Case, ...]:
             card["scene"]["grants"].append(
                 dict(role="judge", purpose="grade", refs=patch["judge_refs"])
             )
+        if identity := patch.get("page_identity"):
+            # Restore the old snapshot only for its exact pin. matching() still
+            # verifies the entire card, user, rubric, grants and pages below.
+            if (page_pins or {}).get(c.case_id) != _digest(card["scene"]["pages"]):
+                _identify_page(card, identity)
         stages = {s["node_id"]: s for s in rubric["stages"]}
         # H02/H03 end on revocation or a pre-answer fault. Their success
         # is entirely local and does not require an answer or judge grant.
@@ -87,7 +112,12 @@ def matching(manifest: Manifest) -> dict[str, Case]:
     needs_v2 = {
         p.case_id for p in manifest.cards if p.revision == "v2" and not regression_id(p.case_id)
     }
-    updates = revised(tuple(c for c in bank if c.case_id in needs_v2)) if needs_v2 else ()
+    updates = ()
+    if needs_v2:
+        updates = revised(
+            tuple(c for c in bank if c.case_id in needs_v2),
+            page_pins={p.case_id: p.pages for p in manifest.cards},
+        )
     extra = ()
     if needs_v2.intersection(RESILIENCE):
         from .variants import variants

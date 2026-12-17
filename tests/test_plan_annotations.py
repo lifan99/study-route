@@ -125,7 +125,7 @@ def test_invalid_caption_does_not_stop_a_real_multisource_delivery(tmp_path):
         run = submit(c, base(pid), spec("caption", PROMPT, tools=["materials"]))
         result = observed(c, run, "completed")
         message = history(c, base(pid))
-        assert message["text"] == RESULT
+        assert message["text"] == "文件已保存。\n" + RESULT
         assert not result["chat_runtime"].get("plan")
         assert script.stages == ["decide"] * 6 + ["verify"]
         assert [t["tool"] for t in script.packets[5]["tool_results"]] == [
@@ -143,7 +143,8 @@ def test_invalid_caption_does_not_stop_a_real_multisource_delivery(tmp_path):
         (saved,) = result["chat_runtime"]["effects"]
         assert saved["target"] == NAME and saved["version"] == 1
         saved_text = c.get(item(pid, saved["file_id"]) + "?download=true").raise_for_status().text
-        assert all(bit in saved_text for bit in [RESULT, BOOK, BODY])
+        assert saved_text.partition("\n\n参考出处 · 保存于 ")[0] == RESULT
+        assert all(bit in saved_text for bit in [BOOK, BODY])
         assert BAD["steps"][1] not in json.dumps(message, ensure_ascii=False)
 
 

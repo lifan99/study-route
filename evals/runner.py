@@ -140,7 +140,9 @@ def _simulate(app: Instance, payload: Obj) -> Obj:
     )
     args = (j, profile, item, lambda: ctx)
     with (
-        guarded(direct(), *args) if j.manifest.live else offline_guarded(app.fixed_endpoint, *args)
+        guarded(direct(profile.model_proxy), *args)
+        if j.manifest.live
+        else offline_guarded(app.fixed_endpoint, *args)
     ) as transport:
         return ask(transport, profile, "simulator", payload)
 

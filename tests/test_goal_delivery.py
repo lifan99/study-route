@@ -90,6 +90,99 @@ def test_omitted_second_goal(tmp_path):
     assert decision.state == "continue" and decision.missing == ("整理计划",)
 
 
+def test_completion_gap_reason(tmp_path):
+    from study_route.agent.completion import assess
+
+    service, owner, host = admitted(tmp_path)
+    assert call(host, "declare_goal", items=[APPEND]).complete
+    owner, host, fact = append(service, owner, host)
+    with closing(service.open_db()) as db:
+        goal = host.review_goal(db) | {"answer": "已追加"}
+    assert assess(goal, (fact,), None).reason == "review_missing"
+    assert assess(goal, (fact,), done("整理计划")).reason == "review_missing"
+    assert assess(goal, (fact,), DONE).reason is None
+    # A misleading declaration cannot reopen a host-confirmed operation.
+    disguised = goal | {"items": [APPEND | {"kind": "answer"}, PLAN]}
+    decision = assess(disguised, (fact,), done("整理计划"))
+    assert decision.reason == "review_missing" and not decision.missing
+    for invalid in ({"items": []}, DONE | {"revision": 2}, DONE | {"items": DONE["items"] * 2}):
+        assert assess(goal, (fact,), invalid).reason == "review_invalid"
+    for wrong in (
+        replace(fact, refs=("effect:other",)),
+        replace(fact, data=fact.data | {"target": "别的.md"}),
+        replace(fact, data=fact.data | {"operation": "delete"}),
+        replace(fact, data=fact.data | {"version": 1}),
+    ):
+        for review in (DONE, None):
+            decision = assess(goal, (wrong,), review)
+            assert decision.state == "partial" and not decision.missing
+            assert decision.reason == "effect_unproven"
+    assert assess(goal, (), DONE).reason == "effect_unproven"
+    restricted = assess(goal | {"original_allowed": False}, (), None)
+    assert restricted.state == "partial" and restricted.reason is None
+    pending = assess(goal | {"needs_input": True}, (), None)
+    assert pending.state == "wait" and pending.reason is None
+
+    for review in (
+        DONE | {"missing": ["整理计划"]},
+        DONE | {"missing": ["追加一行", "整理计划"]},
+        DONE | {"missing": ["追加", "整理计划"]},
+        {"items": [], "missing": ["整理计划"]},
+    ):
+        decision = assess(goal, (fact,), review)
+        assert decision.state == "continue" and decision.missing == ("整理计划",)
+        assert decision.reason == "work_missing"
+    omitted = assess(goal | {"items": [APPEND, PLAN]}, (fact,), DONE)
+    assert omitted.reason == "work_missing" and omitted.missing == ("整理计划",)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "direct", "gaps", "expected"),
+    [
+        ("追加一行，再整理计划", False, ["追加"], ()),
+        (
+            "追加一行，再解释追加的含义",
+            False,
+            ["追加", "解释追加的含义"],
+            ("追加", "解释追加的含义"),
+        ),
+        ("追加一行，再整理计划", False, ["整理计划"], ("整理计划",)),
+        ("比较甲乙，说明变化，把结果追加到笔记.md", True, ["说明变化", "追加"], ("说明变化",)),
+    ],
+)
+def test_completion_closed_quote(tmp_path, prompt, direct, gaps, expected):
+    from study_route.agent.completion import assess
+
+    service, owner, host = admitted(tmp_path, prompt)
+    # A declaration can cover more than the action proven by the receipt.
+    assert call(host, "declare_goal", items=[APPEND | {"quote": prompt}]).complete
+    if direct:
+        fact = call(host, "write_file", operation="append", path="笔记.md", content="增加")
+        assert fact.status == "applied"
+    else:
+        _, host, fact = append(service, owner, host)
+    with closing(service.open_db()) as db:
+        goal = host.review_goal(db) | {"answer": "已追加"}
+    decision = assess(goal, (fact,), done(prompt) | {"missing": gaps})
+    assert decision.missing == expected
+    assert decision.reason == ("work_missing" if expected else "review_missing")
+
+
+def test_completion_gap_reason_for_read_coverage():
+    from study_route.agent.completion import assess
+
+    goal = dict(
+        original="读完甲.md，整理计划",
+        items=[dict(quote="甲.md", kind="file_slice", check="甲.md"), PLAN],
+        answer="周一练习",
+    )
+    omitted = done("整理计划")
+    assert assess(goal, (), done("甲.md", "整理计划")).reason == "evidence_gap"
+    assert assess(goal, (file_fact("甲.md", "a"),), omitted).reason == "review_missing"
+    missing = assess(goal, (), omitted)
+    assert missing.reason == "work_missing" and missing.missing == ("甲.md",)
+
+
 def test_no_review_or_fake_success(tmp_path):
     from study_route.agent.completion import assess, review_input
 
@@ -317,6 +410,140 @@ def test_host_accepts_one_verified_explicit_effect_and_requires_review(tmp_path)
     review = {"items": [{"quote": prompt, "status": "done"}], "missing": []}
     assert assess(goal, (fact,), review).state == "complete"
     assert assess(goal, (fact,), None).state == "partial"
+
+
+def named_effect(prompt, operation):
+    from study_route.tools.catalog import ToolFact
+
+    data = dict(area="file", target="笔记.md", version=2, operation=operation)
+    fact = ToolFact("effect", "applied", ("effect:id",), data, True)
+    goal = dict(
+        original=prompt,
+        current=prompt,
+        revision=1,
+        original_allowed=True,
+        effects=[dict(effect_id="id", revision=1, **data)],
+        required_effects=[dict(quote=prompt, operation=operation, candidates=["id"])],
+    )
+    return goal, fact
+
+
+def test_only_an_unattempted_write_can_be_missing():
+    from study_route.agent.completion import assess
+
+    a, b = "追加到笔记.md", "追加到记录.md"
+    goal, fact = named_effect(a, "append")
+    goal.update(current=a + "，" + b, answer="还差一项。")
+    goal["required_effects"].append(dict(quote=b, operation="append", candidates=[]))
+    review = done(a) | {"missing": [a, b]}
+    assert assess(goal, (fact,), review).missing == (b,)
+    assert assess(goal, (fact,), done(a, b)).state == "partial"
+    assert assess(goal | {"insufficient": True}, (fact,), None).reason == "effect_unproven"
+    assert assess(goal, (fact,), None).state == "partial"
+    assert assess(goal | {"needs_input": True}, (fact,), review).state == "wait"
+    assert assess(goal | {"declined": None}, (fact,), review).reason == "effect_unproven"
+    # Even an explicit omission cannot reopen an ambiguous or unproven operation.
+    for candidates in (["id"], ["lost"]):
+        goal["required_effects"][1]["candidates"] = candidates
+        assert assess(goal, (fact,), review).reason == "effect_unproven"
+    goal["required_effects"][1]["candidates"] = []
+    wrong = goal["effects"][0] | dict(effect_id="other", target="别处.md")
+    unlinked = replace(fact, refs=("effect:other",), data=fact.data | {"target": "别处.md"})
+    for proof in ((), (fact,), (fact, unlinked)):
+        assert (
+            assess(goal | {"effects": [*goal["effects"], wrong]}, proof, review).reason
+            == "effect_unproven"
+        )
+
+
+def test_receipt_never_proves_content():
+    from study_route.agent.completion import assess, receipt_text
+
+    prompt = "删除笔记.md"
+    goal, deleted = named_effect(prompt, "delete")
+    proof = (deleted,)
+    assert receipt_text(goal, proof) == "已按要求完成操作。"
+    assert assess(goal, proof, None).state == "partial"
+    rejected = replace(deleted, status="rejected", refs=("declined:x",), data={}, complete=False)
+    declined = goal | dict(
+        declined={"x": [0]},
+        required_effects=[dict(quote=prompt, operation="delete", candidates=[])],
+        effects=[],
+    )
+    assert assess(declined | {"answer": "已取消。"}, (rejected,), done(prompt)).state == "complete"
+    for unproven in (
+        goal | {"current": prompt + "，并解释原因"},
+        goal | {"current": "先逐页核对，再" + prompt},
+        goal | {"items": [dict(quote=prompt, kind="answer", check="说明原因")]},
+        goal | {"directory": ""},
+        goal | {"original_allowed": False},
+        goal | {"needs_input": True},
+        goal | {"required_effects": []},
+        goal | {"effects": []},
+    ):
+        assert receipt_text(unproven, proof) is None
+    assert receipt_text(declined, (rejected,)) is None
+    for wrong in (
+        replace(deleted, status="unknown"),
+        replace(deleted, status="revoked"),
+        replace(deleted, complete=False),
+        replace(deleted, data=deleted.data | {"version": 1}),
+        replace(deleted, refs=("effect:old",)),
+    ):
+        assert receipt_text(goal, (wrong,)) is None
+    for request, operation in (
+        ("合并三份讲义，保存为笔记.md", "create"),
+        ("追加到笔记.md", "append"),
+    ):
+        writing, saved = named_effect(request, operation)
+        assert receipt_text(writing, (saved,)) is None
+
+
+def test_receipt_only_current_goal_quote():
+    # Host obligations omit sentence punctuation. A full review can still quote it.
+    clause = "删除笔记.md"
+    goal, deleted = named_effect(clause, "delete")
+    for current in (clause + "。", clause + "，并解释原因。"):
+        snapshot = goal | dict(current=current, original=current)
+        window = chat_turn.NativeWindow(
+            None, snapshot, dict(source_required=False), (deleted,), (), False
+        )
+        raw = dict(kind="answer", citations=[], review=done(current))
+        plan = chat_turn._draft(window, json.dumps(raw))
+        if current == clause + "。":
+            assert plan.get("draft", {}).get("text") == "已按要求完成操作。"
+        else:
+            assert plan["answer_error"] == "format"
+
+
+def test_receipt_never_relaxes_answer_shape():
+    prompt = "删除笔记.md"
+    goal, deleted = named_effect(prompt, "delete")
+    packet = dict(source_required=False)
+    window = chat_turn.NativeWindow(None, goal, packet, (deleted,), (), False)
+    raw = dict(kind="answer", citations=[], review=done(prompt))
+    for invalid in (
+        raw | {"text": ""},
+        raw | {"partial": True},
+        raw | {"done": True},
+        raw | {"action": "write_file"},
+        raw | {"review": None},
+        raw | {"review": done("伪造")},
+        raw | {"review": done("删除")},
+        raw | {"review": done(prompt, prompt)},
+        raw | {"review": done(prompt, revision=2)},
+        raw | {"review": done(prompt) | {"missing": [prompt]}},
+        raw | {"review": dict(items=[dict(quote=prompt, status="wait")], missing=[])},
+        {k: v for k, v in raw.items() if k != "kind"},
+        {k: v for k, v in raw.items() if k != "citations"},
+    ):
+        assert chat_turn._draft(window, json.dumps(invalid))["answer_error"] == "format"
+    assert chat_turn._draft(window, "  ")["answer_error"] == "format"
+    sourced = replace(window, packet=dict(source_required=True))
+    assert chat_turn._draft(sourced, json.dumps(raw))["answer_error"] == "format"
+    duplicate = json.dumps(raw).replace('"status":', '"status":"wait", "status":')
+    with pytest.raises(gateway.Failure):
+        chat_turn._draft(window, duplicate)
 
 
 def test_an_unregistered_compound_answer_cannot_certify_itself():
@@ -592,3 +819,113 @@ def test_rejected_card_never_substitutes_for_a_write_or_missing_decision():
     ):
         assert assess(linked, (fact,), done(ORIGINAL)).state == "partial"
     assert assess(linked | dict(items=[APPEND]), (rejected,), done("追加一行")).state != "complete"
+
+
+@pytest.mark.parametrize(
+    "quote,proven",
+    [
+        ("把结果保存为《笔记.md》。", True),
+        ("保存为《笔记.md》", True),
+        ("笔记.md", True),
+        ("附上出处", False),
+        ("。", False),
+        ("对照甲乙", False),
+    ],
+)
+def test_declared_save_matches_only_the_requested_action(quote, proven):
+    from study_route.agent.completion import assess, created_file
+    from study_route.runtime.effects import _requirements
+
+    prompt = "对照甲乙，看看有什么差别。附上出处，把结果保存为《笔记.md》。"
+    (request,) = _requirements(prompt)
+    assert request["quote"] == "把结果保存为《笔记.md》"
+    goal, fact = named_effect(prompt, "create")
+    goal["required_effects"][0]["quote"] = request["quote"]
+    item = dict(quote=quote, kind="effect", check="create")
+    goal.update(items=[item], answer="甲乙用法不同。")
+    result = assess(goal, (fact,), done(quote))
+    if not proven:
+        assert result.reason == "effect_unproven"
+        assert created_file(goal, (fact,)) is None
+        return
+    assert result.state == "complete"
+    assert created_file(goal, (fact,)) == "笔记.md"
+    assert assess(goal, (fact,), None).reason == "review_missing"
+    assert assess(goal, (fact,), done(quote) | {"missing": ["附上出处"]}).missing == ("附上出处",)
+    for wrong in ({"target": "别的.md"}, {"version": 1}, {"operation": "overwrite"}):
+        mismatch = replace(fact, data=fact.data | wrong)
+        assert assess(goal, (mismatch,), done(quote)).reason == "effect_unproven"
+    wrong_action = goal | {"items": [item | dict(check="append")]}
+    assert assess(wrong_action, (fact,), done(quote)).reason == "effect_unproven"
+
+
+@pytest.mark.parametrize(
+    "prompt,fragment",
+    [
+        ("整理为文件，保存在这里", "整理为文件"),
+        ("对照甲乙，把结果保存为《甲,乙.md》。", "把结果保存为"),
+    ],
+)
+def test_declared_save_does_not_split_the_action_on_internal_punctuation(prompt, fragment):
+    from study_route.agent.completion import pending_effects
+    from study_route.runtime.effects import _requirements
+
+    (request,) = _requirements(prompt)
+    request["candidates"] = []
+    goal = dict(
+        required_effects=[request],
+        items=[dict(quote=fragment, kind="effect", check="create")],
+    )
+    # Recognize the declaration, while keeping the action pending until proven.
+    assert pending_effects(goal, ()) == (request,)
+
+
+def test_independent_answer_review_requires_exact_live_creation():
+    from study_route.agent.completion import saved_answer_blocker
+
+    action = "把比较结果保存为《笔记.md》"
+    prompt = "比较两种流程。" + action
+    goal, fact = named_effect(prompt, "create")
+    (request,) = goal["required_effects"]
+    request["quote"] = action
+    (receipt,) = goal["effects"]
+    item = dict(kind="effect", quote=action, check="append")
+    goal["items"] = [item]
+    draft = dict(
+        kind="answer", text="流程顺序不同。", citations=[{"quote": "先登记。"}], review=done(action)
+    )
+    assert saved_answer_blocker(goal, (fact,), draft) is None
+    fragment = "保存为《笔记.md》"
+    shorter = goal | {"items": [item | {"quote": fragment}]}
+    assert saved_answer_blocker(shorter, (fact,), draft | {"review": done(fragment)}) is None
+    for bad in ("保存为", "比较两种流程", "把比较结果保存"):
+        other = goal | {"items": [item | {"quote": bad}]}
+        assert saved_answer_blocker(other, (fact,), draft | {"review": done(bad)}) == (
+            "declaration_mismatch"
+        )
+    assert saved_answer_blocker(goal, (), draft)
+    for mismatch in ({"version": 1}, {"target": "旁注.md"}, {"operation": "overwrite"}):
+        wrong = replace(fact, data=fact.data | mismatch)
+        assert saved_answer_blocker(goal, (wrong,), draft) == "effect_unproven"
+        assert saved_answer_blocker(goal, (wrong,), {}) == "effect_unproven"
+
+    for change in (
+        dict(effects=[receipt | {"revision": 2}]),
+        dict(effects=[receipt, receipt | {"effect_id": "second"}]),
+        dict(items=[item | {"quote": "比较两种流程"}]),
+        dict(items=[item, dict(kind="file_slice", quote="笔记.md", check="笔记.md")]),
+        dict(required_effects=[request | {"candidates": []}]),
+        dict(original_allowed=False),
+        dict(current=prompt + "，并发给小李"),
+        dict(needs_input=True),
+    ):
+        assert saved_answer_blocker(goal | change, (fact,), draft), change
+
+    for change in (
+        dict(review=done(action) | {"missing": ["比较两种流程"]}),
+        dict(review=done(action, revision=2)),
+        dict(review=None),
+        dict(partial=True),
+        dict(citations=[]),
+    ):
+        assert saved_answer_blocker(goal, (fact,), draft | change), change

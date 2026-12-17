@@ -1,12 +1,17 @@
 """把材料结论逐项与已核对引句比对，拒绝缺项或无法确认的释义。"""
 
 import re
+from collections.abc import Iterable
 from typing import Literal
 
+from markdown_it import MarkdownIt
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from study_route.agent.model import check_call_allowed
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
+from study_route.materials.formats import supported_extensions
+from study_route.materials.ingest import tokens
+from study_route.tools.draft import MAX_DRAFT_ISSUES
 
 from .authoring import compose
 
@@ -16,11 +21,13 @@ class ClaimCheck(BaseModel):
     claim: int = Field(ge=0)
     verdict: Literal["supported", "contradicted", "unrelated", "unknown"]
     sources: list[int] = Field(max_length=5)
+    requires_full_scope: bool = False
 
 
 class SupportReview(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     answers_question: bool
+    partial: bool = False
     checks: list[ClaimCheck] = Field(max_length=32)
 
     def covers(self, claim_count: int, source_count: int) -> bool:
@@ -88,6 +95,186 @@ def claims_file_content(claim: str) -> bool:
     )
 
 
+def covers_scope(expected: dict[str, str], shown: dict[str, str]) -> bool:
+    """A visible quote is not proof that the end of its passage was reviewed."""
+    return bool(expected) and all(
+        text.strip() and shown.get(pid) == text for pid, text in expected.items()
+    )
+
+
+# A reviewer may omit the flag. Look for claims of silence, not every negative
+# proposition (e.g. a prohibition stated directly in the quoted sentence).
+_ABSENCE = re.compile(
+    r"(?:未曾?|没有|没|不曾|并无|无)(?:明确|具体|详细|直接)?"
+    r"(?:写|提(?![交供前取升醒])|列出|列明|载明|说明|注明|标明|记载|记录|涉及|给出|披露|出现|明确)"
+    r"|没(?:有)?找到|找不到|只字未提"
+    r"|(?:未见|没有|未提供|缺少|并无|无)[^。！？\n]{0,32}(?:信息|记载|描述|记录|说明|内容)"
+    r"|\b(?:not|never|doesn't|isn't|no)\s+(?:explicitly\s+)?"
+    r"(?:mention\w*|stat(?:e|ed)|list(?:ed)?|specif(?:y|ied)|record(?:ed)?)\b"
+    r"|\b(?:silent on|no reference to|not found in)\b",
+    re.I,
+)
+
+
+_POSSIBLE_OMISSION = re.compile(
+    r"(?:未|没(?:有)?|不曾)(?:明确|直接|具体)?提供"
+    r"|\bomit(?:s|ted|ting)?\b"
+    r"|\b(?:not|never|doesn't|isn't|aren't)\s+(?:explicitly\s+)?(?:include|included\s+(?:in|on))\b",
+    re.I,
+)
+
+
+def _omitted_from_input(claim: str, omission: re.Match[str], current: str, quote: str) -> bool:
+    """Scope a comparison to supplied text only when the quote adds a detail about a shared item."""
+    request, _, body = current.partition("\n")
+    declaration = re.search(
+        r"[，,；;。！？!?]\s*(?:下面|以下|下方|这里|这)(?:是|为)"
+        r"([^，,；;。！？!?：:]+?)全文(?=[，,；;。！？!?：:]|$)",
+        request,
+    )
+    if not body or not declaration:
+        return False
+    comparison = re.fullmatch(r"(.+?)(?:核对|比对|对照|校对)(.+)", request[: declaration.start()])
+    if not comparison:
+        return False
+
+    def terms(text: str) -> list[str]:
+        return [word for word in tokens(text) if len(word) > 1]
+
+    # Bind the named object to the declaration, not a union of all nouns
+    # mentioned in the request. Coordinated targets are ambiguous.
+    main, *parts = re.split(r"[，,；;。！？!?]", comparison[2])
+    reference = set(terms(comparison[1]))
+    supplied_as = set(terms(declaration[1]))
+    owner = supplied_as.intersection(terms(main)) - reference
+    before = claim[: omission.start()]
+    prefix = terms(before)
+    # A later clause may move the same item to another object.
+    clauses = re.split(r"[，,；;]", before, maxsplit=1)
+    stated = set(terms(claim))
+    if (
+        not reference
+        or not owner
+        or not prefix
+        or (len(clauses) > 1 and terms(clauses[1]))
+        or re.search(r"[和与及或、/&]|\b(?:and|or)\b", main, re.I)
+        or reference.intersection(supplied_as | stated)
+        or not matches_evidence(claim, set())
+        or _SCOPE_ID.search(claim)
+        or _DOCUMENT_SUFFIX.search(claim)
+        or _PAGE_NUMBER.search(claim)
+        or _ABSENCE.search(claim, omission.end())
+    ):
+        return False
+    subject = prefix[0]
+    if subject not in owner:
+        # A requested part can belong to a single titled text. A second
+        # identifier cannot stand in for a part of the first object.
+        title = body.partition("\n")[0].strip("# \t")
+        if not (
+            title and title in main and subject.isalpha() and parts and subject in terms(parts[0])
+        ):
+            return False
+    supplied = set(terms(body))
+    shared = supplied.intersection(stated) - {subject}
+    for clause in re.split(r"[，,；;。、\n]", quote):
+        words = terms(clause)
+        if (
+            words
+            and words[0] in shared
+            and prefix[-1] in {subject, words[0]}
+            and any(word.isalpha() for word in set(words[1:]) - supplied)
+            and not _ABSENCE.search(clause)
+        ):
+            return True
+    return False
+
+
+def claims_absence(
+    claim: str, sources: Iterable[tuple[str, str]] = (), *, current: str = ""
+) -> bool:
+    if omission := _ABSENCE.search(claim):
+        material = tuple(sources)
+        return len(material) != 1 or not _omitted_from_input(
+            claim, omission, current, material[0][0]
+        )
+    # A negative statement about inclusion may be a quoted exclusion. Without
+    # that evidence, it may be reporting something omitted from a document.
+    if not _POSSIBLE_OMISSION.search(claim):
+        return False
+    # Check both boundaries against the original: the cited slice can omit a
+    # condition, and a line break may simply be a wrap inside the sentence.
+    return not any(
+        claim in answer_claims(quote.replace("\n", " "))
+        and claim in answer_claims(original.replace("\n", " "))
+        for quote, original in sources
+    )
+
+
+_SCOPE_ID = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?:[0-9a-f]{32})?(?![0-9a-f])")
+_PAGE_NUMBER = re.compile(r"第\s*([1-9]\d{0,5})\s*页|\bpage\s+([1-9]\d{0,5})\b", re.I)
+# A second page can omit "page" after a conjunction. Keep numbers attached
+# to units or IDs separate from a repeated locator or a parallel "N for ..." clause.
+_CONTINUED_PAGE = re.compile(
+    r"\b(?:and|or)\s+(?:on\s+[1-9]\d*\b|[1-9]\d*\b(?=\s*(?:for\b|[.,;!?]|$)))", re.I
+)
+_WHOLE = re.compile(r"全文|全篇|全书|整(?:份|篇|本|个)|所有页|\b(?:whole|entire|full)\b", re.I)
+_DOCUMENT_SUFFIX = re.compile(
+    "(?:" + "|".join(re.escape(ext) for ext in supported_extensions()) + ")(?![a-z0-9])", re.I
+)
+
+
+def _single_locator(text: str) -> re.Match[str] | None:
+    """Reject explicit and elided page lists without treating all numbers as pages."""
+    locator = _PAGE_NUMBER.search(text)
+    if not locator:
+        return None
+    tail = text[locator.end() :]
+    if _CONTINUED_PAGE.search(tail):
+        return None
+    if re.search(r"页|\bpages?\b", text[: locator.start()] + tail, re.I) or re.match(
+        r"\s*(?:[-–—~至到、和及,，&/]|\b(?:and|or|to|through)\b)\s*\d", tail, re.I
+    ):
+        return None
+    return locator
+
+
+def requested_page(current: str) -> int | None:
+    """Narrow only if the request directly targets a single page."""
+    text = current.strip().rstrip(".。！？!?")
+    locator = _single_locator(text)
+    if not locator or _WHOLE.search(text) or re.search(r"[，,。.;；!?！？、\n]", text):
+        return None
+    prefix = text[: locator.start()].strip().casefold()
+    tail = text[locator.end() :].strip()
+    if locator[1]:
+        direct = re.fullmatch(r"(?:请)?(?:只|仅)?(?:查看|检查|核对|读)?", prefix) and (
+            not tail or re.match(r"[上中里]?\s*(?:是否|有无|有没有|有写)", tail)
+        )
+    else:
+        direct = prefix == "does" or (
+            prefix == "check" and (not tail or re.match(r"for\b", tail, re.I))
+        )
+    return int(locator[1] or locator[2]) if direct else None
+
+
+def conflicts_with_scope(text: str, sources: list[dict], page: int | None = None) -> bool:
+    """Reject an explicit switch of document, edition, or requested page."""
+    ids = set(_SCOPE_ID.findall(text))
+    # Chinese can put a verb directly before a filename. Anchor the entire phrase
+    # so a title ending in another file's name cannot identify that shorter file.
+    boundary = r"(?<![\w./\\-])(?:(?:请|请帮我|帮我)?(?:核对|核实|检查|查看|查阅|阅读|根据|关于|看|读|问|在))?"
+    allowed = {s[k] for s in sources for k in ("material_id", "version")}
+    names = sorted({s["name"] for s in sources}, key=len, reverse=True)
+    title = "(?:" + "|".join(map(re.escape, names)) + ")"
+    rest = re.sub(rf"{boundary}{title}(?:\s*[和与及、]\s*{title})*", "", text)
+    if page and _PAGE_NUMBER.search(text):
+        locator = _single_locator(text)
+        if not locator or int(locator[1] or locator[2]) != page:
+            return True
+    return bool(ids - allowed or _DOCUMENT_SUFFIX.search(rest) or (page and _WHOLE.search(text)))
+
+
 def matches_evidence(claim: str, levels: set[str]) -> bool:
     """Explicit attribution cannot promote a matching quote to another source."""
     if claims_file_content(claim) and "file" not in levels:
@@ -124,7 +311,7 @@ _NEGATION = re.compile(
 _NUMBER = re.compile(
     r"(?<![a-z0-9_第])(?<![a-z0-9_][-./])[0-9]+(?:\.[0-9]+)?(?![a-z0-9_页章]|\.\d)"
     r"|\b(?:one|two|three|four|five|six|seven|eight|nine|ten)\b"
-    r"|(?<![第一二三四五六七八九十百])[一二三四五六七八九十](?=[个次种项条份组])",
+    r"|(?<![第一二三四五六七八九十百])[一二三四五六七八九十](?=[个次种项条份组人天步]|小时|分钟)",
     re.I,
 )
 _CARDINALS = {
@@ -140,64 +327,229 @@ _CARDINALS = {
 def _quantities(text):
     return {
         _CARDINALS.get(value, value)
-        for value in _NUMBER.findall(text.casefold().replace("两", "二"))
+        for value in _NUMBER.findall(text.casefold().replace("两", "二").replace("双人", "二人"))
     }
 
 
-def file_claims_match(body: str, levels: dict[int, str], quotes: list[str]) -> bool:
-    """Check references against the numbered footer before any side effect.
+_ASSERTION = re.compile(r"必须|应当|规定|要求|务必|强制|一律|仅限|原文|显示|指出|已经|改为")
 
-    Exact excerpts, explicit negations and quantities can expose a switch even
-    when both sources have the same grade. This does not prove free paraphrases.
-    """
-    if not levels:
-        return all(matches_evidence(claim, set()) for claim in answer_claims(body))
-    # Treat list ordinals like bullets before sentence splitting, only in the review copy.
+
+_LISTED_MATERIALS = re.compile(
+    r"^(?:这|上述)?([一二两三四五1-5])\s*份(?:文档|材料|资料)?(?:都|均|已|分别)?"
+    r"(?:列出|标注|列明|标明)(?:了)?(?:出处|来源)?(?=[，,。；;：:]|$)"
+)
+
+
+def optional_comment(claim: str, check: ClaimCheck, *, material_count: int) -> bool:
+    """A discarded aside must carry neither evidence nor a material assertion."""
+    # A count of the listed documents is independently checkable. Strip only
+    # that count and the interrogative, leaving all other quantities intact.
+    if listed := _LISTED_MATERIALS.match(claim):
+        count = listed[1].replace("两", "二")
+        if _CARDINALS.get(count, count) != str(material_count):
+            return False
+        claim = claim[listed.end(1) :].replace("哪一份", "哪份")
+    return (
+        check.verdict == "unrelated"
+        and not check.sources
+        and not check.requires_full_scope
+        and not claims_absence(claim)
+        and matches_evidence(claim, set())
+        and not _ASSERTION.search(claim)
+        and not _NEGATION.search(claim)
+        and not _quantities(claim)
+        # IDs, page locators and citation markers can matter even when they
+        # are not quantities in a sentence.
+        and not any(char.isdigit() for char in claim)
+    )
+
+
+_TABLE_LABELS = frozenset(
+    "来源 出处 方面 维度 项目 对比项 要点 建议 做法 内容 说明 差异 区别 教材 课本 讲义 网页正文 网页摘要 官方文档".split()
+)
+
+
+def bind_postfix_citations(text: str) -> str:
+    """Keep a trailing citation with its preceding sentence, never across a line break."""
+    return _POSTFIX.sub(r"\2\1", text.replace("【", "[").replace("】", "]"))
+
+
+def _draft_sentences(text: str) -> list[str]:
+    text = bind_postfix_citations(text)
+    text = re.sub(r"(?<=\])[ \t]*[，,；;]", "\n", text)
+    # Only separate a contrast with a marker on each side. Joint citations
+    # at the end cannot establish which source supports which clause.
+    text = re.sub(
+        rf"({_MARKER.pattern})[ \t]*(?=(?:而|但|相较之下|相比之下)[^。！？!?\n\[\]]{{0,240}}{_MARKER.pattern})",
+        r"\1\n",
+        text,
+    )
+    return answer_claims(text)
+
+
+def _draft_claims(text: str) -> Iterable[str]:
+    """Bind every claim in a comparison column to its source, for validation only."""
+    if "|" not in text:
+        yield from _draft_sentences(text)
+        return
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    cursor = 0
+    for token in MarkdownIt("commonmark").enable("table").parse(text):
+        if token.type != "table_open" or token.level or not token.map:
+            continue
+        first, end = token.map
+        block = [line.strip() for line in lines[first:end]]
+        # A Markdown renderer may silently discard extra cells. Keep the raw
+        # content and fall back to ordinary checks for non-rectangular tables.
+        if len(block) < 3 or any(
+            not (s.startswith("|") and s.endswith("|")) or "\\|" in s for s in block
+        ):
+            continue
+        header, _, *rows = ([c.strip() for c in s[1:-1].split("|")] for s in block)
+        if (
+            len(header) < 2
+            or not set(header) <= _TABLE_LABELS
+            or any(len(row) != len(header) for row in rows)
+        ):
+            continue
+        yield from _draft_sentences("\n".join(lines[cursor:first]))
+        cursor = end
+        labels = [label if not matches_evidence(label, set()) else "" for label in header]
+        for row in rows:
+            if not any(labels):
+                # A source listed down the left applies to all claims in that row.
+                if header[0] in {"来源", "出处"} and row[0] in _TABLE_LABELS:
+                    for claim in _draft_sentences("\n".join(row[1:])):
+                        yield row[0] + claim
+                else:
+                    yield from _draft_sentences(" | ".join(row))
+                continue
+            for label, cell in zip(labels, row, strict=True):
+                for claim in _draft_sentences(cell):
+                    yield label + claim
+    yield from _draft_sentences("\n".join(lines[cursor:]))
+
+
+def file_claim_issues(
+    body: str,
+    levels: dict[int, str],
+    quotes: list[str],
+    *,
+    material_pages: dict[int, int] | None = None,
+) -> list[dict]:
+    """Check the numbered body only. Never include draft text in feedback."""
     text = _ORDERED_ITEM.sub("- ", body)
-    # A source's list prefix is neither part of the excerpt nor evidence of a count.
     quotes = [_ORDERED_ITEM.sub("", quote) for quote in quotes]
-    # Both “claim[1]。” and “claim。[1]” cite the preceding claim.
-    text = _POSTFIX.sub(r"\2\1", text.replace("【", "[").replace("】", "]"))
-    text = re.sub(r"(?<=\])[，,；;]", "\n", text)
     numbers = {str(i + 1): i for i in levels}
     excerpts = [q.rstrip("。.!?！？").casefold() for q in quotes]
     quantities = [_quantities(q) for q in quotes]
-    for line in answer_claims(text):
+
+    def problem(index, line):
+        # Only host-known positions may leave a rejected draft. Never echo
+        # untrusted marker strings, excerpts, paths, or model-generated IDs.
         markers = [n.strip() for group in _MARKER.findall(line) for n in re.split("[,，、]", group)]
         if any(n not in numbers for n in markers):
-            return False
+            return dict(claim=index, reason="unknown_marker")
         claim = _MARKER.sub("", line).casefold()
         explicit = not matches_evidence(claim, set())
+        if not levels:
+            return dict(claim=index, reason="missing_source") if explicit else None
         actual = {i for i, quote in enumerate(excerpts) if quote and quote in claim}
-        selected = {numbers[n] for n in markers}
-        if not selected:
-            # A single attributable source is enough for older unnumbered drafts.
-            # Titles and section labels do not claim evidence.
+        marked = {numbers[n] for n in markers}
+        matching = {i for i, grade in levels.items() if matches_evidence(claim, {grade})}
+        compatible = matching & actual if actual else matching
+
+        def issue(reason):
+            result = dict(claim=index, reason=reason)
+            if marked:
+                result["markers"] = sorted(i + 1 for i in marked)
+            if reason in {"wrong_source", "ambiguous_source"} and compatible:
+                result["candidates"] = sorted(i + 1 for i in compatible)
+            if len(set(levels.values())) > 1:
+                result["citation_kinds"] = [levels[i] for i in range(len(levels))]
+            return result
+
+        if not marked:
+            # Formatting and explicit author commentary cannot excuse a copied fact,
+            # a quantity, a prohibition or an attributed claim.
             if (
                 not explicit
                 and not actual
-                and (
-                    line.startswith("#")
-                    or (len(line) <= 40 and not re.search(r"[。！？.!?，, ]", line))
-                )
+                and not _NEGATION.search(claim)
+                and _editorial_line(line, excerpts)
             ):
-                continue
-            selected = {i for i, grade in levels.items() if matches_evidence(claim, {grade})}
-            if actual:
-                selected &= actual
-            if len(selected) != 1:
-                return False
-        if not all(matches_evidence(claim, {levels[i]}) for i in selected):
-            return False
+                return None
+            if len(compatible) != 1:
+                return issue("ambiguous_source" if compatible else "wrong_source")
+        selected = marked or compatible
+        if not selected <= matching:
+            return issue("wrong_source")
         if {excerpts[i] for i in actual} - {excerpts[i] for i in selected}:
-            return False
+            return issue("wrong_source")
         if bool(_NEGATION.search(claim)) != any(_NEGATION.search(quotes[i]) for i in selected):
-            return False
-        # An invented count is absent from every quote. Compare it directly
-        # against these sources instead of first intersecting with all quotes.
+            return issue("negation_changed")
+        if material_pages and selected & material_pages.keys() and _PAGE_NUMBER.search(claim):
+            locator = _single_locator(claim)
+            if not locator or {material_pages.get(i) for i in selected} != {
+                int(locator[1] or locator[2])
+            }:
+                return issue("wrong_source")
+            # Remove only the verified locator, never the same number in prose.
+            claim = claim[: locator.start()] + " " + claim[locator.end() :]
         if _quantities(claim) - set().union(*(quantities[i] for i in selected)):
+            return issue("unsupported_quantity")
+        return None
+
+    issues = []
+    for index, line in enumerate(_draft_claims(text), 1):
+        if found := problem(index, line):
+            issues.append(found)
+            if len(issues) == MAX_DRAFT_ISSUES:
+                break
+    return issues
+
+
+def _editorial_line(line: str, excerpts: list[str]) -> bool:
+    """Permit signposting and advice, without opting an entire section out of checks."""
+    if _ASSERTION.search(line):
+        return False
+    # A count in a navigation sentence describes the list, not a source quantity.
+    # All named subjects must actually occur in the verified excerpts.
+    outline = re.fullmatch(
+        r"(?:以下|下文|本文)按(?:照)?(?P<subjects>[^。！？!?；;]{1,64}?)"
+        r"(?P<count>[一二三四五六七八九十1-9])个(?:阶段|方面|部分|步骤)"
+        r"(?:说明|介绍|概述|整理|列出|汇总)[\w]{0,12}[。:：]?",
+        line,
+    )
+    if outline:
+        subjects = re.split("[、和及与]", outline["subjects"])
+        count = outline["count"]
+        if len(subjects) != int(_CARDINALS.get(count, count)) or not all(
+            part and any(part in excerpt for excerpt in excerpts) for part in subjects
+        ):
             return False
-    return True
+        start, end = outline.span("count")
+        return not _quantities(line[:start] + line[end:])
+    if _quantities(line):
+        return False
+    return bool(
+        line.startswith("#")
+        or (len(line) <= 40 and not re.search(r"[。！？.!?，, ]", line))
+        or re.fullmatch(
+            r"(?:以下|下文|本文)(?:将|依次)?(?:介绍|说明|列出|概述|汇总)[\w]{0,16}[。:：]?", line
+        )
+        or re.fullmatch(
+            r"(?:以下是|以下为|整理)(?:本次|合并后的|完整的)?(?:说明|步骤|流程|要点)[：:。]?", line
+        )
+        or re.fullmatch(
+            r"(?:我的建议|个人建议|建议|补充建议|我的理解)[：:]\s*[^。！？!?；;]{1,100}[。]?", line
+        )
+    )
+
+
+def file_claims_match(body: str, levels: dict[int, str], quotes: list[str]) -> bool:
+    return not file_claim_issues(body, levels, quotes)
 
 
 def supporting_citations(
@@ -239,7 +591,7 @@ def supporting_citations(
     except ValidationError:
         return []
     by_claim = supported_claims(review, len(claims), len(sources))
-    if len(by_claim) != len(claims):
+    if review.partial or len(by_claim) != len(claims):
         return []
     used = {index for indices in by_claim.values() for index in indices}
     return [citation for i, citation in enumerate(citations) if i in used]

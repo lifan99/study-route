@@ -1040,3 +1040,319 @@ def test_direct_page_survives_review_budget_until_scope_changes(tmp_path, change
         )
         assert client.get(link, params=params).status_code == 404
         assert len(script.requests) == 3
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["prepared", "billed", "settled", "cancel", "revoke", "replace", "replace_output", "unknown"],
+)
+def test_completion_repair_takeover(tmp_path, monkeypatch, mode):
+    from test_agent_loop import facts, output
+    from test_group_execution import charges, reads
+    from test_native_acceptance import _completion_case
+    from test_tool_effects import choice
+    from test_workspace_files import base, seed, set_access
+
+    from study_route.runtime.contracts import Conflict
+    from study_route.runtime.gateway import Execution, Failure
+
+    pid, prompt, script, _ = _completion_case(tmp_path)
+    services = _capture_services(monkeypatch)
+    send, usage = Execution._send, Execution._usage
+
+    def interrupt(self, step, *args, **kwargs):
+        if step == "answer.3" and mode not in {"billed", "settled", "unknown"}:
+            raise Failure("external_result_unknown")
+        if step == "verify.answer.3" and mode == "settled":
+            raise Failure("external_result_unknown")
+        return send(self, step, *args, **kwargs)
+
+    def expire(self, step, counts, **kwargs):
+        if step == "answer.3" and mode == "unknown":
+            counts = {"prompt_tokens": 11}
+        usage(self, step, counts, **kwargs)
+        if step == "answer.3" and mode == "billed":
+            with self.write() as db:
+                db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (self.tid,))
+
+    with chat_client(tmp_path, base(pid), script=script, start_worker=False) as client:
+        run = submit(client, base(pid), spec("completion-takeover", prompt))
+        (service,) = services
+        owner = service.claim()
+        assert service.finish(owner, service.execute(owner))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        client.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        old = service.claim()
+        with monkeypatch.context() as patch:
+            patch.setattr(Execution, "_send", interrupt)
+            patch.setattr(Execution, "_usage", expire)
+            if mode == "billed":
+                with pytest.raises(Conflict):
+                    service.execute(old)
+            else:
+                assert service.execute(old).reason == "external_result_unknown"
+        with closing(connect(tmp_path)) as db:
+            (fid,) = db.execute(
+                "SELECT file_id FROM workspace_file_intents WHERE state='applied'"
+            ).fetchone()
+            checkpoint = db.execute(
+                "SELECT checkpoint FROM runtime_calls WHERE step='plan.2'"
+            ).fetchone()[0]
+            assert json.loads(checkpoint)["answer_error"] == "completion"
+            assert "旧自评标记" not in checkpoint
+        before = len(script.requests)
+        assert before == (4 if mode in {"billed", "settled", "unknown"} else 3)
+        if mode == "cancel":
+            client.post(run + "/cancel").raise_for_status()
+            assert service.claim() is None
+        elif mode == "unknown":
+            with service._write() as db:
+                db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (old.turn_id,))
+            service.reap_expired()
+            assert service.claim() is None
+            with closing(connect(tmp_path)) as db:
+                record = db.execute(
+                    """SELECT t.phase, t.reason, a.state FROM runtime_turns t
+                       JOIN runtime_call_attempts a ON a.turn_id=t.id
+                       WHERE t.id=? AND a.step='answer.3'""",
+                    (old.turn_id,),
+                ).fetchone()
+                assert tuple(record) == ("interrupted", "worker_lost", "held")
+        elif mode == "revoke":
+            current = _take_over(service, old)
+            set_access(client, pid, False)
+            with pytest.raises(Conflict):
+                service.execute(current)
+        else:
+            current = _take_over(service, old)
+            if mode in {"replace", "replace_output"}:
+                target = fid if mode == "replace_output" else reads(tmp_path)[0][1]
+                name = "复习.md" if mode == "replace_output" else "A.md"
+                seed(tmp_path, pid, name, "新版", version=2, file_id=target)
+            result = service.execute(current)
+            if mode in {"prepared", "settled"}:
+                assert result.reply["text"] == "文件已保存。\n图、树、堆都是复习主题。"
+                assert service.finish(current, result)
+                assert not observed(client, run, "completed").get("reason")
+                assert output(client, run)["text"] == result.reply["text"]
+                assert facts(script.requests[-1])["stage"] == "verify"
+            else:
+                assert result.reason in {"scope_changed", "egress_denied"}
+        sent = [
+            r for r in script.requests if not r.get("tools") and facts(r).get("stage") != "verify"
+        ]
+        assert len(sent) == int(mode in {"prepared", "billed", "settled", "unknown"})
+        assert "旧自评标记" not in str(script.requests)
+        if mode not in {"prepared", "settled"}:
+            assert len(script.requests) == before
+        assert len(charges(tmp_path)) == int(mode in {"prepared", "billed", "settled"})
+        assert len(reads(tmp_path)) == 3
+        with closing(connect(tmp_path)) as db:
+            assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM runtime_waits").fetchone()[0] == 1
+        saved = tmp_path / "workspace-files" / pid / f"{fid}.1"
+        assert saved.read_bytes() == card["preview"]["content"].encode()
+
+
+def test_absence_after_packet_fit_requires_every_character():
+    from study_route.activities.chat_support import covers_scope
+
+    full = {"one": "A", "two": "x" * 1600 + "G820"}
+    assert covers_scope(full, full)
+    assert not covers_scope({}, {})
+    assert not covers_scope(full, {"one": "A"})
+    assert not covers_scope(full, {"one": "A", "two": "x" * 1600})
+    assert not covers_scope(full, {"one": "A", "other": full["two"]})
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_absence_after_packet_fit_keeps_supported_claim_only(tmp_path, monkeypatch, marked):
+    from test_agent_loop import output
+
+    from study_route.activities import tool_steps
+
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+    fit = tool_steps.fit_packet
+
+    def crop(packet, stage):
+        packet = fit(packet, stage)
+        if stage == "verify":
+            packet["passages"][0]["text"] = "An index maps a label"
+        return packet
+
+    monkeypatch.setattr(tool_steps, "fit_packet", crop)
+    absent = "The document is silent on addresses." if marked else "全文没有提到地址。"
+
+    def answer(packet):
+        return dict(
+            text="An index maps a label. " + absent,
+            citations=[dict(passage_id=packet["passages"][0]["id"], quote="An index maps a label")],
+        )
+
+    def verify(packet):
+        checks = [dict(claim=i, verdict="supported", sources=[0]) for i in range(2)]
+        if marked:
+            checks[1]["requires_full_scope"] = True
+        return dict(answers_question=True, checks=checks)
+
+    script = ModelScript(search_index, answer=answer, verify=verify)
+    with chat_client(tmp_path, url, mids, script=script) as client:
+        run = submit(client, url, spec("cropped", "检查 index 和地址的说明", material_ids=mids))
+        result = observed(client, run, "completed")
+        out = output(client, run)
+        assert script.stages == ["decide", "decide", "verify"]
+        assert script.packets[-1]["passages"][0]["text"] == "An index maps a label"
+        assert result["reason"] == "partial"
+        assert out["text"].startswith("An index maps a label.") and absent not in out["text"]
+        assert [r["quote"] for r in out["sources"]] == ["An index maps a label"]
+
+
+@pytest.mark.parametrize("change", ["same", "window", "digest", "issue"])
+def test_absence_after_packet_fit_takeover(tmp_path, monkeypatch, change):
+    from test_agent_loop import output
+
+    from study_route.activities import tool_steps
+
+    url, quiz = prepare_chat(tmp_path)
+    mids = quiz["material_ids"]
+    services = _capture_services(monkeypatch)
+    script = ModelScript(
+        search_index,
+        answer=lambda p: dict(
+            text="没有提及排序。",
+            citations=[dict(passage_id=p["passages"][0]["id"], quote="An index")],
+        ),
+    )
+    with chat_client(tmp_path, url, mids, script=script, start_worker=False) as client:
+        run = submit(client, url, spec("resume", "资料是否提及排序？", material_ids=mids))
+        (service,) = services
+        old = service.claim()
+        candidate = service.execute(old)
+        assert candidate.reply["text"] == "没有提及排序。"
+        current = _take_over(service, old)
+        if change == "window":
+            fit = tool_steps.fit_packet
+
+            def crop(packet, stage):
+                packet = fit(packet, stage)
+                if stage == "verify":
+                    packet["passages"][0]["text"] = "An index"
+                return packet
+
+            monkeypatch.setattr(tool_steps, "fit_packet", crop)
+        elif change == "digest":
+            with closing(connect(tmp_path)) as db, db:
+                db.execute("""UPDATE runtime_calls SET checkpoint=json_remove(checkpoint,'$.review_digest')
+                              WHERE step GLOB 'verify.*'""")
+        elif change == "issue":
+            with closing(connect(tmp_path)) as db, db:
+                db.execute(
+                    "UPDATE material_layouts SET issues=?", ('[{"page":1,"kind":"legacy"}]',)
+                )
+        restored = service.execute(current)
+        assert script.stages == ["decide", "decide", "verify"]
+        if change == "window":
+            assert restored.reason == "scope_changed"
+        else:
+            assert service.finish(current, restored)
+            status = observed(client, run, "completed")
+            if change == "same":
+                assert not status.get("reason") and output(client, run)["text"] == "没有提及排序。"
+            else:
+                assert status["reason"] == "unverified_evidence"
+                assert "没有提及" not in output(client, run)["text"]
+
+
+def test_absence_after_packet_fit_summary_is_not_a_document(tmp_path):
+    from test_agent_loop import output
+    from test_chat_tool_planning import set_web
+    from test_chat_web_sources import QUOTE, ROW, plan_web
+
+    url, _ = prepare_chat(tmp_path)
+    script = ModelScript(
+        plan_web,
+        answer=lambda p: dict(
+            text="The notice does not mention tickets.",
+            citations=[dict(web_id=p["tool_results"][0]["data"]["hits"][0]["id"], quote=QUOTE)],
+        ),
+    )
+    with chat_client(tmp_path, url, script=script, web=lambda q: [ROW]) as client:
+        set_web(client, True)
+        run = submit(
+            client,
+            url,
+            spec("summary", "Check the public North Quay notice for tickets.", tools=["web"]),
+        )
+        result = observed(client, run, "completed")
+        assert script.stages == ["decide", "decide", "verify"]
+        assert result["reason"] == "unverified_evidence"
+        assert not output(client, run).get("external_sources")
+
+
+@pytest.mark.parametrize(
+    "quote,claim,needs_source_scope",
+    [
+        ("P75 即照明灯。A10 为电池。", "物料表未注明 P75 的含义。", False),
+        ("A10 为电池。P75 即照明灯。", "物料表中的 P75 没有给出用途。", False),
+        ("A10 为电池。已列入 P75。", "物料表未注明 P75 的含义。", True),
+        ("P75、Q7。", "物料表未注明 P75 的含义。", True),
+        ("P75 Q7。", "物料表未注明 P75 的含义。", True),
+        ("P75 即照明灯。", "物料表中的 P75 在原文中未注明售价。", True),
+        ("P75 即照明灯。", "手册里物料表没写 P75 的售价。", True),
+        ("P75 即照明灯。", "物料表只列了 P75，手册里没有写售价。", True),
+        ("P75 即照明灯。", "物料表里列了 P75，但没有注明含义且手册未说明售价。", True),
+    ],
+)
+def test_absence_in_supplied_text_needs_positive_correspondence(quote, claim, needs_source_scope):
+    from study_route.activities.chat_support import claims_absence
+
+    current = "请用手册对照物料表，以下为物料表全文。\nA10 是供电装置。\n备件\nP75"
+    assert claims_absence(claim, [(quote, quote)], current=current) is needs_source_scope
+
+
+@pytest.mark.parametrize(
+    "request_text",
+    [
+        "用物料表核对手册，以下为物料表全文。",
+        "请仔细核对手册。下方是我的物料表全文。",
+        "用物料表核对手册。以下为手册片段。",
+        "用物料表核对手册。以下为手册全文的节选。",
+        "用物料表核对手册。以下只摘取手册全文的一部分。",
+        "用物料表核对手册。这不是手册全文。",
+    ],
+)
+def test_absence_in_supplied_text_does_not_transfer_from_other_target(request_text):
+    from study_route.activities.chat_support import claims_absence
+
+    quote = "P75 即照明灯。A10 为电池。"
+    current = request_text + "\nA10 是供电装置。\n备件\nP75"
+    assert claims_absence("手册未写 P75 的售价。", [(quote, quote)], current=current)
+
+
+@pytest.mark.parametrize(
+    "comparison,claim,needs_source_scope",
+    [
+        ("B100 和 C100，下面是 C100 全文。\nP75", "B100 未注明 P75 的售价。", True),
+        ("B100、C100，下面是 B100 全文。\nP75", "C100 未注明 P75 的售价。", True),
+        ("B100，C100，下面是 B100 全文。\nB100\nP75", "C100 未注明 P75 的售价。", True),
+        ("B100，下面是 B100 全文。\nP75", "B100 未注明 P75 的用途。", False),
+        ("B100，下面是 B100 全文。\nP75", "B100 列了 P75，C100 中的 P75 未注明售价。", True),
+        ("B100，下面是 B100 全文。\nP75", "B100 列了 P75，C100 也列了 P75，但未注明售价。", True),
+        (
+            "库存册，检查清单。这里是库存册全文。\n库存册\n清单 P75",
+            "清单中未注明 P75 的用途。",
+            False,
+        ),
+    ],
+)
+def test_absence_in_supplied_text_binds_subject_to_declaration(
+    comparison, claim, needs_source_scope
+):
+    from study_route.activities.chat_support import claims_absence
+
+    quote = "P75 即照明灯。"
+    assert (
+        claims_absence(claim, [(quote, quote)], current="用手册核对" + comparison)
+        is needs_source_scope
+    )

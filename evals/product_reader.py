@@ -117,6 +117,27 @@ def _external(value):
     return {"state": status, "hits": hits}
 
 
+def pending_question(db, turn, card):
+    """Read the one planning action bound to this unanswered runtime card."""
+    rows = db.execute(
+        """SELECT w.step,w.card FROM runtime_waits w WHERE w.turn_id=? AND w.wait_id=?
+           AND NOT EXISTS (SELECT 1 FROM runtime_answers a
+                           WHERE a.turn_id=w.turn_id AND a.wait_id=w.wait_id)""",
+        (turn, card.wait_id),
+    ).fetchall()
+    if len(rows) != 1 or card.kind != "answer":
+        return None
+    slot, raw = rows[0]
+    try:
+        saved = WaitCard.model_validate_json(raw)
+    except ValueError:
+        return None
+    if saved != card or not isinstance(slot, str) or not slot.startswith("interaction."):
+        return None
+    actions = [a for a in read_steps(db, turn, "visible")["actions"] if a.get("slot") == slot]
+    return actions[0] if len(actions) == 1 else None
+
+
 def _accepted_answer(db, turn, bound):
     """The completed question slot contains {}. Its evidence is the accepted wait."""
     row = db.execute(
@@ -308,6 +329,12 @@ def _decisions(turn, step, value, decisions, editions):
         else:
             row.update(call_ref=ref)
         if _strings(item, "blocked"):
+            if "items" in value and item["blocked"] == "invalid_draft":
+                # _children validated the whole checkpoint. Export only bounded
+                # sentence numbers and reason codes, never retry hints or arguments.
+                row["draft_issues"] = [
+                    dict(claim=issue["claim"], reason=issue["reason"]) for issue in item["issues"]
+                ]
             yield row | dict(action="blocked", reason=item["blocked"])
         elif item.get("state") in ("pending", "skipped"):
             yield row | dict(action=item["state"])

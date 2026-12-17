@@ -216,12 +216,24 @@ def _requirements(prompt: str) -> list[dict]:
             command = command[keep.end() :]
         if requirement := _requirement(command):
             area, operation, target = requirement
+            # Keep the actual save clause for delivery checks. Its boundaries
+            # already come from the file grammar, including commas in names.
+            if area == "file" and (intro := _COMPARISON.match(command)):
+                quote = command[intro.end() :]
             result.append(
                 dict(
                     quote=quote, area=area, operation=operation, target=target, retained=bool(keep)
                 )
             )
     return result
+
+
+def draft_target(prompt: str, path: str) -> str:
+    """Only distinct names in the user's request can split a correction budget."""
+    targets = [r["target"] for r in _requirements(prompt) if r["area"] == "file" and r["target"]]
+    if len(set(targets)) < 2 or path not in targets:
+        return ""
+    return str(targets.index(path) + 1)
 
 
 def _instruction(prompt: str, change: Change) -> tuple[int, int] | None:
@@ -699,16 +711,23 @@ def _result(data):
     )
 
 
-def execute(execution, bound):
+def reserve_write(db, execution, bound):
+    """Draft once on the first reservation. A resumed call only reopens the bound intent."""
     tid, pid, ports = execution.tid, execution.pid, execution.ports
     writer = ports.tool_catalog.writer(bound.tool, bound.version)
     if not writer or not bound.slot.startswith("write."):
         raise Conflict("缺少写入服务")
+    execution._owned(db)
+    _, limits, _ = execution._scope(db, action="commit")
+    scope, refs = writer.scope(db, pid, tid, ports.model.route_id)
+    row, call = _reserve(db, execution, bound, writer, scope, refs, limits)
+    return writer, scope, refs, row, call
+
+
+def execute(execution, bound):
+    tid, pid, ports = execution.tid, execution.pid, execution.ports
     with execution.write() as db:
-        execution._owned(db)
-        _, limits, _ = execution._scope(db, action="commit")
-        scope, refs = writer.scope(db, pid, tid, ports.model.route_id)
-        row, call = _reserve(db, execution, bound, writer, scope, refs, limits)
+        writer, scope, refs, row, call = reserve_write(db, execution, bound)
         if call and call["state"] == "completed":
             checkpoint = json.loads(call["checkpoint"])
             result = _result(checkpoint)
@@ -910,7 +929,10 @@ def declined_files(db, pid, tid, revision, ports) -> dict[str, list[int]] | None
 def obligations(db, task_id, revision, prompt):
     """Return private receipt links. Only live ToolFacts can redeem these links."""
     requests = _requirements(prompt)
-    required = [dict(quote=r["quote"], operation=r["operation"], candidates=[]) for r in requests]
+    required = [
+        dict(quote=r["quote"], area=r["area"], operation=r["operation"], candidates=[])
+        for r in requests
+    ]
     rows = db.execute(
         """SELECT e.*,c.checkpoint,u.answer FROM agent_task_turns a JOIN runtime_effects e USING(turn_id)
            JOIN runtime_calls c USING(turn_id,step)

@@ -370,6 +370,7 @@ def _transport(app, request, run, calls, events, visible, hits, passages):
                 "http_status",
                 "model",
                 "finish_reason",
+                "timeout_phase",
                 "plan_issue",
                 "attached_plan",
                 "action",

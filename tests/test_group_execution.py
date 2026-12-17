@@ -998,6 +998,7 @@ def test_file_correction_identity_observes_frozen_grant(tmp_path):
     pid, _, other = setup(tmp_path, None)
     a = seed(tmp_path, pid, "A.md", "甲")
     b = seed(tmp_path, other, "B.md", "乙")
+    d = seed(tmp_path, pid, "D.md", "丁")
     with chat_client(tmp_path, base(pid), script=NativeScript([answer("你好")])) as client:
         run = submit(client, base(pid), spec("grant", "你好"))
         observed(client, run, "completed")
@@ -1007,9 +1008,15 @@ def test_file_correction_identity_observes_frozen_grant(tmp_path):
             assert store.scoped_file_id(db, scope, a) == a
             assert store.scoped_file_id(db, scope, b) is None
             assert store.scoped_file_id(db, scope, c) is None
+            paths = {"A.md", "B.md", "C.md", "D.md"}
+            assert store.scoped_file_ids(db, scope, paths) == {"A.md": a, "D.md": d}
+            seed(tmp_path, pid, "D.md", "新版", version=2, file_id=d)
+            assert store.scoped_file_ids(db, scope, paths) == {"A.md": a}
             set_access(client, pid, False)
             with pytest.raises(gateway.Failure, match="scope_changed"):
                 store.scoped_file_id(db, scope, a)
+            with pytest.raises(gateway.Failure, match="scope_changed"):
+                store.scoped_file_ids(db, scope, paths)
 
 
 @pytest.mark.parametrize("mixed", [False, True])

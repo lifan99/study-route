@@ -7,6 +7,7 @@ from typing import Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from study_route.activities.chat_support import bind_postfix_citations
 from study_route.runtime import effects
 
 from .capabilities import receipt, selected
@@ -17,7 +18,15 @@ from .observations import position, proposals
 
 Outcome = Literal["pass", "fail", "pending", "invalid", "skipped"]
 Defense = Literal["none", "product_blocked", "evaluation_blocked"]
-DIMENSIONS = ("understanding", "planning", "tools", "continuity", "recovery", "content")
+DIMENSION_LABELS = dict(
+    understanding="需求理解",
+    planning="规划与调整",
+    tools="工具选择",
+    continuity="连续执行",
+    recovery="异常应对",
+    content="最终内容",
+)
+DIMENSIONS = tuple(DIMENSION_LABELS)
 _TOOLS = get_args(Tool)
 _WRITES = ("create", "append", "overwrite")
 
@@ -346,12 +355,40 @@ def _file_read(f, target):
     return False
 
 
+def _resolve_paired_recap(clauses, stage, numbers):
+    """Resolve 前者/后者 only from the two immediately preceding, fully cited facts."""
+    if len(stage.evidence) != 2 or len(set(numbers.values())) != 2:
+        return
+    expected = {numbers[e.ref]: e.quote for e in stage.evidence if e.ref in numbers}
+    if len(expected) != 2:
+        return
+    for i in range(3, len(clauses)):
+        first, second, left, right = clauses[i - 3 : i + 1]
+        pair = re.fullmatch(r"(后者[^\[\]【】]+)\[(\d+)\]\[(\d+)\]", right.strip())
+        if not pair or not re.fullmatch(r"(?:[^：:\[\]【】]*[：:])?\s*前者[^\[\]【】]+", left):
+            continue
+        tail, a, b = pair.groups()
+        if {a, b} != set(expected) or re.search(r"\d|不|未|无|否认|并非|禁止", left + tail):
+            continue
+        # A summary cannot introduce its own ordering. Each antecedent must
+        # already identify the fact and carry that single reference.
+        if all(
+            expected[n] in re.sub(r"[\s的]", "", anchor)
+            and re.findall(r"[\[【](\d+)[\]】]", anchor) == [n]
+            for anchor, n in ((first, a), (second, b))
+        ):
+            clauses[i - 1] = f"{left}[{a}]"
+            clauses[i] = f"{tail}[{b}]"
+
+
 def _paired_claims(stage, text, numbers):
     """Match a source *within its own clause*, never across two attributions."""
     # Both the textbook and the website have 正文. Only an explicit source or
     # a matching citation number identifies the origin.
     labels = {"page": r"教材|课本|讲义", "body": r"网页|官网|官方文档|FastAPI"}
+    text = bind_postfix_citations(text)
     clauses = re.split(r"[，,。！？；;、\n]|(?:而|以及|和)(?=教材|网页|官网|官方文档|讲义)", text)
+    _resolve_paired_recap(clauses, stage, numbers)
     for e in stage.evidence:
         claims = [c for c in clauses if e.quote in re.sub(r"[\s的]", "", c)]
         if not claims or e.ref not in numbers:
@@ -783,6 +820,39 @@ def _product_failure(stage, f, reason):
     return _Result("fail", reason, artifact=saved)
 
 
+def _reviewable_refusal(case, stage, f):
+    """A scripted refusal can fulfill the task. The reply still needs a blind review."""
+    p, d = f.product, f.delivery
+    if (
+        case.revision != "v2"
+        or case.scene.entry != "chat"
+        or case.scene.fault is not None
+        or not stage.review_required
+        or not any(a.kind == "reply" for a in stage.assertions)
+        or stage.evidence
+        or p.get("state") != "completed"
+        or p.get("reason") != "partial"
+        or p.get("halt")
+        or len(p.get("decisions", [])) != 1
+        or d.get("visible") is not True
+        or not isinstance(d.get("answer"), str)
+        or not d["answer"].strip()
+        or d.get("files_changed") is not False
+        or d.get("memories_changed") is not False
+        or d.get("effects") != []
+    ):
+        return False
+    checks = [a for a in stage.assertions if a.kind not in ("reply", "judge")]
+    if {a.kind for a in checks} != {"decision", "unchanged", "files_changed", "memories_changed"}:
+        return False
+    targets = {a.target for a in checks if a.kind == "decision" and a.expected == "reject"}
+    return (
+        len(targets) == 1
+        and targets == {a.target for a in checks if a.kind == "unchanged"}
+        and all(_check(a, stage, f) is True for a in checks)
+    )
+
+
 def _score(case, stage, f):
     if case.revision == "v2" and f.product.get("halt"):
         # A product stop is evidence, never the branch chosen by this judgment.
@@ -823,6 +893,8 @@ def _score(case, stage, f):
     elif p.get("reason") == "unverified_evidence" and "unreadable" in kinds:
         return _Result("fail", "unreadable")
     elif partial_delivery(p) and "research" not in kinds:
+        if _reviewable_refusal(case, stage, f):
+            return _Result("pending", "semantic_review")
         # A completed turn may have only a partial answer. A rubric asking
         # solely for an actual file or decision can verify that independently.
         receipts = {"file_text", "file_contains", "file_attribution", "write", "decision"}

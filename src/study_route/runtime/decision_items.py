@@ -5,7 +5,10 @@ import re
 import sqlite3
 from typing import NoReturn
 
+from pydantic import ValidationError
+
 from study_route.tools import BoundTool
+from study_route.tools.draft import issues as draft_issues
 
 from . import ledger
 from .tool_budget import NATIVE_TOOL_PROTOCOL
@@ -78,7 +81,8 @@ def items(plan: dict) -> tuple[dict, ...]:
             or type(plan["goal_revision"]) is not int
             or plan["goal_revision"] < 1
             or type(plan["source_required"]) is not bool
-            or plan["answer_error" if answer else "proposal_error"] != "format"
+            or plan["answer_error" if answer else "proposal_error"]
+            not in (("format", "completion") if answer else ("format",))
             or (
                 answer
                 and (
@@ -140,6 +144,19 @@ def items(plan: dict) -> tuple[dict, ...]:
                 _invalid()
             _binding(item)
         elif state == "blocked":
+            if item.get("blocked") == "invalid_draft":
+                if (
+                    item.keys() != _IDENTITY | {"blocked", "correction_key", "issues"}
+                    or item["tool"] != "write_file"
+                    or not isinstance(item["correction_key"], str)
+                    or not re.fullmatch("[0-9a-f]{64}", item["correction_key"])
+                ):
+                    _invalid()
+                try:
+                    draft_issues.validate_python(item["issues"], strict=True)
+                except ValidationError:
+                    _invalid()
+                continue
             if item.keys() - _IDENTITY - {"blocked", "correction_key", "missing", "page_target"}:
                 _invalid()
             _blocked(item)

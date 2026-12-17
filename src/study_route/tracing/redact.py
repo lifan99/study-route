@@ -97,6 +97,8 @@ def _numbers(data, names):
 
 def _summary(data):
     out = _numbers(data, ("elapsed_ms", "goal_revision", "call_count"))
+    if data.get("timeout_phase") in ("connect", "tls", "read", "write", "pool", "unknown"):
+        out["timeout_phase"] = data["timeout_phase"]
     if isinstance(data.get("call_refs"), list):
         out["call_refs"] = [
             ref

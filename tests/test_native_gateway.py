@@ -226,6 +226,20 @@ def test_rejected_multi_call_cannot_be_replayed(second_id):
     assert "secret" not in json.dumps(script.requests[1])
 
 
+@pytest.mark.parametrize("official,limit", [(True, 10), (False, 5)])
+def test_connect_timeout_has_one_attempt_and_remains_unknown(official, limit):
+    attempts = []
+
+    def timeout(request):
+        attempts.append(request.extensions["timeout"]["connect"])
+        raise httpx.ConnectTimeout("handshake", request=request)
+
+    model = replace(route(NativeScript([]), official), transport=httpx.MockTransport(timeout))
+    with pytest.raises(ModelFailure, match="model_result_unknown"):
+        ask(model, TASK)
+    assert attempts == [limit]
+
+
 def test_route_validation_and_rejection():
     script = NativeScript([])
     with pytest.raises(ModelFailure, match="model_configuration"):

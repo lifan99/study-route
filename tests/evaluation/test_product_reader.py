@@ -627,6 +627,25 @@ def test_group_diagnostics_never_promote_arbitrary_checkpoint_fields():
         )
 
 
+def test_legacy_block_does_not_export_unvalidated_draft_fields():
+    from evals.product_reader import read_steps
+
+    plan = dict(tool_protocol=4, native_id="old", blocked="invalid_draft")
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE runtime_calls(turn_id,step,state,checkpoint)")
+        db.executemany(
+            "INSERT INTO runtime_calls VALUES('r',?,'completed',?)",
+            [
+                ("plan.0", json.dumps(plan)),
+                ("plan.1", json.dumps(plan | dict(issues=[dict(claim=1, reason="private")]))),
+            ],
+        )
+        ledger = read_steps(db, "r", "visible")
+    assert len(ledger["actions"]) == 2
+    assert all("draft_issues" not in action for action in ledger["actions"])
+    assert "private" not in str(ledger)
+
+
 def test_group_read_target_matches_normalized_binding_and_legacy_is_single(case):
     from copy import deepcopy
 

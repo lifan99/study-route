@@ -7,6 +7,7 @@ from contextlib import closing
 import pytest
 from test_task_budget import configured, success, successor
 
+from study_route.db import connect
 from study_route.runtime import decision_items, ledger, task_budget
 from study_route.runtime.corrections import key, spent
 from study_route.runtime.gateway import Failure
@@ -361,3 +362,36 @@ def test_takeover_of_correction_dispatch(tmp_path, monkeypatch, problem, sent):
         else:
             with service._write() as db:
                 assert ledger.call(db, old.turn_id, "plan.1")["attempts"] == 2
+
+
+@pytest.mark.parametrize("mode", ["no_budget", "format_spent", "tool"])
+def test_completion_repair_budget(tmp_path, mode):
+    from chat_activity_client import chat_client
+    from test_activity_runs import observed, submit
+    from test_agent_loop import facts, output
+    from test_chat_web_sources import spec
+    from test_group_execution import charges, reads
+    from test_native_acceptance import _completion_case
+    from test_tool_effects import choice
+    from test_workspace_files import base
+
+    pid, prompt, script, _ = _completion_case(tmp_path, mode)
+    options = {"max_model_calls": 4} if mode == "no_budget" else {}
+    with chat_client(tmp_path, base(pid), script=script, gateway_options=options) as client:
+        run = submit(client, base(pid), spec("completion-budget", prompt))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        client.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        if mode == "tool":
+            assert observed(client, run, "failed")["reason"] == "model_output_invalid"
+        else:
+            assert observed(client, run, "completed")["reason"] == "partial"
+            assert "尚未核实" in output(client, run)["text"]
+        assert len(script.requests) == (3 if mode == "no_budget" else 4)
+        assert not script.requests[-1].get("tools")
+        assert "旧自评标记" not in str(script.requests)
+        assert not any(facts(r).get("stage") == "verify" for r in script.requests)
+        assert len(charges(tmp_path)) == int(mode != "no_budget")
+        assert len(reads(tmp_path)) == 3
+        with closing(connect(tmp_path)) as db:
+            assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM runtime_waits").fetchone()[0] == 1

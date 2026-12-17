@@ -413,7 +413,7 @@ class Execution:
             raise Failure("external_result_unknown")
         return native_records(db, task)
 
-    def bind_item(self, step: str, ordinal: int, item: dict) -> None:
+    def bind_item(self, step: str, ordinal: int, item: dict, *, write=None) -> None:
         """Persist one host binding under the task fence, before any action debit."""
         with self.write() as db:
             task = task_commands.boundary(db, self.tid, self.generation)
@@ -421,6 +421,15 @@ class Execution:
             if not step.startswith("plan."):
                 raise Failure("model_output_invalid")
             decision_items.bind(db, self.tid, task["goal_revision"], step, ordinal, item)
+            if write is not None:
+                # Bind and reserve atomically. A rejected draft rolls back the slot, arguments
+                # and action debit together. No approval, staging or publish runs here.
+                if not self._native_guard() or item.get("binding_digest") != write.digest():
+                    raise Failure("scope_changed")
+                try:
+                    effects.reserve_write(db, self, write)
+                except Conflict:
+                    raise Failure("scope_changed") from None
             # Validate the updated links before committing any new position.
             history = self.native_history(db, task["id"])
             if not history or (history[-1]["turn_id"], history[-1]["step"]) != (self.tid, step):

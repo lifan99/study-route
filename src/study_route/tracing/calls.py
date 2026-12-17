@@ -164,13 +164,17 @@ def omit_plan_update() -> None:
         call.response.get("response", {}).pop("update_plan", None)
 
 
-def received(state: str, usage: dict[str, int], content: object = None) -> None:
+def received(
+    state: str, usage: dict[str, int], content: object = None, *, timeout_phase: str | None = None
+) -> None:
     """Only decoded outputs are eligible. Never accept a provider envelope."""
     call = _current.get()
     if not call or not call.started:
         return
     data = {"elapsed_ms": (perf_counter_ns() - call.started) // 1_000_000, "usage": dict(usage)}
     if state != "response":
+        if timeout_phase:
+            data["timeout_phase"] = timeout_phase
         observe(state, data)
         return
     call.response = data

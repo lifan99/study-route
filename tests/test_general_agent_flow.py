@@ -61,7 +61,7 @@ def test_production_chat_roundtrip(tmp_path):
         tid = run.split("/")[-1]
         message = history(c, base(pid))
         assert message["engine"] == 2 and message["id"] == tid
-        assert message["text"] == RESULT
+        assert message["text"] == "文件已保存。\n" + RESULT
         assert script.stages == ["decide"] * 7 + ["verify"]
         assert all(p["tool_protocol"] == 4 for p in script.packets)
         # The planning instructions must permit authorized workspace file quotes
@@ -94,8 +94,8 @@ def test_production_chat_roundtrip(tmp_path):
         assert (saved["target"], saved["operation"], saved["version"]) == (NAME, "create", 1)
         mode(c, "off")
         text = c.get(item(pid, saved["file_id"]) + "?download=true").raise_for_status().text
+        assert text.partition("\n\n参考出处 · 保存于 ")[0] == RESULT
         for field in (
-            RESULT,
             BOOK,
             BODY,
             "database.pdf",
