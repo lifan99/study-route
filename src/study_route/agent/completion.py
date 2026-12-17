@@ -236,47 +236,50 @@ def created_file(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:
     return None
 
 
-def may_review_saved_answer(goal: dict, facts: tuple[ToolFact, ...], draft: dict) -> bool:
-    """A model-only discrepancy can go to source review, never directly to success."""
-    if (
-        draft.get("kind") != "answer"
-        or draft.get("partial")
-        or not draft.get("citations")
-        or goal["current"] != goal["original"]
-        or "directory" in goal
-        or not goal.get("required_effects")
-    ):
-        return False
+def saved_answer_blocker(goal: dict, facts: tuple[ToolFact, ...], draft: dict) -> str | None:
+    """None permits independent source review only. Never log a draft or its quotes."""
     effect = applied_file(goal, facts)
-    if not effect or effect["operation"] != "create":
-        return False
+    if not effect or effect["operation"] != "create" or not goal.get("required_effects"):
+        return "effect_unproven"
+    if draft.get("kind") != "answer" or draft.get("partial"):
+        return "answer_incomplete"
+    if not draft.get("citations"):
+        return "citations_missing"
+    if goal["current"] != goal["original"] or "directory" in goal:
+        return "goal_mismatch"
     (request,) = goal["required_effects"]
     if (
         request["operation"] != "create"
         or effect["target"] not in request["quote"]
         or request["quote"] not in goal["current"]
     ):
-        return False
-    # Never drop a declared read, a different action or a second deliverable.
+        return "target_mismatch"
     items = goal.get("items", ())
     actions = [i for i in items if i["kind"] != "answer"]
-    if actions and (
-        len(actions) != 1
-        or actions[0]["kind"] != "effect"
-        or actions[0]["quote"].rstrip("。！! ") != request["quote"]
-    ):
-        return False
+    if actions:
+        if len(actions) != 1 or actions[0]["kind"] != "effect":
+            return "extra_obligation"
+        # A shorter verbatim span must still identify the complete, unique target
+        # in this save clause. A generic verb or a comparison never suffices.
+        quote = actions[0]["quote"].rstrip("。！! ").strip()
+        if quote != request["quote"] and not (
+            effect["target"] in quote and matches_action(goal["current"], request, quote)
+        ):
+            return "declaration_mismatch"
     try:
         review = Review.model_validate(draft.get("review"))
     except ValidationError:
-        return False
+        return "review_invalid"
+    if review.revision != goal["revision"]:
+        return "review_stale"
     expected = {i["quote"] for i in items} or {goal["current"]}
-    return (
-        review.revision == goal["revision"]
-        and len(review.items) == len(expected)
-        and {i.quote for i in review.items if i.status == "done"} == expected
-        and not any(q in goal["current"] for q in review.missing)
-    )
+    if (
+        len(review.items) != len(expected)
+        or {i.quote for i in review.items if i.status == "done"} != expected
+        or any(q in goal["current"] for q in review.missing)
+    ):
+        return "review_incomplete"
+    return None
 
 
 @dataclass(frozen=True)

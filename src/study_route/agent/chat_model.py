@@ -236,6 +236,12 @@ class ChatModelGateway(ModelGateway):
                     "同轮每次调用各占一项，独立检索可同轮提出。优先补齐缺少的来源，"
                     "如需保存，留出看完结果后再写入的一轮。"
                 )
+            if "declare_goal" in names and "write_file" in names:
+                instructions += (
+                    "用户要求查阅后保存同一答案时，可直接使用工具。若登记目标，"
+                    "把比较、附出处等内容要求归入 answer，文件操作登记为 effect，"
+                    "逐字引用含文件名的操作要求，按对应操作填写 check。"
+                )
             if "search_materials" in names:
                 instructions += (
                     "按主题查资料，先用 search_materials 检索正文。已命中相关原文时直接用 passages，"
@@ -289,7 +295,10 @@ class ChatModelGateway(ModelGateway):
             instructions += (
                 "保存状态由系统根据已匹配的回执单独报告。text 只写有原文支持的交付内容摘要和用户要求的解答，"
                 "不写操作状态、文件名或引用编号。citations 给出相应原句，review 仍须核对完整要求。"
-                "已核实的保存无需再确认或重复检索。missing 只填确实漏做的用户原话，不能自拟核对步骤。"
+                "已核实的保存无需再确认或重复检索。比较时分句说清各来源的主张，"
+                "核对当前可见的原文和引用标识，不能只说文件已保存。"
+                "review.items 按登记的 quote 逐项核对，未登记则用 current 全文。"
+                "missing 只填确实漏做的用户原话。"
             )
         if (
             not packet.get("completion")
@@ -311,12 +320,12 @@ class ChatModelGateway(ModelGateway):
             if any(i.get("reason") == "ambiguous_source" for i in issues):
                 instructions += "上次有句子没有编号。旧稿不会回传，请从现有原句重新组织，不猜旧句。"
             if any(
-                i.get("reason") in {"ambiguous_source", "wrong_source"}
+                i.get("reason") in {"ambiguous_source", "wrong_source", "negation_changed"}
                 and sorted(i.get("citation_kinds", ())) == ["material", "page"]
                 for i in issues
             ):
                 instructions += (
-                    "比较两个来源时，若当前原文已足够，这次可直接写两行对照。"
+                    "比较两个来源时，若当前原文已足够，这次按原句写两行对照，保留原有肯定或否定。"
                     "按教材、已读网页正文的顺序重建 citations。正文格式为"
                     "「教材原句[1]。\\n网页正文原句[2]。」把占位词换成对应原句，保留各自编号。"
                     "用相同维度的两句体现区别，删去重复概括，避免合并标注。"
@@ -417,6 +426,21 @@ class ChatModelGateway(ModelGateway):
                 "用户要出处时，匹配的引文由系统展示，无需正文重复标题或网址。"
                 "若答复标注了来源名称或域名，仅用同一 web_id 的 title 和 host 核对出处，不能用它们证明正文事实。"
                 "若用户明确指定来源、页码或链接，还要核对是否满足指定条件。"
+            )
+        if {"material", "page"} <= set(packet.get("citation_kinds", ())):
+            instructions += (
+                "比较时，分别说明同一问题上两份来源的主张即可体现差别，无需断言两者互相矛盾。"
+                "逐句核对指定来源和实际引句。仅能核实一方时保留该方有据的回答并标 partial。"
+            )
+        if any(
+            fact.get("kind") == "effect"
+            and fact.get("status") == "applied"
+            and fact.get("data", {}).get("area") == "file"
+            for fact in packet.get("verified", ())
+        ):
+            instructions += (
+                "文件操作由系统按回执另行核对。回答无需复述保存回执，"
+                "仍须核实用户要求的实质内容，不能凭保存成功断定答全。"
             )
         if "repair_review" in packet:
             packet = packet.copy()

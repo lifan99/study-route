@@ -19,8 +19,8 @@ from study_route.agent.completion import (
     applied_file,
     created_file,
     literal_edit,
-    may_review_saved_answer,
     receipt_text,
+    saved_answer_blocker,
 )
 from study_route.agent.native import unique_fields
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
@@ -1921,16 +1921,24 @@ class NativeHost:
             result = replace(result, information=data)
         return result
 
-    def review_saved_answer(self, window, results, draft, step):
+    def review_saved_answer(self, window, results, draft, step, *, used):
         """Only a published, cited creation can resolve a discrepancy in self-review."""
-        if not window.verify or not may_review_saved_answer(window.snapshot, window.facts, draft):
+        if not window.verify or not window.snapshot.get("effects"):
             return None
-        entry = self._published_creation(window, results)
-        if not entry:
+        reason = saved_answer_blocker(window.snapshot, window.facts, draft)
+        if reason == "effect_unproven":
+            # A stale or mismatched receipt must keep the original completion issue.
             return None
-        # Compare the full multiset of citations, independent of their order.
-        refs = entry.bound.arguments["citations"]
-        if sorted(map(_digest, refs)) != sorted(map(_digest, draft["citations"])):
+        if reason is None:
+            entry = self._published_creation(window, results)
+            if not entry:
+                reason = "publication_mismatch"
+            else:
+                refs = entry.bound.arguments["citations"]
+                if sorted(map(_digest, refs)) != sorted(map(_digest, draft["citations"])):
+                    reason = "citation_mismatch"
+        if reason is not None:
+            self.execution.record_issue(step, "saved_review", reason, used)
             return None
         return self.finish(window, draft, step)
 

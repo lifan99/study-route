@@ -536,6 +536,67 @@ def test_page_review_binds_only_cited_evidence_and_respects_missing_items(root, 
             assert "同一 web_id" in instructions
 
 
+def test_correction_keeps_page_identity_and_reviews_the_answer_separately(root, cards):
+    card, script = cards["F01"], SCRIPTS["F01"]
+    base = offline_reply(card)
+    path = script.actions[-1][1]
+    # A valid comparison can cite the two original sentences after the full stop.
+    body = "# 连接管理\n\n数据库连接应采用连接池复用。[1]\n每个请求使用独立会话。[2]"
+
+    def respond(packet):
+        if packet.get("stage") == "verify":
+            return dict(
+                answers_question=True,
+                partial=False,
+                checks=[
+                    dict(claim=0, verdict="supported", sources=[0]),
+                    dict(claim=1, verdict="supported", sources=[1]),
+                ],
+            )
+        if packet.get("stage") != "decide" or len(packet["tool_results"]) != 3:
+            return base(packet)
+        return tool(
+            "write_file",
+            operation="create",
+            path=path,
+            content=body
+            if packet.get("tool_feedback")
+            else "教材不建议连接池复用[1]。每个请求使用独立会话[2]。",
+            citations=citations(packet, script),
+        )
+
+    with batch(root, card, respond) as (journal, key, run, model):
+        run()
+        turn = facts(journal, key)[0]
+        (saved,) = turn["delivery"]["files"]
+        assert saved["verified"] and saved["text"].startswith(body + "\n")
+        assert len(turn["delivery"]["effects"]) == 1
+        assert turn["delivery"]["answer"] == "文件已保存。\n" + script.text
+        assert verdicts(journal.snapshot())[key].independent == "pass"
+        exchange = [
+            (p, r["messages"][0]["content"])
+            for p, r in zip(model.packets, model.requests, strict=True)
+        ]
+        ((review, instructions),) = [(p, m) for p, m in exchange if p.get("stage") == "verify"]
+        (page,) = [r["data"] for r in review["tool_results"] if r["tool"] == "web_fetch"]
+        assert "FastAPI 官方文档" in page["title"]
+        assert review["citations"][1]["web_id"] == page["id"]
+        assert review["citation_kinds"] == ["material", "page"]
+        assert "保存" not in "".join(review["claims"])
+        # The blind judge receives the downloaded note under a separate grant.
+        # Neither product generation nor source review may acquire it as new evidence.
+        recipients = [
+            set(packet)
+            for packet, req in zip(model.packets, model.requests, strict=True)
+            if "# 连接管理" in json.dumps(req["messages"], ensure_ascii=False)
+        ]
+        assert recipients == [{"prompt", "criteria", "evidence"}]
+        ((retry, guide),) = [(p, m) for p, m in exchange if p.get("tool_feedback")]
+        assert retry["tool_feedback"][0]["issues"][0]["reason"] == "negation_changed"
+        assert "按原句" in guide and "原句[2]" in guide
+        assert "逐句" in instructions and "保存回执" in instructions
+
+
 def test_mixed_repair_rebuilds_unmarked_comparison_from_visible_sources(root, cards):
     card, script = cards["F01"], SCRIPTS["F01"]
     base = offline_reply(card)
@@ -631,7 +692,16 @@ def test_declared_comparison_keeps_the_verified_save_and_answers(root, cards):
 
 @pytest.mark.parametrize(
     "case",
-    ["operation_label", "non_literal_gap", "real_gap", "pending", "missing_source", "unsupported"],
+    [
+        "operation_label",
+        "short_label",
+        "incomplete_review",
+        "non_literal_gap",
+        "real_gap",
+        "pending",
+        "missing_source",
+        "unsupported",
+    ],
 )
 def test_review_of_saved_answer_keeps_user_obligations(root, cards, case):
     """An advisory label cannot undo a live creation or certify an unsupported answer."""
@@ -639,6 +709,14 @@ def test_review_of_saved_answer_keeps_user_obligations(root, cards, case):
     base = offline_reply(card)
     target = script.actions[-1][1]
     comparison = "看看两边关于数据库连接的建议有什么差别"
+    declared = case in {
+        "operation_label",
+        "short_label",
+        "incomplete_review",
+        "unsupported",
+        "missing_source",
+    }
+    save = f"保存为《{target}》" if case == "short_label" else f"把结果保存为《{target}》。"
 
     def respond(packet):
         if packet.get("stage") == "verify" and case == "unsupported":
@@ -653,7 +731,7 @@ def test_review_of_saved_answer_keeps_user_obligations(root, cards, case):
         if packet.get("stage") != "decide":
             return base(packet)
         results = packet["tool_results"]
-        if case in {"operation_label", "unsupported", "missing_source"} and not results:
+        if declared and not results:
             return grouped(
                 action(packet, script, script.actions[0]),
                 action(packet, script, script.actions[1]),
@@ -661,13 +739,11 @@ def test_review_of_saved_answer_keeps_user_obligations(root, cards, case):
                     "declare_goal",
                     items=[
                         dict(quote=comparison, kind="answer", check="比较"),
-                        dict(quote=f"把结果保存为《{target}》。", kind="effect", check="append"),
+                        dict(quote=save, kind="effect", check="append"),
                     ],
                 ),
             )
-        if case in {"operation_label", "unsupported", "missing_source"} and not any(
-            row["tool"] == "web_fetch" for row in results
-        ):
+        if declared and not any(row["tool"] == "web_fetch" for row in results):
             hit = next(row for row in results if row["tool"] == "search_web_summaries")
             return tool("web_fetch", link_id=hit["data"]["hits"][0]["id"])
         if not any(row["tool"] == "write_file" for row in results):
@@ -676,6 +752,8 @@ def test_review_of_saved_answer_keeps_user_obligations(root, cards, case):
             return base(packet)
         refs = citations(packet, script)
         reply = answer(packet, script.text, refs[:1] if case == "missing_source" else refs)
+        if case == "incomplete_review":
+            reply["review"]["items"].pop(0)
         if case in {"non_literal_gap", "real_gap"}:
             reply["review"]["missing"] = [comparison if case == "real_gap" else "确认保存结果"]
         if case == "pending":
@@ -700,7 +778,7 @@ def test_review_of_saved_answer_keeps_user_obligations(root, cards, case):
             )
             assert all(t["function"]["name"] != "write_file" for t in final.get("tools", []))
             assert "保存状态由系统" in final["messages"][0]["content"]
-        if case in {"operation_label", "non_literal_gap"}:
+        if case in {"operation_label", "short_label", "non_literal_gap"}:
             assert delivery["answer"] == "文件已保存。\n" + script.text
             assert len(delivery["citations"]) == 2 and len(reviews) == 1
             assert verdicts(journal.snapshot())[key].independent == "pass"
@@ -708,5 +786,10 @@ def test_review_of_saved_answer_keeps_user_obligations(root, cards, case):
             assert verdicts(journal.snapshot())[key].independent != "pass"
             assert not delivery["citations"] and script.text not in delivery["answer"]
             assert len(reviews) == int(case == "unsupported")
-            if case in {"unsupported", "missing_source", "pending"}:
+            if case in {"missing_source", "incomplete_review"}:
+                expected = "citation_mismatch" if case == "missing_source" else "review_incomplete"
+                assert [
+                    s["reason"] for s in turn["product"]["issues"] if s["stage"] == "saved_review"
+                ] == [expected]
+            if case in {"unsupported", "missing_source", "pending", "incomplete_review"}:
                 assert "文件已保存" in delivery["answer"]

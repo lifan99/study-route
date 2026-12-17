@@ -1,5 +1,63 @@
 # StudyRoute Agent 核心交接
 
+## F01 真实样本回放与保存核验 · 2026-12-17
+
+### 已确认的现象
+
+基线 `6ecceda` 的单题真测是 0/3。DeepSeek Flash 高思考模式经过本机代理，19 次请求均返回 HTTP 200，127,051 token，计量 ¥0.346196，未触发盲评或对照。本轮此前两批合计 ¥0.900018，累计 ¥1.246214，无待结项。
+
+| 尝试 | 下载和凭证 | 聊天 |
+| --- | --- | --- |
+| 1 | 草稿重试后第 5 句仍无法确定来源，未写入 | 如实报告未保存 |
+| 2 | 新建一次，文件版本、回执、下载摘要和两处引文一致 | 已有保存回执，但 `answer.6` 报 `effect_unproven`，未执行独立答复核验 |
+| 3 | 新建一次，下载内容有教材第 42 页和已读网页正文 | `verify.plan.5` 返回 `off_topic`，最终只提示保存状态 |
+
+第二次可从控制流缩小到模型登记的操作与本轮保存无法配对。旧记录未封存声明参数、被拒草稿或未发布的完整回答。下述短句与操作类型冲突能复现同一症状，无法断言就是当时的写法。第三次的独立核验是否误拒也无法从摘要确定。
+
+### 改动及边界
+
+- 引用保存原话时，包含完整目标文件名、在本次保存子句里且能唯一定位的短句，也能进入独立核验。仅限本轮单次、可核实的新建。多个操作、版本不符、目标改动、额外义务、缺项和原始引文不匹配均不能借此通过。文件内容不会作为新证据送给聊天或来源核验模型。评测裁判按独立授权评阅合成文件。
+- 现有私有日志增加 `saved_review` 原因，区分声明、答复、自检、发布版本和引文问题。未能证明保存时优先保留 `completion / effect_unproven`。仍只记录有限分类，不保存失败正文。
+- 两类来源的草稿出现否定关系改变时，也提供逐句纠正指引。核验时分开判断内容是否切题和实际文件操作。未增加调用额度、工具或重试次数。
+- 产品和评分器共用句末编号的归位规则。编号跨行、互换或缺失的反例仍然被拒。第三份正文的文件来源从误判恢复，旧三条记录的整题判定都仍是失败。
+- 原模拟网页的标题只写“连接会话说明”，检索词才含 FastAPI。新建批次使用网页资源 `fastapi-connection` v2，标题注明 FastAPI 官方文档，保留示例域名、合成正文、摘要、检索词、用户问题和评分断言。合成材料描述的会话用法可对照 [FastAPI 会话依赖项](https://fastapi.tiangolo.com/zh/tutorial/sql-databases/)，运行时只访问固定快照。旧批次按网页及整卡摘要还原，旧私有配置的 `connection` 不会授权新资源。新旧网页样本不能直接用于计算进步幅度。
+
+### 验证
+
+- 先观察到原评分器误拒句末编号、短句声明返回未核实、两类缺项缺少细分诊断，以及原网页缺少题面指定的来源名称。针对这些现象分别回放后通过。
+- 定向产品检查 135 项中初次通过 134 项，1 项凭证版本错时新诊断覆盖了原故障。调整优先级后原失败项和凭证边界共 2 项通过。随后联合核验 97 项，通过 96 项。新增的一项断言把有独立授权的盲评裁判也当作聊天模型。逐条检查后确认只有盲评接收了合成笔记正文，改为核对全部请求且只允许这一类接收方。该项与相邻检查复跑共 4 项全部通过。各组有重叠。Ruff、格式与差异检查通过。
+- 原批次 42 张题卡均按摘要还原，只有新版 F01 的网页资源发生变化。两份下载笔记正文保持不变，临时固定模型回放各写入一次、回执一次、两条聊天引文。另两项反例分别重现核验驳回和草稿反复失败，均未报告完整成功。原日志缺失的内容由脚本模拟。
+- 本次未跑全量、浏览器或新版付费模型。原配置预检的授权检查会阻止外发新网页。若再获准真测，仅为该批显式配置新网页引用，先独立预检，再核对文件、回执、聊天和来源。旧批次及其配置保持不变。
+
+在 WSL 工作树根目录按下列方式重跑最后的定向检查。每次运行结束后自动移除本次测试的临时目录。
+
+```bash
+python3 -IB - <<'PY'
+import subprocess, tempfile
+with tempfile.TemporaryDirectory() as tmp:
+    subprocess.run(["bash", "--noprofile", "--norc", "-ec", r"""
+source .superpowers/agent-core-evidence-2026-12-14/t17/offline.sh
+.venv/bin/python -B -m pytest -q -p no:cacheprovider --tb=short --disable-warnings \
+    tests/test_goal_delivery.py \
+    tests/test_native_acceptance.py::test_group_completion_evidence \
+    tests/evaluation/test_revisions.py::test_document_title_survives_the_web_snapshot_without_migrating_grants \
+    tests/evaluation/test_revisions.py::test_v1_golden_and_v2_schedule \
+    tests/evaluation/test_revisions.py::test_published_revisions_and_tampering \
+    tests/evaluation/test_revisions.py::test_modified_delta_never_reuses_a_revision \
+    tests/evaluation/test_bank.py::test_citation_markers_after_punctuation_stay_with_the_same_line \
+    tests/evaluation/test_bank.py::test_joint_comparison_requires_a_traceable_pair \
+    tests/evaluation/test_bank.py::test_saved_comparison_has_body_and_correctly_paired_sources \
+    tests/evaluation/test_bank.py::test_textbook_body_and_official_docs_in_answer_and_note \
+    tests/evaluation/test_followup_replay.py::test_review_of_saved_answer_keeps_user_obligations \
+    tests/evaluation/test_followup_replay.py::test_declared_comparison_keeps_the_verified_save_and_answers \
+    tests/evaluation/test_followup_replay.py::test_correction_keeps_page_identity_and_reviews_the_answer_separately \
+    tests/evaluation/test_followup_replay.py::test_mixed_repair_rebuilds_unmarked_comparison_from_visible_sources \
+    tests/evaluation/test_followup_replay.py::test_mixed_draft_repair_uses_bound_numbers_before_one_save \
+    tests/evaluation/test_followup_replay.py::test_page_review_binds_only_cited_evidence_and_respects_missing_items
+"""], check=True, env={"HOME":tmp,"TMPDIR":tmp,"LANG":"C.UTF-8","PATH":"/usr/bin:/bin"})
+PY
+```
+
 ## F01 保存后继续核对答复 · 2026-12-17
 
 ### 真测和诊断

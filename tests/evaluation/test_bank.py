@@ -88,6 +88,25 @@ def test_saved_comparison_has_body_and_correctly_paired_sources(root, published)
         assert assess(item, (failed,)).delivered is False
 
 
+def test_citation_markers_after_punctuation_stay_with_the_same_line(published):
+    from evals.checks import _paired_claims
+
+    stage = published["F01"].rubric.stages[0]
+
+    def valid(text):
+        return _paired_claims(stage, text, {"database": "1", "connection": "2"})
+
+    first = "数据库连接应采用连接池复用。"
+    second = "每个请求使用独立会话。"
+    assert valid(first + "[1]\n" + second + "[2]")
+    assert valid(first + " 【1】" + second + "【2】")
+    assert not valid(first + "[2]\n" + second + "[1]")
+    assert not valid(first + "\n[1]\n" + second + "[2]")
+    assert not valid(first + "[1][2]\n" + second + "[2]")
+    assert not valid(first + "[1,2]\n" + second + "[2]")
+    assert not valid(first + "[1]\n" + second)
+
+
 def test_joint_comparison_requires_a_traceable_pair(published):
     from evals.checks import _paired_claims
 

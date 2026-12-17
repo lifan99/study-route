@@ -7,6 +7,7 @@ from typing import Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from study_route.activities.chat_support import bind_postfix_citations
 from study_route.runtime import effects
 
 from .capabilities import receipt, selected
@@ -385,6 +386,7 @@ def _paired_claims(stage, text, numbers):
     # Both the textbook and the website have 正文. Only an explicit source or
     # a matching citation number identifies the origin.
     labels = {"page": r"教材|课本|讲义", "body": r"网页|官网|官方文档|FastAPI"}
+    text = bind_postfix_citations(text)
     clauses = re.split(r"[，,。！？；;、\n]|(?:而|以及|和)(?=教材|网页|官网|官方文档|讲义)", text)
     _resolve_paired_recap(clauses, stage, numbers)
     for e in stage.evidence:

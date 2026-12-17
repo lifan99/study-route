@@ -881,7 +881,7 @@ def test_declared_save_does_not_split_the_action_on_internal_punctuation(prompt,
 
 
 def test_independent_answer_review_requires_exact_live_creation():
-    from study_route.agent.completion import may_review_saved_answer
+    from study_route.agent.completion import saved_answer_blocker
 
     action = "把比较结果保存为《笔记.md》"
     prompt = "比较两种流程。" + action
@@ -894,11 +894,20 @@ def test_independent_answer_review_requires_exact_live_creation():
     draft = dict(
         kind="answer", text="流程顺序不同。", citations=[{"quote": "先登记。"}], review=done(action)
     )
-    assert may_review_saved_answer(goal, (fact,), draft)
-    assert not may_review_saved_answer(goal, (), draft)
+    assert saved_answer_blocker(goal, (fact,), draft) is None
+    fragment = "保存为《笔记.md》"
+    shorter = goal | {"items": [item | {"quote": fragment}]}
+    assert saved_answer_blocker(shorter, (fact,), draft | {"review": done(fragment)}) is None
+    for bad in ("保存为", "比较两种流程", "把比较结果保存"):
+        other = goal | {"items": [item | {"quote": bad}]}
+        assert saved_answer_blocker(other, (fact,), draft | {"review": done(bad)}) == (
+            "declaration_mismatch"
+        )
+    assert saved_answer_blocker(goal, (), draft)
     for mismatch in ({"version": 1}, {"target": "旁注.md"}, {"operation": "overwrite"}):
         wrong = replace(fact, data=fact.data | mismatch)
-        assert not may_review_saved_answer(goal, (wrong,), draft)
+        assert saved_answer_blocker(goal, (wrong,), draft) == "effect_unproven"
+        assert saved_answer_blocker(goal, (wrong,), {}) == "effect_unproven"
 
     for change in (
         dict(effects=[receipt | {"revision": 2}]),
@@ -910,7 +919,7 @@ def test_independent_answer_review_requires_exact_live_creation():
         dict(current=prompt + "，并发给小李"),
         dict(needs_input=True),
     ):
-        assert not may_review_saved_answer(goal | change, (fact,), draft), change
+        assert saved_answer_blocker(goal | change, (fact,), draft), change
 
     for change in (
         dict(review=done(action) | {"missing": ["比较两种流程"]}),
@@ -919,4 +928,4 @@ def test_independent_answer_review_requires_exact_live_creation():
         dict(partial=True),
         dict(citations=[]),
     ):
-        assert not may_review_saved_answer(goal, (fact,), draft | change), change
+        assert saved_answer_blocker(goal, (fact,), draft | change), change

@@ -369,9 +369,13 @@ _TABLE_LABELS = frozenset(
 )
 
 
+def bind_postfix_citations(text: str) -> str:
+    """Keep a trailing citation with its preceding sentence, never across a line break."""
+    return _POSTFIX.sub(r"\2\1", text.replace("【", "[").replace("】", "]"))
+
+
 def _draft_sentences(text: str) -> list[str]:
-    # Both “claim[1]。” and “claim。[1]” cite the preceding claim.
-    text = _POSTFIX.sub(r"\2\1", text.replace("【", "[").replace("】", "]"))
+    text = bind_postfix_citations(text)
     text = re.sub(r"(?<=\])[ \t]*[，,；;]", "\n", text)
     # Only separate a contrast with a marker on each side. Joint citations
     # at the end cannot establish which source supports which clause.

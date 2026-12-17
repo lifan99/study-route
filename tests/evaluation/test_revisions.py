@@ -127,6 +127,36 @@ def test_v1_golden_and_v2_schedule(bank):
         assert not grant_for(new, fixed_profile(old), "primary", "answer").enabled
 
 
+def test_document_title_survives_the_web_snapshot_without_migrating_grants(bank):
+    from evals.revisions import resolve_cards, revised
+
+    base = card(bank, "F01")
+    (item,) = revised((base,))
+    (page,) = item.scene.pages
+    assert "FastAPI 官方文档" in page.title
+    assert "独立会话" not in page.title + page.summary
+    assert page.body == base.scene.pages[0].body
+    assert page.queries == base.scene.pages[0].queries
+    assert (page.ref, page.revision) == ("fastapi-connection", "v2")
+    assert item.user == base.user
+    assert item.rubric.stages[0].assertions == base.rubric.stages[0].assertions
+    # Resolve the previous v2 by its original manifest. It must never pick up
+    # the new title or grant access to the new source via the existing profile.
+    old_pages = "2210f2d77dfae85819375a32e8ab3db2c26da9e4fb6e412b9e368fa100263e19"
+    (earlier,) = revised((base,), page_pins={"F01": old_pages})
+    assert _digest(earlier.model_dump(mode="json")) == (
+        "9159f7d8a1d0ec4e734c33041094ab5ef34fd41513d41ed1a16b5fa9a56f62a7"
+    )
+    for candidate in (item, earlier):
+        key = Key("F01", "v2", "primary", 1)
+        manifest = freeze(fixed_profile(candidate), (candidate,), (key,), False)
+        assert resolve_cards(manifest) == (candidate,)
+    assert earlier.scene.pages == base.scene.pages
+    for role, purpose in (("primary", "answer"), ("judge", "grade")):
+        assert page.ref in grant_for(item, fixed_profile(item), role, purpose).refs
+        assert page.ref not in grant_for(item, fixed_profile(earlier), role, purpose).refs
+
+
 def test_published_revisions_and_tampering(bank):
     from evals.revisions import resolve_cards, revised
 

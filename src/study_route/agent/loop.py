@@ -426,7 +426,9 @@ class _Run:
             if not self.repairs.unread and (
                 decision.reason == "effect_unproven" or decision.state == "wait"
             ):
-                if result := self.host.review_saved_answer(window, self.results, draft, step):
+                if result := self.host.review_saved_answer(
+                    window, self.results, draft, step, used=int(repaired)
+                ):
                     return result
             if decision.reason == "effect_unproven":
                 if completion.applied_file(window.snapshot, window.facts):
