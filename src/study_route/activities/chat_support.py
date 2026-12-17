@@ -369,22 +369,37 @@ def file_claim_issues(body: str, levels: dict[int, str], quotes: list[str]) -> l
     quotes = [_ORDERED_ITEM.sub("", quote) for quote in quotes]
     # Both “claim[1]。” and “claim。[1]” cite the preceding claim.
     text = _POSTFIX.sub(r"\2\1", text.replace("【", "[").replace("】", "]"))
-    text = re.sub(r"(?<=\])[，,；;]", "\n", text)
+    text = re.sub(r"(?<=\])[ \t]*[，,；;]", "\n", text)
     numbers = {str(i + 1): i for i in levels}
     excerpts = [q.rstrip("。.!?！？").casefold() for q in quotes]
     quantities = [_quantities(q) for q in quotes]
 
-    def problem(line):
+    def problem(index, line):
+        # Only host-known positions may leave a rejected draft. Never echo
+        # untrusted marker strings, excerpts, paths, or model-generated IDs.
         markers = [n.strip() for group in _MARKER.findall(line) for n in re.split("[,，、]", group)]
         if any(n not in numbers for n in markers):
-            return "unknown_marker"
+            return dict(claim=index, reason="unknown_marker")
         claim = _MARKER.sub("", line).casefold()
         explicit = not matches_evidence(claim, set())
         if not levels:
-            return "missing_source" if explicit else None
+            return dict(claim=index, reason="missing_source") if explicit else None
         actual = {i for i, quote in enumerate(excerpts) if quote and quote in claim}
-        selected = {numbers[n] for n in markers}
-        if not selected:
+        marked = {numbers[n] for n in markers}
+        matching = {i for i, grade in levels.items() if matches_evidence(claim, {grade})}
+        compatible = matching & actual if actual else matching
+
+        def issue(reason):
+            result = dict(claim=index, reason=reason)
+            if marked:
+                result["markers"] = sorted(i + 1 for i in marked)
+            if reason in {"wrong_source", "ambiguous_source"} and compatible:
+                result["candidates"] = sorted(i + 1 for i in compatible)
+            if len(set(levels.values())) > 1:
+                result["citation_kinds"] = [levels[i] for i in range(len(levels))]
+            return result
+
+        if not marked:
             # Formatting and explicit author commentary cannot excuse a copied fact,
             # a quantity, a prohibition or an attributed claim.
             if (
@@ -394,25 +409,23 @@ def file_claim_issues(body: str, levels: dict[int, str], quotes: list[str]) -> l
                 and _editorial_line(line, excerpts)
             ):
                 return None
-            selected = {i for i, grade in levels.items() if matches_evidence(claim, {grade})}
-            if actual:
-                selected &= actual
-            if len(selected) != 1:
-                return "ambiguous_source" if selected else "wrong_source"
-        if not all(matches_evidence(claim, {levels[i]}) for i in selected):
-            return "wrong_source"
+            if len(compatible) != 1:
+                return issue("ambiguous_source" if compatible else "wrong_source")
+        selected = marked or compatible
+        if not selected <= matching:
+            return issue("wrong_source")
         if {excerpts[i] for i in actual} - {excerpts[i] for i in selected}:
-            return "wrong_source"
+            return issue("wrong_source")
         if bool(_NEGATION.search(claim)) != any(_NEGATION.search(quotes[i]) for i in selected):
-            return "negation_changed"
+            return issue("negation_changed")
         if _quantities(claim) - set().union(*(quantities[i] for i in selected)):
-            return "unsupported_quantity"
+            return issue("unsupported_quantity")
         return None
 
     issues = []
     for index, line in enumerate(answer_claims(text), 1):
-        if reason := problem(line):
-            issues.append(dict(claim=index, reason=reason))
+        if found := problem(index, line):
+            issues.append(found)
             if len(issues) == MAX_DRAFT_ISSUES:
                 break
     return issues

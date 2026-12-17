@@ -328,6 +328,12 @@ def test_declined_repair_never_retries_or_resends_draft(tmp_path):
     "bad",
     [
         [{"claim": True, "reason": "wrong_source"}],
+        [{"claim": 1, "reason": "wrong_source", "markers": [True]}],
+        [{"claim": 1, "reason": "wrong_source", "markers": [6]}],
+        [{"claim": 1, "reason": "wrong_source", "citation_kinds": ["private"]}],
+        [{"claim": 1, "reason": "wrong_source", "candidates": [0]}],
+        [{"claim": 1, "reason": "wrong_source", "candidates": [1] * 6}],
+        [{"claim": 1, "reason": "wrong_source", "candidates": ["untrusted"]}],
         [{"claim": 1, "reason": "untrusted text"}],
         [{"claim": 1, "reason": "wrong_source", "text": "untrusted"}],
         [{"claim": 1, "reason": "ambiguous_source"}] * 13,

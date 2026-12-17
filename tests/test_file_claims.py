@@ -115,3 +115,35 @@ def test_numbers_in_prose_still_need_support(draft):
 def test_numbered_quotes_do_not_supply_list_numbers_or_hide_swaps(body, valid):
     quotes = ["1) 接收时先校验批号。", "2) 审批改为双人复核。"]
     assert file_claims_match(body, {0: "file", 1: "file"}, quotes) is valid
+
+
+@pytest.mark.parametrize("separator", [" ，", " \t;", "；", ", "])
+def test_separate_cited_clauses_preserve_evidence_boundaries(separator):
+    levels = {0: "material", 1: "page"}
+    quotes = ["入库前核对批号。", "登记后归档。"]
+
+    def valid(a, b):
+        return file_claims_match(a + separator + b, levels, quotes)
+
+    assert valid("教材建议入库前核对批号[1]", "网页正文建议登记后归档[2]。")
+    assert not valid("教材建议入库前核对批号[2]", "网页正文建议登记后归档[1]。")
+    assert not valid("教材建议入库前核对批号[1]", "网页正文建议登记后不得归档[2]。")
+    assert not valid("教材建议入库前核对批号[1]", "网页正文要求登记后归档 8 次[2]。")
+
+
+def test_draft_hints_only_expose_valid_indices_and_do_not_invent_support():
+    from study_route.activities.chat_support import file_claim_issues
+
+    levels = {0: "page", 1: "material", 2: "summary"}
+    quotes = ["登记后归档。", "入库前核对批号。", "明天开始。"]
+    issues = file_claim_issues(
+        "教材建议入库前核对批号[1]。网页正文要求明天开始[3]。草稿[12345678]。",
+        levels,
+        quotes,
+    )
+    kinds = ["page", "material", "summary"]
+    assert issues == [
+        dict(claim=1, reason="wrong_source", markers=[1], candidates=[2], citation_kinds=kinds),
+        dict(claim=2, reason="wrong_source", markers=[3], citation_kinds=kinds),
+        dict(claim=3, reason="unknown_marker"),
+    ]

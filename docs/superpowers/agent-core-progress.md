@@ -1,5 +1,46 @@
 # StudyRoute Agent 核心交接
 
+## 跨来源草稿纠错和网页核验 · 2026-12-17
+
+基线为 `d8ff6c9`。上轮高思考模式真测的 C03 主测读到了补录安排，回答给出地点和正确引文，核验仍报部分完成。另一次对照报答非所问。F01 三次主测在首次提议写入前都见过教材第 42 页和目标网页正文。五次写入提议中四次报 `invalid_draft`，一次被拒绝，没有文件回执。旧记录未保存被拒草稿及其逐句诊断，无法还原这四份草稿各自错在哪里。
+
+### 本次改变
+
+- 沿用现有 `write_file` 校验、单次纠错和预览确认。草稿中引文编号与逗号、分号之间的横向空白不再合并相邻断言。错误反馈按语句列出标注的有效编号、按类型和明确原句初筛的候选编号，以及混合来源的类型顺序。候选只供重查，仍须逐句核对引文。没有增加轮数、自动改写操作或重发失败的原文。
+- 仅在当前可写且已看到教材和网页正文时提示如何分开写、怎样排列引文。评测记录 `product.actions[].draft_issues` 只收已校验的语句序号和错误码。没有更改题卡、评分、付费路由或工具权限。
+- 网页核验按本次引文顺序标注真实证据类型。内容依据和是否答全分开判断，系统展示的出处无需在回答中重复。若只保留了网页正文的引文，部分完成提示不再错误地说成只读过搜索摘要。真正缺项仍保留部分完成状态。
+- 参考 [Pydantic AI 的结构化纠错](https://github.com/pydantic/pydantic-ai/blob/74fcc6d56f25b1fd14174caf42218076b8d098e5/pydantic_ai_slim/pydantic_ai/messages.py#L2781-L2789)（MIT）、[LlamaIndex 的编号引用示例](https://github.com/run-llama/llama_index/blob/7735c135639c38700e7382420c993ac47a341cd2/llama-index-core/llama_index/core/query_engine/citation_query_engine.py#L39-L60)（MIT）和 [Ragas 的逐条支持度判断](https://github.com/vibrantlabsai/ragas/blob/8c63f10d500c44efbf24fdb9e2920de2104c321c/src/ragas/metrics/_faithfulness.py#L34-L76)（Apache-2.0）。按本项目协议编写中文提示和实现，无新增依赖。
+
+### 证据与限制
+
+- 用固定模型经现有评测入口回放。C03 使用上轮答复中的地点和出处。固定模型给出支持且答全的核验结果时，系统保留一条正文引文并通过。固定模型指出仍有缺项时，系统保留已核实内容并判未完成。
+- F01 用合成的颠倒引用替代无法取回的草稿。按上轮第一、第三条路径的工具顺序，第 4 轮被拦后第 5 轮纠正，分别只写一次。第二条路径第 5 轮重复检索，第 6 轮被拦后已无工具轮次，未写入。去掉该次重复检索可以第 6 轮保存，答复误报未保存时仍失败，如实回答并给出双方做法时通过。模型后续动作均为脚本指定，不能据此推断真实模型成功率。
+- 用同一批生成的 19,600 组句子与旧版对照，既有断句场景的接受结果及语句错误码一致。新空白边界单独验证，颠倒来源、否定或增添无据数量均被拒。
+- 独立恢复用例在原基线也有两处过时期望。按 `b8dab13` 的现有保存规则改为严格比对一次保存提示加正文，保留单次写入、等待次数和下载内容断言。
+- 相关产品测试首轮 355 项通过、上述 2 项失败。评测系统定向回归 56 项通过。更新恢复期望并限制写入提示的触发范围后，复跑了 18 项产品检查及 6 项评测，全部通过。各轮有重叠，未累加。Ruff 和 `git diff --check` 通过。未重跑全套离线、浏览器或付费模型。下次真实复测应核对 F01 交付物、两处引文与答复，检查 C03 的正文出处及完整性判断。
+
+在隔离环境复跑最后两组。以下命令沿用本工作树未纳入 Git 的离线脚本，用临时目录承载测试数据。
+
+```bash
+(
+  set -e
+  source .superpowers/agent-core-evidence-2026-12-14/t17/offline.sh
+  .venv/bin/python -B -m pytest -p no:cacheprovider -q --tb=short \
+    tests/test_chat_support.py::test_completion_repair_takeover \
+    tests/test_draft_repair.py::test_verified_save_and_content_are_checked_separately \
+    tests/test_agent_loop.py::test_web_receipt_stays_in_its_turn_and_only_partial_is_published \
+    tests/test_agent_loop.py::test_verification_fit_rechecks_web_excerpt_after_trimming \
+    tests/test_chat_web_v2.py::test_web_prompt_uses_native_tools_and_separate_verification \
+    'tests/test_native_acceptance.py::test_group_completion_evidence[normal-False-None-None-4]' \
+    'tests/test_native_acceptance.py::test_group_completion_evidence[review_missing-True-None-review_missing-5]' \
+    'tests/test_native_acceptance.py::test_group_completion_evidence[effect_unproven-False-partial-effect_unproven-3]' \
+    'tests/test_native_acceptance.py::test_group_completion_evidence[unsupported-False-unverified_evidence-None-4]' \
+    'tests/test_native_acceptance.py::test_group_completion_evidence[repair_unsupported-True-unverified_evidence-review_missing-5]'
+  .venv/bin/python -B -m pytest -p no:cacheprovider -q --tb=short tests/evaluation/test_followup_replay.py \
+    -k 'test_recover_public_search or test_mixed_draft_repair or test_page_review_binds'
+)
+```
+
 ## 公开检索与跨来源交付的离线复现 · 2026-12-17
 
 基于 `9e8b5d8`。读取通过代理、开启高思考模式的复测批次 `3b8e0fee` 中 C03 一次、F01 三次主测。账本保留工具顺序、分组及拦截原因，部分参数只有哈希值。回放用题卡、已核实的公开词及合成参数还原动作。修改前 44 个位置的轮次、执行工具和拒绝原因逐一匹配，四次都停在部分完成。原记录中的 22 次模型请求全部返回 HTTP 200。

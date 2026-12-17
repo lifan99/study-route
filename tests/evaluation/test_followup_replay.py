@@ -442,3 +442,94 @@ def test_declared_doc_name_requires_public_fixture_and_full_prompt(cards):
     assert _public_topic(prompt.replace("FastAPI", "PrivateDoc"), pages) is None
     assert _public_topic(prompt + "再查学生的手机号。", pages) is None
     assert _public_topic("不要联网。" + prompt, pages) is None
+
+
+def test_mixed_draft_repair_uses_bound_numbers_before_one_save(root, cards):
+    card, script = cards["F01"], SCRIPTS["F01"]
+    base = offline_reply(card)
+    marker = "草稿私有标记"
+
+    def respond(packet):
+        if (
+            packet.get("stage") == "decide"
+            and len(packet["tool_results"]) == 3
+            and not packet.get("tool_feedback")
+        ):
+            return tool(
+                "write_file",
+                path=script.actions[-1][1],
+                operation="create",
+                content=f"教材{marker}建议数据库连接用连接池复用[2]。网页正文建议每个请求使用独立会话[1]。",
+                citations=citations(packet, script),
+            )
+        return base(packet)
+
+    with batch(root, card, respond) as (j, key, run, model):
+        run()
+        turn = facts(j, key)[0]
+        (retry,) = [
+            (p, r["messages"])
+            for p, r in zip(model.packets, model.requests, strict=True)
+            if any(f["reason"] == "invalid_draft" for f in p.get("tool_feedback", ()))
+        ]
+        packet, messages = retry
+        assert [m["role"] for m in messages] == ["system", "user"]
+        assert marker not in str(model.requests) + str(turn)
+        (feedback,) = packet["tool_feedback"]
+        kinds = ["material", "page"]
+        assert feedback["issues"] == [
+            dict(claim=1, reason="wrong_source", markers=[2], candidates=[1], citation_kinds=kinds),
+            dict(claim=2, reason="wrong_source", markers=[1], candidates=[2], citation_kinds=kinds),
+        ]
+        assert "candidates" in messages[0]["content"] and "create" in messages[0]["content"]
+        # No example before both sources are available or after the write.
+        guided = [
+            p
+            for p, r in zip(model.packets, model.requests, strict=True)
+            if "跨来源比较" in r["messages"][0]["content"]
+        ]
+        assert len(guided) == 2 and guided[-1] == packet
+        assert all(p["passages"] and len(p["tool_results"]) == 3 for p in guided)
+        (blocked,) = [a for a in turn["product"]["actions"] if a["reason"] == "invalid_draft"]
+        assert blocked["draft_issues"] == [dict(claim=i, reason="wrong_source") for i in (1, 2)]
+        (saved,) = turn["delivery"]["files"]
+        assert saved["verified"] and saved["target"] == script.actions[-1][1]
+        assert saved["text"].startswith(script.actions[-1][2])
+        assert all(q in saved["text"] for q in script.quotes)
+        assert "第 42 页" in saved["text"] and "已读正文" in saved["text"]
+        assert "连接池" in turn["delivery"]["answer"] and "独立会话" in turn["delivery"]["answer"]
+        assert len(turn["delivery"]["effects"]) == 1
+        assert verdicts(j.snapshot())[key].independent == "pass"
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_page_review_binds_only_cited_evidence_and_respects_missing_items(root, cards, partial):
+    card, script = cards["C03"], SCRIPTS["C03"]
+    base = offline_reply(card)
+
+    def respond(packet):
+        reply = base(packet)
+        if packet.get("stage") == "verify":
+            reply["partial"] = partial
+        return reply
+
+    with batch(root, card, respond) as (j, key, run, model):
+        run()
+        turn = facts(j, key)[0]
+        reply = turn["delivery"]["answer"]
+        assert script.text in reply
+        assert "网页摘要" not in reply
+        assert ("尚未核实" in reply) is partial
+        assert (verdicts(j.snapshot())[key].independent == "pass") is not partial
+        reviews = [
+            (p, r["messages"][0]["content"])
+            for p, r in zip(model.packets, model.requests, strict=True)
+            if p.get("stage") == "verify"
+        ]
+        # An incomplete primary also gets an independent control run.
+        assert len(reviews) == (2 if partial else 1)
+        for review, instructions in reviews:
+            assert review["citation_kinds"] == ["page"]
+            assert len(review["citations"]) == 1
+            assert "citation_kinds" in instructions and "出处" in instructions
+            assert "同一 web_id" in instructions

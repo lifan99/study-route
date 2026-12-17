@@ -1131,7 +1131,7 @@ def test_completion_repair_takeover(tmp_path, monkeypatch, mode):
                 seed(tmp_path, pid, name, "新版", version=2, file_id=target)
             result = service.execute(current)
             if mode in {"prepared", "settled"}:
-                assert result.reply["text"] == "图、树、堆都是复习主题。"
+                assert result.reply["text"] == "文件已保存。\n图、树、堆都是复习主题。"
                 assert service.finish(current, result)
                 assert not observed(client, run, "completed").get("reason")
                 assert output(client, run)["text"] == result.reply["text"]

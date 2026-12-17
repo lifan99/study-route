@@ -329,6 +329,12 @@ def _decisions(turn, step, value, decisions, editions):
         else:
             row.update(call_ref=ref)
         if _strings(item, "blocked"):
+            if "items" in value and item["blocked"] == "invalid_draft":
+                # _children validated the whole checkpoint. Export only bounded
+                # sentence numbers and reason codes, never retry hints or arguments.
+                row["draft_issues"] = [
+                    dict(claim=issue["claim"], reason=issue["reason"]) for issue in item["issues"]
+                ]
             yield row | dict(action="blocked", reason=item["blocked"])
         elif item.get("state") in ("pending", "skipped"):
             yield row | dict(action=item["state"])

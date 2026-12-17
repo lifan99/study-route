@@ -44,6 +44,9 @@ _VERIFY = (
     "只看保留的 supported 句子，逐项核对用户实际要求。若仍有任何一项漏答或未核实，"
     "在顶层填 partial 为 true，答全则填 false。删除与任务无关的附加说明不算漏答。"
     "用户要求的建议、理由或比较也是任务的一部分，不能当成无关说明跳过。"
+    "不要自行增加要求。例如只问开放时间并要求出处，原句支持该时间且已附对应引文就答全了。"
+    '此时返回 {"answers_question":true,"partial":false,"checks":[{"claim":0,"verdict":"supported","sources":[0]}]}。'
+    "若还问费用却只回答了时间，同一句仍是 supported，但 partial 必须为 true。"
     "用户问指定资料或某页是否记载某事时，核对该范围所有原文后，确未记载也能作答。"
     "这类断言逐句标 requires_full_scope 为 true，sources 给出定位到该范围的真实引句编号。"
     "检索为空、仅有目录、摘要或片段均不足。原文明说的否定可由引句直接支持，无需此标记。"
@@ -104,11 +107,15 @@ _NATIVE_ACTIONS = (
 
 _DRAFT_REPAIR = (
     "当前是草稿纠错轮。tool_feedback 中 invalid_draft 的写入未执行，未进入确认。"
-    "issues 按语句从 1 编号。unknown_marker 为编号越界，"
-    "ambiguous_source、missing_source、wrong_source 为来源不明、缺失或错配，"
-    "negation_changed、unsupported_quantity 为否定关系或数值与原文不符。"
+    "issues.claim 是原草稿中从 1 起的语句序号。markers 是该句标注的有效编号，"
+    "candidates 是按来源类型和可识别原句筛出的候选编号，都对应原草稿 citations 的顺序。"
+    "混合来源时 citation_kinds 依次给出原引文类型，例如 [material,page] 表示 [1] 教材、[2] 网页正文。"
+    "候选不保证支持结论，须从当前可见原文重新核对。unknown_marker 删除越界编号并重新编号。"
+    "ambiguous_source、missing_source、wrong_source 时先拆开不同来源的事实，再逐句匹配引文。"
+    "negation_changed 恢复原文肯定或否定关系，unsupported_quantity 核对数量和单位，删除无据数字。"
     "用户要求保存且当前依据足够时，本轮请用全新调用 ID 再次调用 write_file，"
-    "沿用用户要求的路径和操作，提交修正后的完整参数和 citations，等待预览确认。"
+    "按用户要求的路径和操作提交完整参数和 citations，等待预览确认。"
+    "草稿被驳回未创建文件，新建仍用 create，不要因重试改成覆盖或追加。"
     "利用 tool_results 中已有原文，一次改完全部问题。每条事实紧跟 [n]，"
     "不要删掉全部引用。多来源汇总时可参考下列格式，按任务调整顺序并替换占位内容。"
     "「# 标题\\n1. 第一项事实[1]。\\n2. 第二项事实[2]。」"
@@ -125,6 +132,7 @@ _NATIVE_ANSWER = (
     '{"web_id":"网页标识","quote":"网页原句"},{"file_id":"文件标识","version":1,"offset":0,"quote":"文件原句"}]}\n'
     "只用本次收到的标识，quote 逐字取自对应 text。段落用 passages[].id。"
     "在 tool_results 中，网页正文用 data.kind=page 的 data.id，摘要用 data.hits[].id，摘要不能当正文。"
+    "聊天出处由系统按 citations 展示。除非用户另有要求，text 直接回答问题，无需复述来源标题、域名或链接。"
     "文件用 data.kind=file 的 data.file_id 和整数 data.version，整数 offset 为 data.offset 加引句在切片内从零起的字符位置。"
     '目录、链接不可引用。可选 "kind":"answer"。部分有据时只答有据部分并加 "partial":true。'
     '确实没有依据时才单独返回 {"kind":"insufficient"}。'
@@ -246,6 +254,20 @@ class ChatModelGateway(ModelGateway):
                 )
             if {"search_web_summaries", "web_fetch", "write_file"} <= names:
                 instructions += "若需检索网页、读取正文再据此写文件，三步各占一轮，及早开始检索。"
+            facts = packet["facts"]
+            if (
+                "write_file" in names
+                and facts.get("passages")
+                and any(
+                    r.get("data", {}).get("kind") == "page" for r in facts.get("tool_results", ())
+                )
+            ):
+                instructions += (
+                    "若用户要求保存且教材和网页正文已足够，直接提交草稿，留一轮纠错，不重复检索。"
+                    "跨来源比较分别写明各方做法，例如「教材建议甲[1]。网页正文建议乙[2]。」"
+                    "此时 write_file 的 citations 第一项用 passage_id，第二项用已读正文的 web_id，"
+                    "各附对应原句 quote。编号取自本次引文顺序，不沿用检索排名。新建用 create。"
+                )
             if "kb_files" in names:
                 instructions += (
                     "读页时 material_id 必须取自本轮获准的资料标识。不能用文件名中的数字、序号或页码代替。"
@@ -364,6 +386,14 @@ class ChatModelGateway(ModelGateway):
             "同一句话可能来自不同来源，每个断言按实际来源和证据等级独立核验。"
             "引用按 citations 数组从零开始编号，核验期间不改变顺序或编号。"
         )
+        if "citation_kinds" in packet:
+            instructions += (
+                "citation_kinds 与 citations 一一对应。page 代表已读网页正文，summary 只代表搜索摘要。"
+                "只按实际支持该句的引文判断，不能因同时看到了摘要就降低正文等级，也不能用未引用的页面补证。"
+                "用户要出处时，匹配的引文由系统展示，无需正文重复标题或网址。"
+                "若答复标注了来源名称或域名，仅用同一 web_id 的 title 和 host 核对出处，不能用它们证明正文事实。"
+                "若用户明确指定来源、页码或链接，还要核对是否满足指定条件。"
+            )
         if "repair_review" in packet:
             packet = packet.copy()
             error = packet.pop("repair_review")

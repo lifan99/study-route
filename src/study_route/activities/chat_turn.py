@@ -100,6 +100,7 @@ _PARTIAL = "其余部分在当前资料中缺少可核对的依据。"
 SAVED_UNVERIFIED = "文件已保存。文件内容和答复是否满足全部要求尚未核实。"
 _UNREAD = "部分文件未能读取，相关内容尚未核实。"
 _WEB_PARTIAL = "其余部分在网页摘要中缺少可核对的依据。"
+_WEB_PAGE_PARTIAL = "已核对网页正文，所问的其余部分尚未核实。"
 _WEB_LIMITS = {
     "web_search_not_allowed": "这轮没有可用于网页检索的公开关键词。可以另发一条只包含公开信息的问题。",
     "web_search_revoked": "聊天的网页检索授权已变更，这轮不再使用网页结果。",
@@ -995,12 +996,17 @@ def _finish(
     if not 1 <= len(claims) <= 32:
         execution.record_issue(parent, "answer_shape", "claim_count")
         return _gap(_UNSUPPORTED)
+    levels = checked.levels()
+    context = packet | {"claims": claims, "citations": citations}
+    if checked.external_sources:
+        # Bind to verified citations in review order, not search or fetch order.
+        context["citation_kinds"] = [levels[i] for i in range(len(citations))]
     review_step = "verify." + parent
     check = partial(
         _stage,
         execution,
         stage="verify",
-        context=packet | {"claims": claims, "citations": citations},
+        context=context,
         parents=(parent,),
         goal=goal,
         max_tokens=output_cap,
@@ -1028,7 +1034,6 @@ def _finish(
         execution.record_issue(review_step, "verify_coverage", "incomplete", used_repair)
         return unverified("verify")
     supported = supported_claims(review, len(claims), len(citations))
-    levels = checked.levels()
     supported = {
         i: refs
         for i, refs in supported.items()
@@ -1074,8 +1079,14 @@ def _finish(
         execution.record_issue(review_step, "verdict", "unsupported", used_repair)
         return _gap(_UNSUPPORTED)
     is_partial = draft["partial"] or web_gap
-    web_only = public_hits and not material_required and not file_evidence
-    limitation = _WEB_NO_EVIDENCE if web_gap else _WEB_PARTIAL if web_only else _PARTIAL
+    used_kinds = {levels[n] for n in used}
+    limitation = _PARTIAL
+    if web_gap:
+        limitation = _WEB_NO_EVIDENCE
+    elif used_kinds == {"page"}:
+        limitation = _WEB_PAGE_PARTIAL
+    elif used_kinds == {"summary"}:
+        limitation = _WEB_PARTIAL
     # The reviewer judges the retained answer, then the host may still reject
     # additional claims on provenance or scope grounds. Neither can erase a gap.
     removed = [check for check in review.checks if check.claim not in supported]
