@@ -482,6 +482,7 @@ def test_mixed_draft_repair_uses_bound_numbers_before_one_save(root, cards):
             dict(claim=2, reason="wrong_source", markers=[1], candidates=[2], citation_kinds=kinds),
         ]
         assert "candidates" in messages[0]["content"] and "create" in messages[0]["content"]
+        assert "原句[1]" in messages[0]["content"] and "原句[2]" in messages[0]["content"]
         # No example before both sources are available or after the write.
         guided = [
             p
@@ -566,6 +567,7 @@ def test_mixed_repair_rebuilds_unmarked_comparison_from_visible_sources(root, ca
         (issue,) = retry["tool_feedback"][0]["issues"]
         assert issue["claim"] == 3 and issue["reason"] == "ambiguous_source"
         assert "没有编号" in guide and "逐条并列" in guide
+        assert "原句[1]" in guide and "原句[2]" in guide and "合并标注" in guide
         assert private not in str(model.requests) + str(turn)
         (saved,) = turn["delivery"]["files"]
         assert saved["verified"] and saved["text"].startswith(repaired)
@@ -625,3 +627,86 @@ def test_declared_comparison_keeps_the_verified_save_and_answers(root, cards):
             and p["stage"] == "decide"
         )
         assert all(t["function"]["name"] != "write_file" for t in final.get("tools", []))
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["operation_label", "non_literal_gap", "real_gap", "pending", "missing_source", "unsupported"],
+)
+def test_review_of_saved_answer_keeps_user_obligations(root, cards, case):
+    """An advisory label cannot undo a live creation or certify an unsupported answer."""
+    card, script = cards["F01"], SCRIPTS["F01"]
+    base = offline_reply(card)
+    target = script.actions[-1][1]
+    comparison = "看看两边关于数据库连接的建议有什么差别"
+
+    def respond(packet):
+        if packet.get("stage") == "verify" and case == "unsupported":
+            return dict(
+                answers_question=False,
+                partial=True,
+                checks=[
+                    dict(claim=i, verdict="unknown", sources=[])
+                    for i in range(len(packet["claims"]))
+                ],
+            )
+        if packet.get("stage") != "decide":
+            return base(packet)
+        results = packet["tool_results"]
+        if case in {"operation_label", "unsupported", "missing_source"} and not results:
+            return grouped(
+                action(packet, script, script.actions[0]),
+                action(packet, script, script.actions[1]),
+                tool(
+                    "declare_goal",
+                    items=[
+                        dict(quote=comparison, kind="answer", check="比较"),
+                        dict(quote=f"把结果保存为《{target}》。", kind="effect", check="append"),
+                    ],
+                ),
+            )
+        if case in {"operation_label", "unsupported", "missing_source"} and not any(
+            row["tool"] == "web_fetch" for row in results
+        ):
+            hit = next(row for row in results if row["tool"] == "search_web_summaries")
+            return tool("web_fetch", link_id=hit["data"]["hits"][0]["id"])
+        if not any(row["tool"] == "write_file" for row in results):
+            if any(row["tool"] == "web_fetch" for row in results):
+                return action(packet, script, script.actions[-1])
+            return base(packet)
+        refs = citations(packet, script)
+        reply = answer(packet, script.text, refs[:1] if case == "missing_source" else refs)
+        if case in {"non_literal_gap", "real_gap"}:
+            reply["review"]["missing"] = [comparison if case == "real_gap" else "确认保存结果"]
+        if case == "pending":
+            reply["review"]["items"][0]["status"] = "wait"
+        return reply
+
+    with batch(root, card, respond) as (journal, key, run, model):
+        run()
+        turn = facts(journal, key)[0]
+        delivery = turn["delivery"]
+        (file,) = delivery["files"]
+        (effect,) = delivery["effects"]
+        assert file["verified"] and file["effect_id"] == effect["effect_id"]
+        assert all(q in file["text"] for q in script.quotes)
+        reviews = [p for p in turn["sent"] if p["stage"] == "verify"]
+        if case == "operation_label":
+            final = next(
+                r
+                for p, r in zip(model.packets, model.requests, strict=True)
+                if p.get("stage") == "decide"
+                and any(t["tool"] == "write_file" for t in p.get("tool_results", ()))
+            )
+            assert all(t["function"]["name"] != "write_file" for t in final.get("tools", []))
+            assert "保存状态由系统" in final["messages"][0]["content"]
+        if case in {"operation_label", "non_literal_gap"}:
+            assert delivery["answer"] == "文件已保存。\n" + script.text
+            assert len(delivery["citations"]) == 2 and len(reviews) == 1
+            assert verdicts(journal.snapshot())[key].independent == "pass"
+        else:
+            assert verdicts(journal.snapshot())[key].independent != "pass"
+            assert not delivery["citations"] and script.text not in delivery["answer"]
+            assert len(reviews) == int(case == "unsupported")
+            if case in {"unsupported", "missing_source", "pending"}:
+                assert "文件已保存" in delivery["answer"]

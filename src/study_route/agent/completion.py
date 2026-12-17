@@ -125,8 +125,8 @@ def _declares_action(item, request, receipt):
     return bool(quote and action and (quote in action or action in quote))
 
 
-def pending_effects(goal, facts) -> tuple[dict, ...] | None:
-    """Unattempted requests only. None means an operation could not be reconciled."""
+def _effect_links(goal, facts):
+    """Match host requests to current receipts before considering the model's labels."""
     revision = goal.get("revision", 1)
     receipts = goal.get("effects", ())
     # A declined draft is not an applied effect. Match every decision once
@@ -173,6 +173,18 @@ def pending_effects(goal, facts) -> tuple[dict, ...] | None:
         receipt = candidates[0]
         verified.remove(receipt)
         matched.append((request, receipt))
+    # An unmatched receipt may be the very operation reported as missing.
+    if pending and (verified or goal.get("declined")):
+        return None
+    return tuple(pending), matched
+
+
+def pending_effects(goal, facts) -> tuple[dict, ...] | None:
+    """Unattempted requests only. None means an operation could not be reconciled."""
+    links = _effect_links(goal, facts)
+    if links is None:
+        return None
+    pending, matched = links
     for item in goal.get("items", ()):
         if item["kind"] != "effect":
             continue
@@ -180,10 +192,7 @@ def pending_effects(goal, facts) -> tuple[dict, ...] | None:
         if pair is None:
             return None
         matched.remove(pair)
-    # An unmatched receipt may be the very operation reported as missing.
-    if pending and (verified or goal.get("declined")):
-        return None
-    return tuple(pending)
+    return pending
 
 
 def applied_file(goal: dict, facts: tuple[ToolFact, ...]) -> dict | None:
@@ -206,8 +215,10 @@ def applied_file(goal: dict, facts: tuple[ToolFact, ...]) -> dict | None:
             goal.get("required_effects")
             and goal["required_effects"][0]["candidates"] != [effect["effect_id"]]
         )
-        or pending_effects(goal, facts) != ()
     ):
+        return None
+    links = _effect_links(goal, facts)
+    if links is None or links[0]:
         return None
     return effect
 
@@ -215,9 +226,57 @@ def applied_file(goal: dict, facts: tuple[ToolFact, ...]) -> dict | None:
 def created_file(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:
     """One matched creation proves the save, never the contents of the file."""
     effect = applied_file(goal, facts)
-    if effect and effect["operation"] == "create" and goal.get("required_effects"):
+    if (
+        effect
+        and effect["operation"] == "create"
+        and goal.get("required_effects")
+        and pending_effects(goal, facts) == ()
+    ):
         return effect["target"]
     return None
+
+
+def may_review_saved_answer(goal: dict, facts: tuple[ToolFact, ...], draft: dict) -> bool:
+    """A model-only discrepancy can go to source review, never directly to success."""
+    if (
+        draft.get("kind") != "answer"
+        or draft.get("partial")
+        or not draft.get("citations")
+        or goal["current"] != goal["original"]
+        or "directory" in goal
+        or not goal.get("required_effects")
+    ):
+        return False
+    effect = applied_file(goal, facts)
+    if not effect or effect["operation"] != "create":
+        return False
+    (request,) = goal["required_effects"]
+    if (
+        request["operation"] != "create"
+        or effect["target"] not in request["quote"]
+        or request["quote"] not in goal["current"]
+    ):
+        return False
+    # Never drop a declared read, a different action or a second deliverable.
+    items = goal.get("items", ())
+    actions = [i for i in items if i["kind"] != "answer"]
+    if actions and (
+        len(actions) != 1
+        or actions[0]["kind"] != "effect"
+        or actions[0]["quote"].rstrip("。！! ") != request["quote"]
+    ):
+        return False
+    try:
+        review = Review.model_validate(draft.get("review"))
+    except ValidationError:
+        return False
+    expected = {i["quote"] for i in items} or {goal["current"]}
+    return (
+        review.revision == goal["revision"]
+        and len(review.items) == len(expected)
+        and {i.quote for i in review.items if i.status == "done"} == expected
+        and not any(q in goal["current"] for q in review.missing)
+    )
 
 
 @dataclass(frozen=True)

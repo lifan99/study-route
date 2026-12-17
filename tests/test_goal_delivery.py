@@ -878,3 +878,45 @@ def test_declared_save_does_not_split_the_action_on_internal_punctuation(prompt,
     )
     # Recognize the declaration, while keeping the action pending until proven.
     assert pending_effects(goal, ()) == (request,)
+
+
+def test_independent_answer_review_requires_exact_live_creation():
+    from study_route.agent.completion import may_review_saved_answer
+
+    action = "把比较结果保存为《笔记.md》"
+    prompt = "比较两种流程。" + action
+    goal, fact = named_effect(prompt, "create")
+    (request,) = goal["required_effects"]
+    request["quote"] = action
+    (receipt,) = goal["effects"]
+    item = dict(kind="effect", quote=action, check="append")
+    goal["items"] = [item]
+    draft = dict(
+        kind="answer", text="流程顺序不同。", citations=[{"quote": "先登记。"}], review=done(action)
+    )
+    assert may_review_saved_answer(goal, (fact,), draft)
+    assert not may_review_saved_answer(goal, (), draft)
+    for mismatch in ({"version": 1}, {"target": "旁注.md"}, {"operation": "overwrite"}):
+        wrong = replace(fact, data=fact.data | mismatch)
+        assert not may_review_saved_answer(goal, (wrong,), draft)
+
+    for change in (
+        dict(effects=[receipt | {"revision": 2}]),
+        dict(effects=[receipt, receipt | {"effect_id": "second"}]),
+        dict(items=[item | {"quote": "比较两种流程"}]),
+        dict(items=[item, dict(kind="file_slice", quote="笔记.md", check="笔记.md")]),
+        dict(required_effects=[request | {"candidates": []}]),
+        dict(original_allowed=False),
+        dict(current=prompt + "，并发给小李"),
+        dict(needs_input=True),
+    ):
+        assert not may_review_saved_answer(goal | change, (fact,), draft), change
+
+    for change in (
+        dict(review=done(action) | {"missing": ["比较两种流程"]}),
+        dict(review=done(action, revision=2)),
+        dict(review=None),
+        dict(partial=True),
+        dict(citations=[]),
+    ):
+        assert not may_review_saved_answer(goal, (fact,), draft | change), change

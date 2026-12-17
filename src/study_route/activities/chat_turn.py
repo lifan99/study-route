@@ -19,6 +19,7 @@ from study_route.agent.completion import (
     applied_file,
     created_file,
     literal_edit,
+    may_review_saved_answer,
     receipt_text,
 )
 from study_route.agent.native import unique_fields
@@ -1155,8 +1156,13 @@ class NativeWindow:
         )
 
     @property
-    def created_file(self):
-        return created_file(self.snapshot, self.facts)
+    def saved_target(self):
+        """Report a proven creation even when the model named the wrong operation."""
+        if self.verify and self.snapshot.get("required_effects"):
+            effect = applied_file(self.snapshot, self.facts)
+            if effect and effect["operation"] == "create":
+                return effect["target"]
+        return None
 
     @property
     def verify(self):
@@ -1600,7 +1606,7 @@ class NativeHost:
                         facts=window.packet,
                         # Scheduling hints are not part of the immutable evidence window.
                         tool_budget=tool_budget,
-                        report_save=window.verify and bool(window.created_file),
+                        report_save=bool(window.saved_target),
                         repair_answer=repair,
                         completion=completion,
                         tools=tools,
@@ -1820,23 +1826,46 @@ class NativeHost:
         writes.check_published(db, proof)
         return proof
 
-    def _confirmed_create(self, window, results, sources):
-        """Compare the bound body locally. Its generated reference footer is never evidence."""
+    def _published_creation(self, window, results):
+        """Recheck one receipt against the bound write, visible quotes and published version."""
         goal = window.snapshot
-        if not window.created_file:
-            return None
-        effect = goal["effects"][0]
-        eid = effect["effect_id"]
-        entry = next((r for r in results if r.fact.refs == ("effect:" + eid,)), None)
-        if not entry or entry.node not in window.parents or entry.bound.tool != "write_file":
+        (effect,) = goal["effects"]
+        entry = next(
+            (r for r in results if r.fact.refs == ("effect:" + effect["effect_id"],)),
+            None,
+        )
+        if (
+            not entry
+            or entry.revision != goal["revision"]
+            or entry.node not in window.parents
+            or entry.bound.tool != "write_file"
+        ):
             return None
         args = entry.bound.arguments
-        if args["operation"] != "create" or args["path"] != effect["target"]:
+        if (
+            args["operation"] != "create"
+            or args["path"] != effect["target"]
+            or not chat_evidence.in_window(window.packet, args["citations"])
+        ):
             return None
+        with closing(self.execution.open_db()) as db:
+            db.execute("BEGIN")
+            if not self._published_file(db, goal, effect):
+                return None
+        return entry
+
+    def _confirmed_create(self, window, results, sources):
+        """Compare the bound body locally. Its generated reference footer is never evidence."""
+        if not created_file(window.snapshot, window.facts):
+            return None
+        entry = self._published_creation(window, results)
+        if not entry:
+            return None
+        args = entry.bound.arguments
         # Require an exact copy of each complete input in citation order, allowing
         # only its reference marker, separator and whitespace outside the originals.
         citations = args["citations"]
-        if len(citations) != len(sources) or not chat_evidence.in_window(window.packet, citations):
+        if len(citations) != len(sources):
             return None
         # Read order does not determine the order the user requested. Present
         # the actual delivery order so the reviewer can compare it to the request.
@@ -1851,11 +1880,6 @@ class NativeHost:
             ordered.append(result)
         if not _copied_body(args):
             return None
-        ex = self.execution
-        with closing(ex.open_db()) as db:
-            db.execute("BEGIN")
-            if not self._published_file(db, goal, effect):
-                return None
         return [*ordered, entry.observation]
 
     def repair_answer(
@@ -1897,8 +1921,21 @@ class NativeHost:
             result = replace(result, information=data)
         return result
 
+    def review_saved_answer(self, window, results, draft, step):
+        """Only a published, cited creation can resolve a discrepancy in self-review."""
+        if not window.verify or not may_review_saved_answer(window.snapshot, window.facts, draft):
+            return None
+        entry = self._published_creation(window, results)
+        if not entry:
+            return None
+        # Compare the full multiset of citations, independent of their order.
+        refs = entry.bound.arguments["citations"]
+        if sorted(map(_digest, refs)) != sorted(map(_digest, draft["citations"])):
+            return None
+        return self.finish(window, draft, step)
+
     def finish(self, window, draft, step, *, unread=False):
-        saved = window.created_file if window.verify else None
+        saved = window.saved_target
         try:
             outcome = _finish(
                 self.execution,

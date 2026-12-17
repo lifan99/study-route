@@ -267,7 +267,8 @@ class ChatModelGateway(ModelGateway):
                     "若用户要求保存且教材和网页正文已足够，直接提交草稿，留一轮纠错，不重复检索。"
                     "跨来源比较用同一维度逐条并列，一行一种来源、一句一项事实，直接体现差别。"
                     "格式示例「教材建议在收货时核对批号[1]。\\n网页正文建议在出库时核对批号[2]。」"
-                    "示例仅演示写法。请改成当前来源的事实，不要另加无引文的开场、总结、页码或链接。"
+                    "示例仅演示写法，请改成当前来源的事实。比较句也要把编号分别放到对应分句后，避免合并标注。"
+                    "不另加无引文的开场、总结、页码或链接。"
                     "此时 write_file 的 citations 第一项用 passage_id，第二项用已读正文的 web_id，"
                     "各附对应原句 quote。编号取自本次引文顺序，不沿用检索排名。新建用 create。"
                 )
@@ -288,6 +289,7 @@ class ChatModelGateway(ModelGateway):
             instructions += (
                 "保存状态由系统根据已匹配的回执单独报告。text 只写有原文支持的交付内容摘要和用户要求的解答，"
                 "不写操作状态、文件名或引用编号。citations 给出相应原句，review 仍须核对完整要求。"
+                "已核实的保存无需再确认或重复检索。missing 只填确实漏做的用户原话，不能自拟核对步骤。"
             )
         if (
             not packet.get("completion")
@@ -300,16 +302,24 @@ class ChatModelGateway(ModelGateway):
         ):
             # Only fresh, authorized diagnostics can reopen an unexecuted draft.
             instructions += _DRAFT_REPAIR
-            if any(
-                issue.get("reason") == "ambiguous_source"
+            issues = [
+                issue
                 for f in packet["facts"].get("tool_feedback", ())
                 if f.get("reason") == "invalid_draft"
                 for issue in f.get("issues", ())
+            ]
+            if any(i.get("reason") == "ambiguous_source" for i in issues):
+                instructions += "上次有句子没有编号。旧稿不会回传，请从现有原句重新组织，不猜旧句。"
+            if any(
+                i.get("reason") in {"ambiguous_source", "wrong_source"}
+                and sorted(i.get("citation_kinds", ())) == ["material", "page"]
+                for i in issues
             ):
                 instructions += (
-                    "上次有句子没有编号。旧稿不会回传，请从现有原句重新组织，不猜旧句。"
-                    "对照类文档优先只写来源明确的并列事实，每行末尾用自己的 [n]。"
-                    "需要另外推断时用“我的理解：”独立标明，不能添加未经核实的事实。"
+                    "比较两个来源时，若当前原文已足够，这次可直接写两行对照。"
+                    "按教材、已读网页正文的顺序重建 citations。正文格式为"
+                    "「教材原句[1]。\\n网页正文原句[2]。」把占位词换成对应原句，保留各自编号。"
+                    "用相同维度的两句体现区别，删去重复概括，避免合并标注。"
                 )
         messages = [
             {"role": "system", "content": instructions},

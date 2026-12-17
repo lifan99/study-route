@@ -423,7 +423,14 @@ class _Run:
             if decision.reason and "issue" not in plan:
                 used = 1 if repaired else self._completion_used(decision)
                 self.ex.record_issue(step, "completion", decision.reason, used)
+            if not self.repairs.unread and (
+                decision.reason == "effect_unproven" or decision.state == "wait"
+            ):
+                if result := self.host.review_saved_answer(window, self.results, draft, step):
+                    return result
             if decision.reason == "effect_unproven":
+                if completion.applied_file(window.snapshot, window.facts):
+                    return _review_gap(window)
                 return self.limited()
             # Keep independently verifiable partial claims, never a stale
             # revision or an unproven effect. The ordinary source check still runs.
@@ -446,7 +453,11 @@ class _Run:
             if decision.state == "wait":
                 # Waits require a validated interaction, never permission inferred
                 # from a textual review or a free-form follow-up.
-                return None if not repaired and self._progress("needs_input") else _limited()
+                saved = completion.applied_file(window.snapshot, window.facts)
+                if not repaired and not (saved and step.startswith("answer.")):
+                    if self._progress("needs_input"):
+                        return None
+                return _review_gap(window) if saved else _limited()
             if self.repairs.unread and not draft.get("citations"):
                 return self.limited()
             if decision.reason == "work_missing" and not cited_partial:
@@ -816,7 +827,7 @@ class _Run:
         # A newly published version is outside the original read/write grant.
         # Once the one named, evidence-backed creation is proven, the model can
         # still read and answer without proposing to overwrite the new file.
-        saved = window.created_file if window.verify else None
+        saved = window.saved_target
         delivered = saved and saved in window.snapshot["required_effects"][0]["quote"]
         return tuple(
             t
