@@ -73,6 +73,39 @@ def test_legacy_and_extended_grants(tmp_path):
         assert c.get(SETTINGS).json()["web_mode"] == "public"
 
 
+def test_search_correction_needs_visible_and_still_authorized_input():
+    from study_route.tools.catalog import PublicSources
+
+    question = dict(
+        tool="ask_user",
+        slot="interaction.1",
+        status="ok",
+        data=dict(
+            questions=[chat_web.public_question()],
+            answers=[dict(question_id="public_terms", text="FastAPI")],
+        ),
+    )
+    packet = dict(public_web=True, prompt="请查官网。", tool_results=[question])
+    terms = PublicSources(("FastAPI",))
+    assert chat_web.can_correct_search(packet, terms, fetch=False)
+    assert not chat_web.can_correct_search(packet, PublicSources(), fetch=True)
+    assert not chat_web.can_correct_search(packet | {"public_web": False}, terms, fetch=True)
+    assert not chat_web.can_correct_search(packet | {"tool_results": []}, terms, fetch=True)
+    hit = dict(
+        tool="search_web_summaries",
+        slot="external.1",
+        status="found",
+        data={"hits": [{"id": "web-1"}]},
+    )
+    packet["tool_results"].append(hit)
+    sources = PublicSources(terms.terms, {"web-1": "https://docs.example.org/start"})
+    assert chat_web.can_correct_search(packet, sources, fetch=True)
+    assert not chat_web.can_correct_search(packet, sources, fetch=False)
+    assert not chat_web.can_correct_search(packet, terms, fetch=True)
+    hit["data"] = {}  # Context trimming removed the link, even though its receipt survives.
+    assert not chat_web.can_correct_search(packet, sources, fetch=True)
+
+
 def test_only_verified_public_terms(tmp_path, monkeypatch):
     pid, _, doc = setup_library(tmp_path)
     base = "/api/projects/" + pid

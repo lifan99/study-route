@@ -1,5 +1,22 @@
 # StudyRoute Agent 核心交接
 
+## 公开检索与跨来源交付的离线复现 · 2026-12-17
+
+基于 `9e8b5d8`。读取通过代理、开启高思考模式的复测批次 `3b8e0fee` 中 C03 一次、F01 三次主测。账本保留工具顺序、分组及拦截原因，部分参数只有哈希值。回放用题卡、已核实的公开词及合成参数还原动作。修改前 44 个位置的轮次、执行工具和拒绝原因逐一匹配，四次都停在部分完成。原记录中的 22 次模型请求全部返回 HTTP 200。
+
+- C03 的搜索摘要提示补录安排要看注册中心页面。此时能打开网页，模型却发起另一条不合规搜索。系统已有公开词答复，不能重复追问，便直接结束。现在只有本轮仍可见、获准的关键词或可读链接能触发一次纠正。每个目标版本共用一次机会，原拒绝参数不进下一次请求，重提仍走原权限校验。
+- F01 第一次列目录、读了九页、检索了两次。已命中教材第 42 页后又读了四页，用尽 12 个动作。第二次直到最后一个可用工具轮次才成功查到摘要。第三次反复提出未获准的检索词。后两次还曾在缺少网页正文时尝试写入，草稿均被拦下。三次模型输入中都有第 42 页，均未读到网页正文，也没有保存文件。
+- 沿用原有预算。模型现在能看到剩余工具轮数和动作数。提示建议先按主题检索正文，按用户原文提交公开词，并说明如何用摘要和下级链接的编号继续阅读。没有改变外发授权、写入确认、评测题卡和评分。
+
+固定模型沿 C03 原三轮继续，读两级链接后引用紫藤楼 T14。F01 三条路径各保留前三轮，第 4 轮检索、第 5 轮读网页正文、第 6 轮写文件，均只保存一次。核对了《连接管理.md》正文、教材第 42 页及网页正文的引文和聊天确认。改为第 5 轮才检索时，三条路径都读到了正文，均无写入动作或回执，仍判未完成。这一分界适用于当前题卡和调用预算。这里用固定模型预设了后续选择。真实模型能否自主走通仍待复测。
+
+针对性离线检查通过 293 项，覆盖公开搜索、权限变化、调用限额、分组执行、纠错和原生协议。补上三步依赖提示后，评测入口针对性检查通过 23 项。未运行全量验收或付费请求。原账本只读，未调整历史分数。复跑可在仓库根目录、无凭据的隔离环境执行下列命令。
+
+```bash
+.venv/bin/python -B -m pytest -p no:cacheprovider -q --tb=short tests/test_public_search.py tests/test_tool_budget.py tests/test_correction_budget.py tests/test_agent_loop.py tests/test_group_execution.py tests/test_native_protocol.py tests/test_chat_web_v2.py
+.venv/bin/python -B -m pytest -p no:cacheprovider -q --tb=short tests/evaluation/test_followup_replay.py tests/evaluation/test_public_terms.py tests/evaluation/test_bank.py -k 'test_recover_public_search or test_public_search_repair or test_public_fallback or test_public_terms or test_saved_comparison'
+```
+
 ## 真测追问与评分偏差的离线回放 · 2026-12-17
 
 从本地 `43f7a80` 出发，用最近一次代理加高思考标准批次的隔离副本回放 50 次主测和 12 次对照，共 65 个阶段。原账本校验值保持一致，原主测仍为 21 通过、21 未过、8 无效。以下是离线复现结果，未调用真实模型或重写历史分数。

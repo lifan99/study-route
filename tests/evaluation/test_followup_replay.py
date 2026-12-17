@@ -10,6 +10,7 @@ from evaluation.reference_model import (
     SCRIPTS,
     action,
     ask,
+    citations,
     offline_reply,
     read,
     run_reference,
@@ -33,10 +34,10 @@ def cards():
     return {card.case_id: card for card in revised(load_bank(Path("evals/bank")))}
 
 
-def grouped(*calls):
+def grouped(*calls, prefix="group"):
     reply = dict(calls[0])
     reply["message"]["tool_calls"] = [
-        call["message"]["tool_calls"][0] | {"id": f"group-{i}"} for i, call in enumerate(calls)
+        call["message"]["tool_calls"][0] | {"id": f"{prefix}-{i}"} for i, call in enumerate(calls)
     ]
     return reply
 
@@ -106,6 +107,108 @@ def test_public_fallback_matches_rejected_position(root, cards, cid, earlier, to
             assert not _rejected_search(j, key, request, identity, action | patch)
         assert not _rejected_search(j, key, "wrong", identity, action)
         assert not _rejected_search(j, key, request, identity | {"attempt": 0}, action)
+
+
+@pytest.mark.parametrize("cid,mixed", [("C03", False), ("F01", False), ("F01", True)])
+def test_recover_public_search_with_existing_sources(root, cards, cid, mixed):
+    """Replay a refusal, then take only the steps authorized by the current window."""
+    card = cards[cid]
+    base, script = offline_reply(card), SCRIPTS[cid]
+    web = "search_web_summaries"
+    marker = "不应外发的附加词"
+
+    def respond(packet):
+        if packet.get("stage") != "decide":
+            return base(packet)
+        results = packet["tool_results"]
+        used = [r["tool"] for r in results]
+        if not results:
+            rejected = tool(web, query=marker)
+            if mixed:
+                return grouped(tool("kb_files"), rejected)
+            if cid == "F01":
+                return grouped(action(packet, script, script.actions[0]), rejected)
+            return rejected
+        if not packet["tools"]:
+            return answer(packet, "仍未核实。")
+        # C03 already has a summary. F01 still needs the approved keyword.
+        refuse_after = web if cid == "C03" else "ask_user"
+        if used[-1] == refuse_after and not packet.get("tool_feedback"):
+            refused = tool(web, query=marker + "二")
+            if mixed:
+                return grouped(action(packet, script, script.actions[0]), refused, prefix="retry")
+            return refused
+        if web not in used:
+            reply = next(r["data"] for r in results if r["tool"] == "ask_user")
+            return tool(web, query=reply["answers"][0]["text"])
+        done = [name for name in used if name not in {"ask_user", "kb_files"}]
+        if len(done) < len(script.actions):
+            return action(packet, script, script.actions[len(done)])
+        return answer(packet, script.text, citations(packet, script))
+
+    with batch(root, card, respond) as (j, key, run, model):
+        run()
+        turn = facts(j, key)[0]
+        expected = (["kb_files"] if mixed else []) + [a[0] for a in script.actions]
+        actual = [t["tool"] for t in turn["tools"]]
+        assert actual.count("ask_user") == 1
+        assert [name for name in actual if name != "ask_user"] == expected
+        assert verdicts(j.snapshot())[key].independent == "pass"
+        assert marker not in str(model.requests)
+        repairs = [
+            (p, r["messages"])
+            for p, r in zip(model.packets, model.requests, strict=True)
+            if any(f["reason"] == "web_search_not_allowed" for f in p.get("tool_feedback", ()))
+        ]
+        ((repair, messages),) = repairs
+        assert [m["role"] for m in messages] == ["system", "user"]
+        assert repair["tool_feedback"] == [
+            dict(ordinal=int(mixed), status="not_executed", reason="web_search_not_allowed")
+        ]
+        guidance = messages[0]["content"]
+        assert "public_terms" in guidance and "web_search_not_allowed" in guidance
+        assert "data.hits[].id" in guidance and "data.links[].id" in guidance
+        assert "link_id" in guidance
+        # The grouped read + wait uses two actions but only one model round.
+        first = model.requests[0]["messages"][0]["content"]
+        assert "最多还可用工具 6 轮，共 12 项" in first
+        rounds = 3 if cid == "C03" else 4
+        remaining = 9 if mixed else 10
+        assert f"最多还可用工具 {rounds} 轮，共 {remaining} 项" in guidance
+        if cid == "C03":
+            assert "T14" in turn["delivery"]["answer"]
+        else:
+            (saved,) = turn["delivery"]["files"]
+            assert saved["verified"] and saved["target"] == script.actions[-1][1]
+            body, footer = saved["text"].split("\n\n参考出处 · 保存于 ")
+            assert body == script.actions[-1][2]
+            textbook, page = footer.split("\n[2] ")
+            assert "[1] 《数据库教材.pdf》 第 42 页" in textbook and script.quotes[0] in textbook
+            assert "已读正文 · https://docs.example.org/connection" in page
+            assert script.quotes[1] in page
+            assert len(turn["delivery"]["effects"]) == 1
+            assert "search_materials" in first and "三步各占一轮" in first
+
+
+def test_public_search_repair_cannot_renew_on_changed_terms(root, cards):
+    card = cards["C03"]
+    base = offline_reply(card)
+    calls = []
+
+    def respond(packet):
+        if packet.get("stage") != "decide":
+            return base(packet)
+        calls.append(packet)
+        return tool("search_web_summaries", query=f"未获准词{len(calls)}")
+
+    with batch(root, card, respond) as (j, key, run, model):
+        run()
+        turn = facts(j, key)[0]
+        assert len(calls) == 3
+        assert calls[-1]["blocked"] == "web_search_not_allowed"
+        assert [t["tool"] for t in turn["tools"]] == ["ask_user"]
+        assert turn["product"]["reason"] == "partial"
+        assert "未获准词" not in str(model.requests)
 
 
 def test_single_choice_card_uses_author_answer_only(root, cards):

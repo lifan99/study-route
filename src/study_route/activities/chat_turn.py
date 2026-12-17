@@ -1557,6 +1557,7 @@ class NativeHost:
         verify,
         *,
         correction_keys: tuple[str, ...] = (),
+        tool_budget: tuple[int, int] | None = None,
         repair: bool = False,
         completion: bool = False,
     ):
@@ -1586,6 +1587,8 @@ class NativeHost:
                 proposal = self.model.decide(
                     dict(
                         facts=window.packet,
+                        # Scheduling hints are not part of the immutable evidence window.
+                        tool_budget=tool_budget,
                         report_save=window.verify and bool(window.created_file),
                         repair_answer=repair,
                         completion=completion,

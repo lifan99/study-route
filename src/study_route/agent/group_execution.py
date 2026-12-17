@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from study_route.activities import task_inputs
+from study_route.activities import chat_web, task_inputs
 from study_route.runtime import corrections, decision_items, effects
 from study_route.runtime.gateway import Failure, Outcome
 from study_route.tools import ToolInputInvalid, ToolRejected, interaction_tools
@@ -265,6 +265,16 @@ def _binding(run, call, item, state, host, after_read, window):
     except ToolRejected as exc:
         bound = interaction_tools.clarification(run.catalog, context, exc.question)
         if bound is None or bound.tool not in run.offered:
+            if (
+                call.name == "search_web_summaries"
+                and exc.reason == "web_search_not_allowed"
+                and exc.question
+                and chat_web.can_correct_search(
+                    window.packet, context.public_sources, fetch="web_fetch" in run.offered
+                )
+            ):
+                # Persist only the tool name. The next decision must bind afresh.
+                return refused(exc.reason, tool=call.name)
             return refused(exc.reason)
         item = item | {"rejected": exc.reason}
     if (
@@ -329,6 +339,10 @@ def blocked(run: _Run, node, item, *, step=None):
         else:
             feedback.update(tool=item["tool"], issues=item["issues"])
             retry = run._progress(reason, key=key, tool=item["tool"])
+    elif reason == "web_search_not_allowed" and item.get("tool") == "search_web_summaries":
+        # One chance per goal revision, independent of proposed text and sibling calls.
+        key = corrections.key(run.task, run.revision, "bind", item["tool"], "public_terms")
+        retry = run._progress(reason, key=key, tool=item["tool"])
     elif reason == "duplicate_plan":
         run.paused_plans.add(item["tool"])
         retry = True

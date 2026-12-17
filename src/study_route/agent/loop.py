@@ -8,7 +8,7 @@ from study_route.activities import chat_turn, task_inputs, tool_steps
 from study_route.runtime import corrections, decision_items
 from study_route.runtime.contracts import StepInput
 from study_route.runtime.gateway import Execution, Failure, Outcome
-from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL, stage_cap
+from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL, stage_cap, tool_rounds
 from study_route.tools import BoundTool, ToolInputInvalid, ToolRejected, interaction_tools
 from study_route.tools.catalog import ToolFact
 
@@ -772,7 +772,10 @@ class _Run:
             tool, reason = self.tool_corrections[key]
             if not self.offered or (tool and tool not in self.offered):
                 unavailable.add(key)
-            elif reason == "invalid_draft" and key not in window.feedback_keys:
+            elif (
+                reason in {"invalid_draft", "web_search_not_allowed"}
+                and key not in window.feedback_keys
+            ):
                 unavailable.add(key)
             elif (
                 tool
@@ -884,6 +887,9 @@ class _Run:
                 partial(self._normalize, window=window),
                 cap,
                 verify,
+                tool_budget=(tool_rounds(*limits, verify=verify), state.remaining_actions)
+                if tools
+                else None,
                 correction_keys=tuple(sorted(self.pending_corrections)),
             )
             self.ex.require_settled()

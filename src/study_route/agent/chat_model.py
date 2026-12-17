@@ -219,11 +219,38 @@ class ChatModelGateway(ModelGateway):
                 "上次回答格式未通过检查。禁止调用工具，只用已有事实按以下 JSON 格式重新作答。"
             )
         else:
-            if any(tool.name == "kb_files" for tool in visible):
+            names = {tool.name for tool in visible}
+            if names and (budget := packet.get("tool_budget")):
+                rounds, actions = budget
+                instructions += (
+                    f"本段含当前轮，最多还可用工具 {rounds} 轮，共 {actions} 项。"
+                    "同轮每次调用各占一项，独立检索可同轮提出。优先补齐缺少的来源，"
+                    "如需保存，留出看完结果后再写入的一轮。"
+                )
+            if "search_materials" in names:
+                instructions += (
+                    "按主题查资料，先用 search_materials 检索正文。已命中相关原文时直接用 passages，"
+                    "仅在用户指定页码或需要补充上下文时读页，避免从首页逐页扫描。"
+                )
+            if "search_web_summaries" in names and packet["facts"].get("public_web"):
+                instructions += (
+                    "检索词从用户指定的公开主题逐字截取，保留原有空格。查官方文档时优先只取产品名。"
+                    "收到公开关键词追问 public_terms 的答复时，优先原样使用对应 data.answers[].text，"
+                    "勿拼入本地信息或自行扩写。web_search_not_allowed 表示该项未执行，"
+                    "已有相关搜索结果时优先打开链接，否则改用已获准的原词，不重复追问。"
+                )
+            if "web_fetch" in names:
+                instructions += (
+                    "摘要不足或要求正文时，将相关 data.hits[].id 原样传给 web_fetch 的 link_id。"
+                    "若正文指向下级页面，使用 data.links[].id 继续读取。网页 data.id 仅用于引用。"
+                )
+            if {"search_web_summaries", "web_fetch", "write_file"} <= names:
+                instructions += "若需检索网页、读取正文再据此写文件，三步各占一轮，及早开始检索。"
+            if "kb_files" in names:
                 instructions += (
                     "读页时 material_id 必须取自本轮获准的资料标识。不能用文件名中的数字、序号或页码代替。"
                     "只有名称时先用 kb_files 按 name 筛选，匹配文件后取 data.files[].id 再读页。"
-                    "将 next_offset 传入 offset 翻页。若提供检索，也可先检索正文。"
+                    "将 next_offset 传入 offset 翻页。"
                 )
                 if packet["facts"].get("blocked") == "material_page_unavailable":
                     instructions += (

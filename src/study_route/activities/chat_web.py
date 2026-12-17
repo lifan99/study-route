@@ -184,6 +184,30 @@ def public_question():
     return dict(_PUBLIC_QUESTION)
 
 
+def can_correct_search(packet: dict, sources: PublicSources | None, *, fetch: bool) -> bool:
+    """Look for a visible, approved alternative. Never reuse a denied query."""
+    if not sources or not packet.get("public_web"):
+        return False
+    results = packet["tool_results"]
+    if any(row["slot"].startswith("external.") for row in results):
+        # An empty search is not an invitation to try the same terms again.
+        return fetch and any(
+            link["id"] in sources.links
+            for row in results
+            if row["status"] == "found" and row["tool"] in {"search_web_summaries", "web_fetch"}
+            for link in row["data"].get("hits", row["data"].get("links", ()))
+        )
+    return any(
+        answer.get("question_id") == "public_terms"
+        and (term := answer.get("text"))
+        and term in sources.terms
+        and public_binding(term, packet["prompt"], sources.terms) is not None
+        for row in results
+        if row["tool"] == "ask_user" and row["data"].get("questions") == [_PUBLIC_QUESTION]
+        for answer in row["data"].get("answers", ())
+    )
+
+
 def link_id(url: str) -> str:
     return "link-" + hashlib.sha256(url.encode()).hexdigest()[:20]
 
