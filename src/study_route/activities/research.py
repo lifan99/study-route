@@ -1,9 +1,10 @@
 """Research by subquestion, with separately authorized local, web and paper evidence."""
 
 import hashlib
+import json
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 import httpx
@@ -43,13 +44,68 @@ def _fetch(url, params, *, method="GET"):
             method, url, **({"params": params} if method == "GET" else {"data": params})
         ) as response,
     ):
-        response.raise_for_status()
-        body = bytearray()
-        for chunk in response.iter_bytes():
-            body.extend(chunk)
-            if len(body) > 1_500_000:
-                raise ValueError("检索响应超过本轮限额")
-        return bytes(body)
+        return _read_response(response)
+
+
+def _read_response(response: httpx.Response) -> bytes:
+    response.raise_for_status()
+    body = bytearray()
+    for chunk in response.iter_bytes(chunk_size=64 * 1024):
+        body.extend(chunk)
+        if len(body) > 1_500_000:
+            raise ValueError("检索响应超过本轮限额")
+    return bytes(body)
+
+
+DEEPSEEK_SEARCH_URL = "https://api.deepseek.com/v1/tools/search"
+
+
+@dataclass(frozen=True)
+class DeepSeekSearch:
+    """Standalone search only. Opening a page still requires the web_fetch grant."""
+
+    api_key: str = field(repr=False)
+    transport: httpx.BaseTransport | None = field(default=None, repr=False, compare=False)
+    route_id = "deepseek:tools/search:v1"
+
+    def __post_init__(self):
+        if (
+            not self.api_key.isascii()
+            or not self.api_key.isprintable()
+            or not self.api_key.strip()
+            or " " in self.api_key
+        ):
+            raise ValueError("DeepSeek 搜索密钥格式无效")
+
+    def __call__(self, query: str) -> list[dict]:
+        with (
+            httpx.Client(
+                timeout=10, follow_redirects=False, trust_env=False, transport=self.transport
+            ) as client,
+            client.stream(
+                "POST",
+                DEEPSEEK_SEARCH_URL,
+                headers={"Authorization": f"Bearer {self.api_key}", "Accept-Encoding": "identity"},
+                json={"query": query, "count": 5, "need_content": False},
+            ) as response,
+        ):
+            try:
+                payload = json.loads(_read_response(response))
+            except RecursionError:
+                raise ValueError("DeepSeek 检索响应层级过深") from None
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            raise ValueError("DeepSeek 检索响应缺少结果列表")
+        hits = []
+        for result in payload["results"]:
+            if not isinstance(result, dict):
+                continue
+            text = result.get("summary")
+            if not isinstance(text, str) or not text.strip():
+                text = result.get("snippet")
+            hits.append({"title": result.get("title"), "url": result.get("url"), "text": text})
+        if payload["results"] and not hits:
+            raise ValueError("DeepSeek 检索结果格式无效")
+        return hits
 
 
 @dataclass(frozen=True)
@@ -72,8 +128,6 @@ class Searxng:
         return self._search(query, method="POST")
 
     def _search(self, query: str, *, method: str) -> list[dict]:
-        import json
-
         url, params = self.base_url + "/search", {"q": query, "format": "json"}
         payload = json.loads(
             _fetch(url, params) if method == "GET" else _fetch(url, params, method=method)
@@ -89,7 +143,13 @@ class Searxng:
 
 def configured_sources() -> dict[str, Provider]:
     providers = {}
-    if base := os.environ.get("STUDYROUTE_SEARXNG_URL"):
+    base = os.environ.get("STUDYROUTE_SEARXNG_URL")
+    key = os.environ.get("STUDYROUTE_DEEPSEEK_SEARCH_API_KEY", "").strip()
+    if key and base:
+        raise ValueError("请只配置一种网页搜索服务，DeepSeek Search 或 SearXNG")
+    if key:
+        providers["web"] = DeepSeekSearch(key)
+    elif base:
         providers["web"] = Searxng(base)
     if os.environ.get("STUDYROUTE_ARXIV_ENABLED") == "1":
 

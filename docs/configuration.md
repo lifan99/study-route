@@ -129,8 +129,13 @@ export STUDYROUTE_LOCAL_FOLDER_ROOTS="$HOME/StudyMaterials"
 
 ## 可选的联网与看图
 
-- **网页**。要检索公开网页，配置支持 JSON 的 SearXNG 地址 `STUDYROUTE_SEARXNG_URL`，
-  再开启**允许搜索并阅读公开网页**。核对用户提供的公开链接时，阅读与搜索可以分开。
+- **网页**。选用 [DeepSeek Search](https://api-docs.deepseek.com/zh-cn/guides/search/) 时，
+  通过服务端的密钥管理方式注入 `STUDYROUTE_DEEPSEEK_SEARCH_API_KEY`。独立搜索按次计费，
+  不会自动使用聊天密钥。使用自托管的 SearXNG 时，设置支持 JSON 的 `STUDYROUTE_SEARXNG_URL`。
+  两项同时设置会阻止启动，服务出错或没搜到时不会转发给另一家。
+  重启服务后，在设置中选择**仅搜索摘要**或**允许搜索并阅读公开网页**并保存。
+  聊天只发送获准的公开搜索词，最多展示 5 条搜索摘要。阅读原文由应用单独访问目标网站。
+  不配置搜索服务也能授权阅读你提供的公开链接。
   查看来源时区分**仅摘要**与**已读正文**。避免在查询词或网址中包含个人资料。
 - **图片**。主聊天模型支持图像时可用 `STUDYROUTE_CHAT_MODEL_VISION=1`。
   独立视觉服务使用 `STUDYROUTE_VISION_MODEL_BASE_URL`、`STUDYROUTE_VISION_MODEL`

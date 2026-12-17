@@ -80,7 +80,8 @@ study-route --port 8787
 | `STUDYROUTE_MODEL` | 启用通用教学模型时填写 | 未设置 | 通用模型名称 |
 | `STUDYROUTE_MODEL_API_KEY` | 取决于服务 | 未设置 | 通用模型密钥 |
 | `STUDYROUTE_MODEL_PROXY` | 否 | 未设置 | 通过本机 HTTP 代理连接远程 HTTPS 模型 |
-| `STUDYROUTE_SEARXNG_URL` | 否 | 未设置 | 可选的公开网页搜索服务，使用前还需授权 |
+| `STUDYROUTE_DEEPSEEK_SEARCH_API_KEY` | 否 | 未设置 | DeepSeek 公开网页搜索，按次计费。与 SearXNG 二选一，使用前需授权 |
+| `STUDYROUTE_SEARXNG_URL` | 否 | 未设置 | 自托管的公开网页搜索服务，使用前需授权 |
 
 如果上表的三项聊天变量都为空，且设置了 `STUDYROUTE_MODEL_BASE_URL`，聊天会沿用通用配置。
 只要任一聊天变量非空，就使用专用聊天配置，未填写的项按表中默认值处理，不继承通用密钥。

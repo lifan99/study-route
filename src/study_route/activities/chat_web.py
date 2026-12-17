@@ -38,7 +38,7 @@ def route(provider: research.Provider | None) -> str | None:
         return None
     # Production always uses the validated operator configuration; the callable
     # branch is for trusted in-process injection and requires no network probe.
-    if isinstance(provider, research.Searxng):
+    if isinstance(provider, (research.Searxng, research.DeepSeekSearch)):
         return provider.route_id
     identity = f"{type(provider).__module__}.{type(provider).__qualname__}"
     name = getattr(provider, "__qualname__", identity)
