@@ -819,3 +819,62 @@ def test_rejected_card_never_substitutes_for_a_write_or_missing_decision():
     ):
         assert assess(linked, (fact,), done(ORIGINAL)).state == "partial"
     assert assess(linked | dict(items=[APPEND]), (rejected,), done("追加一行")).state != "complete"
+
+
+@pytest.mark.parametrize(
+    "quote,proven",
+    [
+        ("把结果保存为《笔记.md》。", True),
+        ("保存为《笔记.md》", True),
+        ("笔记.md", True),
+        ("附上出处", False),
+        ("。", False),
+        ("对照甲乙", False),
+    ],
+)
+def test_declared_save_matches_only_the_requested_action(quote, proven):
+    from study_route.agent.completion import assess, created_file
+    from study_route.runtime.effects import _requirements
+
+    prompt = "对照甲乙，看看有什么差别。附上出处，把结果保存为《笔记.md》。"
+    (request,) = _requirements(prompt)
+    assert request["quote"] == "把结果保存为《笔记.md》"
+    goal, fact = named_effect(prompt, "create")
+    goal["required_effects"][0]["quote"] = request["quote"]
+    item = dict(quote=quote, kind="effect", check="create")
+    goal.update(items=[item], answer="甲乙用法不同。")
+    result = assess(goal, (fact,), done(quote))
+    if not proven:
+        assert result.reason == "effect_unproven"
+        assert created_file(goal, (fact,)) is None
+        return
+    assert result.state == "complete"
+    assert created_file(goal, (fact,)) == "笔记.md"
+    assert assess(goal, (fact,), None).reason == "review_missing"
+    assert assess(goal, (fact,), done(quote) | {"missing": ["附上出处"]}).missing == ("附上出处",)
+    for wrong in ({"target": "别的.md"}, {"version": 1}, {"operation": "overwrite"}):
+        mismatch = replace(fact, data=fact.data | wrong)
+        assert assess(goal, (mismatch,), done(quote)).reason == "effect_unproven"
+    wrong_action = goal | {"items": [item | dict(check="append")]}
+    assert assess(wrong_action, (fact,), done(quote)).reason == "effect_unproven"
+
+
+@pytest.mark.parametrize(
+    "prompt,fragment",
+    [
+        ("整理为文件，保存在这里", "整理为文件"),
+        ("对照甲乙，把结果保存为《甲,乙.md》。", "把结果保存为"),
+    ],
+)
+def test_declared_save_does_not_split_the_action_on_internal_punctuation(prompt, fragment):
+    from study_route.agent.completion import pending_effects
+    from study_route.runtime.effects import _requirements
+
+    (request,) = _requirements(prompt)
+    request["candidates"] = []
+    goal = dict(
+        required_effects=[request],
+        items=[dict(quote=fragment, kind="effect", check="create")],
+    )
+    # Recognize the declaration, while keeping the action pending until proven.
+    assert pending_effects(goal, ()) == (request,)

@@ -113,6 +113,18 @@ def _matches(required, fact):
     )
 
 
+def _declares_action(item, request, receipt):
+    if item["check"] != request["operation"] and (
+        not receipt or item["check"] != receipt["operation"]
+    ):
+        return False
+    # Declarations are verbatim spans. The host strips sentence endings when
+    # extracting a request. Normalize only for matching, never for authorization.
+    quote = item["quote"].rstrip("。！! ").strip()
+    action = request["quote"].rstrip("。！! ").strip()
+    return bool(quote and action and (quote in action or action in quote))
+
+
 def pending_effects(goal, facts) -> tuple[dict, ...] | None:
     """Unattempted requests only. None means an operation could not be reconciled."""
     revision = goal.get("revision", 1)
@@ -164,15 +176,7 @@ def pending_effects(goal, facts) -> tuple[dict, ...] | None:
     for item in goal.get("items", ()):
         if item["kind"] != "effect":
             continue
-        pair = next(
-            (
-                (r, e)
-                for r, e in matched
-                if (item["check"] == r["operation"] or (e and item["check"] == e["operation"]))
-                and (r["quote"] in item["quote"] or item["quote"] in r["quote"])
-            ),
-            None,
-        )
+        pair = next(((r, e) for r, e in matched if _declares_action(item, r, e)), None)
         if pair is None:
             return None
         matched.remove(pair)
@@ -342,9 +346,11 @@ def _observed(item, facts):
 
 def matches_action(current, request, quote):
     """Match a unique omission only against the final action, not preceding comparisons."""
-    clause = re.split(r"[，。；,;\n]", request["quote"])[-1]
+    clause = re.split(r"[，。；,;\n]", request["quote"])[-1].strip()
+    quote = quote.rstrip("。！! ").strip()
     return (
         request["quote"] in current
+        and bool(quote)
         and quote in clause
         and current.find(quote) == current.rfind(quote)
     )

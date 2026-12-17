@@ -178,7 +178,14 @@ def draft(db, scope, arguments):
     sources, levels = _sources(db, scope, proposals)
     if chat_web.contains_model_link(body):
         raise Failure("model_output_invalid")
-    if problems := chat_support.file_claim_issues(body, levels, [ref["quote"] for ref in sources]):
+    if problems := chat_support.file_claim_issues(
+        body,
+        levels,
+        [ref["quote"] for ref in sources],
+        material_pages={
+            ref["citation_index"]: ref["page"] for ref in sources if "passage_id" in ref
+        },
+    ):
         raise InvalidDraft(problems)
     if sources:
         if Path(path).suffix.lower() not in {".md", ".txt"}:

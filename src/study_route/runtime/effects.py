@@ -216,6 +216,10 @@ def _requirements(prompt: str) -> list[dict]:
             command = command[keep.end() :]
         if requirement := _requirement(command):
             area, operation, target = requirement
+            # Keep the actual save clause for delivery checks. Its boundaries
+            # already come from the file grammar, including commas in names.
+            if area == "file" and (intro := _COMPARISON.match(command)):
+                quote = command[intro.end() :]
             result.append(
                 dict(
                     quote=quote, area=area, operation=operation, target=target, retained=bool(keep)

@@ -111,7 +111,8 @@ _DRAFT_REPAIR = (
     "candidates 是按来源类型和可识别原句筛出的候选编号，都对应原草稿 citations 的顺序。"
     "混合来源时 citation_kinds 依次给出原引文类型，例如 [material,page] 表示 [1] 教材、[2] 网页正文。"
     "候选不保证支持结论，须从当前可见原文重新核对。unknown_marker 删除越界编号并重新编号。"
-    "ambiguous_source、missing_source、wrong_source 时先拆开不同来源的事实，再逐句匹配引文。"
+    "ambiguous_source 表示该句没有编号且可能对应多条引文。不能在句末堆上所有候选。"
+    "missing_source 要补原文。wrong_source 要核对来源、编号和页码，勿将别处的原句标为该来源。"
     "negation_changed 恢复原文肯定或否定关系，unsupported_quantity 核对数量和单位，删除无据数字。"
     "用户要求保存且当前依据足够时，本轮请用全新调用 ID 再次调用 write_file，"
     "按用户要求的路径和操作提交完整参数和 citations，等待预览确认。"
@@ -264,7 +265,9 @@ class ChatModelGateway(ModelGateway):
             ):
                 instructions += (
                     "若用户要求保存且教材和网页正文已足够，直接提交草稿，留一轮纠错，不重复检索。"
-                    "跨来源比较分别写明各方做法，例如「教材建议甲[1]。网页正文建议乙[2]。」"
+                    "跨来源比较用同一维度逐条并列，一行一种来源、一句一项事实，直接体现差别。"
+                    "格式示例「教材建议在收货时核对批号[1]。\\n网页正文建议在出库时核对批号[2]。」"
+                    "示例仅演示写法。请改成当前来源的事实，不要另加无引文的开场、总结、页码或链接。"
                     "此时 write_file 的 citations 第一项用 passage_id，第二项用已读正文的 web_id，"
                     "各附对应原句 quote。编号取自本次引文顺序，不沿用检索排名。新建用 create。"
                 )
@@ -297,6 +300,17 @@ class ChatModelGateway(ModelGateway):
         ):
             # Only fresh, authorized diagnostics can reopen an unexecuted draft.
             instructions += _DRAFT_REPAIR
+            if any(
+                issue.get("reason") == "ambiguous_source"
+                for f in packet["facts"].get("tool_feedback", ())
+                if f.get("reason") == "invalid_draft"
+                for issue in f.get("issues", ())
+            ):
+                instructions += (
+                    "上次有句子没有编号。旧稿不会回传，请从现有原句重新组织，不猜旧句。"
+                    "对照类文档优先只写来源明确的并列事实，每行末尾用自己的 [n]。"
+                    "需要另外推断时用“我的理解：”独立标明，不能添加未经核实的事实。"
+                )
         messages = [
             {"role": "system", "content": instructions},
             {

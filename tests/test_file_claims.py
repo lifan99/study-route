@@ -147,3 +147,92 @@ def test_draft_hints_only_expose_valid_indices_and_do_not_invent_support():
         dict(claim=2, reason="wrong_source", markers=[3], citation_kinds=kinds),
         dict(claim=3, reason="unknown_marker"),
     ]
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "{left} 而{right}。",
+        "{left}但{right}。",
+        "| 方面 | 教材 | 网页正文 |\n|:---|---:|---|\n| 步骤 | {left} | {right} |",
+        "| 来源 | 建议 |\n| --- | --- |\n| 甲 | {left} |\n| 乙 | {right} |",
+    ],
+)
+def test_parallel_draft_claims_keep_their_own_sources(layout):
+    levels = {0: "material", 1: "page"}
+    quotes = ["入库前核对批号。", "登记后归档。"]
+
+    def valid(left, right):
+        return file_claims_match(layout.format(left=left, right=right), levels, quotes)
+
+    left, right = "教材建议入库前核对批号[1]", "网页正文建议登记后归档[2]"
+    assert valid(left, right)
+    assert not valid(left.replace("[1]", "[2]"), right.replace("[2]", "[1]"))
+    assert not valid(left, right.replace("归档", "不得归档"))
+    assert not valid(left, right.replace("归档", "归档 9 次"))
+    assert not valid(left, right.replace("[2]", "[8]"))
+    assert not valid(left.replace("入库前核对批号", "登记后归档"), right)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "| 来源 | 务必保留 8 天 |\n| --- | --- |",
+        "| 入库前核对批号[2] | 建议 |\n| --- | --- |",
+        "教材建议入库前核对批号而网页正文建议登记后归档[1][2]。",
+        "两者都支持人工放行。",
+        "教材建议先核对批号[1] 而网页正文要求不经检查即可入库[1]。",
+    ],
+)
+def test_comparison_format_does_not_waive_evidence(bad):
+    assert not file_claims_match(
+        bad, {0: "material", 1: "page"}, ["入库前核对批号。", "登记后归档。"]
+    )
+
+
+@pytest.mark.parametrize(
+    "body,valid",
+    [
+        ("| 先核对[1]。随后登记[1]。 | 办妥后归档[2]。 |", True),
+        ("| 先核对[1]。随后登记[2]。 | 办妥后归档[2]。 |", False),
+        ("| 先核对[2]。 | 办妥后归档[1]。 |", False),
+        ("| 先核对[1]。 | 办妥后归档[2]。 | 办妥后归档 8 次[2]。 |", False),
+    ],
+)
+def test_every_claim_in_a_source_column_keeps_its_label(body, valid):
+    table = "| 教材 | 网页正文 |\n| --- | --- |\n" + body
+    assert (
+        file_claims_match(table, {0: "material", 1: "page"}, ["核对后登记。", "事后归档。"])
+        is valid
+    )
+
+
+def test_every_claim_in_a_source_row_keeps_its_label():
+    table = "| 来源 | 建议 |\n| --- | --- |\n| 教材 | 先核对[1]。随后登记[1]。 |\n| 网页正文 | 办妥后归档[2]。 |"
+    levels = {0: "material", 1: "page"}
+    quotes = ["核对后登记。", "事后归档。"]
+    assert file_claims_match(table, levels, quotes)
+    assert not file_claims_match(table.replace("登记[1]", "登记[2]"), levels, quotes)
+
+
+@pytest.mark.parametrize(
+    "label,valid",
+    [
+        ("第 42 页", True),
+        ("第42页", True),
+        ("第 43 页", False),
+        ("第43页", False),
+        ("第 42 页要求执行 42 次", False),
+        ("第 42 页和第 43 页", False),
+    ],
+)
+def test_page_number_must_match_the_selected_textbook(label, valid):
+    from study_route.activities.chat_support import file_claim_issues
+
+    problems = file_claim_issues(
+        f"教材{label}建议入库前核对批号[1]。网页正文建议登记后归档[2]。",
+        {0: "material", 1: "page"},
+        ["入库前核对批号。", "登记后归档。"],
+        material_pages={0: 42},
+    )
+    assert (not problems) is valid

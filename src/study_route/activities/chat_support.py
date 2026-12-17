@@ -4,6 +4,7 @@ import re
 from collections.abc import Iterable
 from typing import Literal
 
+from markdown_it import MarkdownIt
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from study_route.agent.model import check_call_allowed
@@ -363,13 +364,79 @@ def optional_comment(claim: str, check: ClaimCheck, *, material_count: int) -> b
     )
 
 
-def file_claim_issues(body: str, levels: dict[int, str], quotes: list[str]) -> list[dict]:
-    """Check the numbered body only. Never include draft text in feedback."""
-    text = _ORDERED_ITEM.sub("- ", body)
-    quotes = [_ORDERED_ITEM.sub("", quote) for quote in quotes]
+_TABLE_LABELS = frozenset(
+    "来源 出处 方面 维度 项目 对比项 要点 建议 做法 内容 说明 差异 区别 教材 课本 讲义 网页正文 网页摘要 官方文档".split()
+)
+
+
+def _draft_sentences(text: str) -> list[str]:
     # Both “claim[1]。” and “claim。[1]” cite the preceding claim.
     text = _POSTFIX.sub(r"\2\1", text.replace("【", "[").replace("】", "]"))
     text = re.sub(r"(?<=\])[ \t]*[，,；;]", "\n", text)
+    # Only separate a contrast with a marker on each side. Joint citations
+    # at the end cannot establish which source supports which clause.
+    text = re.sub(
+        rf"({_MARKER.pattern})[ \t]*(?=(?:而|但|相较之下|相比之下)[^。！？!?\n\[\]]{{0,240}}{_MARKER.pattern})",
+        r"\1\n",
+        text,
+    )
+    return answer_claims(text)
+
+
+def _draft_claims(text: str) -> Iterable[str]:
+    """Bind every claim in a comparison column to its source, for validation only."""
+    if "|" not in text:
+        yield from _draft_sentences(text)
+        return
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    cursor = 0
+    for token in MarkdownIt("commonmark").enable("table").parse(text):
+        if token.type != "table_open" or token.level or not token.map:
+            continue
+        first, end = token.map
+        block = [line.strip() for line in lines[first:end]]
+        # A Markdown renderer may silently discard extra cells. Keep the raw
+        # content and fall back to ordinary checks for non-rectangular tables.
+        if len(block) < 3 or any(
+            not (s.startswith("|") and s.endswith("|")) or "\\|" in s for s in block
+        ):
+            continue
+        header, _, *rows = ([c.strip() for c in s[1:-1].split("|")] for s in block)
+        if (
+            len(header) < 2
+            or not set(header) <= _TABLE_LABELS
+            or any(len(row) != len(header) for row in rows)
+        ):
+            continue
+        yield from _draft_sentences("\n".join(lines[cursor:first]))
+        cursor = end
+        labels = [label if not matches_evidence(label, set()) else "" for label in header]
+        for row in rows:
+            if not any(labels):
+                # A source listed down the left applies to all claims in that row.
+                if header[0] in {"来源", "出处"} and row[0] in _TABLE_LABELS:
+                    for claim in _draft_sentences("\n".join(row[1:])):
+                        yield row[0] + claim
+                else:
+                    yield from _draft_sentences(" | ".join(row))
+                continue
+            for label, cell in zip(labels, row, strict=True):
+                for claim in _draft_sentences(cell):
+                    yield label + claim
+    yield from _draft_sentences("\n".join(lines[cursor:]))
+
+
+def file_claim_issues(
+    body: str,
+    levels: dict[int, str],
+    quotes: list[str],
+    *,
+    material_pages: dict[int, int] | None = None,
+) -> list[dict]:
+    """Check the numbered body only. Never include draft text in feedback."""
+    text = _ORDERED_ITEM.sub("- ", body)
+    quotes = [_ORDERED_ITEM.sub("", quote) for quote in quotes]
     numbers = {str(i + 1): i for i in levels}
     excerpts = [q.rstrip("。.!?！？").casefold() for q in quotes]
     quantities = [_quantities(q) for q in quotes]
@@ -418,12 +485,20 @@ def file_claim_issues(body: str, levels: dict[int, str], quotes: list[str]) -> l
             return issue("wrong_source")
         if bool(_NEGATION.search(claim)) != any(_NEGATION.search(quotes[i]) for i in selected):
             return issue("negation_changed")
+        if material_pages and selected & material_pages.keys() and _PAGE_NUMBER.search(claim):
+            locator = _single_locator(claim)
+            if not locator or {material_pages.get(i) for i in selected} != {
+                int(locator[1] or locator[2])
+            }:
+                return issue("wrong_source")
+            # Remove only the verified locator, never the same number in prose.
+            claim = claim[: locator.start()] + " " + claim[locator.end() :]
         if _quantities(claim) - set().union(*(quantities[i] for i in selected)):
             return issue("unsupported_quantity")
         return None
 
     issues = []
-    for index, line in enumerate(answer_claims(text), 1):
+    for index, line in enumerate(_draft_claims(text), 1):
         if found := problem(index, line):
             issues.append(found)
             if len(issues) == MAX_DRAFT_ISSUES:

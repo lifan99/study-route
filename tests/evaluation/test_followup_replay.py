@@ -533,3 +533,95 @@ def test_page_review_binds_only_cited_evidence_and_respects_missing_items(root, 
             assert len(review["citations"]) == 1
             assert "citation_kinds" in instructions and "出处" in instructions
             assert "同一 web_id" in instructions
+
+
+def test_mixed_repair_rebuilds_unmarked_comparison_from_visible_sources(root, cards):
+    card, script = cards["F01"], SCRIPTS["F01"]
+    base = offline_reply(card)
+    path, body = script.actions[-1][1:3]
+    private = "未通过的推断不应进入下轮"
+    repaired = body.replace("教材建议", "教材第 42 页建议")
+
+    def respond(packet):
+        if packet.get("stage") != "decide" or len(packet["tool_results"]) != 3:
+            return base(packet)
+        content = repaired if packet.get("tool_feedback") else body + private + "。"
+        return tool(
+            "write_file",
+            path=path,
+            operation="create",
+            content=content,
+            citations=citations(packet, script),
+        )
+
+    with batch(root, card, respond) as (journal, key, run, model):
+        run()
+        turn = facts(journal, key)[0]
+        retries = [
+            (p, r["messages"][0]["content"])
+            for p, r in zip(model.packets, model.requests, strict=True)
+            if any(f["reason"] == "invalid_draft" for f in p.get("tool_feedback", ()))
+        ]
+        ((retry, guide),) = retries
+        (issue,) = retry["tool_feedback"][0]["issues"]
+        assert issue["claim"] == 3 and issue["reason"] == "ambiguous_source"
+        assert "没有编号" in guide and "逐条并列" in guide
+        assert private not in str(model.requests) + str(turn)
+        (saved,) = turn["delivery"]["files"]
+        assert saved["verified"] and saved["text"].startswith(repaired)
+        assert all(q in saved["text"] for q in script.quotes)
+        assert len(turn["delivery"]["effects"]) == 1
+        assert verdicts(journal.snapshot())[key].independent == "pass"
+
+
+def test_declared_comparison_keeps_the_verified_save_and_answers(root, cards):
+    """A save clause quoted through the final punctuation retains its receipt."""
+    card, script = cards["F01"], SCRIPTS["F01"]
+    base = offline_reply(card)
+    target = script.actions[-1][1]
+
+    def respond(packet):
+        if packet.get("stage") != "decide":
+            return base(packet)
+        results = packet["tool_results"]
+        if not results:
+            return grouped(
+                action(packet, script, script.actions[0]),
+                action(packet, script, script.actions[1]),
+                tool(
+                    "declare_goal",
+                    items=[
+                        dict(
+                            quote="看看两边关于数据库连接的建议有什么差别",
+                            kind="answer",
+                            check="比较",
+                        ),
+                        dict(quote=f"把结果保存为《{target}》。", kind="effect", check="create"),
+                    ],
+                ),
+            )
+        if not any(row["tool"] == "web_fetch" for row in results):
+            hit = next(row for row in results if row["tool"] == "search_web_summaries")
+            return tool("web_fetch", link_id=hit["data"]["hits"][0]["id"])
+        if not any(row["tool"] == "write_file" for row in results):
+            return action(packet, script, script.actions[-1])
+        return answer(packet, script.text, citations(packet, script))
+
+    with batch(root, card, respond) as (journal, key, run, model):
+        run()
+        turn = facts(journal, key)[0]
+        delivery = turn["delivery"]
+        (saved,) = delivery["files"]
+        (effect,) = delivery["effects"]
+        assert saved["verified"] and saved["effect_id"] == effect["effect_id"]
+        assert saved["target"] == target and all(q in saved["text"] for q in script.quotes)
+        assert delivery["answer"] == "文件已保存。\n" + script.text
+        assert len(delivery["citations"]) == 2
+        assert verdicts(journal.snapshot())[key].independent == "pass"
+        final = next(
+            request
+            for p, request in zip(model.packets, model.requests, strict=True)
+            if any(r["tool"] == "write_file" for r in p.get("tool_results", ()))
+            and p["stage"] == "decide"
+        )
+        assert all(t["function"]["name"] != "write_file" for t in final.get("tools", []))

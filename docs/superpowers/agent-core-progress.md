@@ -1,5 +1,55 @@
 # StudyRoute Agent 核心交接
 
+## F01 跨来源比较和已保存文件的完成判断 · 2026-12-17
+
+### 上轮实测和证据边界
+
+基线 `a084669`。代理加高思考模式的复测中，C03 主测通过。F01 三次主测均已看到教材第 42 页和网页正文，六次写入提议都因 `invalid_draft` 被拒。六次都有未标明来源的语句，三次纠错后都还出现来源错配，另有一次涉及否定和数量。对照组只写入一次《连接管理.md》，文件和回执有效，但最后一轮报 `effect_unproven`，答复没交付比较内容。旧记录不含失败草稿正文和目标声明参数，因此只能按诊断和动作顺序复现故障机制。以上是修复前结果。
+
+### 改动
+
+- 让模型用并列事实对照两种做法，按本次引文顺序逐句编号，推断另列。遇到来源不明时提示用当前可见原句重写，不把拒绝的草稿发回模型。
+- 保存前分开核对有独立标注的转折句。沿用现有 Markdown 解析器识别简单对照表，按行或列把来源绑定到每句话。非规则表格仍检查原文。只剔除与已核对教材引文一致的页码，正文中的数量、否定和来源照常检查。保存的正文保持原样。
+- 从既有指令语法取得保存要求，匹配声明时忽略句末标点。对比、附上出处等要求不能代替保存动作。成功仍需当前版本、文件、操作和有效回执一致。未改评分、权限、批准流程、工具协议或重试上限。
+
+### 离线验收
+
+- 初轮相关产品检查 220 项通过。随后发现按逗号截取保存动作会误伤带逗号的文件名和“整理为文件，保存在这里”。两项先失败，改用既有指令解析后通过。
+- 最终版本针对目标判断、授权、回执和恢复的 111 项检查通过。通过现有评测入口的 9 项检查通过，包括错引纠正、未标来源后的重写、带句号的保存声明、交付正文与两处引用。各轮有重叠，不累加。Ruff 和 `git diff --check` 通过。
+- 另用临时脚本重放对照组的工具顺序，正文与上轮文件去掉系统出处后的 207 字逐字相符。固定模型使用合成声明和答复，经历追问、查两种来源、声明目标、保存和重复读取后，只产生一份文件和一条匹配回执。答复明确已保存并写出双方做法，带两条引文，评测判通过。仓库内的回归覆盖关键机制，不依赖私有记录。
+- 本次修复后未调用付费模型，未跑全量离线或浏览器。下次真测仍需独立核对模型自行生成的比较、两处引用、文件回执和最终答复。固定模型回放无法证明真实模型成功率。
+
+在本工作树从项目根目录运行以下命令。临时目录由 Python 在结束时清理，离线脚本是工作树内的本地文件。
+
+```bash
+python3 -IB - <<'PY'
+import subprocess, tempfile
+with tempfile.TemporaryDirectory() as tmp:
+    subprocess.run(["bash", "--noprofile", "--norc", "-ec", r"""
+    source .superpowers/agent-core-evidence-2026-12-14/t17/offline.sh
+    check=(.venv/bin/python -B -m pytest -p no:cacheprovider -q --tb=short)
+    "${check[@]}" \
+      tests/test_file_claims.py \
+      tests/test_goal_delivery.py \
+      tests/test_draft_repair.py \
+      tests/test_workspace_writes.py \
+      tests/test_mixed_evidence.py
+    "${check[@]}" \
+      tests/test_goal_delivery.py \
+      tests/test_tool_effects.py::test_authority_is_bound_to_operation \
+      tests/test_tool_effects.py::test_replay_uses_the_committed_receipt_and_never_repeats_the_intent \
+      tests/test_chat_support.py::test_completion_repair_takeover \
+      'tests/test_native_acceptance.py::test_group_completion_evidence[declared_whole_review-True-None-review_missing-5]' \
+      'tests/test_native_acceptance.py::test_group_completion_evidence[declared_receipt_review-True-partial-review_missing-4]' \
+      tests/test_draft_repair.py::test_verified_save_and_content_are_checked_separately
+    "${check[@]}" \
+      tests/evaluation/test_followup_replay.py \
+      tests/evaluation/test_bank.py \
+      -k 'declared_comparison or mixed_draft_repair or mixed_repair_rebuilds or test_recover_public_search or test_saved_comparison or page_review_binds'
+    """], check=True, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TMPDIR": tmp})
+PY
+```
+
 ## 跨来源草稿纠错和网页核验 · 2026-12-17
 
 基线为 `d8ff6c9`。上轮高思考模式真测的 C03 主测读到了补录安排，回答给出地点和正确引文，核验仍报部分完成。另一次对照报答非所问。F01 三次主测在首次提议写入前都见过教材第 42 页和目标网页正文。五次写入提议中四次报 `invalid_draft`，一次被拒绝，没有文件回执。旧记录未保存被拒草稿及其逐句诊断，无法还原这四份草稿各自错在哪里。
