@@ -195,8 +195,14 @@ try {
   await expect(external.locator('body')).toHaveText('Use one session per request.');
   await external.close();
   const text = await download(first);
-  for (const part of [record.text, 'database.pdf', version, '第 42 页', book.quote, '已读正文', related, site.quote]) {
-    assert.ok(text.includes(part), part);
+  // The chat reports the receipt. Only the comparison and its sources belong in the file.
+  const comparison = '教材建议复用连接池中的连接。官网正文建议每个请求使用一个会话。';
+  assert.equal(record.text, '文件已保存。\n' + comparison);
+  const [note, references] = text.split('\n\n参考出处 · 保存于 ');
+  assert.equal(note, comparison);
+  assert.ok(references);
+  for (const part of ['database.pdf', version, '第 42 页', book.quote, '已读正文', related, site.quote]) {
+    assert.ok(references.includes(part), part);
   }
   assert.ok(!text.includes(firstPage));
   assert.equal((await get(root + '/workspace-files')).files.length, 1);
@@ -218,7 +224,8 @@ try {
   await evidence('decision');
   await button(conflict.task,'取消保存').click();
   assert.equal((await wait(conflict,'completed')).effects?.length ?? 0, 0);
-  await expect(conflict.article).toContainText(record.text,{timeout:14000});
+  await expect(conflict.article).toContainText(comparison,{timeout:14000});
+  await expect(conflict.article).not.toContainText('文件已保存。');
   assert.equal(await download(first), text);
   assert.deepEqual((await get('/fixture')).stages, stages.concat(stages.slice(1)));
   await newChat();

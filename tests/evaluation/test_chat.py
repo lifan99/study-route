@@ -117,7 +117,8 @@ def mixed(root, case):
             chat.send("changed", "save")
         facts = collect(app, run, batch.read(key))
         assert Facts.model_validate_json(facts.model_dump_json()) == facts
-        assert facts.delivery["answer"] == RESULT and facts.delivery["refs"] == [
+        assert facts.delivery["answer"] == "文件已保存。\n" + RESULT
+        assert facts.delivery["refs"] == [
             "FastAPI",
             "book",
             "next",
@@ -145,7 +146,7 @@ def mixed(root, case):
         (saved,) = facts.delivery["files"]
         assert (
             saved["target"] == NAME
-            and RESULT in saved["text"]
+            and saved["text"].partition("\n\n参考出处 · 保存于 ")[0] == RESULT
             and BOOK in saved["text"]
             and BODY in saved["text"]
         )

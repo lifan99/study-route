@@ -1,5 +1,30 @@
 # StudyRoute Agent 核心交接
 
+## F01 与主要流程离线验收 · 2026-12-17
+
+应用基线为 `da6cb8c`。本次后续改动限于测试和交接。所有流程均使用隔离目录、合成资料和固定模型。未重跑全量套件或付费模型。最近一次真实结果仍是下文 `6ecceda` 的 0/3，旧评测记录保留原判。
+
+- 在 Chromium 中回放新版 F01。固定模型先交出与教材相反的草稿，收到拒绝后改用上次第 3 份合成笔记的正文。浏览器只提交一次，生成一份版本为 1 的《连接管理.md》。回执与文件匹配，实际下载和保存摘要一致，聊天同时给出保存状态和比较结论。点击教材引用打开第 42 页，另一个来源来自已读网页正文。12 项客观检查均通过。这次模拟补齐了历史记录中缺失的请求，不能据此推断真实模型能自行修正。
+- 新增 `test_revised_f01_ui_and_batch`。最初复用旧题卡入口时，评测在提交前报 `missing stage judge`。新版现沿用项目已有的分阶段评测和固定裁判，浏览器保留自己的请求标识。两边分别检查新建次数、凭证、网页来源与答复，再比较聊天、文件和引文。新旧 F01 两项回归均通过。
+- 主要流程首次串行检查 13 组，通过 12 组。覆盖前端构建、浏览器与接口对照、资料库、普通学习、多资料、提交重试、复习、工作流、联网聊天的本地模拟、聊天恢复及教学接口。唯一失败的通用工具脚本把聊天保存回执也算进笔记。另有 3 项接口检查沿用相同旧预期。现分别核对聊天回执和笔记原文，并确认拒绝覆盖不报已保存。通用工具脚本单独复跑通过，关联 4 项通过。普通聊天、旧回执、上下文权限及 C03、F01、F04、W01、W02 另 14 项通过。各组有重叠。
+
+在本机 WSL 工作树根目录、前端已构建的条件下，可用下面的命令复跑两版 F01 和通用工具。临时目录由 Python 自动清理。
+
+```bash
+python3 -IB - <<'PY'
+import subprocess, tempfile
+with tempfile.TemporaryDirectory() as tmp:
+    subprocess.run(["bash", "--noprofile", "--norc", "-ec", r"""
+source .superpowers/agent-core-evidence-2026-12-14/t17/offline.sh
+export STUDYROUTE_REQUIRE_BROWSER=1
+.venv/bin/python -B -m pytest -q -p no:cacheprovider --tb=short \
+    'tests/evaluation/test_parity.py::test_ui_and_batch[F01]' \
+    tests/evaluation/test_parity.py::test_revised_f01_ui_and_batch
+node tests/e2e/general_tools.mjs
+"""], check=True, env=dict(HOME=tmp, TMPDIR=tmp, PATH="/usr/bin:/bin", LANG="C.UTF-8"))
+PY
+```
+
 ## F01 真实样本回放与保存核验 · 2026-12-17
 
 ### 已确认的现象

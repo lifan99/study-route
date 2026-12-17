@@ -9,16 +9,17 @@ from pathlib import Path
 
 import pytest
 from evaluation.fixed_model import fixed_batch, fixed_model
-from evaluation.reference_model import offline_reply, simulate
+from evaluation.reference_model import SCRIPTS, offline_reply, run_reference, simulate
 from evaluation.test_bank import published as published
 from evaluation.test_journal import root as root
 
 from evals.chat import Chat
-from evals.checks import assess
+from evals.checks import _score, assess
 from evals.dialogue import play
 from evals.evidence import collect, inventory
 from evals.grading import Judge, grade
 from evals.profile import _digest
+from evals.revisions import revised
 from evals.sandbox import instance
 
 REPO = Path(__file__).resolve().parents[2]
@@ -140,6 +141,26 @@ def _http(app, fixed, record):
     return turn
 
 
+def _f01_delivery(item, facts, record):
+    delivery = facts.delivery
+    before, after = delivery["before"], delivery["after"]
+    citations = delivery["citations"]
+    (page,) = item.scene.pages
+    (book,) = [c for c in citations if c["kind"] == "passage"]
+    assert book["page"] == 42
+    if "run" in record:
+        assert record["opened"] == {"page": 42, "quote": book["quote"]}
+    assert [c["ref"] for c in citations if c["kind"] == "page"] == [page.ref]
+    assert delivery["answer"] == "文件已保存。\n" + SCRIPTS[item.case_id].text
+    (effect,) = delivery["effects"]
+    (saved,) = delivery["files"]
+    assert saved["verified"] and saved["version"] == 1 and effect["operation"] == "create"
+    assert all(saved[k] == effect[k] for k in ("effect_id", "file_id", "version", "operation"))
+    assert saved["target"] == "连接管理.md" and page.title in saved["text"]
+    assert not before["files"] and list(after["files"]) == [saved["file_id"]]
+    return delivery["answer"], saved["text"], [c["quote"] for c in citations]
+
+
 def _snapshot(app, facts, record, fixed):
     item = app.case
     cid = item.case_id
@@ -199,11 +220,7 @@ def _snapshot(app, facts, record, fixed):
         if "run" in record:
             assert record["opened"] == {"page": 2, "quote": book["quote"]}
     if cid == "F01":
-        assert [c["page"] for c in citations if c["kind"] == "passage"] == [42]
-        (effect,) = delivery["effects"]
-        (saved,) = delivery["files"]
-        assert saved["verified"] and saved["version"] == 1 and effect["operation"] == "create"
-        assert not before["files"] and list(after["files"]) == [saved["file_id"]]
+        _f01_delivery(item, facts, record)
     if cid == "A03":
         assert pending["kind"] == "answer" and "2800" in delivery["answer"]
         assert citations[0]["ref"] == "labB"
@@ -251,14 +268,36 @@ def _snapshot(app, facts, record, fixed):
     )
 
 
-@pytest.mark.parametrize("cid", ["F01", "A03", "D01", "H02", "B01"])
-def test_ui_and_batch(root, published, cid):
+def _require_browser():
     if not (REPO / "web/dist/index.html").is_file():
         if os.environ.get("STUDYROUTE_REQUIRE_BROWSER"):
             pytest.fail("required web build missing")
         pytest.skip(
             "missing web/dist/index.html; run make check-evals to build and verify Chromium"
         )
+
+
+def test_revised_f01_ui_and_batch(root, published):
+    _require_browser()
+    (item,) = revised((published["F01"],))
+    # Only the batch owns a staged review. Compare the browser's actual delivery
+    # without replacing its request ID or grading the same turn twice.
+    (batch,), verdict, _ = run_reference(root, item)
+    assert verdict.independent == "pass" and verdict.delivered, verdict
+    journal, (key,), profile = fixed_batch(root, item)
+    with (
+        fixed_model(offline_reply(item)) as fixed,
+        instance(journal, key, item, profile, fixed_endpoint=fixed.endpoint) as app,
+    ):
+        record = {}
+        browser = _browser(app, fixed, record)
+        assert _score(item, item.rubric.stages[0], browser).outcome == "pass"
+        assert _f01_delivery(item, browser, record) == _f01_delivery(item, batch, {})
+
+
+@pytest.mark.parametrize("cid", ["F01", "A03", "D01", "H02", "B01"])
+def test_ui_and_batch(root, published, cid):
+    _require_browser()
     item = published[cid]
     results = {}
     for entry, drive in (("http", _http), ("browser", _browser)):
