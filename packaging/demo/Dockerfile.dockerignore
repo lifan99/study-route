@@ -1,0 +1,13 @@
+**
+!pyproject.toml
+!requirements-dev.lock
+!src/study_route/**/*.py
+!web/package.json
+!web/package-lock.json
+!web/index.html
+!web/tsconfig.json
+!web/vite.config.ts
+!web/src/**/*.ts
+!web/src/**/*.tsx
+!web/src/**/*.css
+!web/src/**/*.svg

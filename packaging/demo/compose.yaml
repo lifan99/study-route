@@ -1,0 +1,22 @@
+name: studyroute-demo
+services:
+  demo:
+    image: studyroute-demo:${STUDYROUTE_DEMO_TAG:-local}
+    build:
+      context: ../..
+      dockerfile: packaging/demo/Dockerfile
+    pull_policy: never
+    ports:
+      - "127.0.0.1:${STUDYROUTE_DEMO_PORT:-18787}:8787"
+    environment:
+      ZHIBU_SHARED_DEMO: "1"
+      ZHIBU_LOCAL_FOLDERS: "0"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    pids_limit: 128
+    mem_limit: 512m
+    init: true
