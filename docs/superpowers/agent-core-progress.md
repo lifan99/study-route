@@ -1,5 +1,53 @@
 # StudyRoute Agent 核心交接
 
+## F01 保存后继续核对答复 · 2026-12-17
+
+### 真测和诊断
+
+基线 `b880cf2`。DeepSeek Flash 高思考模式经本机代理运行 F01 v2，主测 0/3、自动对照 0/1 通过。25 次请求均返回 HTTP 200，共 159,995 token，本批计量 ¥0.412426，无待结金额。与上一批合计 ¥0.900018。
+
+- 第一次纠正草稿后保存，第二次直接保存。两次均只有一份文件和一条匹配的回执，来源为教材第 42 页和已读网页正文。最终聊天均未进入来源核验，第一次记录了 `effect_unproven`，第二次没有这个错误码。第三次主测第 5 句反复报 `ambiguous_source`，对照组纠正后仍有 `wrong_source`，两者未写入。
+- 用原评测器分项核对，第二份文件通过文件来源检查，第一份结尾“前者……，后者……[1][2]”未通过。保持文字不变，把编号分到对应分句就能通过。即使排除这处评分差异，缺失聊天交付仍导致真测失败。
+- 旧日志没有保存模型最后答复的完整内容、被拒草稿或目标声明参数。操作类型和自检缺项采用合成输入，能复现同样的症状，无法认定真实模型采用了这些写法。
+
+### 本次修复
+
+- 文件状态取决于本轮有效操作、当前版本和真实回执。模型登记了错误的操作名称时，已完成的单个指定文件也不再开放重复写入。模型自评和登记约束仍须单独判断。
+- 对于本轮单次新建且有来源的答复，如果用户原话、目标版本和已完成项都对得上，仅模型的操作标签冲突或自检列出了目标之外的步骤，可进入独立来源核验。复用现有交付流程，核对实际发布版本、授权范围、原写入与答复的整组引文。不会把已写文件作为新的外发资料。缺回执、用户明确的缺项、待决请求或依据不足均不转成功。
+- 两来源草稿纠错增加按原句分别标注的示例。只在前面两条事实各有唯一对应的编号时，评测器才按原顺序解释紧随其后的“前者、后者”联合引用。没有改题卡、已封存结果、工具协议、批准机制和重试次数。
+
+### 离线验证
+
+产品检查 135 项、评测入口检查 16 项通过。合并两处文件发布核对逻辑后，复跑 32 项与已保存文件、权限、答复和恢复有关的检查，全部通过。各组有重叠。Ruff 与 `git diff --check` 通过。
+
+补充 5 条临时离线回放均符合预期，仅保留运行日志。两份实际正文未经修改。第一份配合一致声明、操作标签冲突分别回放，第二份配合额外自检文字回放，均只写入一次，独立核验后展示保存提示、比较正文和两处引文。另以第 5 句缺来源的合成稿复现第三条路径，纠正后只写一次。重复提交错误时不写入并说明失败。
+
+未重跑全套离线或浏览器，未用本次改动发起新付费调用。固定模型按脚本作答，无法证明真实模型会自行纠正。后续真测需要同时核对实际下载内容、两处引文、当前版本回执和聊天交付，不能沿用本次离线成绩。
+
+以下命令在工作树根目录执行，使用本地离线脚本、空凭据环境和可自动清理的测试目录。
+
+```bash
+python3 -IB - <<'PY'
+import subprocess, tempfile
+with tempfile.TemporaryDirectory() as tmp:
+    subprocess.run(["bash", "--noprofile", "--norc", "-ec", r"""
+    source .superpowers/agent-core-evidence-2026-12-14/t17/offline.sh
+    check=(.venv/bin/python -B -m pytest -p no:cacheprovider -q --tb=short)
+    "${check[@]}" \
+      tests/test_goal_delivery.py \
+      tests/test_draft_repair.py \
+      tests/test_mixed_evidence.py \
+      tests/test_chat_support.py::test_completion_repair_takeover \
+      tests/test_native_acceptance.py::test_group_completion_evidence \
+      tests/test_tool_effects.py::test_replay_uses_the_committed_receipt_and_never_repeats_the_intent
+    "${check[@]}" \
+      tests/evaluation/test_followup_replay.py \
+      tests/evaluation/test_bank.py \
+      -k 'declared_comparison or mixed_draft_repair or mixed_repair_rebuilds or test_recover_public_search or test_saved_comparison or page_review_binds or joint_comparison or review_of_saved_answer_keeps'
+    """], check=True, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TMPDIR": tmp})
+PY
+```
+
 ## F01 跨来源比较和已保存文件的完成判断 · 2026-12-17
 
 ### 上轮实测和证据边界

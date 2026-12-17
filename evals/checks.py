@@ -354,12 +354,39 @@ def _file_read(f, target):
     return False
 
 
+def _resolve_paired_recap(clauses, stage, numbers):
+    """Resolve 前者/后者 only from the two immediately preceding, fully cited facts."""
+    if len(stage.evidence) != 2 or len(set(numbers.values())) != 2:
+        return
+    expected = {numbers[e.ref]: e.quote for e in stage.evidence if e.ref in numbers}
+    if len(expected) != 2:
+        return
+    for i in range(3, len(clauses)):
+        first, second, left, right = clauses[i - 3 : i + 1]
+        pair = re.fullmatch(r"(后者[^\[\]【】]+)\[(\d+)\]\[(\d+)\]", right.strip())
+        if not pair or not re.fullmatch(r"(?:[^：:\[\]【】]*[：:])?\s*前者[^\[\]【】]+", left):
+            continue
+        tail, a, b = pair.groups()
+        if {a, b} != set(expected) or re.search(r"\d|不|未|无|否认|并非|禁止", left + tail):
+            continue
+        # A summary cannot introduce its own ordering. Each antecedent must
+        # already identify the fact and carry that single reference.
+        if all(
+            expected[n] in re.sub(r"[\s的]", "", anchor)
+            and re.findall(r"[\[【](\d+)[\]】]", anchor) == [n]
+            for anchor, n in ((first, a), (second, b))
+        ):
+            clauses[i - 1] = f"{left}[{a}]"
+            clauses[i] = f"{tail}[{b}]"
+
+
 def _paired_claims(stage, text, numbers):
     """Match a source *within its own clause*, never across two attributions."""
     # Both the textbook and the website have 正文. Only an explicit source or
     # a matching citation number identifies the origin.
     labels = {"page": r"教材|课本|讲义", "body": r"网页|官网|官方文档|FastAPI"}
     clauses = re.split(r"[，,。！？；;、\n]|(?:而|以及|和)(?=教材|网页|官网|官方文档|讲义)", text)
+    _resolve_paired_recap(clauses, stage, numbers)
     for e in stage.evidence:
         claims = [c for c in clauses if e.quote in re.sub(r"[\s的]", "", c)]
         if not claims or e.ref not in numbers:

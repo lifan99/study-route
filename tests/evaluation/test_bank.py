@@ -88,6 +88,33 @@ def test_saved_comparison_has_body_and_correctly_paired_sources(root, published)
         assert assess(item, (failed,)).delivered is False
 
 
+def test_joint_comparison_requires_a_traceable_pair(published):
+    from evals.checks import _paired_claims
+
+    stage = published["F01"].rubric.stages[0]
+
+    def valid(text):
+        return _paired_claims(stage, text, {"database": "1", "connection": "2"})
+
+    anchors = "教材强调用连接池复用数据库连接[1]；网页说明每个请求使用独立会话[2]。"
+    summary = "二者的差别在于：前者强调连接复用，后者强调请求级独立会话[1][2]。"
+    assert valid(anchors + summary)
+    assert valid(anchors + "前者强调连接池复用，后者强调独立会话[1][2]。")
+    assert valid("网页要求独立会话[2]，教材强调连接池[1]。前者强调独立会话，后者强调连接池[2][1]。")
+    for bad in (
+        summary,
+        anchors + "前者强调独立会话，后者强调连接池复用[1][2]。",
+        anchors + "两边都要求独立会话[1][2]。",
+        anchors + "前者使用连接池，后者不建议采用独立会话[1][2]。",
+        anchors + "前者强调连接池，后者强调独立会话[2][1]。",
+        anchors + "前者强调连接池，后者强调独立会话[1][1]。",
+        anchors + "前者强调连接池，后者强调独立会话[1][3]。",
+        anchors.replace("[1]", "[2]") + summary,
+        anchors + "其中还有两种做法。" + summary,
+    ):
+        assert not valid(bad), bad
+
+
 def test_user_text_matches_file_and_second_path_requires_a_hint(root, published):
     from evaluation.reference_model import run_reference
 
