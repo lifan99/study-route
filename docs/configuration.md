@@ -15,23 +15,23 @@
    curl -fsS http://127.0.0.1:8787/api/workspace-default
    ```
 
-2. 停止当前本机服务。在已激活虚拟环境、保留原 `ZHIBU_DATA_DIR` 的 Bash 终端，
+2. 停止当前本机服务。在已激活虚拟环境、保留原 `STUDYROUTE_DATA_DIR` 的 Bash 终端，
    输入项目编号和密钥。密钥输入时不回显。
 
    ```bash
    read -r -p '项目编号 ' PROJECT_ID
-   export ZHIBU_CHAT_MODEL_BASE_URL=https://api.deepseek.com/v1
-   export ZHIBU_CHAT_MODEL=deepseek-flash
-   read -r -s -p '聊天模型密钥 ' ZHIBU_CHAT_MODEL_API_KEY
+   export STUDYROUTE_CHAT_MODEL_BASE_URL=https://api.deepseek.com/v1
+   export STUDYROUTE_CHAT_MODEL=deepseek-flash
+   read -r -s -p '聊天模型密钥 ' STUDYROUTE_CHAT_MODEL_API_KEY
    echo
-   export ZHIBU_CHAT_MODEL_API_KEY
-   zhibu-study --port 8787 --chat-v2-project "$PROJECT_ID"
+   export STUDYROUTE_CHAT_MODEL_API_KEY
+   study-route --port 8787 --chat-v2-project "$PROJECT_ID"
    ```
 
 3. 刷新页面，在**设置**中检查**私有内容接收方**。核对地址和模型。
    如果显示**未授权发送私有内容**，确认无误后点击**确认接收方并允许发送**。
 4. 在**普通聊天**中选择所需资料库。用[示例请求](../README.md)核对结果。
-   用完后停止服务，运行 `unset ZHIBU_CHAT_MODEL_API_KEY` 清除当前终端中的密钥。
+   用完后停止服务，运行 `unset STUDYROUTE_CHAT_MODEL_API_KEY` 清除当前终端中的密钥。
 
 可以重复指定 `--chat-v2-project`。如果个人实例的所有项目都允许发出请求，
 可改用 `--chat-model-all-projects`。它也覆盖以后创建的工作区。
@@ -41,18 +41,18 @@
 `/api/status` 的 `chat_model_configured` 只说明服务加载了聊天配置。
 它不能证明密钥可用，也不能证明当前项目已授权或当前线路支持原生工具。
 
-- `ZHIBU_CHAT_MODEL_BASE_URL`、`ZHIBU_CHAT_MODEL`、
-  `ZHIBU_CHAT_MODEL_API_KEY` 中任意一项非空，聊天就使用专用配置。
-  专用线路不会继承通用线路的密钥。若要沿用 `ZHIBU_MODEL_BASE_URL`、
-  `ZHIBU_MODEL` 和 `ZHIBU_MODEL_API_KEY`，请清空专用配置并核对通用基址。
+- `STUDYROUTE_CHAT_MODEL_BASE_URL`、`STUDYROUTE_CHAT_MODEL`、
+  `STUDYROUTE_CHAT_MODEL_API_KEY` 中任意一项非空，聊天就使用专用配置。
+  专用线路不会继承通用线路的密钥。若要沿用 `STUDYROUTE_MODEL_BASE_URL`、
+  `STUDYROUTE_MODEL` 和 `STUDYROUTE_MODEL_API_KEY`，请清空专用配置并核对通用基址。
 - 聊天地址受[服务地址校验](../src/study_route/agent/model.py)限制。
   [原生工具兼容表](../src/study_route/activities/chat_settings.py)
   还会核对完整线路、模型名和配置版本。上面的示例保留了 `/v1`。
   单独改模型名、换成托管地址或宣称接口兼容，都不能保证工具可用。
 - 若 WSL 需要本机 HTTP 代理，在启动服务前设置
-  `export ZHIBU_MODEL_PROXY=http://127.0.0.1:7890`。换成实际端口。
+  `export STUDYROUTE_MODEL_PROXY=http://127.0.0.1:7890`。换成实际端口。
   仅适用于远程 HTTPS 模型，不接受代理凭据。本地模型仍然直连。
-  移除代理时执行 `unset ZHIBU_MODEL_PROXY` 并重启。评测使用[单独的配置](../evals/live.md)。
+  移除代理时执行 `unset STUDYROUTE_MODEL_PROXY` 并重启。评测使用[单独的配置](../evals/live.md)。
 
 ## 控制一轮对话能用什么
 
@@ -108,19 +108,19 @@
 且确实需要从磁盘再次同步时，才在启动前设置下列变量。
 
 ```bash
-export ZHIBU_LOCAL_FOLDERS=1
-export ZHIBU_LOCAL_FOLDER_ROOTS="$HOME/StudyMaterials"
+export STUDYROUTE_LOCAL_FOLDERS=1
+export STUDYROUTE_LOCAL_FOLDER_ROOTS="$HOME/StudyMaterials"
 ```
 
 指定已有目录。多个根目录在 Linux 上用 `:` 分隔。来源目录与数据目录不能相互包含。
 在资料库关联目录后点击**手动同步**。外部文件消失时，库中副本会保留。
-远程展示保持 `ZHIBU_LOCAL_FOLDERS=0`，不挂载个人目录。
+远程展示保持 `STUDYROUTE_LOCAL_FOLDERS=0`，不挂载个人目录。
 
 ## 单独配置教学模型
 
-聊天与正式作答分别配置。为教学设置 `ZHIBU_MODEL_BASE_URL`、`ZHIBU_MODEL` 和
-按需提供的 `ZHIBU_MODEL_API_KEY`，重启后检查 `/api/status` 中的
-`model_configured`。如果配置了 `ZHIBU_MODEL_ROUTES`，先核对
+聊天与正式作答分别配置。为教学设置 `STUDYROUTE_MODEL_BASE_URL`、`STUDYROUTE_MODEL` 和
+按需提供的 `STUDYROUTE_MODEL_API_KEY`，重启后检查 `/api/status` 中的
+`model_configured`。如果配置了 `STUDYROUTE_MODEL_ROUTES`，先核对
 [教学路由定义](../src/study_route/agent/routing.py)中的供应商和用途。
 
 启用 `--study-v2` 后，用可重复的 `--study-model-material PID:MID`
@@ -129,10 +129,10 @@ export ZHIBU_LOCAL_FOLDER_ROOTS="$HOME/StudyMaterials"
 
 ## 可选的联网与看图
 
-- **网页**。要检索公开网页，配置支持 JSON 的 SearXNG 地址 `ZHIBU_SEARXNG_URL`，
+- **网页**。要检索公开网页，配置支持 JSON 的 SearXNG 地址 `STUDYROUTE_SEARXNG_URL`，
   再开启**允许搜索并阅读公开网页**。核对用户提供的公开链接时，阅读与搜索可以分开。
   查看来源时区分**仅摘要**与**已读正文**。避免在查询词或网址中包含个人资料。
-- **图片**。主聊天模型支持图像时可用 `ZHIBU_CHAT_MODEL_VISION=1`。
-  独立视觉服务使用 `ZHIBU_VISION_MODEL_BASE_URL`、`ZHIBU_VISION_MODEL`
-  和按需提供的 `ZHIBU_VISION_MODEL_API_KEY`。在**设置**的**单页看图**中确认接收方。
+- **图片**。主聊天模型支持图像时可用 `STUDYROUTE_CHAT_MODEL_VISION=1`。
+  独立视觉服务使用 `STUDYROUTE_VISION_MODEL_BASE_URL`、`STUDYROUTE_VISION_MODEL`
+  和按需提供的 `STUDYROUTE_VISION_MODEL_API_KEY`。在**设置**的**单页看图**中确认接收方。
   逐页解读可能额外计费。接收方变更后重新确认。

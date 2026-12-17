@@ -659,7 +659,7 @@ def test_chat_disabled_at_startup_rejects_new_work(tmp_path, monkeypatch):
 
     url, _ = prepare_chat(tmp_path)
     script = ModelScript(answer_plan)
-    monkeypatch.setenv("ZHIBU_ACTIVITIES", "book")
+    monkeypatch.setenv("STUDYROUTE_ACTIVITIES", "book")
     with chat_client(tmp_path, url, script=script) as c:
         capabilities = c.get(url + "/capabilities").raise_for_status().json()
         assert next(cap["enabled"] for cap in capabilities if cap["name"] == "chat") is False

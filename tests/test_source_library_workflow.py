@@ -118,14 +118,14 @@ def cli(root, model_url, *flags):
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("ZHIBU_", "LANGCHAIN_", "LANGSMITH_"))
+        if not k.startswith(("STUDYROUTE_", "LANGCHAIN_", "LANGSMITH_"))
     }
     env.update(
         HOME=str(root.parent / (root.name + "-home")),
-        ZHIBU_DATA_DIR=str(root),
-        ZHIBU_CHAT_MODEL_BASE_URL=model_url + "/v1",
-        ZHIBU_CHAT_MODEL="fixture",
-        ZHIBU_SEARXNG_URL=model_url,
+        STUDYROUTE_DATA_DIR=str(root),
+        STUDYROUTE_CHAT_MODEL_BASE_URL=model_url + "/v1",
+        STUDYROUTE_CHAT_MODEL="fixture",
+        STUDYROUTE_SEARXNG_URL=model_url,
     )
     proc = subprocess.Popen(
         [
@@ -135,7 +135,7 @@ def cli(root, model_url, *flags):
             """import os
 from study_route.agent.chat_model import ChatModelGateway,NATIVE_COMPATIBILITY
 from study_route.app import main
-model=ChatModelGateway(enabled=True,base_url=os.environ["ZHIBU_CHAT_MODEL_BASE_URL"],model="fixture")
+model=ChatModelGateway(enabled=True,base_url=os.environ["STUDYROUTE_CHAT_MODEL_BASE_URL"],model="fixture")
 NATIVE_COMPATIBILITY[(model.route_id,model.model,model.config_revision)]=frozenset({"parallel_tool_calls"})
 main()
 """,
@@ -356,7 +356,7 @@ def test_v3_from_workspace_to_page_two(tmp_path, model):
         )
         c.post(base + "/activities/" + job["id"] + "/advance").raise_for_status()
         finish(c, base, job["id"])
-        with sqlite3.connect(tmp_path / "zhibu.sqlite3") as db:
+        with sqlite3.connect(tmp_path / "study-route.sqlite3") as db:
             assert db.execute(
                 "SELECT DISTINCT engine_version FROM activity_runs WHERE activity='chat'"
             ).fetchall() == [(2,)]
@@ -450,7 +450,7 @@ def test_prior_chat_capability_remains_unclaimed(tmp_path, model):
         old = submit(c, base, "prior")
     finally:
         c.close()
-    with sqlite3.connect(tmp_path / "zhibu.sqlite3") as db:
+    with sqlite3.connect(tmp_path / "study-route.sqlite3") as db:
         assert (
             db.execute(
                 "UPDATE runtime_turns SET capability_version=1 WHERE id=? AND phase='queued' AND capability_version=2",
@@ -484,7 +484,7 @@ def test_removed_routes_are_unreachable(tmp_path):
             == 422
         )
         assert c.get(base + "/materials").json() == []
-        with sqlite3.connect(tmp_path / "zhibu.sqlite3") as db:
+        with sqlite3.connect(tmp_path / "study-route.sqlite3") as db:
             assert not db.execute(
                 "SELECT name FROM sqlite_master WHERE name LIKE 'knowledge_%'"
             ).fetchall()

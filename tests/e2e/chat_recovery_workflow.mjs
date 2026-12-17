@@ -5,14 +5,14 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
 const artifacts = process.argv[2];
-const {chromium, expect} = (process.env.ZHIBU_PLAYWRIGHT_PACKAGE
-  ? createRequire(process.env.ZHIBU_PLAYWRIGHT_PACKAGE)
+const {chromium, expect} = (process.env.STUDYROUTE_PLAYWRIGHT_PACKAGE
+  ? createRequire(process.env.STUDYROUTE_PLAYWRIGHT_PACKAGE)
   : createRequire(new URL('../../web/package.json', import.meta.url)))('@playwright/test');
 const config = JSON.parse(await readFile(join(artifacts, 'ready.json'), 'utf8'));
 assert.match(config.url, /^http:\/\/127\.0\.0\.1:\d+$/);
 const browser = await chromium.launch({
   headless: true, chromiumSandbox: true,
-  ...(process.env.ZHIBU_CHROME ? {executablePath: process.env.ZHIBU_CHROME} : {}),
+  ...(process.env.STUDYROUTE_CHROME ? {executablePath: process.env.STUDYROUTE_CHROME} : {}),
 });
 const results = [];
 

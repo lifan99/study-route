@@ -7,6 +7,7 @@ from pathlib import Path
 
 from study_route.activities.durable import Inputs
 from study_route.agent.model import endpoint_identity
+from study_route.legacy_names import LEGACY_ENV_PREFIX
 from study_route.runtime.tool_budget import CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
 
 from .capabilities import native_issues
@@ -62,7 +63,7 @@ def issues(item: Case, profile: Profile, role: str, *, fixed: bool) -> list[str]
     name = route.key_env
     if (
         not name
-        or name.startswith(("ZHIBU_", "PYTHON", "LD_", "STUDYROUTE_"))
+        or name.startswith((LEGACY_ENV_PREFIX, "PYTHON", "LD_", "STUDYROUTE_"))
         or name in {"HOME", "PATH", "LANG", "TMPDIR"}
         or name not in frozenset(os.environ)
     ):

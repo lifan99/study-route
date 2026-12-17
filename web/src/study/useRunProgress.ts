@@ -5,7 +5,7 @@ import { taskCommands } from './chatSubmission';
 import { consumeEvents, readRunUpdates, restorePosition, runUrl, type RunKind, type RunPage } from './runProgress';
 
 export function useRunProgress(project: string, kind: RunKind, id: string | null) {
-  const key = id ? 'zhibu.run.cursor.' + runUrl(project, kind, id) : '';
+  const key = id ? 'studyroute.run.cursor.' + runUrl(project, kind, id) : '';
   const [observed, setObserved] = useState<{key: string; generation: number; page: RunPage; events: RunPage['events']} | null>(null);
   const [failure, setFailure] = useState<{key: string; text: string} | null>(null);
   const [generation, setGeneration] = useState(0);

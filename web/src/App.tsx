@@ -150,7 +150,7 @@ export function App() {
         <header className="brand">
           <a href="#/" onClick={() => setMenu(false)}>
             <Icon name="book" size={21} />
-            <strong>知步工作区</strong>
+            <strong>StudyRoute 工作区</strong>
           </a>
           <button
             className="menu-toggle"

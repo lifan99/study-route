@@ -320,7 +320,7 @@ export function LearningPaths({
         return;
       }
       if (item.reason === 'review') {
-        sessionStorage.removeItem('zhibu.quiz.open.' + endpoint);
+        sessionStorage.removeItem('studyroute.quiz.open.' + endpoint);
         onStudy(link, 'practice');
         return;
       }

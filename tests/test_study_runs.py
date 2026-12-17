@@ -220,7 +220,7 @@ def test_lease_is_checked_after_waiting_for_final_write_lock(tmp_path, monkeypat
         )
         try:
             assert entered.wait(3)
-            with closing(sqlite3.connect(tmp_path / "zhibu.sqlite3")) as lock, lock:
+            with closing(sqlite3.connect(tmp_path / "study-route.sqlite3")) as lock, lock:
                 lock.execute("BEGIN IMMEDIATE")
                 release.set()
                 assert trying_write.wait(3)

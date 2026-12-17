@@ -51,7 +51,7 @@ export function Practice({
     const sets = await request<{ id: string; objective_id: string }[]>(endpoint + '/quizzes');
     const paper = sets.find((p) => p.objective_id === target);
     if (paper) rememberPaper(projectId, paper.id);
-    else sessionStorage.removeItem('zhibu.quiz.open.' + endpoint);
+    else sessionStorage.removeItem('studyroute.quiz.open.' + endpoint);
     onStudy({
       pathId: path,
       objectiveId: target,

@@ -125,13 +125,13 @@ def build(output: Path, cache: Path, offline: bool = False) -> None:
     if not (ROOT / "web/dist/index.html").is_file():
         raise ValueError("请先在 web/ 安装依赖并构建前端")
     if not (ROOT / "src/study_route/app.py").is_file():
-        raise ValueError("缺少知步 API 入口")
+        raise ValueError("缺少 StudyRoute API 入口")
     if output.exists():
         raise ValueError("请指定新的 ZIP 文件名")
     cache.mkdir(parents=True, exist_ok=True)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
-        stage = Path(tmp) / "Zhibu"
+        stage = Path(tmp) / "StudyRoute"
         runtime = stage / "runtime"
         prepare_runtime(cache, runtime, offline)
         install_packages(cache, runtime, offline)
@@ -153,12 +153,12 @@ def build(output: Path, cache: Path, offline: bool = False) -> None:
             for pdf in samples.glob("*.pdf"):
                 shutil.copyfile(pdf, stage / "samples" / pdf.name)
         for name in [
-            "Start-Zhibu.cmd",
+            "Start-StudyRoute.cmd",
             "Start-with-model.cmd",
             "start.py",
             "Readme.txt",
             "smoke.py",
-            "Backup-Zhibu.cmd",
+            "Backup-StudyRoute.cmd",
         ]:
             shutil.copyfile(HERE / name, stage / name)
         archive_path = Path(tmp) / "release.zip"
@@ -172,7 +172,7 @@ def build(output: Path, cache: Path, offline: bool = False) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--cache", type=Path, default=Path.home() / ".cache" / "zhibu-win-x64")
+    parser.add_argument("--cache", type=Path, default=Path.home() / ".cache" / "study-route-win-x64")
     parser.add_argument("--offline", action="store_true", help="仅使用已缓存的运行时与锁定依赖")
     args = parser.parse_args()
     build(args.output.resolve(), args.cache.resolve(), args.offline)

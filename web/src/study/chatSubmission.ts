@@ -8,7 +8,7 @@ export type ChatSubmission = {
   runId?: string;
 };
 
-const projectPrefix = (projectId: string) => 'zhibu.chat.submission:' + encodeURIComponent(projectId) + ':';
+const projectPrefix = (projectId: string) => 'studyroute.chat.submission:' + encodeURIComponent(projectId) + ':';
 const sessionKey = (projectId: string, sessionId: string) => projectPrefix(projectId) + encodeURIComponent(sessionId);
 
 // Old tabs used just the session key. Only the matching request may consume it.
@@ -75,7 +75,7 @@ export function clearChatSubmission(storage: Storage, projectId: string, sent: C
 // Task commands have their own idempotency keys. Only the user can retry a
 // command. Tool responses (including write approvals) are never stored here.
 export function taskCommands(project: string, session: string) {
-  const key = 'zhibu.chat.commands.' + JSON.stringify([project,session]);
+  const key = 'studyroute.chat.commands.' + JSON.stringify([project,session]);
   function list(): TaskCommand[] {
     try {
       const value = JSON.parse(sessionStorage.getItem(key) ?? '[]');
@@ -111,8 +111,8 @@ type Drafts = {current:ChatDraft; saved:ChatDraft[]};
 // These are editable, tab-local drafts, never requests to replay on reconnect.
 export function chatDrafts(storage:Storage, project:string, session:string) {
   const suffix = JSON.stringify([project,session]);
-  const key = 'zhibu.chat.composer.' + suffix;
-  const legacy = 'zhibu.chat.draft.' + suffix;
+  const key = 'studyroute.chat.composer.' + suffix;
+  const legacy = 'studyroute.chat.draft.' + suffix;
   function load():Drafts {
     const raw = storage.getItem(key);
     if (raw) {

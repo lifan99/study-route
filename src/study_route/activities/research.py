@@ -89,9 +89,9 @@ class Searxng:
 
 def configured_sources() -> dict[str, Provider]:
     providers = {}
-    if base := os.environ.get("ZHIBU_SEARXNG_URL"):
+    if base := os.environ.get("STUDYROUTE_SEARXNG_URL"):
         providers["web"] = Searxng(base)
-    if os.environ.get("ZHIBU_ARXIV_ENABLED") == "1":
+    if os.environ.get("STUDYROUTE_ARXIV_ENABLED") == "1":
 
         def papers(query):
             root = fromstring(

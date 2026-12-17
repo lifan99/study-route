@@ -302,14 +302,14 @@ export function QuizPractice({
   const [staged,setStaged]=useState<{goal:string;batch:Staged}|null>(null);
   const [recall,setRecall]=useState<{question_id:string;due:number}[]|null>(null);
   const [papers, setPapers] = useState<Paper[]>([]);
-  const key = 'zhibu.quiz.open.' + endpoint;
+  const key = 'studyroute.quiz.open.' + endpoint;
   const [active, setActive] = useState(() => sessionStorage.getItem(key) || '');
   const [focused, setFocused] = useState(
-    () => sessionStorage.getItem('zhibu.quiz.question.' + endpoint) || '',
+    () => sessionStorage.getItem('studyroute.quiz.question.' + endpoint) || '',
   );
   function selectPaper(id: string, questionId = '') {
     sessionStorage.setItem(key, id);
-    const questionKey = 'zhibu.quiz.question.' + endpoint;
+    const questionKey = 'studyroute.quiz.question.' + endpoint;
     if (questionId) sessionStorage.setItem(questionKey, questionId);
     else sessionStorage.removeItem(questionKey);
     setFocused(questionId);
@@ -355,7 +355,7 @@ export function QuizPractice({
       difficulty,
       template_material_id: template || null,
     };
-    const key = 'zhibu.quiz.request.' + endpoint;
+    const key = 'studyroute.quiz.request.' + endpoint;
     const encoded = JSON.stringify(body);
     let id = crypto.randomUUID() as string;
     try {
@@ -531,7 +531,7 @@ export function QuizPractice({
             value={focused || paper.questions[0]?.question_id || ''}
             onChange={(e) => {
               setFocused(e.target.value);
-              sessionStorage.setItem('zhibu.quiz.question.' + endpoint, e.target.value);
+              sessionStorage.setItem('studyroute.quiz.question.' + endpoint, e.target.value);
             }}
           >
             {paper.questions.map((q, i) => (

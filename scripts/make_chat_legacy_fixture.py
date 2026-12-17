@@ -22,6 +22,7 @@ from study_route.activities.chat_turn import ChatGateway
 from study_route.agent.chat_model import ChatModelGateway
 from study_route.agent.runtime import OpenAICompatibleModel
 from study_route.app import create_app
+from study_route.db import DATABASE
 from study_route.runtime import gateway
 
 NOTE = "月标规程规定，积水时不得启动纸轮。"
@@ -127,7 +128,7 @@ def main() -> int:
             )
         return [HIT]
 
-    with TemporaryDirectory(prefix="zhibu-legacy-fixture-") as folder:
+    with TemporaryDirectory(prefix="study-route-legacy-fixture-") as folder:
         root = Path(folder)
         with TestClient(
             create_app(root, OpenAICompatibleModel(base_url="", model=""), research_sources={}),
@@ -305,9 +306,9 @@ def main() -> int:
             "external_sources": [],
             "old_output": {},
         }
-        with closing(sqlite3.connect(root / "zhibu.sqlite3")) as db:
+        with closing(sqlite3.connect(root / DATABASE)) as db:
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        shutil.copy2(root / "zhibu.sqlite3", args.output / "legacy.db")
+        shutil.copy2(root / DATABASE, args.output / "legacy.db")
         (args.output / "legacy.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
         )

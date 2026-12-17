@@ -12,7 +12,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from study_route.db import default_data_dir
+from study_route.db import default_data_dir, has_database
+from study_route.legacy_names import LEGACY_NAME
 
 from .cases import Key, Obj, _dump
 from .profile import Manifest, _digest
@@ -64,11 +65,12 @@ def _root(root: Path, *, create: bool = False) -> None:
         or ".." in root.parts
         or str(root) != os.environ.get("STUDYROUTE_EVAL_HOME")
         or any(p.is_symlink() for p in parents)
-        or any((p / ".git").exists() or (p / "zhibu.sqlite3").exists() for p in parents)
+        or any((p / ".git").exists() or has_database(p) for p in parents)
         or root == Path.home()
         or root.is_relative_to(Path(__file__).resolve().parents[1])
         or root.is_relative_to(default_data_dir().resolve())
-        or root.is_relative_to(Path.home() / ".local/share/zhibu")
+        or root.is_relative_to(Path.home() / ".local/share/study-route")
+        or root.is_relative_to(Path.home() / ".local/share" / LEGACY_NAME)
     ):
         raise ValueError("unsafe evaluation home")
     if create:

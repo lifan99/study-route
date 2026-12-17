@@ -15,7 +15,7 @@ from study_route.activities.chat_turn import ChatGateway
 from study_route.activities.runtime_bridge import ActivityProjection
 from study_route.activities.trace_view import read_turn
 from study_route.agent.vision import Vision
-from study_route.db import default_data_dir
+from study_route.db import DATABASE, default_data_dir
 from study_route.runtime import effects, ledger
 from study_route.runtime.gateway import GatewayCapability
 from study_route.runtime.service import TurnService
@@ -123,7 +123,7 @@ class _Recipient:
 
 
 def _open(root):
-    path = root / "zhibu.sqlite3"
+    path = root / DATABASE
     if (
         path.resolve() != path
         or not path.is_file()
@@ -175,7 +175,7 @@ def _reader(store, ticket):
 
 
 def _store():
-    if os.getenv("ZHIBU_SHARED_DEMO") == "1":
+    if os.getenv("STUDYROUTE_SHARED_DEMO") == "1":
         raise ValueError("演示环境不能标记会话")
     return TraceStore(default_data_dir(), readonly=True)
 

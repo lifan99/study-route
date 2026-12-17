@@ -25,6 +25,7 @@ from study_route.agent.completion import (
 from study_route.agent.native import unique_fields
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.agent.turn_gateway import ModelFailure
+from study_route.legacy_names import ID_NAMESPACE
 from study_route.materials import library, turn_evidence
 from study_route.runtime import corrections
 from study_route.runtime.contracts import (
@@ -68,7 +69,7 @@ from .research import Provider
 from .turn_tools import TurnGateway
 
 CHAT_STAGE_OUTPUT_TOKENS = CHAT_LIMITS.stage_output_tokens
-TOOL_PLAN_NAMESPACE = "zhibu.chat.tool-plan"
+TOOL_PLAN_NAMESPACE = f"{ID_NAMESPACE}.chat.tool-plan"
 TOOL_PLAN_ROUTE_PREFIX = "toolplan-"
 
 

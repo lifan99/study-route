@@ -45,11 +45,10 @@ python -m pip install -c requirements-dev.lock -e '.[dev]' \
 ## 快速开始
 
 先用仓库里的两页讲义验证资料库。这个过程不会调用模型。
-已有数据的用户请先[确认原目录和备份方式](docs/operations.md)，再决定是否使用下面的新目录。
+已有数据的用户请先按[升级说明](docs/operations.md#升级已有安装)备份并处理原数据目录。
 
 ```bash
-export ZHIBU_DATA_DIR="$HOME/.local/share/study-route"
-zhibu-study --port 8787
+study-route --port 8787
 ```
 
 1. 打开[本机工作区](http://127.0.0.1:8787/)，进入**资料库**。
@@ -60,7 +59,7 @@ zhibu-study --port 8787
 
 ```text
 速度与方向.pdf
-2 页 · 可检索 · 版本 3be74b25
+2 页 · 可检索 · 版本 ede2b9f7
 ```
 
 点击文件名可以预览原文。按 `Ctrl+C` 停止服务。
@@ -68,26 +67,26 @@ zhibu-study --port 8787
 
 ## 配置
 
-启动命令和环境变量沿用 `zhibu` 这个名称。在启动服务的终端里设置变量，修改后重启生效。
+在启动服务的终端里设置变量，修改后重启生效。
 资料和学习记录保存在本机。启用外部模型后，问题和所选资料的相关片段可能会发送给该服务。
 
 | 变量 | 必填 | 默认值 | 用途 |
 | --- | --- | --- | --- |
-| `ZHIBU_DATA_DIR` | 否 | `~/.local/share/zhibu`，设置了 `XDG_DATA_HOME` 时为 `$XDG_DATA_HOME/zhibu` | 存放数据库、资料和工作区文件。快速开始指定了独立目录 |
-| `ZHIBU_CHAT_MODEL_BASE_URL` | 否 | `https://api.deepseek.com/v1` | 普通聊天的模型服务地址 |
-| `ZHIBU_CHAT_MODEL` | 否 | `deepseek-flash` | 普通聊天使用的模型 |
-| `ZHIBU_CHAT_MODEL_API_KEY` | 使用 DeepSeek 时必填 | 未设置 | 服务端读取的聊天密钥 |
-| `ZHIBU_MODEL_BASE_URL` | 启用通用教学模型时填写 | 未设置 | 通用模型服务地址 |
-| `ZHIBU_MODEL` | 启用通用教学模型时填写 | 未设置 | 通用模型名称 |
-| `ZHIBU_MODEL_API_KEY` | 取决于服务 | 未设置 | 通用模型密钥 |
-| `ZHIBU_MODEL_PROXY` | 否 | 未设置 | 通过本机 HTTP 代理连接远程 HTTPS 模型 |
-| `ZHIBU_SEARXNG_URL` | 否 | 未设置 | 可选的公开网页搜索服务，使用前还需授权 |
+| `STUDYROUTE_DATA_DIR` | 否 | `~/.local/share/study-route`，设置了 `XDG_DATA_HOME` 时为 `$XDG_DATA_HOME/study-route` | 存放数据库、资料和工作区文件。可指定已有的工作区目录 |
+| `STUDYROUTE_CHAT_MODEL_BASE_URL` | 否 | `https://api.deepseek.com/v1` | 普通聊天的模型服务地址 |
+| `STUDYROUTE_CHAT_MODEL` | 否 | `deepseek-flash` | 普通聊天使用的模型 |
+| `STUDYROUTE_CHAT_MODEL_API_KEY` | 使用 DeepSeek 时必填 | 未设置 | 服务端读取的聊天密钥 |
+| `STUDYROUTE_MODEL_BASE_URL` | 启用通用教学模型时填写 | 未设置 | 通用模型服务地址 |
+| `STUDYROUTE_MODEL` | 启用通用教学模型时填写 | 未设置 | 通用模型名称 |
+| `STUDYROUTE_MODEL_API_KEY` | 取决于服务 | 未设置 | 通用模型密钥 |
+| `STUDYROUTE_MODEL_PROXY` | 否 | 未设置 | 通过本机 HTTP 代理连接远程 HTTPS 模型 |
+| `STUDYROUTE_SEARXNG_URL` | 否 | 未设置 | 可选的公开网页搜索服务，使用前还需授权 |
 
-如果上表的三项聊天变量都为空，且设置了 `ZHIBU_MODEL_BASE_URL`，聊天会沿用通用配置。
+如果上表的三项聊天变量都为空，且设置了 `STUDYROUTE_MODEL_BASE_URL`，聊天会沿用通用配置。
 只要任一聊天变量非空，就使用专用聊天配置，未填写的项按表中默认值处理，不继承通用密钥。
 
 密钥只放在服务端。启动时用 `--chat-v2-project` 指定允许发送问题的工作区。
-完整启动示例见[配置与授权指南](docs/configuration.md)。运行 `zhibu-study --help` 可查看所有启动参数。
+完整启动示例见[配置与授权指南](docs/configuration.md)。运行 `study-route --help` 可查看所有启动参数。
 
 ## 使用方法
 

@@ -986,7 +986,7 @@ def test_shutdown_wait_is_bounded_and_never_advances_a_stuck_lease(tmp_path):
 
     from evals.sandbox import _drain
 
-    path = tmp_path / "zhibu.sqlite3"
+    path = tmp_path / "study-route.sqlite3"
     with closing(sqlite3.connect(path)) as db:
         db.execute("CREATE TABLE runtime_turns(phase TEXT, lease_until REAL)")
         db.execute("INSERT INTO runtime_turns VALUES ('running', 1234567890)")

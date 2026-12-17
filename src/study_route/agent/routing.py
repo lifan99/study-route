@@ -37,7 +37,7 @@ class Provider(BaseModel):
     url: str
     model: str = Field(min_length=1, max_length=128)
     reasoning_effort: ReasoningEffort | None = None
-    key_env: Annotated[str, Field(pattern=r"^ZHIBU_PROVIDER_[A-Z0-9_]+_KEY$")] | None = None
+    key_env: Annotated[str, Field(pattern=r"^STUDYROUTE_PROVIDER_[A-Z0-9_]+_KEY$")] | None = None
 
 
 class Manifest(BaseModel):

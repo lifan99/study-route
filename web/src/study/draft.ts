@@ -80,7 +80,7 @@ function isQuestion(value: unknown): value is Question {
 
 export function loadDraft(projectId: string): Draft {
   try {
-    const key = 'zhibu.draft.' + projectId;
+    const key = 'studyroute.draft.' + projectId;
     const value = JSON.parse(sessionStorage.getItem(key) || localStorage.getItem(key) || 'null');
     if (!value || typeof value.answer !== 'string') return emptyDraft;
     return {
@@ -125,7 +125,7 @@ export function questionDraft(project: string, selection: {pathId: string; objec
 }
 
 export function saveDraft(projectId: string, draft: Draft) {
-  const key = 'zhibu.draft.' + projectId,
+  const key = 'studyroute.draft.' + projectId,
     data = JSON.stringify(draft);
   // 同一浏览器里的另一个标签页可以推进到下一题，本标签页仍能恢复自己的草稿。
   sessionStorage.setItem(key, data);

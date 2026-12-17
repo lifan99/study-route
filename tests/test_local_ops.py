@@ -143,7 +143,7 @@ def test_expired_retry_keeps_usage_when_another_submission_takes_over(tmp_path):
             "material_ids": [mid],
         }
         c.post(u + "/turns", json=req).raise_for_status()
-        with closing(sqlite3.connect(tmp_path / "zhibu.sqlite3")) as db, db:
+        with closing(sqlite3.connect(tmp_path / "study-route.sqlite3")) as db, db:
             db.execute(
                 "UPDATE study_turns SET state='running',owner='abandoned',lease_until=0,result=?",
                 (json.dumps({"usage": {"total_tokens": 7}}),),

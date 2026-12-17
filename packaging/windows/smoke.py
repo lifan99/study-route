@@ -80,7 +80,7 @@ def running(package, python, work, data, env):
             if process.poll() is not None:
                 raise RuntimeError(log.read_text(encoding="utf-8", errors="replace"))
             for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
-                if line.startswith("知步地址 "):
+                if line.startswith("StudyRoute 地址 "):
                     url = line.split()[-1]
             if url:
                 try:
@@ -118,7 +118,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         data = work / "study"
-        env = {k: v for k, v in os.environ.items() if not k.startswith("ZHIBU_")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("STUDYROUTE_")}
         with running(package, python, work, data, env) as url:
             with httpx.Client(base_url=url, trust_env=False, timeout=20) as client:
                 page = client.get("/")

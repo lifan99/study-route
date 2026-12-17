@@ -15,9 +15,9 @@ curl -fsS http://127.0.0.1:8787/api/workspace-default
 | 现象 | 先核对 | 下一步 |
 | --- | --- | --- |
 | 两项请求都连不上 | 服务终端是否报错、端口是否一致 | 从运行服务的系统访问回环地址。先解决启动错误 |
-| API 正常，首页返回 503 | 服务启动时能否找到 `web/dist/index.html` | 在根目录执行 `(cd web && npm run build)`，成功后重启服务。自定义目录检查 `ZHIBU_WEB_DIR` |
+| API 正常，首页返回 503 | 服务启动时能否找到 `web/dist/index.html` | 在根目录执行 `(cd web && npm run build)`，成功后重启服务。自定义目录检查 `STUDYROUTE_WEB_DIR` |
 | 首页只显示**共享样例（只读）** | `shared_demo` 是否为真 | 确认访问的实例。展示环境每次启动都会重建样例 |
-| 项目或聊天突然消失 | `ZHIBU_DATA_DIR`、当前系统用户、默认工作区编号 | 先确认服务打开的是原目录。不要在空目录里重建原项目 |
+| 项目或聊天突然消失 | `STUDYROUTE_DATA_DIR`、当前系统用户、默认工作区编号 | 先确认服务打开的是原目录。不要在空目录里重建原项目 |
 | 模型已配置但不能检索 | `chat_model_configured`、工作区授权、接收方和会话选择 | 按[模型与资料授权](configuration.md)逐项检查，核对当前线路是否支持工具 |
 | 请求超时或显示**结果待核对** | 原任务状态、调用回执、文件版本及费用 | 先查询原回合。服务端未收到响应时，供应商仍可能已接单 |
 | 上传成功但搜索不到 | 每份文件的状态、所在库、版本和可检索文字 | 先打开原页，再查会话选择。扫描图片能预览不代表已有文字索引 |
@@ -51,29 +51,65 @@ curl -fsS http://127.0.0.1:8787/api/workspace-default
 如果需要更详细的本机记录，使用[追踪控制台](../evals/regression.md)。
 追踪只对允许采集的后续请求生效，不能补回之前缺失的证据。
 
+## 升级已有安装
+
+新版的启动命令是 `study-route`，回放命令是 `study-route-replay`。两者都由
+[安装步骤](../README.md#安装)中的 Python 安装命令生成。首次安装可跳过本节。
+
+1. 记下原数据目录、当前版本和启动参数。等所有任务结束，关闭旧服务及其他写入进程。
+   如果此前没有指定目录，先在旧版启动窗口或配置中确认实际路径。
+2. 将启动脚本、服务配置和容器里的旧变量前缀统一改为 `STUDYROUTE_`。
+   保留原值，模型路由文件中的 `key_env` 也要同步修改。不要把密钥写进命令历史。
+   把 `STUDYROUTE_DATA_DIR` 指向原数据目录，按[完整备份步骤](#备份完整个人实例)
+   先备份整个目录并核对副本。多套安装请分别操作。
+3. 安装新版后，在已激活的虚拟环境中执行一次迁移。该命令只改变指定目录下的数据库文件名，
+   原件、索引、聊天记录与工作区文件留在原处。已使用 `study-route.sqlite3` 的目录无需迁移。
+
+```bash
+python -m study_route.backup migrate --data-dir "${STUDYROUTE_DATA_DIR:?请先指定原数据目录}"
+```
+
+4. 使用相同的目录和原有的授权参数启动 `study-route`，核对项目、历史对话、讲义原页和工作区文件。
+   以后每次启动都要指定这个目录。浏览器在同一站点首次打开时会迁移本地草稿和待确认的请求。
+   保留当前浏览器的站点数据，其他旧页面在切换后应刷新。
+
+如果提示存在 SQLite 日志文件，请用旧版本打开并正常关闭原工作区，再执行迁移。
+不要手工删除日志文件。如果检测到两个数据库，先确认各自的数据来源，迁移命令不会覆盖或合并。
+仍使用旧版环境变量时，新服务会拒绝启动，防止展示站意外开放写入。
+
+需要回退时，先停服，保留升级后的目录。将升级前的完整备份恢复到独立目录，
+用原版本和原启动配置打开。回退前单独保留升级后新增的文件与记录。
+旧版导出的 ZIP 仍可由 `python -m study_route.backup restore` 恢复到新目录。
+
 ## 备份完整个人实例
 
-使用 `ZHIBU_DATA_DIR` 指定的数据目录。未指定时，Linux 默认使用
-`$XDG_DATA_HOME/zhibu`，若未设置 `XDG_DATA_HOME` 则使用 `~/.local/share/zhibu`。
+使用 `STUDYROUTE_DATA_DIR` 指定的数据目录。未指定时，Linux 默认使用
+`$XDG_DATA_HOME/study-route`，若未设置 `XDG_DATA_HOME` 则使用 `~/.local/share/study-route`。
 [目录解析代码](../src/study_route/db.py)还定义了 Windows 的默认位置。
-[快速开始](../README.md)显式指定了另一个目录。每次启动都要沿用同一路径。
+如果指定了自定义目录，每次启动都要沿用同一路径。
 
-**单独复制 `zhibu.sqlite3` 会遗漏原件和工作区文件。**
+**单独复制 `study-route.sqlite3` 会遗漏原件和工作区文件。**
 [内置备份工具](../src/study_route/backup.py)打包数据库和资料原件，
 没有包含受管工作区文件。完整恢复需要保存整个目录及文件扩展属性。
 
 1. 停止接收新任务。处理仍在运行的回合，记下待核对操作，停止写入该目录的所有服务。
 2. 记录当前提交、运行参数和配置来源。把凭据单独保管。若部署另有用量账本，
    同步备份该账本。外部同步来源也要单独备份。
-3. 在 Linux 上确认 `ZHIBU_DATA_DIR` 指向原数据目录，且备份位置在它之外。
-   使用 GNU tar 归档。下面的命令只创建新文件，并将副本解包到新的测试目录。
+3. 在 Linux 上确认 `STUDYROUTE_DATA_DIR` 指向原数据目录，且备份位置在它之外。
+   在已安装新版的虚拟环境中用 GNU tar 归档。下面的命令只创建新文件，并将副本解包到新的测试目录。
 
 ```bash
 (
   set -eu
   umask 077
-  data=$(realpath -e "${ZHIBU_DATA_DIR:?先设置实际数据目录}")
-  test -f "$data/zhibu.sqlite3"
+  data=$(realpath -e "${STUDYROUTE_DATA_DIR:?先设置实际数据目录}")
+  python - "$data" <<'PY'
+from pathlib import Path
+import sys
+from study_route.db import has_database
+if not has_database(Path(sys.argv[1])):
+    raise SystemExit("请核对数据目录")
+PY
   home=$(realpath -e "$HOME")
   test "$data" != /
   case "$home/" in "$data/"*) exit 1 ;; esac

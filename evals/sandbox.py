@@ -31,7 +31,8 @@ from study_route.agent.runtime import OpenAICompatibleModel
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.agent.vision import Vision
 from study_route.app import create_app
-from study_route.db import default_data_dir
+from study_route.db import DATABASE, default_data_dir
+from study_route.legacy_names import LEGACY_ENV_PREFIX
 from study_route.runtime import effects
 from study_route.tracing.calls import CallKey
 
@@ -61,7 +62,7 @@ def _effective(case, events):
 
 
 def _database(root):
-    return closing(sqlite3.connect((root / "zhibu.sqlite3").as_uri() + "?mode=ro", uri=True))
+    return closing(sqlite3.connect((root / DATABASE).as_uri() + "?mode=ro", uri=True))
 
 
 def _references(case):
@@ -355,7 +356,7 @@ def _validate(journal, key, case, profile, fixed_endpoint):
     elif (
         fixed_endpoint is not None
         or not route.key_env
-        or route.key_env.startswith(("ZHIBU_", "PYTHON", "LD_", "STUDYROUTE_"))
+        or route.key_env.startswith((LEGACY_ENV_PREFIX, "PYTHON", "LD_", "STUDYROUTE_"))
         or route.key_env in {"HOME", "PATH", "LANG", "TMPDIR"}
         or not os.getenv(route.key_env)
     ):
@@ -380,7 +381,7 @@ def _restore(root, journal, key, endpoint):
     _check_tree(root)
     marker = root / _MARKER
     _private(marker)
-    _private(root / "zhibu.sqlite3")
+    _private(root / DATABASE)
     data = json.loads(marker.read_text(encoding="utf8"))
     identity = {"digest": _digest([journal.manifest.fingerprint, asdict(key), endpoint, data])}
     if _events(journal, key).get("sandbox:created") != identity:

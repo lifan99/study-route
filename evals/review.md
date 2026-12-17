@@ -114,15 +114,14 @@ from evals.revisions import resolve_cards
 
 j = Journal.open(Path(os.environ["STUDYROUTE_EVAL_HOME"]), os.environ["BATCH"])
 (key,) = [
-    k for k in j.manifest.keys
-    if k.case_id == "A01" and k.ordinal == 1 and k.role == "primary"
+    k for k in j.manifest.keys if k.case_id == "A01" and k.ordinal == 1 and k.role == "primary"
 ]
 (card,) = [c for c in resolve_cards(j.manifest) if c.case_id == key.case_id]
 events = {r["event"]: r["value"] for r in j.read(key)}
 (prefix,) = [
-    n.removesuffix(":facts") for n, v in events.items()
-    if n.startswith("stage:") and n.endswith(":facts")
-    and (v["node"], v["hints"]) == ("start", 0)
+    n.removesuffix(":facts")
+    for n, v in events.items()
+    if n.startswith("stage:") and n.endswith(":facts") and (v["node"], v["hints"]) == ("start", 0)
 ]
 for name, value in events.items():
     if name.startswith(prefix + ":") and name.endswith(":request"):
@@ -139,8 +138,7 @@ from evals.stages import regrade_stage
 
 judge = Judge(j, key, endpoint=events["sandbox:loopback"]["endpoint"])
 result = regrade_stage(
-    j, key, card, "start", 0, judge,
-    previous=previous, authorization=authorization, live=False
+    j, key, card, "start", 0, judge, previous=previous, authorization=authorization, live=False
 )
 print(result.independent)
 ```

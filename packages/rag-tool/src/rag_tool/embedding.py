@@ -91,7 +91,7 @@ class LocalModel:
                 start = stop
 
     def vector(self, text: str) -> list[float]:
-        # Legacy Zhibu passages can exceed the encoder window. Pool their windows
+        # Legacy StudyRoute passages can exceed the encoder window. Pool their windows
         # under the original passage ID so that a hit still opens that exact passage.
         embeddings = []
         for _, _, part in self.spans(text):

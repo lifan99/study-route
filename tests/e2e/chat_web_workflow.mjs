@@ -15,7 +15,7 @@ const repo = fileURLToPath(new URL('../../', import.meta.url));
 const { chromium, expect } = createRequire(join(repo, 'web/package.json'))('@playwright/test');
 const artifacts = process.argv[2] ? resolve(process.argv[2]) : await mkdtemp(join(tmpdir(), 'chat-web-evidence-'));
 await mkdir(artifacts, {recursive: true});
-const data = await mkdtemp(join(tmpdir(), 'zhibu-chat-web-data-'));
+const data = await mkdtemp(join(tmpdir(), 'study-route-chat-web-data-'));
 const quote = '回环观测站今天开馆时间为九点。';
 const title = '回环观测站公告';
 const query = '观测站今天几点开放';
@@ -52,10 +52,10 @@ const engine = createServer(async (req, res) => {
 engine.listen(0, '127.0.0.1');
 await once(engine, 'listening');
 const engineUrl = 'http://127.0.0.1:' + engine.address().port;
-const api = spawn(process.env.ZHIBU_PYTHON || join(repo, '.venv/bin/python'), [
+const api = spawn(process.env.STUDYROUTE_PYTHON || join(repo, '.venv/bin/python'), [
   '-B', join(repo, 'tests/e2e/chat_web_fixture.py'), data, engineUrl,
 ], {cwd: repo, env: {PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: data, TMPDIR: data,
-  PYTHONPATH: [join(repo, 'src'), join(repo, 'tests')].join(delimiter), ZHIBU_WEB_DIR: process.env.ZHIBU_WEB_DIR || join(repo, 'web/dist')},
+  PYTHONPATH: [join(repo, 'src'), join(repo, 'tests')].join(delimiter), STUDYROUTE_WEB_DIR: process.env.STUDYROUTE_WEB_DIR || join(repo, 'web/dist')},
   stdio: ['ignore', 'pipe', 'inherit']});
 const closed = once(api, 'exit');
 let browser;
@@ -65,7 +65,7 @@ try {
   assert.match(base || '', /^http:\/\/127\.0\.0\.1:\d+$/);
   browser = await chromium.launch({
     headless: true, chromiumSandbox: true,
-    ...(process.env.ZHIBU_CHROME ? {executablePath: process.env.ZHIBU_CHROME} : {}),
+    ...(process.env.STUDYROUTE_CHROME ? {executablePath: process.env.STUDYROUTE_CHROME} : {}),
   });
   for (const [label, viewport] of [['desktop', {width: 1280, height: 800}], ['narrow', {width: 390, height: 844}]]) {
     mode = 'normal';

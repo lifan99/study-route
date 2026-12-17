@@ -68,6 +68,7 @@ from study_route.api.source_library_views import source_library_routes
 from study_route.api.study_runs import public_turn, study_routes
 from study_route.api.turn_views import turn_routes
 from study_route.db import connect, default_data_dir
+from study_route.legacy_names import LEGACY_ENV_PREFIX
 from study_route.materials import editions as library_editions
 from study_route.materials import library, ocr
 from study_route.runtime import bridge, contracts, gateway, worker
@@ -152,8 +153,10 @@ def create_app(
     local_trace: TraceConsole | None = None,
     trace_console: bool = False,
 ) -> FastAPI:
-    demo = os.getenv("ZHIBU_SHARED_DEMO") == "1"
-    sample = TemporaryDirectory(prefix="zhibu-sample-") if demo else None
+    if any(name.startswith(LEGACY_ENV_PREFIX) for name in os.environ):
+        raise ValueError("请将旧版环境变量的前缀改为 STUDYROUTE_ 并移除旧变量后再启动。")
+    demo = os.getenv("STUDYROUTE_SHARED_DEMO") == "1"
+    sample = TemporaryDirectory(prefix="study-route-sample-") if demo else None
     root = Path(sample.name) if sample else (data_dir or default_data_dir()).resolve()
     root.mkdir(exist_ok=True, parents=True)
     open_db = partial(connect, root)
@@ -206,7 +209,7 @@ def create_app(
     if activity_admissions - activities.keys():
         raise ValueError("开放的活动缺少兼容实现")
     capabilities.update(activities)
-    configured = os.environ.get("ZHIBU_ACTIVITIES")
+    configured = os.environ.get("STUDYROUTE_ACTIVITIES")
     enabled = enabled_activities
     if enabled is None:
         enabled = (
@@ -330,7 +333,7 @@ def create_app(
             yield
 
     app = FastAPI(
-        title="知步",
+        title="StudyRoute",
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
@@ -378,7 +381,7 @@ def create_app(
     async def local_workspace(request: Request, call_next):
         # Browsers can target loopback from other sites. Only our own page may change it.
         if request.url.hostname not in {"127.0.0.1", "localhost", "::1"}:
-            return JSONResponse({"detail": "请从本机地址打开知步"}, status_code=403)
+            return JSONResponse({"detail": "请从本机地址打开 StudyRoute"}, status_code=403)
         if demo and (
             request.method not in {"GET", "HEAD", "OPTIONS"}
             or "folders" in request.url.path.split("/")
@@ -479,7 +482,7 @@ def create_app(
             "local_folders_enabled": folders.enabled(),
             "model_configured": getattr(tutor, "configured", True),
             "chat_model_configured": bool(chat_gateway.model and chat_gateway.model.enabled),
-            "model": os.environ.get("ZHIBU_MODEL", ""),
+            "model": os.environ.get("STUDYROUTE_MODEL", ""),
             "message": getattr(tutor, "status", ""),
         }
 
@@ -531,7 +534,7 @@ def create_app(
                     Path(__file__).parent,
                     Path(
                         os.environ.get(
-                            "ZHIBU_WEB_DIR", Path(__file__).resolve().parents[2] / "web/dist"
+                            "STUDYROUTE_WEB_DIR", Path(__file__).resolve().parents[2] / "web/dist"
                         )
                     ),
                 ),
@@ -830,7 +833,7 @@ def create_app(
         return Response(status_code=204)
 
     web_dir = Path(
-        os.environ.get("ZHIBU_WEB_DIR", Path(__file__).resolve().parents[2] / "web/dist")
+        os.environ.get("STUDYROUTE_WEB_DIR", Path(__file__).resolve().parents[2] / "web/dist")
     )
     if (web_dir / "index.html").is_file():
         app.mount("/", StaticFiles(directory=web_dir, html=True), name="workbench")
@@ -839,7 +842,7 @@ def create_app(
         @app.get("/", include_in_schema=False)
         def frontend_pending():
             return JSONResponse(
-                {"detail": "先在 web 目录运行 npm ci 和 npm run build，再重启知步。"},
+                {"detail": "先在 web 目录运行 npm ci 和 npm run build，再重启 StudyRoute。"},
                 status_code=503,
             )
 
@@ -851,7 +854,7 @@ def main() -> None:
 
     import uvicorn
 
-    parser = argparse.ArgumentParser(description="启动知步本机学习工作台")
+    parser = argparse.ArgumentParser(description="启动 StudyRoute 本机学习工作台")
     parser.add_argument("--study-v2", action="store_true", help="为新正式作答启用共享执行服务")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument(
@@ -945,10 +948,16 @@ def main() -> None:
     # A dedicated chat endpoint never inherits another endpoint's credentials.
     dedicated = any(
         os.getenv(k)
-        for k in ("ZHIBU_CHAT_MODEL_BASE_URL", "ZHIBU_CHAT_MODEL_API_KEY", "ZHIBU_CHAT_MODEL")
+        for k in (
+            "STUDYROUTE_CHAT_MODEL_BASE_URL",
+            "STUDYROUTE_CHAT_MODEL_API_KEY",
+            "STUDYROUTE_CHAT_MODEL",
+        )
     )
     prefix = (
-        "ZHIBU_CHAT_MODEL" if dedicated or not os.getenv("ZHIBU_MODEL_BASE_URL") else "ZHIBU_MODEL"
+        "STUDYROUTE_CHAT_MODEL"
+        if dedicated or not os.getenv("STUDYROUTE_MODEL_BASE_URL")
+        else "STUDYROUTE_MODEL"
     )
     chat_base = os.getenv(prefix + "_BASE_URL", "https://api.deepseek.com/v1").strip()
     chat_key = os.getenv(prefix + "_API_KEY", "").strip()

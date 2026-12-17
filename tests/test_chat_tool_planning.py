@@ -1852,7 +1852,7 @@ def test_saved_plan_cannot_borrow_an_occupied_local_slot(tmp_path):
 def prior_chat_database(tmp_path):
     fixture = Path(__file__).parent / "fixtures/chat_tool_planning"
     manifest = json.loads((fixture / "legacy.json").read_text())
-    shutil.copyfile(fixture / "legacy.db", tmp_path / "zhibu.sqlite3")
+    shutil.copyfile(fixture / "legacy.db", tmp_path / "study-route.sqlite3")
     # Adapt only the synthetic test copy; product startup must not migrate a legacy data directory.
     with closing(connect(tmp_path)) as db, db:
         from library_fixture import mark_project_materials

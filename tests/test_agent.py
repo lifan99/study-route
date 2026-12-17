@@ -190,7 +190,7 @@ def test_timeout_and_provider_error_return_only_safe_actionable_messages():
 
 
 def test_unconfigured_runtime_never_supplies_a_synthetic_judgment(monkeypatch):
-    for name in ["ZHIBU_MODEL_BASE_URL", "ZHIBU_MODEL", "ZHIBU_MODEL_API_KEY"]:
+    for name in ["STUDYROUTE_MODEL_BASE_URL", "STUDYROUTE_MODEL", "STUDYROUTE_MODEL_API_KEY"]:
         monkeypatch.delenv(name, raising=False)
     provider = runtime.configured_model()
     assert provider.configured is False and "配置" in provider.status
@@ -199,9 +199,9 @@ def test_unconfigured_runtime_never_supplies_a_synthetic_judgment(monkeypatch):
 
 
 def test_loopback_provider_can_be_configured_without_a_key(monkeypatch):
-    monkeypatch.setenv("ZHIBU_MODEL_BASE_URL", "http://127.0.0.1:9912/v1")
-    monkeypatch.setenv("ZHIBU_MODEL", "local-model")
-    monkeypatch.delenv("ZHIBU_MODEL_API_KEY", raising=False)
+    monkeypatch.setenv("STUDYROUTE_MODEL_BASE_URL", "http://127.0.0.1:9912/v1")
+    monkeypatch.setenv("STUDYROUTE_MODEL", "local-model")
+    monkeypatch.delenv("STUDYROUTE_MODEL_API_KEY", raising=False)
     assert runtime.configured_model().configured
 
 
@@ -301,8 +301,8 @@ def test_live_model_identifies_misconception_and_a_sufficient_new_explanation():
     # Opt in to evaluate a real provider using only synthetic, distributable sentences.
     import os
 
-    if os.getenv("ZHIBU_LIVE_MODEL_TEST") != "1":
-        pytest.skip("设置 ZHIBU_LIVE_MODEL_TEST=1 并配置模型后运行真实判读")
+    if os.getenv("STUDYROUTE_LIVE_MODEL_TEST") != "1":
+        pytest.skip("设置 STUDYROUTE_LIVE_MODEL_TEST=1 并配置模型后运行真实判读")
     provider = runtime.configured_model()
     passage = PAGE | {
         "text": "速度既有大小，也有方向。即使速度的大小没有改变，只要方向改变，速度就会改变。"
@@ -379,8 +379,8 @@ def test_live_pdf_with_only_observations_cannot_establish_a_missing_relationship
     import os
     from pathlib import Path
 
-    if os.getenv("ZHIBU_LIVE_MODEL_TEST") != "1":
-        pytest.skip("设置 ZHIBU_LIVE_MODEL_TEST=1 并配置模型后运行实际 PDF 的缺依据对照")
+    if os.getenv("STUDYROUTE_LIVE_MODEL_TEST") != "1":
+        pytest.skip("设置 STUDYROUTE_LIVE_MODEL_TEST=1 并配置模型后运行实际 PDF 的缺依据对照")
     from study_route.materials.ingest import extract
 
     path = Path(__file__).resolve().parents[1] / "examples" / "materials" / "仪表盘观察.pdf"

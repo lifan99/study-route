@@ -114,9 +114,9 @@ def pair(root, case, monkeypatch):
         pages=list(reversed(pages)),
     )
     batch, (ka, kb), profile = fixed_batch(root, a, b)
-    monkeypatch.setenv("ZHIBU_SHARED_DEMO", "1")
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "1")
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", "/tmp")
+    monkeypatch.setenv("STUDYROUTE_SHARED_DEMO", "1")
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDERS", "1")
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDER_ROOTS", "/tmp")
     with (
         fixed_model() as model,
         instance(batch, ka, a, profile, fixed_endpoint=model.endpoint) as one,
@@ -196,14 +196,14 @@ def test_isolated_instances(pair):
 def unsafe(request, root, case, tmp_path, monkeypatch):
     decoy = tmp_path / "decoy"
     decoy.mkdir()
-    target = decoy / "zhibu.sqlite3"
+    target = decoy / "study-route.sqlite3"
     target.write_bytes(b"keep")
     batch, (key,), profile = fixed_batch(root, case)
     if request.param == "link":
         path = batch.directory / "linked"
         path.symlink_to(decoy, target_is_directory=True)
     else:
-        monkeypatch.setenv("ZHIBU_DATA_DIR", str(decoy))
+        monkeypatch.setenv("STUDYROUTE_DATA_DIR", str(decoy))
         path = decoy
     started = False
     with pytest.raises(ValueError):

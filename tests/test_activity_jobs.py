@@ -126,7 +126,7 @@ def test_workbench_exposes_configured_tools_and_resumable_job_identity(tmp_path)
 
 
 def test_local_startup_can_limit_enabled_activities(tmp_path, monkeypatch):
-    monkeypatch.setenv("ZHIBU_ACTIVITIES", "book, chat")
+    monkeypatch.setenv("STUDYROUTE_ACTIVITIES", "book, chat")
     with TestClient(
         create_app(tmp_path, ActivityAuthor(), research_sources={}), base_url="http://localhost"
     ) as c:

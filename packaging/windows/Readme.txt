@@ -1,10 +1,18 @@
-StudyRoute个人学习 Beta · Windows x64
+StudyRoute 个人学习 Beta · Windows x64
 
-把整个 ZIP 解压到可读的文件夹。双击 Start-Zhibu.cmd，浏览器会打开 StudyRoute。保留启动窗口，退出时在窗口按 Ctrl+C。解压目录中的 samples 含可试用的讲义。学习数据默认保存在 %LOCALAPPDATA%\Zhibu。
+把整个 ZIP 解压到可读的文件夹。双击 Start-StudyRoute.cmd，浏览器会打开 StudyRoute。保留启动窗口，退出时在窗口按 Ctrl+C。解压目录中的 samples 含可试用的讲义。学习数据默认保存在 %LOCALAPPDATA%\StudyRoute。
+
+升级已有工作区
+
+先关闭服务，备份原数据目录（包括工作区文件）。原环境变量的前缀统一改为 STUDYROUTE_。
+在新便携包目录打开命令提示符，将下例中的路径换成原数据目录。仅当数据库仍使用旧文件名时执行第一条命令。
+Backup-StudyRoute.cmd migrate --data-dir "D:\Learning"
+Start-StudyRoute.cmd --data-dir "D:\Learning"
+以后继续使用同一目录。如提示存在 SQLite 日志，先用旧版打开再正常退出，不要删除日志。
 
 启用 AI 辅导
 
-如 StudyRoute 正在运行，先在原窗口按 Ctrl+C。双击 Start-with-model.cmd，按提示输入模型服务的完整地址、模型名称和密钥。密钥在控制台隐藏，只在当前进程内使用。若运营者已设置后端环境变量 ZHIBU_MODEL_BASE_URL、ZHIBU_MODEL、ZHIBU_MODEL_API_KEY，可直接使用 Start-Zhibu.cmd。使用远程服务时，本轮学习输入、选定材料片段，以及相同选材版本下的近期对话会发往该服务。提交时选材或版本变化会开始一段新的模型对话，本机仍可查看旧记录。账单和服务可用性由所选服务提供方决定。
+如 StudyRoute 正在运行，先在原窗口按 Ctrl+C。双击 Start-with-model.cmd，按提示输入模型服务的完整地址、模型名称和密钥。密钥在控制台隐藏，只在当前进程内使用。若运营者已设置后端环境变量 STUDYROUTE_MODEL_BASE_URL、STUDYROUTE_MODEL、STUDYROUTE_MODEL_API_KEY，可直接使用 Start-StudyRoute.cmd。使用远程服务时，本轮学习输入、选定材料片段，以及相同选材版本下的近期对话会发往该服务。提交时选材或版本变化会开始一段新的模型对话，本机仍可查看旧记录。账单和服务可用性由所选服务提供方决定。
 
 讲义、课件和数据表
 
@@ -24,9 +32,9 @@ StudyRoute个人学习 Beta · Windows x64
 
 关闭 StudyRoute 后，在解压目录的命令提示符运行。替换下面的 D:\Backups、D:\RestoredStudy 为自己的目录；备份文件名应尚未使用。ZIP 包含学生原话和教材原件，请存放在自己的备份位置。
 
-runtime\python.exe -X utf8 -m study_route.backup export --data-dir "%LOCALAPPDATA%\Zhibu" --output "D:\Backups\study.zip"
+runtime\python.exe -X utf8 -m study_route.backup export --data-dir "%LOCALAPPDATA%\StudyRoute" --output "D:\Backups\study.zip"
 runtime\python.exe -X utf8 -m study_route.backup restore --input "D:\Backups\study.zip" --data-dir "D:\RestoredStudy"
-Start-Zhibu.cmd --data-dir "D:\RestoredStudy"
+Start-StudyRoute.cmd --data-dir "D:\RestoredStudy"
 
 便携包自带 Python、依赖和已构建页面。初始运行、资料搜索及已有记录的本地读取无需安装开发环境。
 
@@ -38,7 +46,7 @@ Start-Zhibu.cmd --data-dir "D:\RestoredStudy"
 
 “阅读与笔记”保存原件版本和选段，可批注、改写或回看笔记的旧版本。“学习活动与作品”可创建教材、分步解题、报告、图示和双人音频。选择活动后点击“执行下一步”，教材大纲需要确认。中断后从“已保存活动”继续。合成音频需要与文字稿语言匹配的本机语音，失败时可先阅读文字稿。备份同时保存作答、笔记修订、活动进度和生成的媒体文件。
 
-工作区可通过 ZHIBU_ACTIVITIES 设置可用活动，逗号分隔 chat、solve、book、research、diagram 和 audio。研究默认使用所选本地材料；网页和论文检索各自需要服务端配置并在该次活动中选择。程序可以使用与工作台相同的本机 HTTP 接口，GET /api/projects/{项目编号}/capabilities 可查看已启用能力。
+工作区可通过 STUDYROUTE_ACTIVITIES 设置可用活动，逗号分隔 chat、solve、book、research、diagram 和 audio。研究默认使用所选本地材料；网页和论文检索各自需要服务端配置并在该次活动中选择。程序可以使用与工作台相同的本机 HTTP 接口，GET /api/projects/{项目编号}/capabilities 可查看已启用能力。
 
 本地候选复验（在新目录解压，使用合成样本）
 
@@ -46,10 +54,10 @@ Start-Zhibu.cmd --data-dir "D:\RestoredStudy"
 
 任务路由文件由本机操作者显式启用。配置示例：
 {"providers":{"local":{"url":"http://127.0.0.1:9010/v1","model":"local-fixed"}},"default":"local","tasks":{"activity_chat":"local"}}
-在命令提示符运行 runtime\python.exe -m study_route.agent.routing --input routes-draft.json --output routes-active.json，再设置 ZHIBU_MODEL_ROUTES 为 routes-active.json 的绝对路径并重启。在供应商中可选填 key_env 指向形如 ZHIBU_PROVIDER_LOCAL_KEY 的进程环境变量。学习组织页的诊断显示由学习回合收到的 token 数，供应商未返回的用量和其他活动另行核对。模块启用状态及代码摘要可一并导出。
+在命令提示符运行 runtime\python.exe -m study_route.agent.routing --input routes-draft.json --output routes-active.json，再设置 STUDYROUTE_MODEL_ROUTES 为 routes-active.json 的绝对路径并重启。在供应商中可选填 key_env 指向形如 STUDYROUTE_PROVIDER_LOCAL_KEY 的进程环境变量。学习组织页的诊断显示由学习回合收到的 token 数，供应商未返回的用量和其他活动另行核对。模块启用状态及代码摘要可一并导出。
 
-Backup-Zhibu.cmd export --data-dir "D:\ZhibuTest\learning" --output "D:\ZhibuTest\copy.zip"
-Backup-Zhibu.cmd restore --input "D:\ZhibuTest\copy.zip" --data-dir "D:\ZhibuTest\restored"
+Backup-StudyRoute.cmd export --data-dir "D:\StudyRouteTest\learning" --output "D:\StudyRouteTest\copy.zip"
+Backup-StudyRoute.cmd restore --input "D:\StudyRouteTest\copy.zip" --data-dir "D:\StudyRouteTest\restored"
 从新目录启动以复核旧项目、材料与原件，再决定是否切换。原库可用于回退。
 
 在独立 Windows 测试机，以解压目录为当前目录，逐项运行以下命令并分别保存输出。每次创建临时合成项目。浏览器路径换成本机实际安装位置。语音项需要已安装的两种中文声音；OCR 项需要英文识别语言包。

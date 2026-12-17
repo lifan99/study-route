@@ -12,6 +12,8 @@ from contextlib import closing, contextmanager, suppress
 from copy import copy
 from pathlib import Path
 
+from study_route.db import has_database
+
 from .calls import CallKey
 from .redact import project_call
 
@@ -55,7 +57,7 @@ def _location(root, state_home):
     if (
         any(directory.is_relative_to(p) or p.is_relative_to(directory.parent) for p in forbidden)
         or any(part.lower() in {"backup", "backups", "evals"} for part in directory.parts)
-        or any((p / "zhibu.sqlite3").exists() for p in (directory, *directory.parents))
+        or any(has_database(p) for p in (directory, *directory.parents))
     ):
         raise ValueError("追踪目录必须与业务数据、备份和测评隔离")
     return directory / "trace.sqlite3"

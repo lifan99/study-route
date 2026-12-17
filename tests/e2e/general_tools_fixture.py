@@ -107,14 +107,14 @@ def fixed_model():
 
 
 def serve(root, engine):
-    if os.getenv("ZHIBU_SHARED_DEMO") == "1":
+    if os.getenv("STUDYROUTE_SHARED_DEMO") == "1":
         app = create_app(root, research_sources={})
     else:
         pid, lid, doc = seed(root)
         model = fixed_model()
         searches = {"local": 0}
         transport = pages()
-        os.environ["ZHIBU_SEARXNG_URL"] = engine
+        os.environ["STUDYROUTE_SEARXNG_URL"] = engine
         app = create_app(
             root,
             runtime_v2=True,

@@ -44,9 +44,9 @@ assert.ok(
   "--lost-submit-response only runs the fixed-model recovery scenario",
 );
 assert.ok(!migration || !(real || multi || lostResponse || review || missing), "Use the isolated migration fixture");
-const data = await mkdtemp(join(tmpdir(), "zhibu-browser-test-"));
+const data = await mkdtemp(join(tmpdir(), "study-route-browser-test-"));
 const server = spawn(
-  process.env.ZHIBU_PYTHON || join(repo, ".venv/bin/python"),
+  process.env.STUDYROUTE_PYTHON || join(repo, ".venv/bin/python"),
   [
     join(repo, "tests/e2e/study_server.py"),
     data,
@@ -56,7 +56,7 @@ const server = spawn(
     ...(migration || learningSubmitRetry || studyV2 ? ["--migration"] : []),
     ...(migrationDev ? ["--transcript-only"] : []),
   ],
-  { cwd: repo, env: { ...process.env, ZHIBU_WEB_DIR: join(repo, "web/dist"), PYTHONPATH: [join(repo, "src"), join(repo, "tests"), process.env.PYTHONPATH].filter(Boolean).join(delimiter) }, stdio: [studyV2 ? "pipe" : "ignore", "pipe", "inherit"] },
+  { cwd: repo, env: { ...process.env, STUDYROUTE_WEB_DIR: join(repo, "web/dist"), PYTHONPATH: [join(repo, "src"), join(repo, "tests"), process.env.PYTHONPATH].filter(Boolean).join(delimiter) }, stdio: [studyV2 ? "pipe" : "ignore", "pipe", "inherit"] },
 );
 const serverClosed = once(server, "exit");
 const serverOutput = createInterface({ input: server.stdout })[
@@ -68,7 +68,7 @@ try {
   const firstLine = await serverOutput.next();
   assert.match(firstLine.value || "", /^http:\/\/127\.0\.0\.1:\d+$/);
   const url = firstLine.value;
-  browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(process.env.ZHIBU_CHROME ? {executablePath: process.env.ZHIBU_CHROME} : {}) });
+  browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(process.env.STUDYROUTE_CHROME ? {executablePath: process.env.STUDYROUTE_CHROME} : {}) });
   const page = await browser.newPage({
     viewport: { width: 1280, height: 920 },
   });
@@ -219,8 +219,8 @@ async function runAcceptance(page, url) {
       })
       .toBe("delivered");
     if (index === 0) {
-      if (process.env.ZHIBU_QA_SCREENSHOT)
-        await page.screenshot({ path: process.env.ZHIBU_QA_SCREENSHOT });
+      if (process.env.STUDYROUTE_QA_SCREENSHOT)
+        await page.screenshot({ path: process.env.STUDYROUTE_QA_SCREENSHOT });
       await page.reload();
       await expect(
         page.getByRole("heading", { name: "汽车转弯" }),
@@ -344,7 +344,7 @@ async function verifyLostSubmitResponse(page, projectUrl, projectId) {
   await expect(page.getByRole("button", { name: "提交解释", exact: true })).toBeDisabled();
   await expect(page.getByRole("button", { name: "重试提交", exact: true })).toHaveCount(0);
   await expect.poll(() => page.evaluate((id) => {
-    const key = "zhibu.draft." + id;
+    const key = "studyroute.draft." + id;
     return [sessionStorage, localStorage].map((storage) => {
       const draft = JSON.parse(storage.getItem(key) || "null");
       return draft && [draft.answer, draft.pending];
@@ -367,7 +367,7 @@ async function verifyLostSubmitResponse(page, projectUrl, projectId) {
   assert.equal(history.attempt_id, turn.attempt_id);
   assert.equal(history.submitted_at, turn.submitted_at);
 
-  const { stdout } = await promisify(execFile)(process.env.ZHIBU_PYTHON || join(repo, ".venv/bin/python"), ["-B", "-c", `
+  const { stdout } = await promisify(execFile)(process.env.STUDYROUTE_PYTHON || join(repo, ".venv/bin/python"), ["-B", "-c", `
 import json
 import sqlite3
 import sys
@@ -380,7 +380,7 @@ with closing(sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", 
         (sys.argv[2],),
     ).fetchall()
 print(json.dumps(rows))
-`, join(data, "zhibu.sqlite3"), projectId]);
+`, join(data, "study-route.sqlite3"), projectId]);
   assert.deepEqual(JSON.parse(stdout), [
     [turn.id, submission.submission_id, "completed", answer, turn.submitted_at],
   ]);

@@ -28,7 +28,7 @@ import { DeliveryMark, Feedback } from './Feedback';
 type WorkspaceProps = { project: Project; modelStatus: ModelStatus; view: ProjectView; newPath?: boolean; origin?: ChatOrigin };
 
 export function Workspace(props: WorkspaceProps) {
-  const key = 'zhibu.selection.' + props.project.id;
+  const key = 'studyroute.selection.' + props.project.id;
   const [selection, setSelection] = useState<StudySelection | null>(() => {
     try {
       return JSON.parse(sessionStorage.getItem(key) || 'null');
@@ -90,7 +90,7 @@ export function SelectedWorkspace({
     [],
   );
   const endpoint = projectUrl(project.id);
-  const runKey = 'zhibu.study.run.' + draftKey;
+  const runKey = 'studyroute.study.run.' + draftKey;
   const [chosenRun, setChosenRun] = useState<string | null>(() => sessionStorage.getItem(runKey));
   const pendingTurn = snapshot?.turns.find(t => t.submission_id === draft.pending?.submission_id);
   const runId = pendingTurn?.id ?? chosenRun;
@@ -162,7 +162,7 @@ export function SelectedWorkspace({
     setDraftKey(key);
     saveDraft(key, next);
     setDraft(next);
-    setChosenRun(sessionStorage.getItem('zhibu.study.run.' + key));
+    setChosenRun(sessionStorage.getItem('studyroute.study.run.' + key));
   }, [endpoint, project.id, legacyKey, selection, studySession, view, bound]);
   useEffect(() => {
     alive.current = true;
@@ -189,7 +189,7 @@ export function SelectedWorkspace({
   );
   useEffect(() => {
     function updated(event: StorageEvent) {
-      if (event.key === 'zhibu.revision.' + project.id) showFresh(view);
+      if (event.key === 'studyroute.revision.' + project.id) showFresh(view);
     }
     function visible() {
       if (document.visibilityState === 'visible') { showFresh(view); reconnect(); }
@@ -220,7 +220,7 @@ export function SelectedWorkspace({
   }, [observedRevision, refresh, view]);
   const completedRevision = runPage?.state === 'completed' ? observedRevision : '';
   useEffect(() => {
-    if (completedRevision) localStorage.setItem('zhibu.revision.' + project.id, completedRevision);
+    if (completedRevision) localStorage.setItem('studyroute.revision.' + project.id, completedRevision);
   }, [completedRevision, project.id]);
 
   async function commandRun(action: 'cancel' | 'retry') {
@@ -275,7 +275,7 @@ export function SelectedWorkspace({
       const page = await post<RunPage>(endpoint + '/runs/study', pending);
       if (!alive.current) return;
       sessionStorage.setItem(runKey, page.run_id);
-      localStorage.setItem('zhibu.revision.' + project.id, page.run_id);
+      localStorage.setItem('studyroute.revision.' + project.id, page.run_id);
       setChosenRun(page.run_id);
       reconnect();
       await refresh();
@@ -294,7 +294,7 @@ export function SelectedWorkspace({
   useEffect(() => {
     if (originalRun || !selection || !card || view !== 'study' || !sameQuestion || bound?.issued) return;
     const key = [
-      'zhibu.study.issue',
+      'studyroute.study.issue',
       selection.pathId,
       studySession,
       card.question_id,

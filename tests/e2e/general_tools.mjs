@@ -30,12 +30,12 @@ engine.listen(0, '127.0.0.1');
 await once(engine, 'listening');
 const children = [];
 async function server(demo=false) {
-  const child = spawn(process.env.ZHIBU_PYTHON || join(repo, '.venv/bin/python'), [
+  const child = spawn(process.env.STUDYROUTE_PYTHON || join(repo, '.venv/bin/python'), [
     '-B', join(repo, 'tests/e2e/general_tools_fixture.py'), data, 'http://127.0.0.1:' + engine.address().port,
   ], {cwd:repo, env:{PATH:'/usr/bin:/bin', LANG:'C.UTF-8', HOME:data, TMPDIR:data,
-    ZHIBU_WEB_DIR:process.env.ZHIBU_WEB_DIR || join(repo, 'web/dist'),
+    STUDYROUTE_WEB_DIR:process.env.STUDYROUTE_WEB_DIR || join(repo, 'web/dist'),
     PYTHONPATH:[join(repo, 'src'), join(repo, 'tests')].join(delimiter),
-    ZHIBU_SHARED_DEMO:demo ? '1' : '0'}, stdio:['ignore','pipe','inherit']});
+    STUDYROUTE_SHARED_DEMO:demo ? '1' : '0'}, stdio:['ignore','pipe','inherit']});
   const closed = once(child,'exit');
   children.push(async () => {child.kill('SIGTERM'); await closed;});
   const {value:origin} = await createInterface({input:child.stdout})[Symbol.asyncIterator]().next();
@@ -51,7 +51,7 @@ const evidence = async name => {
 try {
   const origin = await server();
   browser = await chromium.launch({headless:true, chromiumSandbox:true,
-    ...(process.env.ZHIBU_CHROME ? {executablePath:process.env.ZHIBU_CHROME} : {})});
+    ...(process.env.STUDYROUTE_CHROME ? {executablePath:process.env.STUDYROUTE_CHROME} : {})});
   const context = await browser.newContext({viewport:{width:1280, height:900}});
   const local = new Set([origin]);
   await context.route(url => !local.has(url.origin), route => route.abort('blockedbyclient'));

@@ -65,7 +65,7 @@ export async function verifyLearningQuizRetry(page, url, expect, engine, release
       await resume.click();
       await expect(page.getByRole('alert')).toContainText('所选材料已变化');
       assert.equal((await read()).turns.length, 0);
-      const draftKey = ['zhibu.draft', id, path.id, oid, 'quiz-session', questionId].join('.');
+      const draftKey = ['studyroute.draft', id, path.id, oid, 'quiz-session', questionId].join('.');
       assert.equal(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)).pending, draftKey), null);
       await notesBox.check();
       originalVersions[supplement.id] = current.version;

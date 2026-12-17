@@ -633,7 +633,7 @@ def main() -> int:
         "cases": [],
     }
     try:
-        with TemporaryDirectory(prefix="zhibu-chat-") as folder:
+        with TemporaryDirectory(prefix="study-route-chat-") as folder:
             run_suite(Path(folder), data, wire, model, key, report, args.show_answers)
     except Exception as exc:
         report["stopped"] = type(exc).__name__

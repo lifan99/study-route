@@ -26,7 +26,7 @@ def command(operation, folder, archive):
 
 def database(folder):
     folder.mkdir()
-    conn = sqlite3.connect(folder / "zhibu.sqlite3")
+    conn = sqlite3.connect(folder / "study-route.sqlite3")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA wal_autocheckpoint=0")
     conn.execute("CREATE TABLE material_versions(material_id TEXT, version TEXT, pages INTEGER)")
@@ -49,7 +49,7 @@ def test_backup_restores_committed_wal_and_referenced_material_to_empty_folder(t
     conn, relative = database(source)
     archive = tmp_path / "copy.zip"
     try:
-        assert (source / "zhibu.sqlite3-wal").stat().st_size > 0
+        assert (source / "study-route.sqlite3-wal").stat().st_size > 0
         (source / ".env").write_text("private environment")
         material_id = "1" * 32
         newer_bytes = b"%PDF-1.4 updated material"
@@ -70,7 +70,7 @@ def test_backup_restores_committed_wal_and_referenced_material_to_empty_folder(t
     target.mkdir()
     restored = command("restore", target, archive)
     assert restored.returncode == 0, restored.stderr
-    with sqlite3.connect(target / "zhibu.sqlite3") as reopened:
+    with sqlite3.connect(target / "study-route.sqlite3") as reopened:
         assert reopened.execute("SELECT body FROM notes").fetchall() == [("学生首次解释",)]
     assert (target / relative).read_bytes() == (source / relative).read_bytes()
     assert (target / newer.relative_to(source)).read_bytes() == newer_bytes
@@ -147,7 +147,7 @@ def test_mixed_originals_and_historical_versions_survive_backup(tmp_path):
         ("定义.txt", "定义 黑曜石"),
     ]
     versions = []
-    with closing(sqlite3.connect(source / "zhibu.sqlite3")) as conn, conn:
+    with closing(sqlite3.connect(source / "study-route.sqlite3")) as conn, conn:
         conn.row_factory = sqlite3.Row
         library.init_db(conn)
         for filename, body in samples:
@@ -159,7 +159,7 @@ def test_mixed_originals_and_historical_versions_survive_backup(tmp_path):
     assert exported.returncode == 0, exported.stderr
     restored = command("restore", target, archive)
     assert restored.returncode == 0, restored.stderr
-    with closing(sqlite3.connect(target / "zhibu.sqlite3")) as conn:
+    with closing(sqlite3.connect(target / "study-route.sqlite3")) as conn:
         conn.row_factory = sqlite3.Row
         for edition, raw in versions:
             path = library.resolve_original(conn, target, "p", edition["id"], edition["version"])

@@ -10,7 +10,7 @@
 
 ```bash
 source .venv/bin/activate
-unset ZHIBU_LIVE_MODEL_TEST
+unset STUDYROUTE_LIVE_MODEL_TEST
 python --version
 node --version
 python -c 'import sqlite3, rag_tool, study_route'
@@ -79,5 +79,5 @@ make check-web
 `make check-evals` 会先构建页面，并检查四组对照确实执行。
 
 **`make acceptance` 会启用真实模型测试，可能收费。**
-它设置 `ZHIBU_LIVE_MODEL_TEST=1` 并运行真实教学场景。只有获得相应授权、
+它设置 `STUDYROUTE_LIVE_MODEL_TEST=1` 并运行真实教学场景。只有获得相应授权、
 核对接收方和费用上限后才运行。它与聊天的[标准题组](../evals/README.md)分开。

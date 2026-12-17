@@ -341,9 +341,7 @@ class OpenAICompatibleModel:
         self._transport = transport
         self._reasoning_effort = reasoning_effort
         self.configured = False
-        self.status = (
-            "尚未配置教学模型。请设置 ZHIBU_MODEL_BASE_URL 和 ZHIBU_MODEL，再重新启动服务。"
-        )
+        self.status = "尚未配置教学模型。请设置 STUDYROUTE_MODEL_BASE_URL 和 STUDYROUTE_MODEL，再重新启动服务。"
         if base_url and model:
             try:
                 check_endpoint(base_url)
@@ -546,7 +544,7 @@ class OpenAICompatibleModel:
 
 
 def configured_model() -> TutorModel:
-    if manifest := os.environ.get("ZHIBU_MODEL_ROUTES"):
+    if manifest := os.environ.get("STUDYROUTE_MODEL_ROUTES"):
         from pathlib import Path
 
         from .routing import load
@@ -556,7 +554,7 @@ def configured_model() -> TutorModel:
         except (ValueError, OSError) as exc:
             raise ValueError("显式任务配置不可读或无效") from exc
     return OpenAICompatibleModel(
-        base_url=os.getenv("ZHIBU_MODEL_BASE_URL", "").strip(),
-        model=os.getenv("ZHIBU_MODEL", "").strip(),
-        api_key=os.getenv("ZHIBU_MODEL_API_KEY", "").strip(),
+        base_url=os.getenv("STUDYROUTE_MODEL_BASE_URL", "").strip(),
+        model=os.getenv("STUDYROUTE_MODEL", "").strip(),
+        api_key=os.getenv("STUDYROUTE_MODEL_API_KEY", "").strip(),
     )

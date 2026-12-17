@@ -134,8 +134,8 @@ test('旧版交接标记在刷新后保留，选另一活动后读取其当前�
   });
   await page.addInitScript(() => {
     if (!sessionStorage.getItem('legacy-seeded')) {
-      sessionStorage.setItem('zhibu.activity.current.p', '旧报告');
-      sessionStorage.setItem('zhibu.activity.revision.p', '2');
+      sessionStorage.setItem('studyroute.activity.current.p', '旧报告');
+      sessionStorage.setItem('studyroute.activity.revision.p', '2');
       sessionStorage.setItem('legacy-seeded', '1');
     }
   });

@@ -144,8 +144,8 @@ def test_open_and_observe_only_actual_evidence(tmp_path, case, monkeypatch):
 @pytest.mark.parametrize("which", ["library", "legacy"])
 def test_managed_folder_cannot_be_bound_as_source(tmp_path, monkeypatch, which):
     pid, lid, _ = setup_library(tmp_path)
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "1")
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", str(tmp_path))
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDERS", "1")
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDER_ROOTS", str(tmp_path))
     folder = tmp_path / "materials"
     with closing(connect(tmp_path)) as db, db, pytest.raises(PermissionError):
         if which == "library":

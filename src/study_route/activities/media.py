@@ -51,7 +51,7 @@ class Dialogue(BaseModel):
 
 def _font(size: int):
     for path in (
-        os.environ.get("ZHIBU_DIAGRAM_FONT"),
+        os.environ.get("STUDYROUTE_DIAGRAM_FONT"),
         "msyh.ttc",
         "NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",

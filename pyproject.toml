@@ -20,8 +20,8 @@ dependencies = [
 dev = ["pytest>=8,<10", "ruff>=0.11,<1", "reportlab>=4,<6", "httpx2<3"]
 
 [project.scripts]
-zhibu-study = "study_route.app:main"
-zhibu-replay = "study_route.replay:main"
+study-route = "study_route.app:main"
+study-route-replay = "study_route.replay:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

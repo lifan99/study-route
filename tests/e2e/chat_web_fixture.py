@@ -26,7 +26,7 @@ def plan(packet):
 
 
 if __name__ == "__main__":
-    os.environ["ZHIBU_SEARXNG_URL"] = sys.argv[2]
+    os.environ["STUDYROUTE_SEARXNG_URL"] = sys.argv[2]
     gateway = replace(
         counting_gateway("fixture", [], NativeResponder(plan), {"local": 0}),
         all_model_projects=True,

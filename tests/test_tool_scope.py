@@ -20,9 +20,9 @@ from study_route.source_library import selection
 
 def test_demo_is_read_only(tmp_path, monkeypatch):
     pid, _, _ = setup(tmp_path, None)
-    monkeypatch.setenv("ZHIBU_SHARED_DEMO", "1")
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "1")
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", str(tmp_path))
+    monkeypatch.setenv("STUDYROUTE_SHARED_DEMO", "1")
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDERS", "1")
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDER_ROOTS", str(tmp_path))
     with TestClient(create_app(tmp_path, research_sources={}), base_url=BASE) as api:
         projects = api.get("/api/projects").raise_for_status().json()
         assert pid not in str(projects) and "共享样例" in str(projects)

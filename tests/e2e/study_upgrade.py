@@ -10,6 +10,10 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
+from study_route.backup import migrate_database
+from study_route.db import DATABASE
+from study_route.legacy_names import LEGACY_DATABASE
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -69,6 +73,9 @@ print(json.dumps(rows))"""
     (root / "receipts.json").write_text(json.dumps(fixtures, ensure_ascii=False))
     upgraded = root / "upgraded"
     shutil.copytree(sample, upgraded)
+    renamed = (upgraded / LEGACY_DATABASE).is_file()
+    if renamed:
+        migrate_database(upgraded)
     compare = """from pathlib import Path
 import json, sys
 from test_app import api
@@ -114,6 +121,8 @@ print(json.dumps({'state':'queued','engine_version':2}))"""
     # Probe the actual old reader only on a disposable copy of the upgraded file.
     downgrade = root / "old-reader-on-upgraded-copy"
     shutil.copytree(upgraded, downgrade)
+    if renamed:
+        (downgrade / DATABASE).rename(downgrade / LEGACY_DATABASE)
     old_read = """from pathlib import Path
 import json,sys
 from test_app import api
@@ -126,7 +135,7 @@ with api(root,Tutor()) as c:
     restored = root / "restored-pre-upgrade"
     shutil.copytree(sample, restored)
     assert run(old, compare, restored) == {"identical": 3}
-    with closing(sqlite3.connect(upgraded / "zhibu.sqlite3")) as db:
+    with closing(sqlite3.connect(upgraded / DATABASE)) as db:
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
     print(

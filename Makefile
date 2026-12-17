@@ -25,7 +25,7 @@ e2e: check-web
 	node tests/e2e/general_tools.mjs
 
 .PHONY: acceptance
-acceptance: export ZHIBU_LIVE_MODEL_TEST := 1
+acceptance: export STUDYROUTE_LIVE_MODEL_TEST := 1
 acceptance: check e2e
 	node tests/e2e/run_browser.mjs --real-model
 	node tests/e2e/run_browser.mjs --real-model --missing-source

@@ -56,7 +56,7 @@ def test_source_preview_only_in_its_project(tmp_path):
 
 
 def test_unconfigured_model_preserves_the_submission(tmp_path, monkeypatch):
-    for key in ("ZHIBU_MODEL", "ZHIBU_MODEL_API_KEY", "ZHIBU_MODEL_BASE_URL"):
+    for key in ("STUDYROUTE_MODEL", "STUDYROUTE_MODEL_API_KEY", "STUDYROUTE_MODEL_BASE_URL"):
         monkeypatch.delenv(key, raising=False)
     with api(tmp_path) as client:
         assert not client.get("/api/status").json()["model_configured"]
@@ -90,7 +90,7 @@ def test_other_websites_cannot_write_to_local_workspace(tmp_path, headers):
 
 
 def test_submission_keeps_the_students_exact_original_before_model_failure(tmp_path, monkeypatch):
-    for key in ("ZHIBU_MODEL", "ZHIBU_MODEL_API_KEY", "ZHIBU_MODEL_BASE_URL"):
+    for key in ("STUDYROUTE_MODEL", "STUDYROUTE_MODEL_API_KEY", "STUDYROUTE_MODEL_BASE_URL"):
         monkeypatch.delenv(key, raising=False)
     with api(tmp_path) as client:
         pid = project(client)

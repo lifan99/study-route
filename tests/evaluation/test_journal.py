@@ -184,7 +184,7 @@ def test_never_adopt_unmarked_nonempty_root(root, manifest):
 
 def test_reject_unsafe_roots(tmp_path, manifest, monkeypatch):
     (tmp_path / "alias").symlink_to(tmp_path)
-    monkeypatch.setenv("ZHIBU_DATA_DIR", str(tmp_path / "personal"))
+    monkeypatch.setenv("STUDYROUTE_DATA_DIR", str(tmp_path / "personal"))
     for path in (
         tmp_path / "alias" / "test",
         tmp_path / "personal" / "nested",

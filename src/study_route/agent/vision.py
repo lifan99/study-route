@@ -27,17 +27,17 @@ class Vision:
 
 
 def configured(root):
-    name = os.getenv("ZHIBU_VISION_MODEL", "").strip()
-    url = os.getenv("ZHIBU_VISION_MODEL_BASE_URL", "").strip()
+    name = os.getenv("STUDYROUTE_VISION_MODEL", "").strip()
+    url = os.getenv("STUDYROUTE_VISION_MODEL_BASE_URL", "").strip()
     aux = None
     if name and endpoint_identity(url):
         aux = ModelGateway(
             enabled=True,
             base_url=url,
             model=name,
-            api_key=os.getenv("ZHIBU_VISION_MODEL_API_KEY", ""),
+            api_key=os.getenv("STUDYROUTE_VISION_MODEL_API_KEY", ""),
         )
-    return Vision(root, os.getenv("ZHIBU_CHAT_MODEL_VISION") == "1", aux)
+    return Vision(root, os.getenv("STUDYROUTE_CHAT_MODEL_VISION") == "1", aux)
 
 
 def route(main_can_see, configured, enabled):

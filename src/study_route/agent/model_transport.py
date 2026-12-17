@@ -127,7 +127,7 @@ def for_request(
     # evaluation. Preserve the existing environment policy of legacy callers.
     proxy = None
     if transport is None:
-        if not local and (value := os.getenv("ZHIBU_MODEL_PROXY")):
+        if not local and (value := os.getenv("STUDYROUTE_MODEL_PROXY")):
             proxy = local_proxy(value)
         elif trust_env is not False and not local:
             return None

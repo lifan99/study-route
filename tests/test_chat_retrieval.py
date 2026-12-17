@@ -149,10 +149,10 @@ def test_answer_to_clarification_remains_searchable_after_a_long_initial_prompt(
 
 
 def test_rebuild_leaves_stale_postings_out_and_archive_blocks_a_queued_run(tmp_path, monkeypatch):
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "1")
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDERS", "1")
     external = tmp_path / "source"
     external.mkdir()
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", str(external))
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDER_ROOTS", str(external))
     tmp_path = tmp_path / "instance"
     tmp_path.mkdir()
     from test_app import api
@@ -206,10 +206,10 @@ def test_rebuild_leaves_stale_postings_out_and_archive_blocks_a_queued_run(tmp_p
 
 @pytest.mark.parametrize("resource", ["material", "attachment", "memory"])
 def test_revocation_after_lookup_prevents_the_next_model_send(tmp_path, monkeypatch, resource):
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "1")
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDERS", "1")
     external = tmp_path / "source"
     external.mkdir()
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", str(external))
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDER_ROOTS", str(external))
     tmp_path = tmp_path / "instance"
     tmp_path.mkdir()
     from study_route.agent.chat_model import ChatModelGateway

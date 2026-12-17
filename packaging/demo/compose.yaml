@@ -9,8 +9,8 @@ services:
     ports:
       - "127.0.0.1:${STUDYROUTE_DEMO_PORT:-18787}:8787"
     environment:
-      ZHIBU_SHARED_DEMO: "1"
-      ZHIBU_LOCAL_FOLDERS: "0"
+      STUDYROUTE_SHARED_DEMO: "1"
+      STUDYROUTE_LOCAL_FOLDERS: "0"
     read_only: true
     tmpfs:
       - /tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777

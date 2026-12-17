@@ -4,6 +4,7 @@ import json
 import sqlite3
 from uuid import NAMESPACE_URL, uuid5
 
+from study_route.legacy_names import ID_NAMESPACE
 from study_route.materials import formats, library
 
 from .basis import issued_passages
@@ -19,7 +20,7 @@ def initial_prompt(goal: str) -> str:
 
 
 def _id(parent_id: str, kind: str, origin: str | None = None) -> str:
-    return uuid5(NAMESPACE_URL, json.dumps(["zhibu", parent_id, kind, origin])).hex
+    return uuid5(NAMESPACE_URL, json.dumps([ID_NAMESPACE, parent_id, kind, origin])).hex
 
 
 def initialize_project(conn: sqlite3.Connection, project: dict) -> None:

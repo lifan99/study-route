@@ -172,11 +172,11 @@ def test_configured_search_adapters_use_only_controlled_responses(monkeypatch):
     monkeypatch.setattr(
         research.httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(reply), **kw)
     )
-    monkeypatch.delenv("ZHIBU_SEARXNG_URL", raising=False)
-    monkeypatch.delenv("ZHIBU_ARXIV_ENABLED", raising=False)
+    monkeypatch.delenv("STUDYROUTE_SEARXNG_URL", raising=False)
+    monkeypatch.delenv("STUDYROUTE_ARXIV_ENABLED", raising=False)
     assert research.configured_sources() == {}
-    monkeypatch.setenv("ZHIBU_SEARXNG_URL", "https://papers.example")
-    monkeypatch.setenv("ZHIBU_ARXIV_ENABLED", "1")
+    monkeypatch.setenv("STUDYROUTE_SEARXNG_URL", "https://papers.example")
+    monkeypatch.setenv("STUDYROUTE_ARXIV_ENABLED", "1")
     providers = research.configured_sources()
     assert providers["web"]("test")[0]["text"] == "source excerpt"
     assert providers["papers"]("test")[0]["url"] == "https://arxiv.org/abs/test"

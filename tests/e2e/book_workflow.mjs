@@ -10,13 +10,13 @@ import {fileURLToPath} from 'node:url';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const {chromium, expect} = createRequire(join(repo, 'web/package.json'))('@playwright/test');
-const data = await mkdtemp(join(tmpdir(), 'zhibu-book-'));
+const data = await mkdtemp(join(tmpdir(), 'study-route-book-'));
 const calls = () => readFile(join(data, 'chapter-calls'), 'utf8')
   .then(txt => txt.trim().split('\n'), e => e.code === 'ENOENT' ? [] : Promise.reject(e));
-const server = spawn(process.env.ZHIBU_PYTHON || join(repo, '.venv/bin/python'),
+const server = spawn(process.env.STUDYROUTE_PYTHON || join(repo, '.venv/bin/python'),
   ['-B', join(repo, 'tests/e2e/book_fixture.py'), data], {
     cwd: repo,
-    env: {...process.env, PYTHONPATH: join(repo, 'src'), ZHIBU_WEB_DIR: join(repo, 'web/dist')},
+    env: {...process.env, PYTHONPATH: join(repo, 'src'), STUDYROUTE_WEB_DIR: join(repo, 'web/dist')},
     stdio: ['ignore', 'pipe', 'inherit'],
   });
 const closed = once(server, 'exit');

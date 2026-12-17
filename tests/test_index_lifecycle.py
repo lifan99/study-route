@@ -20,8 +20,8 @@ def test_rebuilding_and_reactivating_cached_edition_restores_fts(tmp_path):
 
 
 def test_due_poll_and_archive_preserve_history(tmp_path, monkeypatch):
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "1")
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", str(tmp_path))
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDERS", "1")
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDER_ROOTS", str(tmp_path))
     root = tmp_path / "app"
     folder = tmp_path / "source"
     folder.mkdir()

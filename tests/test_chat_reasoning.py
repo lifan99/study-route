@@ -191,11 +191,11 @@ def test_launch_opt_in_installs_chat_gateway_only_for_selected_projects(tmp_path
                 assert bool(chat.get("reasoning_efforts")) is supported
             assert submit(api, other, reasoning_effort="high").status_code == 403
 
-    monkeypatch.setenv("ZHIBU_CHAT_MODEL_API_KEY", "synthetic")
-    monkeypatch.delenv("ZHIBU_CHAT_MODEL", raising=False)
-    monkeypatch.delenv("ZHIBU_CHAT_MODEL_BASE_URL", raising=False)
+    monkeypatch.setenv("STUDYROUTE_CHAT_MODEL_API_KEY", "synthetic")
+    monkeypatch.delenv("STUDYROUTE_CHAT_MODEL", raising=False)
+    monkeypatch.delenv("STUDYROUTE_CHAT_MODEL_BASE_URL", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path.parent / (tmp_path.name + "-home")))
     monkeypatch.setattr(entry, "default_data_dir", lambda: tmp_path)
     monkeypatch.setattr(uvicorn, "run", inspect)
-    monkeypatch.setattr(sys, "argv", ["zhibu-study", "--chat-v2-project", selected])
+    monkeypatch.setattr(sys, "argv", ["study-route", "--chat-v2-project", selected])
     entry.main()

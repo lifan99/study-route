@@ -26,8 +26,8 @@ from study_route.tracing.store import TraceStore
 @pytest.fixture(autouse=True)
 def private_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("ZHIBU_DATA_DIR", str(tmp_path / "workspace"))
-    monkeypatch.delenv("ZHIBU_SHARED_DEMO", raising=False)
+    monkeypatch.setenv("STUDYROUTE_DATA_DIR", str(tmp_path / "workspace"))
+    monkeypatch.delenv("STUDYROUTE_SHARED_DEMO", raising=False)
 
 
 def test_selection_history_restart_retention_and_clear(tmp_path):
@@ -167,7 +167,7 @@ def test_embedded_demo_and_redirected_cli(tmp_path, monkeypatch):
         finish(c, base(pid), submit(c, base(pid), "embedded"))
     directory = Path.home() / ".local/state/study-route/traces"
     assert not directory.exists()
-    monkeypatch.setattr(sys, "argv", ["zhibu-study", "--trace-console"])
+    monkeypatch.setattr(sys, "argv", ["study-route", "--trace-console"])
 
     def inspect(application, **kwargs):
         with TestClient(application, base_url=BASE) as client:
@@ -175,10 +175,10 @@ def test_embedded_demo_and_redirected_cli(tmp_path, monkeypatch):
             assert not any("trace" in path for path in application.openapi()["paths"])
 
     monkeypatch.setattr(uvicorn, "run", inspect)
-    monkeypatch.setenv("ZHIBU_SHARED_DEMO", "1")
+    monkeypatch.setenv("STUDYROUTE_SHARED_DEMO", "1")
     app.main()
     assert not directory.exists()
-    monkeypatch.delenv("ZHIBU_SHARED_DEMO")
+    monkeypatch.delenv("STUDYROUTE_SHARED_DEMO")
     app.main()
     assert len(list(directory.glob("*/trace.sqlite3"))) == 1
 
@@ -338,11 +338,11 @@ def test_cli_terminal_and_redirected_input(tmp_path, monkeypatch, request, inter
 
     url, packets, _ = request.getfixturevalue("local_model")
     pid, _, _ = setup(tmp_path / "workspace", None)
-    monkeypatch.setenv("ZHIBU_CHAT_MODEL_BASE_URL", url + "/v1")
-    monkeypatch.setenv("ZHIBU_CHAT_MODEL", "fixture")
-    monkeypatch.setenv("ZHIBU_CHAT_MODEL_API_KEY", "SECRET_CANARY")
+    monkeypatch.setenv("STUDYROUTE_CHAT_MODEL_BASE_URL", url + "/v1")
+    monkeypatch.setenv("STUDYROUTE_CHAT_MODEL", "fixture")
+    monkeypatch.setenv("STUDYROUTE_CHAT_MODEL_API_KEY", "SECRET_CANARY")
     monkeypatch.setattr(
-        sys, "argv", ["zhibu-study", "--trace-console", "--chat-model-all-projects"]
+        sys, "argv", ["study-route", "--trace-console", "--chat-model-all-projects"]
     )
 
     with ExitStack() as stack:

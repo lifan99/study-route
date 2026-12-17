@@ -33,7 +33,7 @@ def test_one_native_entry_and_legacy_reads(tmp_path, monkeypatch, prior_chat_dat
 
     monkeypatch.setattr(app, "TurnService", capture)
     monkeypatch.setattr(sys, "argv", ["study-route"])
-    monkeypatch.setenv("ZHIBU_DATA_DIR", str(tmp_path / "cli"))
+    monkeypatch.setenv("STUDYROUTE_DATA_DIR", str(tmp_path / "cli"))
     monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: None)
     app.create_app(tmp_path / "default", research_sources={})
     app.main()
@@ -74,7 +74,7 @@ def test_restore_snapshot_in_isolation(tmp_path, prior_chat_database):  # noqa: 
     def digest(path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    before = tmp_path / "zhibu.sqlite3"
+    before = tmp_path / "study-route.sqlite3"
     original = digest(before)
     switched = tmp_path / "switched"
     restored = tmp_path / "restored"

@@ -22,8 +22,8 @@ def test_manual_sync_is_upsert_only_and_demo_cannot_read_host(tmp_path, monkeypa
     outside = tmp_path / "secret.txt"
     outside.write_text("secret")
     (source / "link.txt").symlink_to(outside)
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "1")
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", str(source))
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDERS", "1")
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDER_ROOTS", str(source))
     with TestClient(create_app(root), base_url="http://127.0.0.1") as client:
         lid = client.post("/api/source-libraries", json={"name": "biography"}).json()["id"]
         base = f"/api/source-libraries/{lid}"
@@ -45,7 +45,7 @@ def test_manual_sync_is_upsert_only_and_demo_cannot_read_host(tmp_path, monkeypa
         with closing(connect(root)) as db, db:
             pid = catalog.home(db)
             sid = sync.register(db, pid, "folder", str(source), 60)
-        monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "0")
+        monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDERS", "0")
         opened = []
         original = Path.open
 

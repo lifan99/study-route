@@ -78,7 +78,7 @@ export async function request<T>(url: string, options?: RequestInit): Promise<T>
 export async function checkedResponse(url: string, options?: RequestInit) {
   let response: Response;
   try { response = await fetch(url, options); }
-  catch { throw new Error('连接中断。请确认知步正在运行后重试。'); }
+  catch { throw new Error('连接中断。请确认 StudyRoute 正在运行后重试。'); }
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     const detail = typeof body.detail === 'string' ? body.detail : '请求未完成，请重试。';

@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const {chromium, expect} = createRequire(join(repo, 'web/package.json'))('@playwright/test');
-const data = await mkdtemp(join(tmpdir(), 'zhibu-chat-process-'));
+const data = await mkdtemp(join(tmpdir(), 'study-route-chat-process-'));
 const note = '月标规程记载：纸轮的部件号是青七。';
 const question = '根据规程补查：纸轮编号和工时是什么？';
 const hash = (pid, session) => '/#/projects/' + pid + '/chat?session=' + session;
@@ -20,9 +20,9 @@ let browser;
 let active;
 
 async function open(revoked = false) {
-  const server = spawn(process.env.ZHIBU_PYTHON || join(repo, '.venv/bin/python'),
+  const server = spawn(process.env.STUDYROUTE_PYTHON || join(repo, '.venv/bin/python'),
     [join(repo, 'tests/e2e/chat_process_server.py'), data, ...(revoked ? ['--revoked'] : [])],
-    {cwd: repo, env: {...process.env, ZHIBU_WEB_DIR: join(repo, 'web/dist'),
+    {cwd: repo, env: {...process.env, STUDYROUTE_WEB_DIR: join(repo, 'web/dist'),
       PYTHONPATH: [join(repo, 'src'), join(repo,'tests'), repo, join(repo, 'packages/rag-tool/src')].join(delimiter)},
     stdio: ['pipe', 'pipe', 'inherit']});
   const closed = once(server, 'exit');

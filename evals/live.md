@@ -50,7 +50,7 @@ SMOKE 使用 `v1`、`primary/answer` 和空的 `refs`。
 
 需要代理时，在私有配置顶层指定 `model_proxy`，例如 `http://127.0.0.1:7890`。
 仅适用于远程 HTTPS 实测线路，要求无凭据的本机 HTTP 代理。
-评测不继承产品的 `ZHIBU_MODEL_PROXY`。预检里的 `model_connection` 显示连接方式。
+评测不继承产品的 `STUDYROUTE_MODEL_PROXY`。预检里的 `model_connection` 显示连接方式。
 续测时不能更换代理。
 
 ## 预检预算和接收方

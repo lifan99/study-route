@@ -16,7 +16,7 @@ def write_pdf(path: Path, pages: list[tuple[str, list[str]]]) -> None:
         doc.setFont("STSong-Light", 14)
         for index, paragraph in enumerate(paragraphs):
             doc.drawString(55, 680 - 33 * index, paragraph)
-        doc.drawString(55, 63, f"知步自编学习材料    {number}")
+        doc.drawString(55, 63, f"StudyRoute自编学习材料    {number}")
         doc.showPage()
     doc.save()
 

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { migrateStorage } from '../src/migrateStorage.ts';
 import {
   acceptChatReceipt, clearChatSubmission, listChatSubmissions, startChatSubmission,
 } from '../src/study/chatSubmission.ts';
@@ -49,7 +50,7 @@ test('旧回执不能覆盖新的发送，且不同项目和会话的发送不�
   clearChatSubmission(saved, 'one', old);
   assert.deepEqual(listChatSubmissions(saved, 'one').map(record => record.id), [otherSession.id, fresh.id]);
   assert.deepEqual(listChatSubmissions(saved, 'two').map(record => record.id), [otherProject.id]);
-  saved.setItem('zhibu.chat.submission:one:malformed', '{');
+  saved.setItem('studyroute.chat.submission:one:malformed', '{');
   assert.equal(listChatSubmissions(saved, 'one').length, 2);
 });
 
@@ -60,4 +61,35 @@ test('旧活动没有会话编号时，恢复仍保留它原来的请求格式',
   assert.equal(sent.sessionId, 'tab-session');
   assert.equal(sent.body.session_id, null);
   assert.deepEqual(listChatSubmissions(saved, 'project'), [sent]);
+});
+
+// An in-flight request must still point at its original receipt after an upgrade.
+test('迁移草稿和聊天回执时保留请求编号，不覆盖新草稿', () => {
+  const saved = storage();
+  const old = 'zhibu.';
+  const original = {id: 'sent', sessionId: 'lesson', body};
+  saved.setItem(old + 'chat.submission:one:lesson', JSON.stringify(original));
+  saved.setItem(old + 'draft.one', '旧草稿');
+  saved.setItem('studyroute.draft.one', '新草稿');
+  saved.setItem(old + 'other.app', '无关');
+  saved.setItem('unrelated', 'unchanged');
+  migrateStorage(saved);
+  assert.deepEqual(listChatSubmissions(saved, 'one'), [original]);
+  assert.equal(saved.getItem('studyroute.draft.one'), '新草稿');
+  assert.equal(saved.getItem('studyroute.recovery.draft.one'), '旧草稿');
+  assert.equal(saved.getItem(old + 'other.app'), '无关');
+  assert.equal(saved.getItem('unrelated'), 'unchanged');
+  saved.removeItem('studyroute.draft.one');
+  migrateStorage(saved);
+  assert.equal(saved.getItem('studyroute.draft.one'), null);
+  assert.equal(saved.getItem(old + 'chat.submission:one:lesson'), null);
+});
+
+test('浏览器存储空间不足时不删除原草稿', () => {
+  const saved = storage();
+  const key = 'zhibu.draft.one';
+  saved.setItem(key, '草稿');
+  saved.setItem = () => { throw new Error('quota'); };
+  assert.throws(() => migrateStorage(saved), /quota/);
+  assert.equal(saved.getItem(key), '草稿');
 });

@@ -12,8 +12,8 @@ from study_route.materials import library
 
 @pytest.mark.parametrize("kind", ["folder", "github", "web"])
 def test_sync_publishes_complete_snapshot_and_retires_deleted_hits(tmp_path, monkeypatch, kind):
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDERS", "1")
-    monkeypatch.setenv("ZHIBU_LOCAL_FOLDER_ROOTS", str(tmp_path))
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDERS", "1")
+    monkeypatch.setenv("STUDYROUTE_LOCAL_FOLDER_ROOTS", str(tmp_path))
     from study_route.materials import sync
 
     root = tmp_path / "study"

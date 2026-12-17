@@ -183,7 +183,9 @@ def main():
     assert Path(sys.executable).samefile(package / "runtime" / "python.exe"), (
         "请使用此发行包的内嵌 Python"
     )
-    assert Path(app.__file__).resolve().is_relative_to(package / "app"), "需加载本次发行包内的知步"
+    assert Path(app.__file__).resolve().is_relative_to(package / "app"), (
+        "需加载本次发行包内的 StudyRoute"
+    )
     with tempfile.TemporaryDirectory() as temp:
         provider = OfflineProvider()
         with serve(Path(temp), provider) as client:

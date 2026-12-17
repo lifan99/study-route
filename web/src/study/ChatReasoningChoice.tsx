@@ -29,7 +29,7 @@ export function ChatReasoningChoice({ label, options, value, onChange }: {
 }
 
 export function reasoningKey(projectId: string, session: string): string {
-  return 'zhibu.chat.reasoning.' + JSON.stringify([projectId, session]);
+  return 'studyroute.chat.reasoning.' + JSON.stringify([projectId, session]);
 }
 
 export function supportedReasoning(options: readonly ReasoningEffort[], value: string | null): ReasoningChoice {

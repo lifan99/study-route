@@ -41,8 +41,8 @@ CONTENT = "复习导数"
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("ZHIBU_DATA_DIR", str(tmp_path / "synthetic"))
-    monkeypatch.delenv("ZHIBU_SHARED_DEMO", raising=False)
+    monkeypatch.setenv("STUDYROUTE_DATA_DIR", str(tmp_path / "synthetic"))
+    monkeypatch.delenv("STUDYROUTE_SHARED_DEMO", raising=False)
     return tmp_path / "synthetic"
 
 
@@ -141,7 +141,7 @@ def test_clear_wrong_installation_and_tamper_fail_closed(root, isolated, monkeyp
         local(capsys, "draft", marker, code=2)
         marker.write_text(text)
         with monkeypatch.context() as m:
-            m.setenv("ZHIBU_DATA_DIR", str(isolated.parent / "foreign"))
+            m.setenv("STUDYROUTE_DATA_DIR", str(isolated.parent / "foreign"))
             local(capsys, "draft", marker, code=2)
             assert not (isolated.parent / "foreign").exists()
         trace.handle(f"clear {pid} {SESSION}")
@@ -300,7 +300,9 @@ def test_program_verifies_receipts_and_both_versions(root, operations, expected)
     assert result["candidates"] == 2
     assert result["versions"] == {k: 1 + operations.count(k) for k in ("target", "other")}
     assert result["selected"] == list(operations)
-    assert not journal.snapshot()["calls"] and not list(journal.directory.rglob("zhibu.sqlite3"))
+    assert not journal.snapshot()["calls"] and not list(
+        journal.directory.rglob("study-route.sqlite3")
+    )
 
 
 def test_expiration_and_unmarked_or_linked_home(root, isolated, capsys, monkeypatch, tmp_path):

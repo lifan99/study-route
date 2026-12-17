@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
 
+from study_route.db import DATABASE
 from study_route.runtime import ledger
 from study_route.runtime.gateway import Failure
 from study_route.runtime.service import TurnService
@@ -24,7 +25,7 @@ def _snapshot(db, store):
     if own:
         db.execute("BEGIN")
     try:
-        if Path(db.execute("PRAGMA database_list").fetchone()[2]) != store.root / "zhibu.sqlite3":
+        if Path(db.execute("PRAGMA database_list").fetchone()[2]) != store.root / DATABASE:
             raise ValueError("追踪与业务库不匹配")
         yield
     finally:

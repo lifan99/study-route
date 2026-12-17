@@ -52,7 +52,7 @@ def test_old_schema_is_untouched(tmp_path):
     with connect(tmp_path) as db:
         db.execute("create table materials(project_id text not null)")
     db.close()
-    f = tmp_path / "zhibu.sqlite3"
+    f = tmp_path / "study-route.sqlite3"
     before = f.read_bytes()
     with pytest.raises(ValueError, match="新数据目录"):
         create_app(tmp_path)

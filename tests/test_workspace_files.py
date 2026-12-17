@@ -296,7 +296,7 @@ def test_derived_file_loses_agent_access_but_not_local_copy(tmp_path):
 def test_public_demo_cannot_see_or_change_managed_root(tmp_path, monkeypatch):
     pid, _, _ = setup(tmp_path, None)
     fid = seed(tmp_path, pid)
-    monkeypatch.setenv("ZHIBU_SHARED_DEMO", "1")
+    monkeypatch.setenv("STUDYROUTE_SHARED_DEMO", "1")
     with chat_client(tmp_path, base(pid)) as c:
         assert c.get(item(pid, fid)).status_code == 404
         project = c.get("/api/projects").json()[0]["id"]

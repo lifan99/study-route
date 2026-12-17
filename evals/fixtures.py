@@ -128,7 +128,7 @@ def seed(root: Path, case: Case) -> Obj:
         not root.is_absolute()
         or ".." in root.parts
         or root == default_data_dir()
-        or os.getenv("ZHIBU_SHARED_DEMO") == "1"
+        or os.getenv("STUDYROUTE_SHARED_DEMO") == "1"
     ):
         raise ValueError("unsafe synthetic workspace")
     Journal.open(root.parent.parent, root.parent.name)
@@ -141,7 +141,7 @@ def seed(root: Path, case: Case) -> Obj:
 def temporary_fixture(journal: Journal, case: Case):
     """Same seeder, new disposable directory directly under the verified journal."""
     current = Journal.open(journal.directory.parent, journal.batch)
-    if current != journal or os.getenv("ZHIBU_SHARED_DEMO") == "1":
+    if current != journal or os.getenv("STUDYROUTE_SHARED_DEMO") == "1":
         raise ValueError("unsafe synthetic workspace")
     with TemporaryDirectory(dir=current.directory) as tmp:
         root = Path(tmp) / "app"

@@ -384,7 +384,7 @@ def main() -> int:
     }
     current_case = None
     try:
-        with TemporaryDirectory(prefix="zhibu-gateway-") as root:
+        with TemporaryDirectory(prefix="study-route-gateway-") as root:
             for case in data.cases:
                 current_case = case.id
                 result = run_case(

@@ -41,7 +41,7 @@ def decide(url=BASE, **kwargs):
     ],
 )
 def test_invalid_proxy_never_falls_back(monkeypatch, address):
-    monkeypatch.setenv("ZHIBU_MODEL_PROXY", address)
+    monkeypatch.setenv("STUDYROUTE_MODEL_PROXY", address)
 
     def forbidden(*args):
         pytest.fail("invalid proxy must not send")
@@ -78,14 +78,14 @@ def test_pool_is_scoped_and_does_not_share_client_cookies(monkeypatch):
 
     monkeypatch.setattr(httpx.HTTPTransport, "__exit__", finish_pool)
     monkeypatch.setenv("HTTPS_PROXY", "http://example.invalid:8080")
-    monkeypatch.delenv("ZHIBU_MODEL_PROXY", raising=False)
+    monkeypatch.delenv("STUDYROUTE_MODEL_PROXY", raising=False)
     with net.model_connections():
         decide()
         decide()
         assert not closed and sent[0] is sent[1]
         assert sent[0].proxy_url is None
     assert closed == [sent[0]]
-    monkeypatch.setenv("ZHIBU_MODEL_PROXY", PROXY)
+    monkeypatch.setenv("STUDYROUTE_MODEL_PROXY", PROXY)
     with pytest.raises(RuntimeError), net.model_connections():
         decide()
         decide()

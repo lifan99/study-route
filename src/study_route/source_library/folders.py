@@ -11,8 +11,8 @@ from study_route.materials import editions, formats
 
 
 def enabled():
-    return os.getenv("ZHIBU_LOCAL_FOLDERS") == "1" and bool(
-        os.getenv("ZHIBU_LOCAL_FOLDER_ROOTS", "").strip()
+    return os.getenv("STUDYROUTE_LOCAL_FOLDERS") == "1" and bool(
+        os.getenv("STUDYROUTE_LOCAL_FOLDER_ROOTS", "").strip()
     )
 
 
@@ -28,7 +28,7 @@ def checked(folder, *, db=None, root=None):
         raise PermissionError("需要已允许的本机绝对路径")
     roots = [
         Path(r).resolve()
-        for r in os.environ["ZHIBU_LOCAL_FOLDER_ROOTS"].split(os.pathsep)
+        for r in os.environ["STUDYROUTE_LOCAL_FOLDER_ROOTS"].split(os.pathsep)
         if r and Path(r).is_absolute()
     ]
     if not any(path.is_relative_to(r) for r in roots):

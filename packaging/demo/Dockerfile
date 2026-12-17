@@ -20,7 +20,7 @@ WORKDIR /app
 COPY --from=python /opt/venv /opt/venv
 COPY --from=frontend /build/dist /app/web
 ENV PATH="/opt/venv/bin:${PATH}" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
-    HOME=/tmp ZHIBU_WEB_DIR=/app/web ZHIBU_SHARED_DEMO=1 ZHIBU_LOCAL_FOLDERS=0
+    HOME=/tmp STUDYROUTE_WEB_DIR=/app/web STUDYROUTE_SHARED_DEMO=1 STUDYROUTE_LOCAL_FOLDERS=0
 USER 10001:10001
 EXPOSE 8787
 HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \

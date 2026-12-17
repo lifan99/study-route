@@ -55,7 +55,7 @@ python3 packaging/demo/smoke.py --port "$STUDYROUTE_DEMO_PORT"
 | --- | --- |
 | 找不到镜像 | 核对加载输出、标签和 Docker 上下文。不要让离线安装自动拉取 |
 | 容器健康但页面打不开 | 检查宿主机映射、端口占用和浏览器地址。容器内检查不验证宿主机端口 |
-| 能写入、能访问私有工作区或模型已启用 | 停止展示，核对镜像和环境变量。检查 `ZHIBU_SHARED_DEMO=1` 与 `ZHIBU_LOCAL_FOLDERS=0` |
+| 能写入、能访问私有工作区或模型已启用 | 停止展示，核对镜像和环境变量。检查 `STUDYROUTE_SHARED_DEMO=1` 与 `STUDYROUTE_LOCAL_FOLDERS=0` |
 
 ## 从另一台电脑查看
 

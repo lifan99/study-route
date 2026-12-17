@@ -69,7 +69,10 @@ def _drive(service: TurnService, stop: Event) -> None:
                 stop.wait(0.1 if service.capabilities else 1.0)
                 continue
             step = Thread(
-                target=_execute, args=(service, claim, stop), name="zhibu-turn-step", daemon=True
+                target=_execute,
+                args=(service, claim, stop),
+                name="study-route-turn-step",
+                daemon=True,
             )
             active[claim.turn_id] = step
             step.start()
@@ -82,7 +85,9 @@ def _drive(service: TurnService, stop: Event) -> None:
 def running(service: TurnService) -> Iterator[None]:
     """Reap even when admission is closed. Two slots isolate one blocked local step."""
     stop = Event()
-    worker = Thread(target=_drive, args=(service, stop), name="zhibu-turn-worker", daemon=True)
+    worker = Thread(
+        target=_drive, args=(service, stop), name="study-route-turn-worker", daemon=True
+    )
     service.start_instance()
     worker.start()
     try:

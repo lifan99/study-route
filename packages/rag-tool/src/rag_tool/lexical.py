@@ -1,4 +1,4 @@
-"""Chinese search terms shared by the standalone and Zhibu FTS indexes."""
+"""Chinese search terms shared by the standalone and StudyRoute FTS indexes."""
 
 import jieba
 

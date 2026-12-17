@@ -23,7 +23,7 @@ def legacy_root(tmp_path):
     """Use old storage shapes without publishing a binary database or a signing key."""
     seed = tmp_path / "synthetic"
     seed.mkdir()
-    with closing(sqlite3.connect(seed / "zhibu.sqlite3")) as db:
+    with closing(sqlite3.connect(seed / "study-route.sqlite3")) as db:
         db.executescript(FIXTURE.read_text(encoding="utf-8"))
         material_id, version = db.execute(
             "SELECT material_id, version FROM material_versions"

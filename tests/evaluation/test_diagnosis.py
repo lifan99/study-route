@@ -205,7 +205,7 @@ def controls(root, case):
             assert search_pair(app, item, f)["status"] == "skipped"
             v = seal(j, item, key, f)
         assert not select(j.snapshot())
-        db = app.root / "zhibu.sqlite3"
+        db = app.root / "study-route.sqlite3"
         before = db.read_bytes()
         pair = search_pair(app, item, f)
         assert pair["status"] == "compared", pair

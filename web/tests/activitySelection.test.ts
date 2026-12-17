@@ -13,7 +13,7 @@ beforeEach(() => {
 });
 
 test('a prior admission ACK preserves the lost request ID for a newer activity at the same endpoint', async () => {
-  const key = 'zhibu.command./api/projects/p/runs/activity';
+  const key = 'studyroute.command./api/projects/p/runs/activity';
   let deliver!: () => void;
   const older = repeatableRequest(key, { prompt: 'A' }, () => new Promise<void>(resolve => { deliver = resolve; }));
   let lostId = '';
@@ -28,15 +28,15 @@ test('a prior admission ACK preserves the lost request ID for a newer activity a
 });
 
 test('a legacy project bookmark keeps the pinned revision across reloads', () => {
-  sessionStorage.setItem('zhibu.activity.current.p', 'book');
-  sessionStorage.setItem('zhibu.activity.revision.p', '2');
+  sessionStorage.setItem('studyroute.activity.current.p', 'book');
+  sessionStorage.setItem('studyroute.activity.revision.p', '2');
   assert.deepEqual(selectedActivity('p'), { id: 'book', revision: 2 });
   assert.deepEqual(selectedActivity('p'), { id: 'book', revision: 2 });
   assert.equal(selectedActivity('other'), null);
 });
 
 test('a saved chapter request from the previous client retains its id', async () => {
-  const key = 'zhibu.chapter.quiz./old';
+  const key = 'studyroute.chapter.quiz./old';
   const input = [{ chapter: 1 }, { page: 2 }];
   sessionStorage.setItem(key, JSON.stringify({encoded: JSON.stringify(input), id: 'original'}));
   assert.equal(await repeatableRequest(key, input, async id => id, 'encoded'), 'original');
