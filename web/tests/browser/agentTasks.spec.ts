@@ -1191,3 +1191,110 @@ test('T03 返修：工作区文件入口不压住滚动正文，跨断点无字�
   }
   expect(failures).toEqual([]);
 });
+
+
+// --- T03 return-repair 2: wrap the opened workspace-files panel content ---
+
+const filePanelDisclosure = '放入这里的文件可由当前工作区的 Agent 按需读取。必要的文件名和片段会交给当前聊天模型。这里的文件与资料库原件和临时附件分开保存。';
+const filePanelAuthorization = '授权后，本区聊天可按需向该模型发送已授权的资料、工作区文件和记忆，以及历史消息、附件或导入内容。各来源的限制仍然有效。搜索服务、目标网站和独立视觉模型不在此授权范围内。';
+
+for (const [width,height] of [[340,760],[390,844],[1380,880],[560,844],[561,844],[850,844],[851,844],[844,390]] as const) {
+  test(`T03 返修：工作区文件面板在 ${width}×${height} 自然换行且纵向可达`, async ({page}) => {
+    await scenario(page, []);
+    await page.route('**/workspace-files', route => route.fulfill({json:{
+      enabled:true, available:true, revision:4, notice:'', next_cursor:null,
+      files:[{file_id:'one', version:6, path:'课堂/甲区独有.md'}],
+    }}));
+    await page.setViewportSize({width,height});
+    await page.goto(chat);
+    const summary = page.locator('.workspace-files > summary');
+    await expect(summary).toBeVisible();
+    await summary.focus();
+    await page.keyboard.press('Enter');
+    const details = page.locator('.workspace-files');
+    await expect(details).toHaveAttribute('open','');
+    await expect(page.locator('.file-manager')).toBeVisible();
+    await expect(page.getByText('允许发送私有内容',{exact:true})).toBeVisible();
+    await expect(page.getByRole('checkbox', {name:'允许 Agent 使用本区文件'})).toBeEnabled();
+    await settleFrames(page);
+    const layout = await details.evaluate((el: Element) => {
+      const panel = el as HTMLElement;
+      const bounds = panel.getBoundingClientRect();
+      const measure = (target: Element | null | undefined) => {
+        if (!target) return {text:'', missing:0, xMax:0, whiteSpace:''};
+        const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+        const range = document.createRange();
+        let text = '', missing = 0, xMax = 0;
+        while (walker.nextNode()) {
+          const node = walker.currentNode as Text;
+          for (let i=0; i<node.data.length; i++) {
+            range.setStart(node, i); range.setEnd(node, i+1);
+            const rect = range.getBoundingClientRect();
+            text += node.data[i];
+            if (rect.right > bounds.right + 0.5) missing++;
+            xMax = Math.max(xMax, rect.right);
+          }
+        }
+        return {text, missing, xMax, whiteSpace:getComputedStyle(target).whiteSpace};
+      };
+      const disclosure = [...document.querySelectorAll('.file-manager > p')].find(el => el.textContent?.includes('放入这里的文件'));
+      const authorization = [...document.querySelectorAll('.chat-recipient p')].find(el => el.textContent?.includes('授权后'));
+      return {clientWidth:panel.clientWidth, scrollWidth:panel.scrollWidth, right:bounds.right,
+        clientHeight:panel.clientHeight, scrollHeight:panel.scrollHeight,
+        summaryWhiteSpace:getComputedStyle(panel.querySelector('summary')!).whiteSpace,
+        disclosure:measure(disclosure), authorization:measure(authorization)};
+    });
+    expect(layout.clientWidth).toBeGreaterThan(0);
+    expect(layout.scrollWidth).toBeLessThanOrEqual(layout.clientWidth + 1);
+    expect(layout.summaryWhiteSpace).toBe('nowrap');
+    expect(layout.disclosure.text).toBe(filePanelDisclosure);
+    expect(layout.authorization.text).toBe(filePanelAuthorization);
+    expect(layout.disclosure.missing).toBe(0);
+    expect(layout.authorization.missing).toBe(0);
+    expect(layout.disclosure.xMax).toBeLessThanOrEqual(layout.right + 0.5);
+    expect(layout.authorization.xMax).toBeLessThanOrEqual(layout.right + 0.5);
+    expect(layout.disclosure.whiteSpace).toBe('normal');
+    expect(layout.authorization.whiteSpace).toBe('normal');
+    await page.keyboard.press('Tab');
+    expect(await page.evaluate(() => !!document.activeElement?.closest('.file-manager'))).toBe(true);
+    if (layout.scrollHeight > layout.clientHeight + 1) {
+      const box = await details.boundingBox();
+      expect(box).not.toBeNull();
+      await page.mouse.move(box!.x + box!.width / 2, box!.y + Math.min(box!.height - 20, 180));
+      await page.mouse.wheel(0, 900);
+      await expect.poll(() => details.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    }
+    const targets = [
+      page.locator('.chat-recipient p').filter({hasText:'授权后'}),
+      page.locator('.file-controls'),
+      page.locator('.file-upload'),
+      page.locator('.file-location'),
+      page.locator('.workspace-list'),
+    ];
+    for (const target of targets) {
+      await target.scrollIntoViewIfNeeded();
+      await expect(target).toBeVisible();
+      const insidePanel = await target.evaluate(el => {
+        const box = document.querySelector('.workspace-files')!.getBoundingClientRect();
+        const rect = el.getBoundingClientRect();
+        return rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5 &&
+          rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5;
+      });
+      expect(insidePanel).toBe(true);
+    }
+    await summary.click();
+    await expect(details).not.toHaveAttribute('open','');
+    await expect(page.locator('.file-manager')).toHaveCount(0);
+    const closed = await page.evaluate(() => {
+      const entry = document.querySelector('.workspace-top .workspace-files > summary')!.getBoundingClientRect();
+      const topbar = document.querySelector('.workspace-top')!.getBoundingClientRect();
+      const scroll = document.querySelector('.chat-scroll')!.getBoundingClientRect();
+      return {entryBottom:entry.bottom, topbarBottom:topbar.bottom, scrollTop:scroll.top,
+        horizontalOverflow:document.documentElement.scrollWidth > innerWidth};
+    });
+    expect(closed.entryBottom).toBeLessThanOrEqual(closed.topbarBottom + 0.5);
+    expect(closed.scrollTop).toBeGreaterThanOrEqual(closed.entryBottom - 0.5);
+    expect(closed.horizontalOverflow).toBe(false);
+    await expect(page.locator('.chat-scroll .chat-message').first()).toBeVisible();
+  });
+}

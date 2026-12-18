@@ -44,7 +44,6 @@
   margin: 0;
   border: 0;
   font-size: 12px;
-  white-space: nowrap;
 }
 .workspace-top .workspace-files > summary {
   display: inline-flex;
@@ -58,6 +57,7 @@
   font-size: 12px;
   font-weight: 400;
   list-style: none;
+  white-space: nowrap;
 }
 .workspace-top .workspace-files > summary::-webkit-details-marker { display: none; }
 .workspace-top .workspace-files > summary:hover { background: #f1f1ef; color: var(--ink); }
