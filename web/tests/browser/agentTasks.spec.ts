@@ -863,3 +863,19 @@ test('T03 关闭选库不提交未保存选择，刷新后仍是已保存范围'
   expect(puts).toBe(0);
   expect(api.posts).toHaveLength(0);
 });
+
+
+test('T03 打开长会话定位到最新消息', async ({page}) => {
+  await scenario(page, []);
+  await page.setViewportSize({width:375,height:812});
+  await page.goto(chat);
+  await expect(page.getByText('答复 m29',{exact:true})).toBeVisible();
+  const scroll = page.locator('.chat-scroll');
+  await expect.poll(() => scroll.evaluate(element =>
+    element.scrollHeight - element.scrollTop - element.clientHeight)).toBeLessThanOrEqual(2);
+  expect(await page.getByText('答复 m29',{exact:true}).evaluate(element => {
+    const box = document.querySelector('.chat-scroll')!.getBoundingClientRect();
+    const item = element.getBoundingClientRect();
+    return item.top >= box.top && item.bottom <= box.bottom;
+  })).toBe(true);
+});

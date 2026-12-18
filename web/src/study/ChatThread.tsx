@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { ApiError, chatHistoryUrl, message, post, projectUrl, request } from '../api/client';
 import type { ActivityDraft, Material } from '../api/client';
@@ -92,6 +92,9 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   const [generation, setGeneration] = useState(0);
   const refreshes = useRef(new Map<string, symbol>());
   const scope = useRef(0);
+  const scrollBox = useRef<HTMLDivElement>(null);
+  const firstScroll = useRef(false);
+  const scrollOnUpdate = useRef(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const optionsWrap = useRef<HTMLDivElement>(null);
   const optionsButton = useRef<HTMLButtonElement>(null);
@@ -225,6 +228,19 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     if (anchored) document.getElementById('chat-message-' + anchor)?.focus();
   }, [anchor, anchored]);
 
+  useLayoutEffect(() => {
+    if (!history || archivedPage || anchored) return;
+    const box = scrollBox.current;
+    if (!box) return;
+    if (!firstScroll.current) {
+      firstScroll.current = true;
+      box.scrollTop = box.scrollHeight;
+    } else if (scrollOnUpdate.current) {
+      scrollOnUpdate.current = false;
+      box.scrollTop = box.scrollHeight;
+    }
+  }, [history, archivedPage, anchored]);
+
   const refresh = useCallback(async (id: string) => {
     const signal = view.current;
     // A late history read must not replace a newer redaction or a resolved decision.
@@ -298,6 +314,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (sending.current || !canSend || !prompt.trim() || duplicate) return;
+    scrollOnUpdate.current = true;
     const effort = supportedReasoning(options, choice);
     const body: ActivityDraft = {activity: 'chat', ...(memory ? {} : {memory:false}), session_id: session, prompt: prompt.trim(), tools: ['materials'],
       ...(limits && {limits}),
@@ -368,7 +385,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     </> : null;
 
   return <div className={'chat-thread' + (welcome ? ' chat-empty' : '')}>
-    <div className="chat-scroll">
+    <div className="chat-scroll" ref={scrollBox}>
       {welcome ? <div className="chat-welcome-head">
         <ChatScenery />
         <h1>今天想学点什么？</h1>
