@@ -65,7 +65,9 @@ test('从引导学习打开设置并刷新，返回后仍能回到原聊天消�
   await page.getByRole('link', { name: '返回原项目' }).click();
   await expect(page).toHaveURL(url => url.hash === learning);
   await expect(backToChat).toHaveAttribute('href', chat);
-  expect(calls.filter(call => call.path.startsWith('/api/projects/p/chats/'))).toEqual([]);
+  const chatReads = calls.filter(call => call.path.includes('/chats'));
+  expect(chatReads.length).toBeGreaterThan(0);
+  expect(chatReads.every(call => call.method === 'GET' && call.path === '/api/projects/p/chats')).toBe(true);
   await backToChat.click();
   await expect(page).toHaveURL(url => url.hash === chat);
   await expect(page.locator('#chat-message-reply-1')).toBeFocused();
@@ -241,7 +243,8 @@ test('T01 项目菜单可用 Escape 关闭并归还焦点', async ({page}) => {
   await page.setViewportSize({width:390, height:844});
   await fixture(page);
   await page.goto('/#/');
-  const menu = page.getByRole('button', {name:'项目菜单', exact:true});
+  // With the modal rail open the main plane is inert, so target the toggle by its stable control class.
+  const menu = page.locator('.workspace-menu-toggle');
   await menu.click();
   await expect(menu).toHaveAttribute('aria-expanded', 'true');
   await expect(page.locator('#workspace-rail')).toBeVisible();

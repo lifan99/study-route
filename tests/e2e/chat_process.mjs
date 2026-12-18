@@ -41,6 +41,13 @@ try {
   await tab.context().route('**/*', route => new URL(route.request().url()).hostname === '127.0.0.1'
     ? route.continue() : route.abort('blockedbyclient'));
   const button = name => tab.getByRole('button', {name, exact: true});
+  const openOptions = async () => {
+    const trigger = button('本轮选项');
+    if (await trigger.getAttribute('aria-expanded') !== 'true') await trigger.click();
+  };
+  const closeOptions = async () => {
+    if (await button('本轮选项').getAttribute('aria-expanded') === 'true') await button('关闭本轮选项').click();
+  };
   const article = prompt => tab.locator('article[id^="chat-message-"]').filter({has: tab.getByRole('heading', {name: prompt, exact: true})});
   const task = prompt => tab.locator('.task-row').filter({has:tab.getByRole('heading', {name:prompt,exact:true})});
   const process = async prompt => {
@@ -65,12 +72,14 @@ try {
   assert.ok(session);
   const path = hash(pid, session);
   await tab.goto(url + path);
+  await button('会话资料库').click();
   const selected = tab.getByRole('combobox', {name:'选库方式'});
   await selected.selectOption('none');
   const choice = tab.waitForResponse(r => r.url().endsWith('/chat-library-selection/' + session) && r.request().method() === 'PUT');
   await button('保存会话选库').click();
   assert.deepEqual(await (await choice).json(), {mode:'none', library_ids:[]});
   await tab.reload();
+  await button('会话资料库').click();
   await expect(selected).toHaveValue('none');
   // The server accepts the POST, but the browser loses its receipt before refresh.
   const sendUrl = url + '/api/projects/' + pid + '/runs/activity';
@@ -113,12 +122,16 @@ try {
   await expect(article(directPrompt).getByRole('link', {name:'查看学习建议'})).toHaveCount(0);
   await verifyHandoff({tab, url, pid, send, article, expect, cards, learningPath, session});
   await tab.goto(url + path);
+  await openOptions();
   await tab.getByRole('checkbox', {name: '规程.txt', exact: true}).check();
+  await closeOptions();
   await send('零命中');
   await expect(article('零命中').locator('p.verbatim')).toBeVisible({timeout:14000});
   await expect(await process('零命中')).toContainText('首查 · 没有找到资料',{timeout:14000});
 
+  await openOptions();
   await tab.getByRole('checkbox', {name: '规程.txt', exact: true}).check();
+  await closeOptions();
   await send(question);
   assert.deepEqual(submitted.material_ids,[doc.id]);
   await expect(task(question)).toContainText('请指明要核对的合成项目？',{timeout:14000});
@@ -148,7 +161,9 @@ try {
   assert.equal(saved.clarifications.length, 1);
   assert.equal(saved.sources[0].quote, note);
 
+  await openOptions();
   await tab.getByRole('checkbox', {name: '规程.txt', exact: true}).check();
+  await closeOptions();
   await send('沿用刚才核对过的出处');
   await expect(article('沿用刚才核对过的出处').locator('p.verbatim')).toBeVisible({timeout:14000});
   const reused = await process('沿用刚才核对过的出处');
@@ -175,6 +190,7 @@ try {
   const granted = await tab.request.put(url + select, {data:{mode:'selected', library_ids:[lid]}});
   assert.ok(granted.ok());
   await tab.goto(url + hash(pid, sid));
+  await button('会话资料库').click();
   await expect(selected).toHaveValue('selected');
   await send(prompt);
   await expect(article(prompt).locator('aside[aria-label="核验提示"], p.verbatim')).toBeVisible({timeout:20000});

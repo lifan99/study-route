@@ -13,6 +13,7 @@ import { LimitInputs } from './TaskOptions';
 import { useTaskQueue } from './useRunProgress';
 import type { RunPage } from './runProgress';
 import { Icon } from '../ui/Icon';
+import { useViewportPopover } from '../ui/useViewportPopover';
 import { ChatComposer } from './ChatComposer';
 import { WebAccess } from '../settings/WebAccess';
 
@@ -98,7 +99,9 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   const [optionsOpen, setOptionsOpen] = useState(false);
   const optionsWrap = useRef<HTMLDivElement>(null);
   const optionsButton = useRef<HTMLButtonElement>(null);
+  const optionsPanel = useRef<HTMLDivElement>(null);
   const optionsPanelId = useId();
+  const optionsPlacement = useViewportPopover(optionsOpen, optionsPanel, 'right');
   useEffect(() => {
     const onPopover = (event: Event) => {
       if ((event as CustomEvent<string>).detail !== 'options') setOptionsOpen(false);
@@ -446,7 +449,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
               }}>
               <Icon name="tune" size={16} /><span>选项</span>
             </button>
-            {optionsOpen && <div id={optionsPanelId} className="chat-popover chat-options-popover"
+            {optionsOpen && <div ref={optionsPanel} style={optionsPlacement.style} id={optionsPanelId} className="chat-popover chat-options-popover"
               role="group" aria-label="本轮选项">
               <div className="chat-popover-head">
                 <strong>本轮选项</strong>

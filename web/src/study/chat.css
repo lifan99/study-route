@@ -40,18 +40,13 @@
   background: #fff;
   font-size: 13px;
 }
-.chat-home-tools {
-  position: absolute;
-  top: 10px;
-  right: clamp(14px, 3vw, 30px);
-  z-index: 8;
-}
-.chat-home-tools .workspace-files {
+.workspace-top .workspace-files {
   margin: 0;
   border: 0;
   font-size: 12px;
+  white-space: nowrap;
 }
-.chat-home-tools .workspace-files > summary {
+.workspace-top .workspace-files > summary {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -64,13 +59,13 @@
   font-weight: 400;
   list-style: none;
 }
-.chat-home-tools .workspace-files > summary::-webkit-details-marker { display: none; }
-.chat-home-tools .workspace-files > summary:hover { background: #f1f1ef; color: var(--ink); }
-.chat-home-tools .workspace-files > summary svg { margin: 0; width: 16px; height: 16px; }
-.chat-home-tools .workspace-files[open] {
+.workspace-top .workspace-files > summary::-webkit-details-marker { display: none; }
+.workspace-top .workspace-files > summary:hover { background: #f1f1ef; color: var(--ink); }
+.workspace-top .workspace-files > summary svg { margin: 0; width: 16px; height: 16px; }
+.workspace-top .workspace-files[open] {
   position: absolute;
-  top: 0;
-  right: 0;
+  top: calc(100% + 8px);
+  right: 23px;
   width: min(460px, calc(100vw - 28px));
   max-height: calc(100dvh - 150px);
   overflow: auto;
@@ -79,9 +74,9 @@
   border-radius: 14px;
   background: #fff;
   box-shadow: 0 16px 44px #1e293b1a, 0 2px 6px #1e293b0a;
-  z-index: 20;
+  z-index: 30;
 }
-.chat-home-tools .workspace-files[open] > summary {
+.workspace-top .workspace-files[open] > summary {
   margin-bottom: 4px;
   background: #f4f4f2;
   color: var(--ink);
@@ -529,7 +524,7 @@
 .chat-options-popover small { color: var(--muted); font-size: 11px; line-height: 1.6; }
 
 @media (max-width: 850px) {
-  .chat-home-tools { top: 7px; right: 12px; }
+  .workspace-top .workspace-files[open] { right: 12px; }
 }
 @media (max-width: 560px) {
   .chat-thread.chat-empty { padding-top: 10px; padding-bottom: 5vh; }
@@ -555,7 +550,7 @@
   .chat-tool-flag { font-size: 10px; padding: 0 4px; }
   .chat-send { width: 34px; height: 34px; }
   .chat-send svg { width: 19px; height: 19px; }
-  .chat-home-tools .workspace-files[open] { width: min(400px, calc(100vw - 20px)); }
+  .workspace-top .workspace-files[open] { width: min(400px, calc(100vw - 20px)); }
   .chat-popover { width: min(350px, calc(100vw - 24px)); max-height: min(62vh, 520px); }
   .chat-options-popover { width: min(350px, calc(100vw - 24px)); }
 }

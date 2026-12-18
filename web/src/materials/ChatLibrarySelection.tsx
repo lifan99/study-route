@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { message, projectUrl, request } from '../api/client';
 import { Icon } from '../ui/Icon';
+import { useViewportPopover } from '../ui/useViewportPopover';
 import { librariesUrl, putJson, type LibraryList, type LibrarySelection } from './libraries';
 
 function validSelection(value: LibrarySelection, list: LibraryList | null) {
@@ -23,7 +24,9 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
   const wrap = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
   const panelId = useId();
+  const placement = useViewportPopover(open, panel, 'left');
 
   useEffect(() => {
     const controller = new AbortController();
@@ -147,7 +150,7 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
       {!saved && !error && <span className="chat-tool-suffix">…</span>}
       {error && !list && <span className="chat-tool-suffix">待核对</span>}
     </button>
-    {open && <div id={panelId} className="chat-popover chat-library-panel" role="dialog" aria-label="会话资料库">
+    {open && <div ref={panel} style={placement.style} id={panelId} className="chat-popover chat-library-panel" role="dialog" aria-label="会话资料库">
       <div className="chat-popover-head">
         <strong>会话资料库</strong>
         <button ref={closeButton} type="button" className="chat-popover-close" aria-label="关闭会话资料库"

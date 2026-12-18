@@ -9,6 +9,7 @@ import { StudyHome } from './study/StudyHome';
 import { ChatHome } from './study/ChatHome';
 import { useChatSessions, type ChatSessions } from './study/useChatSessions';
 import { Workspace } from './study/Workspace';
+import { WorkspaceFiles } from './study/WorkspaceFiles';
 import { LibraryPage } from './materials/LibraryPage';
 import { WorkspaceShell } from './shell/WorkspaceShell';
 import { Icon } from './ui/Icon';
@@ -243,8 +244,8 @@ function NavigationRail({project, projects, route, origin, status, statusFailed,
   </>;
 }
 
-function TopBar({project, projects, route, origin, title}: {
-  project?: Project; projects: Project[]; route: AppRoute; origin?: ChatOrigin; title: string;
+function TopBar({project, projects, route, origin, title, fileEntry}: {
+  project?: Project; projects: Project[]; route: AppRoute; origin?: ChatOrigin; title: string; fileEntry?: ReactNode;
 }) {
   const page = pageNames[route.view];
   const hasProject = 'id' in route && !!project;
@@ -254,11 +255,12 @@ function TopBar({project, projects, route, origin, title}: {
     : undefined;
   return <div className="topbar">
     <WorkspaceSwitch project={project} projects={projects} title={title} />
-    {showReturn && <div className="topbar-actions">
-      {page && <span className="topbar-page">{page}</span>}
-      <a className="topbar-return" href={returnHref}>
+    {(showReturn || fileEntry) && <div className="topbar-actions">
+      {showReturn && page && <span className="topbar-page">{page}</span>}
+      {showReturn && <a className="topbar-return" href={returnHref}>
         <Icon name="back" size={16} /><span>回到对话</span>
-      </a>
+      </a>}
+      {fileEntry}
     </div>}
   </div>;
 }
@@ -299,7 +301,8 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
       status={status} statusFailed={false} settingsHref={settingsHref} readOnly={readOnly}
       onNewChat={() => void newChat()} newChatBusy={newChatBusy} newChatError={newChatError}
       recent={<RecentSessions project={project} route={route} sessions={sessions} />} />}
-    top={<TopBar project={project} projects={projects} route={route} origin={here} title={title} />}>
+    top={<TopBar project={project} projects={projects} route={route} origin={here} title={title}
+      fileEntry={route.view === 'chat' && !readOnly ? <WorkspaceFiles project={project.id} /> : undefined} />}>
     <main className="main">
       {status.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
       {route.view === 'learn' ? (

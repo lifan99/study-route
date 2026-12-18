@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { chatLink, projectLink, type ChatOrigin } from '../learning/navigation';
 import { ChatThread } from './ChatThread';
-import { WorkspaceFiles } from './WorkspaceFiles';
 import type { ChatSessions } from './useChatSessions';
 
 export function ChatHome({project, session, anchor, onPosition, readOnly, sessions}: {
@@ -56,7 +55,6 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
 
   if (!session) {
     return <section className="chat-home" aria-label={`${project.title} 对话`}>
-      {!readOnly && <div className="chat-home-tools"><WorkspaceFiles project={project.id} /></div>}
       {sessionsError
         ? <div className="chat-home-state">
           <p role="alert">{sessionsError}</p>
@@ -71,7 +69,6 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
   return <section className="chat-home" aria-label={`${project.title} 对话`}>
     {!readOnly && <button type="button" className="chat-write-skip"
       onClick={() => document.getElementById('chat-composer')?.focus()}>写消息</button>}
-    {!readOnly && <div className="chat-home-tools"><WorkspaceFiles project={project.id} /></div>}
     <ChatThread key={JSON.stringify([project.id, session, anchor])} readOnly={readOnly} project={project.id}
       session={session} anchor={anchor} onSent={refresh} onPosition={updatePosition}
       topic={topic} onTopicChange={text => setTopicDraft({session, text})} />

@@ -5,12 +5,15 @@ import { Icon } from '../ui/Icon';
 export function WorkspaceShell({rail, top, children}: {rail:ReactNode; top:ReactNode; children:ReactNode}) {
   const shell = useRef<HTMLDivElement>(null);
   const railRef = useRef<HTMLElement>(null);
+  const shadeRef = useRef<HTMLButtonElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
   const [open, setOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [compact, setCompact] = useState(false);
   const [chat, setChat] = useState(false);
   const visible = compact ? open : !collapsed;
+  const modalOpen = compact && open;
 
   useLayoutEffect(() => {
     const isChat = !!shell.current?.querySelector('.chat-home');
@@ -35,8 +38,8 @@ export function WorkspaceShell({rail, top, children}: {rail:ReactNode; top:React
   }, [chat]);
 
   function close(returnFocus = false) {
+    if (returnFocus) restoreFocus.current = true;
     setOpen(false);
-    if (returnFocus) toggleRef.current?.focus();
   }
 
   useEffect(() => {
@@ -45,22 +48,60 @@ export function WorkspaceShell({rail, top, children}: {rail:ReactNode; top:React
     return () => window.removeEventListener('hashchange', closeOnNavigation);
   }, []);
 
-  useEffect(() => {
-    if (!open || !compact) return;
+  useLayoutEffect(() => {
+    if (modalOpen || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    toggleRef.current?.focus();
+  }, [modalOpen]);
+
+  useLayoutEffect(() => {
+    if (!modalOpen) return;
+    const rail = railRef.current;
+    const shade = shadeRef.current;
+    if (!rail || !shade) return;
+    // While the compact rail is open the whole main plane is inert. Keep Tab
+    // and Shift+Tab inside the visible rail and its close shade.
+    const selector = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    const items = () => {
+      const inside = Array.from(rail.querySelectorAll<HTMLElement>(selector))
+        .filter(el => !el.hasAttribute('inert') && el.getClientRects().length > 0);
+      return [...inside, shade];
+    };
+    const first = items()[0];
+    first?.focus();
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      close(true);
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        restoreFocus.current = true;
+        setOpen(false);
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const all = items();
+      if (!all.length) { event.preventDefault(); return; }
+      const start = all[0];
+      const end = all[all.length - 1];
+      const current = document.activeElement as HTMLElement | null;
+      if (!current || !all.includes(current)) {
+        event.preventDefault();
+        (event.shiftKey ? end : start).focus();
+        return;
+      }
+      if (event.shiftKey && current === start) { event.preventDefault(); end.focus(); }
+      else if (!event.shiftKey && current === end) { event.preventDefault(); start.focus(); }
     };
     document.addEventListener('keydown', onKey);
-    const first = railRef.current?.querySelector<HTMLElement>('a[href], button:not(:disabled)');
-    first?.focus();
     return () => document.removeEventListener('keydown', onKey);
-  }, [open, compact]);
+  }, [modalOpen]);
 
   function toggle() {
-    if (compact) setOpen(value => !value);
-    else setCollapsed(value => !value);
+    if (compact) {
+      if (!open) {
+        restoreFocus.current = false;
+        window.dispatchEvent(new CustomEvent('studyroute:popover', {detail:'workspace-menu'}));
+      }
+      setOpen(value => !value);
+    } else setCollapsed(value => !value);
   }
 
   return <div ref={shell} className={'workspace-shell' + (chat ? ' chat-mode' : '') + (compact ? ' rail-compact' : '') +
@@ -72,9 +113,9 @@ export function WorkspaceShell({rail, top, children}: {rail:ReactNode; top:React
       }}>
       {rail}
     </aside>
-    {compact && open && <button type="button" className="workspace-shade" aria-label="关闭项目菜单"
+    {compact && open && <button ref={shadeRef} type="button" className="workspace-shade" aria-label="关闭项目菜单"
       onClick={() => close(true)} />}
-    <div className="workspace-main">
+    <div className="workspace-main" inert={modalOpen}>
       <header className="workspace-top">
         <button ref={toggleRef} type="button" className="workspace-menu-toggle" aria-label="项目菜单"
           aria-controls="workspace-rail" aria-expanded={visible} title="切换侧栏" onClick={toggle}>

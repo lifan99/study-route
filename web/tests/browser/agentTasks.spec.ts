@@ -879,3 +879,315 @@ test('T03 打开长会话定位到最新消息', async ({page}) => {
     return item.top >= box.top && item.bottom <= box.bottom;
   })).toBe(true);
 });
+
+
+// --- T03 return-repair regressions: menu modality, popover geometry, file-entry overlap ---
+
+type LibraryChoice = {mode:'inherit'|'selected'|'none'; library_ids:string[]};
+const repairLibraries = Array.from({length:10}, (_,i) => ({
+  id:'lib' + String(i+1).padStart(2,'0'), name:'资料库' + String(i+1).padStart(2,'0'),
+}));
+
+async function repairLibraryFixture(page: Page, initialCount = 10) {
+  const api = await scenario(page, []);
+  api.history = [];
+  let count = initialCount;
+  let selection: LibraryChoice = {mode:'inherit', library_ids:[]};
+  const puts: LibraryChoice[] = [];
+  await page.route('**/projects/p/library-access', route => route.fulfill({json:{
+    libraries:repairLibraries.slice(0,count), default_library_ids:['lib01'],
+  }}));
+  await page.route('**/chat-library-selection/s', route => {
+    if (route.request().method() === 'PUT') {
+      selection = route.request().postDataJSON() as LibraryChoice;
+      puts.push(selection);
+    }
+    return route.fulfill({json:selection});
+  });
+  return {api, setCount:(value:number) => {count=value;}, selection:() => selection, puts};
+}
+
+async function settleFrames(page: Page) {
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(
+    () => requestAnimationFrame(() => resolve()),
+  )));
+}
+
+const repairPopupViews = [[340,760],[390,844],[1380,880],[844,390]] as const;
+
+for (const [width,height] of repairPopupViews) {
+  test(`T03 返修：空会话展开额度后选项在 ${width}×${height} 内完整可达`, async ({page}) => {
+    const api = await scenario(page, []);
+    api.history = [];
+    await page.setViewportSize({width,height});
+    await page.goto(chat);
+    const trigger = page.getByRole('button', {name:'本轮选项', exact:true});
+    await expect(trigger).toBeVisible();
+    await trigger.click();
+    const panel = page.locator('.chat-options-popover');
+    await expect(panel).toBeVisible();
+    await expect(panel.locator('.new-task-options summary')).toContainText('本地测试模型');
+    await panel.locator('.new-task-options summary').click();
+    await expect(panel.locator('.task-limits')).toBeVisible();
+    await settleFrames(page);
+    const layout = await page.evaluate(() => {
+      const popover = document.querySelector('.chat-options-popover')!;
+      const box = popover.getBoundingClientRect();
+      const topbar = document.querySelector('.workspace-top')!.getBoundingClientRect();
+      const close = popover.querySelector('.chat-popover-close')!.getBoundingClientRect();
+      const topic = popover.querySelector('.chat-field input')!.getBoundingClientRect();
+      return {top:box.top, left:box.left, right:box.right, bottom:box.bottom, topbarBottom:topbar.bottom,
+        closeTop:close.top, closeBottom:close.bottom, topicTop:topic.top, topicBottom:topic.bottom,
+        limitCount:popover.querySelectorAll('.task-limits input').length};
+    });
+    expect(layout.top).toBeGreaterThanOrEqual(layout.topbarBottom - 0.5);
+    expect(layout.left).toBeGreaterThanOrEqual(0);
+    expect(layout.right).toBeLessThanOrEqual(width + 0.5);
+    expect(layout.bottom).toBeLessThanOrEqual(height + 0.5);
+    expect(layout.closeTop).toBeGreaterThanOrEqual(layout.topbarBottom - 0.5);
+    expect(layout.closeBottom).toBeLessThanOrEqual(height + 0.5);
+    expect(layout.topicTop).toBeGreaterThanOrEqual(layout.topbarBottom - 0.5);
+    expect(layout.topicBottom).toBeLessThanOrEqual(height + 0.5);
+    expect(layout.limitCount).toBeGreaterThan(0);
+    await page.getByLabel('学习主题').fill('弹层内的主题');
+    await expect(page.getByLabel('学习主题')).toHaveValue('弹层内的主题');
+    const limits = panel.locator('.task-limits input');
+    await limits.first().scrollIntoViewIfNeeded();
+    await limits.first().fill('3');
+    await limits.last().scrollIntoViewIfNeeded();
+    await limits.last().fill('120');
+    await expect(limits.first()).toHaveValue('3');
+    await expect(limits.last()).toHaveValue('120');
+    await page.keyboard.press('Escape');
+    await expect(panel).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+  });
+}
+
+for (const [width,height] of repairPopupViews) {
+  test(`T03 返修：资料库弹层在 ${width}×${height} 容纳 1/10 个库且首尾与操作可达`, async ({page}) => {
+    const fixture = await repairLibraryFixture(page);
+    await page.setViewportSize({width,height});
+    await page.goto(chat);
+    for (const count of [1,10] as const) {
+      fixture.setCount(count);
+      if (count === 10) await page.reload();
+      const trigger = page.getByRole('button', {name:'会话资料库', exact:true});
+      await expect(trigger).toBeVisible();
+      await trigger.click();
+      const panel = page.locator('.chat-library-panel');
+      await expect(panel).toBeVisible();
+      const mode = page.getByLabel('选库方式');
+      await expect(mode).toBeVisible();
+      await mode.selectOption('selected');
+      await expect(page.locator('.chat-library-options input')).toHaveCount(count);
+      const topbarBottom = await page.locator('.workspace-top').evaluate(el => el.getBoundingClientRect().bottom);
+      await expect.poll(() => panel.evaluate(el => el.getBoundingClientRect().top), {timeout:2000})
+        .toBeGreaterThanOrEqual(topbarBottom - 0.5);
+      await settleFrames(page);
+      const layout = await panel.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        const close = el.querySelector('.chat-popover-close')!.getBoundingClientRect();
+        const select = el.querySelector('.chat-library-mode select')!.getBoundingClientRect();
+        return {top:box.top, left:box.left, right:box.right, bottom:box.bottom,
+          closeTop:close.top, closeBottom:close.bottom, selectTop:select.top, selectBottom:select.bottom};
+      });
+      expect(layout.top).toBeGreaterThanOrEqual(topbarBottom - 0.5);
+      expect(layout.left).toBeGreaterThanOrEqual(0);
+      expect(layout.right).toBeLessThanOrEqual(width + 0.5);
+      expect(layout.bottom).toBeLessThanOrEqual(height + 0.5);
+      expect(layout.closeTop).toBeGreaterThanOrEqual(topbarBottom - 0.5);
+      expect(layout.closeBottom).toBeLessThanOrEqual(height + 0.5);
+      expect(layout.selectTop).toBeGreaterThanOrEqual(topbarBottom - 0.5);
+      expect(layout.selectBottom).toBeLessThanOrEqual(height + 0.5);
+      const first = page.getByLabel(repairLibraries[0].name, {exact:true});
+      const firstBox = await first.boundingBox();
+      expect(firstBox).not.toBeNull();
+      expect(firstBox!.y).toBeGreaterThanOrEqual(topbarBottom - 0.5);
+      expect(firstBox!.y + firstBox!.height).toBeLessThanOrEqual(height + 0.5);
+      await first.check();
+      if (count === 10) {
+        const last = page.getByLabel(repairLibraries[9].name, {exact:true});
+        await last.scrollIntoViewIfNeeded();
+        const lastBox = await last.boundingBox();
+        expect(lastBox).not.toBeNull();
+        expect(lastBox!.y).toBeGreaterThanOrEqual(topbarBottom - 0.5);
+        expect(lastBox!.y + lastBox!.height).toBeLessThanOrEqual(height + 0.5);
+        await last.check();
+      }
+      await expect(page.locator('.chat-library-dirty')).toBeVisible();
+      const privacy = page.getByText(/使用资料库会按需向已配置的模型/);
+      await privacy.scrollIntoViewIfNeeded();
+      await expect(privacy).toBeInViewport({ratio:1});
+      const save = page.getByRole('button', {name:'保存会话选库', exact:true});
+      const revert = page.getByRole('button', {name:'撤回更改', exact:true});
+      await save.scrollIntoViewIfNeeded();
+      await expect(save).toBeInViewport({ratio:1});
+      await expect(revert).toBeInViewport({ratio:1});
+      await page.keyboard.press('Escape');
+      await expect(panel).toHaveCount(0);
+      await expect(trigger).toBeFocused();
+    }
+  });
+}
+
+test('T03 返修：十个资料库可保存刷新、撤回，未保存时 Enter 不发送', async ({page}) => {
+  const fixture = await repairLibraryFixture(page);
+  await page.setViewportSize({width:390,height:844});
+  await page.goto(chat);
+  const input = page.locator('#chat-composer');
+  const send = page.getByRole('button', {name:'发送', exact:true});
+  await expect(input).toBeVisible();
+  await input.fill('十库返修草稿');
+  await expect(send).toBeEnabled();
+  const trigger = page.getByRole('button', {name:'会话资料库', exact:true});
+  await trigger.click();
+  await page.getByLabel('选库方式').selectOption('selected');
+  await page.getByLabel(repairLibraries[0].name, {exact:true}).check();
+  const last = page.getByLabel(repairLibraries[9].name, {exact:true});
+  await last.scrollIntoViewIfNeeded();
+  await last.check();
+  await expect(send).toBeDisabled();
+  await input.click();
+  await expect(page.locator('.chat-library-panel')).toHaveCount(0);
+  await input.press('Enter');
+  expect(fixture.api.posts).toHaveLength(0);
+  await expect(input).toHaveValue('十库返修草稿');
+  await trigger.click();
+  await expect(page.getByLabel('选库方式')).toHaveValue('selected');
+  await expect(page.getByLabel(repairLibraries[0].name, {exact:true})).toBeChecked();
+  await expect(page.getByLabel(repairLibraries[9].name, {exact:true})).toBeChecked();
+  const save = page.getByRole('button', {name:'保存会话选库', exact:true});
+  await save.scrollIntoViewIfNeeded();
+  await save.click();
+  await expect.poll(() => fixture.puts.length).toBe(1);
+  expect(fixture.puts[0]).toEqual({mode:'selected', library_ids:['lib01','lib10']});
+  await expect(page.locator('.chat-library-saved')).toContainText('已保存');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.chat-library-panel')).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  await page.reload();
+  await expect(input).toBeVisible();
+  await input.fill('十库返修草稿');
+  await expect(send).toBeEnabled();
+  await trigger.click();
+  await expect(page.getByLabel('选库方式')).toHaveValue('selected');
+  await expect(page.getByLabel(repairLibraries[0].name, {exact:true})).toBeChecked();
+  await expect(page.getByLabel(repairLibraries[9].name, {exact:true})).toBeChecked();
+  await page.keyboard.press('Escape');
+  await expect(trigger).toBeFocused();
+  await trigger.click();
+  await page.getByLabel(repairLibraries[0].name, {exact:true}).uncheck();
+  await expect(send).toBeDisabled();
+  const revert = page.getByRole('button', {name:'撤回更改', exact:true});
+  await revert.scrollIntoViewIfNeeded();
+  await revert.click();
+  await expect(page.getByLabel(repairLibraries[0].name, {exact:true})).toBeChecked();
+  await expect(page.locator('.chat-library-dirty')).toHaveCount(0);
+  await expect(send).toBeEnabled();
+  await page.keyboard.press('Escape');
+  await expect(trigger).toBeFocused();
+  expect(fixture.api.posts).toHaveLength(0);
+});
+
+for (const [width,height] of [[340,760],[390,844],[850,844]] as const) {
+  test(`T03 返修：${width}px 菜单打开时 Tab/Shift+Tab 只在菜单与遮罩内`, async ({page}) => {
+    const api = await scenario(page, []);
+    api.history = [];
+    await page.setViewportSize({width,height});
+    await page.goto(chat);
+    const input = page.locator('#chat-composer');
+    await expect(input).toBeVisible();
+    await input.fill('菜单期草稿');
+    const menu = page.locator('.workspace-menu-toggle');
+    await menu.click();
+    await expect(page.locator('#workspace-rail')).toBeVisible();
+    const active = () => page.evaluate(() => {
+      const el = document.activeElement as HTMLElement | null;
+      return {text:(el?.getAttribute('aria-label') || el?.textContent || '').replace(/\s+/g,' ').trim().slice(0,32),
+        inMenu:!!el?.closest('#workspace-rail') || !!el?.classList.contains('workspace-shade'),
+        inMain:!!el?.closest('.workspace-main')};
+    });
+    const start = await active();
+    expect(start.inMenu).toBe(true);
+    const outside: {step:string;text:string;inMain:boolean}[] = [];
+    for (const direction of ['Tab','Shift+Tab'] as const) {
+      for (let i=0;i<40;i++) {
+        await page.keyboard.press(direction);
+        const now = await active();
+        if (!now.inMenu) outside.push({step:`${direction} ${i+1}`, text:now.text, inMain:now.inMain});
+        expect(await page.locator('.workspace-menu-toggle').getAttribute('aria-expanded')).toBe('true');
+      }
+    }
+    const inert = await page.locator('.workspace-main').evaluate(el => (el as HTMLElement).inert);
+    expect({outside, inert, posts:api.posts.length, draft:await input.inputValue()})
+      .toEqual({outside:[], inert:true, posts:0, draft:'菜单期草稿'});
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#workspace-rail')).toBeHidden();
+    await expect(menu).toHaveAttribute('aria-expanded','false');
+    await expect(menu).toBeFocused();
+    await expect.poll(() => page.locator('.workspace-main').evaluate(el => (el as HTMLElement).inert)).toBe(false);
+    await expect(input).toHaveValue('菜单期草稿');
+    expect(api.posts).toHaveLength(0);
+    await input.focus();
+    await input.press('Enter');
+    await expect.poll(() => api.posts.length).toBe(1);
+    await page.waitForTimeout(250);
+    expect(api.posts).toHaveLength(1);
+  });
+}
+
+test('T03 返修：工作区文件入口不压住滚动正文，跨断点无字符命中', async ({page}) => {
+  const api = await scenario(page, []);
+  const longQuestion = '请用长段落解释隔离级别：为什么未提交的读取会影响后续核对，以及事务回滚后哪些值必须重新确认？'.repeat(2);
+  const longAnswer = '数据，再核对每一步写入和提交的先后，才能判断这个值是否仍然有效。'.repeat(7) +
+    '如果写入方还未提交，读者看到的只是暂时的状态；回滚以后，同一行还要重新查询并记录版本。'.repeat(6);
+  api.history = Array.from({length:4}, (_,i) => ({...saved('long'+i), prompt:longQuestion, text:longAnswer}));
+  const views = [[340,760],[390,844],[560,844],[561,844],[850,844],[851,844],[1380,880]] as const;
+  const failures: unknown[] = [];
+  let firstView = true;
+  for (const [width,height] of views) {
+    await page.setViewportSize({width,height});
+    if (firstView) { await page.goto(chat); firstView = false; } else await page.reload();
+    const scroller = page.locator('.chat-scroll');
+    await expect(scroller).toBeVisible();
+    await expect(page.locator('.chat-feed .chat-message').last()).toBeVisible();
+    const max = await scroller.evaluate(el => el.scrollHeight - el.clientHeight);
+    for (const offset of [0, 40, Math.min(max, 240)]) {
+      await scroller.evaluate((el, top) => {el.scrollTop = top;}, offset);
+      await settleFrames(page);
+      const probe = await page.evaluate(() => {
+        const scroll = document.querySelector('.chat-scroll') as HTMLElement;
+        const feed = document.querySelector('.chat-feed');
+        const summary = document.querySelector('.workspace-files > summary');
+        if (!scroll || !feed || !summary) return {missing:true};
+        const scrollBox = scroll.getBoundingClientRect();
+        const entry = summary.getBoundingClientRect();
+        let hits = 0;
+        const walker = document.createTreeWalker(feed, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) {
+          const node = walker.currentNode as Text;
+          for (let i=0; i<node.data.length; i++) {
+            if (/\s/.test(node.data[i])) continue;
+            const range = document.createRange();
+            range.setStart(node, i); range.setEnd(node, i+1);
+            const glyph = range.getBoundingClientRect();
+            if (!glyph.width || !glyph.height) continue;
+            const x = glyph.left + glyph.width / 2;
+            const y = glyph.top + glyph.height / 2;
+            if (y < scrollBox.top || y > scrollBox.bottom) continue;
+            if (x < entry.left || x > entry.right || y < entry.top || y > entry.bottom) continue;
+            const hit = document.elementFromPoint(x, y);
+            if (hit?.closest('.workspace-files > summary')) hits++;
+          }
+        }
+        return {missing:false, entryTop:entry.top, entryBottom:entry.bottom,
+          scrollTop:scrollBox.top, scrollTopOffset:scroll.scrollTop, hits};
+      });
+      if (probe.missing || probe.hits !== 0 || probe.entryBottom! > probe.scrollTop! + 0.5) {
+        failures.push({width, height, offset, ...probe});
+      }
+    }
+  }
+  expect(failures).toEqual([]);
+});

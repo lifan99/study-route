@@ -52,14 +52,14 @@ export async function verifyHandoff({tab, url, pid, send, article, expect, cards
   await expect(tab.getByLabel('原题提示')).toContainText((await delivered.json()).text);
   assert.deepEqual(await next('/learning-home?path_id=' + path.id), manual);
   assert.equal(activity.filter(a => a.method==='POST' && !a.url.includes('/lessons/')).length,0);
-  await tab.getByRole('link', {name: '返回原聊天消息'}).click();
+  await tab.getByRole('link', {name: '回到对话'}).click();
   await expect(article(resume)).toBeFocused();
   assert.ok(tab.url().includes('message=' + messageId));
   await card.click();
   await expect(material).toBeChecked();
   await tab.getByRole('button', {name: '继续原待答题'}).click();
   await expect(editor).toHaveValue('原待答会话写了一半');
-  await tab.getByRole('link', {name: '返回原聊天消息'}).click();
+  await tab.getByRole('link', {name: '回到对话'}).click();
   // Only resume_learning is active. A saved historical recommendation for a
   // new session must still be readable and must not issue until the user clicks.
   await tab.goto(url + '/#/projects/' + pid + '/chat?session=legacy-start');
