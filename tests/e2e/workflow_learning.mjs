@@ -23,7 +23,7 @@ export async function verifyLearningWorkflow(page, base, expect) {
       name: subject + '.txt', mimeType: 'text/plain', buffer: Buffer.from(fact),
     });
     await expect(page.getByRole('checkbox', {name: subject + '.txt'})).toBeChecked();
-    await button('学习路径与复习').click();
+    await page.getByRole('navigation', {name:'引导学习分区'}).getByRole('link', {name:'路径与复习', exact:true}).click();
     await button('新建路径').click();
     await page.getByLabel('路径名称').fill(subject);
     await button('加入模块末尾').click();
@@ -60,7 +60,7 @@ export async function verifyLearningWorkflow(page, base, expect) {
       await button('取消编辑').click();
     }
     await button('进入作答').first().click();
-    await button('阅读与笔记').click();
+    await page.getByRole('navigation', {name:'学习导航'}).getByRole('link', {name:'阅读与笔记', exact:true}).click();
     await page.getByLabel('阅读材料').selectOption({label: subject + '.txt'});
     await page.getByLabel('就此选段提问').fill('这指的是哪一处？');
     const [start] = await Promise.all([
@@ -110,7 +110,7 @@ export async function verifyLearningWorkflow(page, base, expect) {
     assert.equal(first.next_action, 'verify_in_new_situation');
     await page.getByRole('heading', {name: first.transfer_prompt, exact: true}).scrollIntoViewIfNeeded();
     await expect.poll(async () => (await get(api)).turns.find(t => t.id === first.id)?.delivery).toBe('delivered');
-    await button('学习路径与复习').click();
+    await page.getByRole('navigation', {name:'引导学习分区'}).getByRole('link', {name:'路径与复习', exact:true}).click();
     await expect(button('调整路径')).toBeVisible();
     const pathId = await page.getByLabel('当前路径').inputValue();
     const pathUrl = api + '/paths/' + pathId;
@@ -132,7 +132,7 @@ export async function verifyLearningWorkflow(page, base, expect) {
     await page.reload();
     await page.getByRole('button', {name: /继续待答题/}).click();
     await expect(page.getByRole('heading', {name: first.transfer_prompt, exact: true})).toBeVisible();
-    await button('学习活动与作品').click();
+    await page.getByRole('navigation', {name:'学习导航'}).getByRole('link', {name:'学习活动与作品', exact:true}).click();
     const reopened = page.waitForResponse(r => r.url().endsWith('/' + run + '/display') &&
       r.request().postDataJSON()?.delivery === 'delivered');
     await button('打开资料问答内容').click();
@@ -155,7 +155,7 @@ export async function verifyLearningWorkflow(page, base, expect) {
     assert.notEqual(second.question_id, active.next.question_id);
     assert.equal(second.status, 'independent');
     assert.equal(second.next_action, 'complete_goal');
-    await button('学习活动与作品').click();
+    await page.getByRole('navigation', {name:'学习导航'}).getByRole('link', {name:'学习活动与作品', exact:true}).click();
     const ask = async prompt => {
       await page.getByLabel('学习任务').fill(prompt);
       const [start] = await Promise.all([

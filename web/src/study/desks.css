@@ -1,0 +1,27 @@
+/* Reading and notebook panes share the same paper-like width and quiet surfaces. */
+.reading-desk, .notebook-pane { display: grid; gap: 14px; min-width: 0; }
+.reading-heading h2, .notebook-heading h2 { margin: 0; font-size: clamp(21px, 2.2vw, 24px); font-weight: 620; line-height: 1.35; }
+.reading-heading .eyebrow, .notebook-heading .eyebrow { margin: 0 0 3px; color: var(--muted); font-size: 12px; }
+.reading-desk > .section-tabs { margin-bottom: 0; }
+.reading-desk fieldset { margin: 0; padding: 16px 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); display: grid; gap: 10px; min-width: 0; }
+.reading-desk fieldset legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
+.reading-desk fieldset label { display: grid; gap: 4px; min-width: 0; font-weight: 550; }
+.reading-desk fieldset input:not([type="checkbox"]):not([type="radio"]), .reading-desk fieldset select, .reading-desk fieldset textarea { width: 100%; min-width: 0; min-height: 38px; padding: 7px 9px; border: 1px solid #c8cacd; border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
+.reading-desk fieldset textarea { min-height: 88px; resize: vertical; }
+.reading-desk audio { width: 100%; }
+.notebook-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px 18px; flex-wrap: wrap; }
+.notebook-heading > p { margin: 0; }
+.notebook-doc { display: grid; gap: 12px; min-width: 0; }
+.notebook-title, .notebook-block label { display: grid; gap: 4px; font-weight: 550; font-size: 14px; }
+.notebook-doc input:not([type="checkbox"]), .notebook-doc textarea { width: 100%; min-width: 0; min-height: 38px; padding: 8px 10px; border: 1px solid #c8cacd; border-radius: 9px; background: var(--surface); color: var(--ink); font: inherit; }
+.notebook-doc textarea { min-height: 90px; resize: vertical; line-height: 1.7; }
+.notebook-blocks { display: grid; gap: 12px; }
+.notebook-block { display: grid; gap: 7px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.notebook-block-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.notebook-block-label { color: var(--muted); font-size: 12px; font-weight: 550; }
+.notebook-source { justify-self: start; font-size: 12px; }
+.notebook-doc > label, .notebook-doc > .notebook-block-actions { margin: 0; }
+@media (max-width: 680px) {
+  .reading-desk fieldset { padding: 14px 13px; }
+  .notebook-heading h2, .reading-heading h2 { font-size: 20px; }
+}

@@ -5,24 +5,13 @@ import type { components } from '../api/generated';
 import type { StudySelection } from './LearningPaths';
 import { DeliveryMark } from './Feedback';
 import { useVisibleReceipt } from './useVisibleReceipt';
-import { projectLink } from '../learning/navigation';
+import { projectLink, sectionLink } from '../learning/navigation';
+import { SectionTabs } from '../shell/SectionTabs';
+import { NotebookPane, type Page, type Pointer } from './NotebookPane';
 import { chapterQuiz, repeatablePost, sessionFor, useActivityView } from './activitySession';
 import { rememberActivity } from './activitySelection';
 
-type Pointer = {
-  material_id: string;
-  version: string;
-  unit: number;
-  passage_id?: string;
-  parser?: string;
-};
 type Unit = components['schemas']['MaterialUnit'];
-type Page = {
-  id?: string;
-  revision?: number;
-  title: string;
-  blocks: { text: string; source?: Pointer | null }[];
-};
 type Margin = { id: string; text: string; source: Pointer };
 const blank = (): Page => ({ title: '', blocks: [{ text: '' }] });
 function original(project: string, p: Pointer) {
@@ -66,11 +55,13 @@ export function ReadingDesk({
   materials,
   snapshot,
   selection,
+  tab,
 }: {
   projectId: string;
   materials: Material[];
   snapshot: Snapshot;
   selection: StudySelection | null;
+  tab?: string | null;
 }) {
   const endpoint = projectUrl(projectId),
     objective = snapshot.objective.id,
@@ -156,10 +147,86 @@ export function ReadingDesk({
   }
   const latest = notes.find((n) => n.id === note.id);
   const historical = !!note.id && !!latest && latest.revision !== note.revision;
+  const here = window.location.hash;
+  const notebook = tab === 'notebook';
+  const readingHref = sectionLink(here, '');
+  const notebookHref = sectionLink(here, 'notebook');
+  const openSource = (source: Pointer) => void act(async () => {
+    await open(source);
+    window.location.hash = sectionLink(window.location.hash, '');
+  });
+  const notebookActions = <>
+    {note.id && <button onClick={()=>void act(async()=>{
+      const p=await post<{id:string}>(endpoint+'/courses',{name:note.title,note_id:note.id,note_revision:note.revision});
+      await post(endpoint+'/paths/'+p.id+'/activate',{});
+      setRelocation('笔记课程已加入学习路径');
+    })}>从此版笔记生成课程</button>}
+    <label>
+      笔记页
+      <select value={note.id || ''}
+        onChange={(e) => setNote(notes.find((n) => n.id === e.target.value) || blank())}>
+        <option value="">新建笔记页</option>
+        {notes.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
+      </select>
+    </label>
+    {note.id && latest?.revision && (
+      <label>
+        修订版本
+        <select value={note.revision} onChange={(e) => {
+          const rev = e.target.value;
+          void act(async () => setNote(await request<Page>(endpoint + '/notes/' + note.id + '?revision=' + rev)));
+        }}>
+          {Array.from({ length: latest.revision }, (_, i) => (
+            <option key={i} value={i + 1}>{i + 1}</option>
+          ))}
+        </select>
+      </label>
+    )}
+    {note.blocks.map((b, i) => (
+      <div className="notebook-block-actions" key={i}>
+        <span className="notebook-block-label">第 {i + 1} 块</span>
+        {!historical && place && (
+          <button onClick={() => setNote({...note, blocks:note.blocks.map((x, j) => i === j ? {...x, source:place} : x)})}>
+            关联当前选段
+          </button>
+        )}
+        {!historical && (
+          <button onClick={() => setNote({...note, blocks:note.blocks.filter((_, j) => j !== i)})}>移除这块</button>
+        )}
+        {!historical && note.id && instruction.trim() && (
+          <button disabled={JSON.stringify(note) !== JSON.stringify(latest)}
+            onClick={() => void act(async () => savePage(await post<Page>(endpoint + '/notes/' + note.id + '/rewrite', {
+              revision: note.revision, block: i, instruction,
+            })))}>
+            辅助改写这一块
+          </button>
+        )}
+      </div>
+    ))}
+    {!historical && <>
+      <button onClick={() => setNote({...note, blocks:[...note.blocks, {text:''}]})}>添加笔记块</button>
+      <button disabled={!note.title.trim()}
+        onClick={() => void act(async () => savePage(note.id
+          ? await jsonPut<Page>(endpoint + '/notes/' + note.id, note)
+          : await post<Page>(endpoint + '/notes', note)))}>
+        保存笔记
+      </button>
+      {note.id && <label>已保存笔记的改写要求
+        <input value={instruction} onChange={(e) => setInstruction(e.target.value)} />
+      </label>}
+    </>}
+  </>;
   return (
-    <section>
-      <h2>阅读与笔记</h2>
+    <section className="reading-desk">
+      <header className="reading-heading">
+        <div><p className="eyebrow">阅读与笔记</p><h2>阅读与笔记</h2></div>
+      </header>
+      <SectionTabs label="阅读与笔记分区" current={notebook ? notebookHref : readingHref} items={[
+        {label:'阅读材料', href:readingHref},
+        {label:'笔记本', href:notebookHref},
+      ]} />
       {error && <p role="alert">{error}</p>}
+      {!notebook && (
       <fieldset disabled={busy}>
         <legend>阅读材料</legend>
         <label>
@@ -306,144 +373,10 @@ export function ReadingDesk({
           </p>
         ))}
       </fieldset>
-      <fieldset disabled={busy}>
-        <legend>笔记本</legend>
-        {note.id && <button onClick={()=>void act(async()=>{
-          const p=await post<{id:string}>(endpoint+'/courses',{name:note.title,note_id:note.id,note_revision:note.revision});
-          await post(endpoint+'/paths/'+p.id+'/activate',{});
-          setRelocation('笔记课程已加入学习路径');
-        })}>从此版笔记生成课程</button>}
-        <label>
-          笔记页
-          <select
-            value={note.id || ''}
-            onChange={(e) => setNote(notes.find((n) => n.id === e.target.value) || blank())}
-          >
-            <option value="">新建笔记页</option>
-            {notes.map((n) => (
-              <option key={n.id} value={n.id}>
-                {n.title}
-              </option>
-            ))}
-          </select>
-        </label>
-        {note.id && latest?.revision && (
-          <label>
-            修订版本
-            <select
-              value={note.revision}
-              onChange={(e) => {
-                const rev = e.target.value;
-                void act(async () =>
-                  setNote(await request<Page>(endpoint + '/notes/' + note.id + '?revision=' + rev)),
-                );
-              }}
-            >
-              {Array.from({ length: latest.revision }, (_, i) => (
-                <option key={i} value={i + 1}>
-                  {i + 1}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-        <label>
-          标题
-          <input
-            value={note.title}
-            readOnly={historical}
-            onChange={(e) => setNote({ ...note, title: e.target.value })}
-          />
-        </label>
-        {note.blocks.map((b, i) => (
-          <div key={i}>
-            <label>
-              第 {i + 1} 块
-              <textarea
-                value={b.text}
-                readOnly={historical}
-                onChange={(e) =>
-                  setNote({
-                    ...note,
-                    blocks: note.blocks.map((x, j) =>
-                      i === j ? { ...x, text: e.target.value } : x,
-                    ),
-                  })
-                }
-              />
-            </label>
-            {b.source && (
-              <a href={original(projectId, b.source)} target="_blank" rel="noreferrer">
-                笔记来源
-              </a>
-            )}
-            {!historical && place && (
-              <button
-                onClick={() =>
-                  setNote({
-                    ...note,
-                    blocks: note.blocks.map((x, j) => (i === j ? { ...x, source: place } : x)),
-                  })
-                }
-              >
-                关联当前选段
-              </button>
-            )}
-            {!historical && (
-              <button
-                onClick={() => setNote({ ...note, blocks: note.blocks.filter((_, j) => j !== i) })}
-              >
-                移除这块
-              </button>
-            )}
-            {!historical && note.id && instruction.trim() && (
-              <button
-                disabled={JSON.stringify(note) !== JSON.stringify(latest)}
-                onClick={() =>
-                  void act(async () =>
-                    savePage(
-                      await post<Page>(endpoint + '/notes/' + note.id + '/rewrite', {
-                        revision: note.revision,
-                        block: i,
-                        instruction,
-                      }),
-                    ),
-                  )
-                }
-              >
-                辅助改写这一块
-              </button>
-            )}
-          </div>
-        ))}
-        {!historical && (
-          <>
-            <button onClick={() => setNote({ ...note, blocks: [...note.blocks, { text: '' }] })}>
-              添加笔记块
-            </button>
-            <button
-              disabled={!note.title.trim()}
-              onClick={() =>
-                void act(async () =>
-                  savePage(
-                    note.id
-                      ? await jsonPut<Page>(endpoint + '/notes/' + note.id, note)
-                      : await post<Page>(endpoint + '/notes', note),
-                  ),
-                )
-              }
-            >
-              保存笔记
-            </button>
-            {note.id && (
-              <label>
-                已保存笔记的改写要求
-                <input value={instruction} onChange={(e) => setInstruction(e.target.value)} />
-              </label>
-            )}
-          </>
-        )}
-      </fieldset>
+      )}
+      {notebook && <NotebookPane page={note} readOnly={historical} onChange={setNote} onOpen={openSource}>
+        {notebookActions}
+      </NotebookPane>}
     </section>
   );
 }

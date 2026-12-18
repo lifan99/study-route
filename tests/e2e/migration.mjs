@@ -15,7 +15,7 @@ export async function verifyMigration(page, base, expect, { transcriptOnly = fal
     { title: '地层观察', goal: '观测地层', text: '观测地层：上层为砂岩，下层为泥岩。' },
   ]) {
     await page.goto(base + '/#/new');
-    await page.getByLabel('项目名称').fill(example.title);
+    await page.getByLabel('工作区名称').fill(example.title);
     await page.getByLabel('学习目标', { exact: true }).fill(example.goal);
     const create = page.waitForResponse(
       (r) => r.url().endsWith('/api/projects') && r.request().method() === 'POST',
@@ -25,7 +25,7 @@ export async function verifyMigration(page, base, expect, { transcriptOnly = fal
     const api = base + '/api/projects/' + pid;
     const state = async () => await (await page.request.get(api)).json();
     const first = await state();
-    await page.getByRole('link', { name: '开始学习', exact: true }).click();
+    await page.goto(base + '/#/projects/' + pid + '/study');
     await page.getByLabel('导入学习材料').setInputFiles({
       name: '观测.txt',
       mimeType: 'text/plain',
@@ -38,7 +38,7 @@ export async function verifyMigration(page, base, expect, { transcriptOnly = fal
       });
       await expect(page.getByRole('checkbox', { name: '复测.txt' })).toBeChecked();
     }
-    await button('学习路径与复习').click();
+    await page.getByRole('navigation', {name:'引导学习分区'}).getByRole('link', {name:'路径与复习', exact:true}).click();
     await button('新建路径').click();
     await page.getByLabel('路径名称').fill(example.title);
     await button('加入模块末尾').click();
@@ -58,7 +58,7 @@ export async function verifyMigration(page, base, expect, { transcriptOnly = fal
     await page.reload();
     await page.getByRole('button', { name: '重开上次讲解' }).first().click();
     await expect(page.getByRole('heading', { name: '目标讲解' })).toBeVisible();
-    await button('练习题库').click();
+    await page.getByRole('navigation', {name:'引导学习分区'}).getByRole('link', {name:'练习题库', exact:true}).click();
     await page.getByRole('checkbox', { name: '观测.txt' }).check();
     for (const type of ['选择', '判断', '填空', '短答', '书面作答', '编程'])
       await page.getByRole('checkbox', { name: type, exact: true }).check();
@@ -130,7 +130,7 @@ export async function verifyMigration(page, base, expect, { transcriptOnly = fal
     await check(example.title + ' · 错题点击与刷新', async () => ({
       question_id: wrongCard.question_id,
     }));
-    await button('阅读与笔记').click();
+    await page.getByRole('navigation', { name:'学习导航' }).getByRole('link', { name:'阅读与笔记', exact:true }).click();
     await page.getByRole('combobox', { name: '阅读材料', exact: true }).selectOption({ label: '观测.txt' });
     await page.getByRole('textbox', {name: '就此选段提问'}).fill('这段记录的是什么？');
     const deliveries = [];
@@ -173,9 +173,17 @@ export async function verifyMigration(page, base, expect, { transcriptOnly = fal
       return { version: parent.source.version, passage_id: parent.source.passage_id };
     });
     if (example.title !== '植物观察') continue;
-    await button('阅读与笔记').click();
+    await page.getByRole('navigation', {name:'学习导航'}).getByRole('link', {name:'阅读与笔记', exact:true}).click();
     await page.getByLabel('批注', { exact: true }).fill('核对第一次观测');
     await button('保存批注').click();
+    const noteTab = page.getByRole('link', {name:'笔记本', exact:true});
+    await noteTab.click();
+    await expect(page).toHaveURL(/\/library\?.*tab=notebook/);
+    const noteTitle = page.getByLabel('标题', {exact:true});
+    await noteTitle.fill('观测笔记');
+    await page.getByRole('link', {name:'阅读材料', exact:true}).click();
+    await noteTab.click();
+    await expect(noteTitle).toHaveValue('观测笔记');
     await page.getByLabel('标题', { exact: true }).fill('观测笔记');
     await page.getByLabel('第 1 块').fill('我观察到的条件');
     await button('关联当前选段').click();
@@ -190,7 +198,7 @@ export async function verifyMigration(page, base, expect, { transcriptOnly = fal
       assert.equal(n[0].revision, 2);
       return { note: n[0].id, version: 2, attempts: (await state()).turns.length };
     });
-    await button('学习活动与作品').click();
+    await page.getByRole('navigation', {name:'学习导航'}).getByRole('link', {name:'学习活动与作品', exact:true}).click();
     for (const kind of ['solve', 'book', 'research', 'diagram', 'audio']) {
       await page.getByRole('combobox', { name: '活动', exact: true }).selectOption(kind);
       await page.getByLabel('学习任务').fill('观测 ' + kind);

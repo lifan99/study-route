@@ -26,7 +26,7 @@ import { questionDraft, loadDraft, matchesSubmission, prepareSubmission, reconci
 import type { Draft } from './draft';
 import { DeliveryMark, Feedback } from './Feedback';
 
-type WorkspaceProps = { project: Project; modelStatus: ModelStatus; view: ProjectView; newPath?: boolean; origin?: ChatOrigin };
+type WorkspaceProps = { project: Project; modelStatus: ModelStatus; view: ProjectView; newPath?: boolean; origin?: ChatOrigin; tab?: string | null };
 
 export function Workspace(props: WorkspaceProps) {
   const key = 'studyroute.selection.' + props.project.id;
@@ -61,6 +61,7 @@ export function SelectedWorkspace({
   view,
   newPath,
   origin,
+  tab,
   selection,
   onStudy,
   bound,
@@ -366,7 +367,7 @@ export function SelectedWorkspace({
           </p>
         </div>
       </header>
-      {!bound && (learningView ? <SectionTabs label="引导学习分区" current={here} items={learningNav} /> : <nav className="tabs" aria-label="项目视图">
+      {!bound && (learningView ? <SectionTabs label="引导学习分区" current={here} items={learningNav} /> : view !== 'library' ? <nav className="tabs" aria-label="项目视图">
         <button
           className={view === 'study' ? 'active' : ''}
           aria-pressed={view === 'study'}
@@ -389,14 +390,11 @@ export function SelectedWorkspace({
         <button aria-pressed={view === 'practice'} onClick={() => showFresh('practice')}>
           练习题库
         </button>
-        <button aria-pressed={view === 'library'} onClick={() => showFresh('library')}>
-          阅读与笔记
-        </button>
         <button aria-pressed={view === 'organizer'} onClick={() => showFresh('organizer')}>学习组织</button>
         <button aria-pressed={view === 'activities'} onClick={() => showFresh('activities')}>
           学习活动与作品
         </button>
-      </nav>)}
+      </nav> : null)}
       {error && (
         <div className="error" role="alert">
           {error}{' '}
@@ -442,6 +440,7 @@ export function SelectedWorkspace({
               materials={materials}
               snapshot={snapshot}
               selection={selection}
+              tab={tab}
             />
           ) : view === 'organizer' ? (
             <Organizer key={project.id} projectId={project.id} readOnly={modelStatus.shared_demo}/>

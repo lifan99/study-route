@@ -332,7 +332,7 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
           tab={route.tab} readOnly={!!readOnly} />
       ) : (
         <Workspace key={project.id + '/' + route.view} project={project} modelStatus={status} view={route.view}
-          origin={route.origin} newPath={route.create} />
+          origin={route.origin} newPath={route.create} tab={route.tab} />
       )}
     </main>
   </WorkspaceShell>;
