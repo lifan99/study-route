@@ -41,13 +41,21 @@ export function WorkspaceShell({rail, top, children}: {rail:ReactNode; top:React
   useLayoutEffect(() => {
     const dialog = railRef.current;
     if (!dialog) return;
+    const previous = document.activeElement as HTMLElement | null;
+    const outside = !!previous && previous !== document.body && previous.isConnected && !dialog.contains(previous);
     if (!compact) {
       if (dialog.open) dialog.close();
       dialog.show();
+      // show() may move focus to the first sidebar link. The desktop rail is
+      // ambient navigation and must never take focus from the page the user
+      // was operating (including after a compact-to-desktop resize).
+      if (outside) previous.focus({preventScroll:true});
+      else if (dialog.contains(document.activeElement)) (document.activeElement as HTMLElement | null)?.blur();
     } else if (open) {
       if (!dialog.open) dialog.showModal();
     } else if (dialog.open) {
       dialog.close();
+      if (outside) previous.focus({preventScroll:true});
     }
   }, [compact, open]);
 
@@ -105,6 +113,11 @@ export function WorkspaceShell({rail, top, children}: {rail:ReactNode; top:React
     };
   }, [modalOpen]);
 
+  function dismissModal() {
+    restoreFocus.current = true;
+    setOpen(false);
+  }
+
   function toggle() {
     if (compact) {
       if (!open) {
@@ -120,9 +133,19 @@ export function WorkspaceShell({rail, top, children}: {rail:ReactNode; top:React
     <dialog ref={railRef} id="workspace-rail" className="workspace-rail" aria-label="工作区导航"
       onClick={event => {
         const target = event.target as Element;
+        if (modalOpen && target === event.currentTarget) {
+          const rect = event.currentTarget.getBoundingClientRect();
+          if (event.clientX < rect.left || event.clientX > rect.right ||
+              event.clientY < rect.top || event.clientY > rect.bottom) {
+            dismissModal();
+            return;
+          }
+        }
         if (target.closest('a')) setOpen(false);
       }}>
       {rail}
+      {modalOpen && <button type="button" className="workspace-rail-close" aria-label="关闭导航"
+        onClick={dismissModal}><Icon name="close" size={18} /><span>关闭</span></button>}
     </dialog>
     <div className="workspace-main" inert={modalOpen}>
       <header className="workspace-top">

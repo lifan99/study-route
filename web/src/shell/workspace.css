@@ -625,3 +625,45 @@ dialog.workspace-rail:not([open]) { display: none; }
     position: fixed; inset: 0 auto 0 0; width: min(245px, calc(100vw - 24px)); height: 100dvh; max-height: none; margin: 0;
   }
 }
+
+/* Compact navigation has an explicit touch target and a backdrop close. */
+.workspace-rail-close {
+  position: absolute;
+  top: 9px;
+  right: 10px;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 34px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  cursor: pointer;
+}
+.workspace-rail-close:hover { background: #f1f1ef; }
+.workspace-rail-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.workspace-rail { overscroll-behavior: contain; }
+
+/* At 340px keep the navigation icon and full accessible brand name, but let the
+   task and file entries fit by trimming non-essential brand width and gaps. */
+@media (max-width: 374px) {
+  .workspace-switch-brand b {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  .topbar { gap: 8px; }
+  .topbar-actions { gap: 6px; }
+  .workspace-top .topbar-task,
+  .workspace-top .workspace-files > summary { padding-left: 6px; padding-right: 6px; }
+}

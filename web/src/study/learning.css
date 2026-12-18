@@ -23,3 +23,12 @@
   .learning-heading h1 { font-size: 22px; }
   .guided-page .study-layout { gap: 14px; }
 }
+
+/* Long version identifiers stay complete and copyable on narrow learning cards. */
+.guided-page > * { min-width: 0; }
+.learning-home-card { min-width: 0; max-width: 100%; }
+.learning-home-card fieldset { min-width: 0; }
+.learning-material-choice { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+.learning-material-choice > input { flex: none; margin-top: .25em; }
+.learning-material-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.learning-material-version { display: block; font: inherit; overflow-wrap: anywhere; word-break: break-all; white-space: normal; }

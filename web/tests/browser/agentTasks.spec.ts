@@ -1454,3 +1454,123 @@ test('T16 窄屏导航与焦点', async ({page}) => {
   await expect(page.locator('#chat-composer')).toHaveCount(1);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
+
+
+test('F03 桌面首次加载与 850→851 切换不抢焦点', async ({page}) => {
+  const api = await scenario(page, []);
+  api.history = [];
+  await page.setViewportSize({width:1380, height:880});
+  await page.goto(chat);
+  await expect(page.locator('#chat-composer')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => !document.activeElement?.closest('#workspace-rail'))).toBe(true);
+  const start = page.url();
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(200);
+  expect(page.url()).toBe(start);
+  expect(api.posts).toEqual([]);
+  await page.locator('#chat-composer').focus();
+  await page.setViewportSize({width:850, height:844});
+  await expect(page.locator('#chat-composer')).toBeFocused();
+  await page.setViewportSize({width:851, height:844});
+  await expect.poll(() => page.evaluate(() => document.activeElement?.id)).toBe('chat-composer');
+  await expect(page.locator('#chat-composer')).toBeFocused();
+  expect(page.url()).toBe(start);
+  expect(api.posts).toEqual([]);
+});
+
+test('F04 触摸遮罩与关闭入口都能关闭导航并回到草稿', async ({browser}) => {
+  const context = await browser.newContext({viewport:{width:390, height:844}, hasTouch:true, isMobile:true, locale:'zh-CN'});
+  const page = await context.newPage();
+  try {
+    const api = await scenario(page, []);
+    api.history = [];
+    const draft = '菜单期草稿';
+    for (const width of [340, 375, 390, 850] as const) {
+      await page.setViewportSize({width, height:844});
+      await page.goto(chat);
+      const input = page.locator('#chat-composer');
+      await expect(input).toBeVisible();
+      await input.fill(draft);
+      const start = page.url();
+      const menu = page.getByRole('button', {name:'打开导航', exact:true});
+      await menu.click();
+      await expect(page.locator('dialog:modal')).toBeVisible();
+      await page.touchscreen.tap(width - 10, 300);
+      await expect(page.locator('dialog:modal')).toHaveCount(0);
+      await expect(menu).toBeFocused();
+      await expect(input).toHaveValue(draft);
+      expect(page.url()).toBe(start);
+      expect(api.posts).toEqual([]);
+    }
+    await page.setViewportSize({width:390, height:844});
+    await page.goto(chat);
+    const input = page.locator('#chat-composer');
+    await input.fill(draft);
+    const menu = page.getByRole('button', {name:'打开导航', exact:true});
+    await menu.click();
+    await expect(page.locator('dialog:modal')).toBeVisible();
+    await page.getByRole('button', {name:'关闭导航', exact:true}).click();
+    await expect(page.locator('dialog:modal')).toHaveCount(0);
+    await expect(menu).toBeFocused();
+    await expect(input).toHaveValue(draft);
+    await page.setViewportSize({width:851, height:844});
+    await expect(page.locator('dialog:modal')).toHaveCount(0);
+    await expect(input).toHaveValue(draft);
+    await page.setViewportSize({width:1120, height:844});
+    await page.goto('/#/projects/p/study');
+    const pageMenu = page.getByRole('button', {name:'打开导航', exact:true});
+    await expect(pageMenu).toBeVisible();
+    await pageMenu.click();
+    await expect(page.locator('dialog:modal')).toBeVisible();
+    await page.touchscreen.tap(1110, 300);
+    await expect(page.locator('dialog:modal')).toHaveCount(0);
+    await expect(pageMenu).toBeFocused();
+    expect(page.url()).toContain('/study');
+    expect(api.posts).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+test('F05 340px 顶栏入口与 390px 引导学习长版本都不越界', async ({page}) => {
+  const api = await scenario(page, []);
+  await page.setViewportSize({width:340, height:760});
+  await page.goto(chat);
+  const summary = page.locator('.workspace-files > summary');
+  const task = page.locator('.topbar-task');
+  await expect(summary).toContainText('工作区文件');
+  await expect(task).toContainText('任务');
+  for (const locator of [summary, task]) {
+    const right = await locator.evaluate(el => el.getBoundingClientRect().right);
+    expect(right).toBeLessThanOrEqual(340);
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.getByRole('button', {name:'展开会话任务', exact:true}).click();
+  await expect(page).toHaveURL(/tab=jobs/);
+  for (const locator of [summary, task]) {
+    const right = await locator.evaluate(el => el.getBoundingClientRect().right);
+    expect(right).toBeLessThanOrEqual(340);
+  }
+  const longVersion = 'f'.repeat(96);
+  const material = {id:'m', version:longVersion, name:'规程.txt', format:'txt', pages:1};
+  const home = {paths:[{id:'course',name:'演练路径'}], path_id:'course', last:null,
+    next:{goal:'纸轮的部件号', objective_id:'goal', card:{question_type:'choice', question_id:'q', prompt:'围绕纸轮，说说你的理解。'},
+      parent_id:null, paper_id:'paper', session_id:'issued', reason:'answer_pending'}};
+  await page.route('**/materials', route => route.fulfill({json:[material]}));
+  await page.route('**/learning-home*', route => route.fulfill({json:home}));
+  await page.setViewportSize({width:390, height:844});
+  await page.goto('/#/projects/p/learn');
+  const label = page.locator('.learning-home-card fieldset label').filter({hasText:'规程.txt'});
+  await expect(label).toBeVisible();
+  await expect(label).toContainText(longVersion);
+  const box = await label.evaluate(el => {
+    const main = document.querySelector('.workspace-main > .main') as HTMLElement;
+    const rect = el.getBoundingClientRect(), parent = main.getBoundingClientRect();
+    return {right:rect.right, parentRight:parent.right, sw:main.scrollWidth, cw:main.clientWidth,
+      docSw:document.documentElement.scrollWidth, inner:innerWidth};
+  });
+  expect(box.right).toBeLessThanOrEqual(box.parentRight + 0.5);
+  expect(box.sw).toBeLessThanOrEqual(box.cw + 1);
+  expect(box.docSw).toBeLessThanOrEqual(box.inner);
+  expect(api.posts).toEqual([]);
+});
