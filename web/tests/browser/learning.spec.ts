@@ -84,7 +84,7 @@ test('从总览进入路径与复习，恢复草稿并从后端读取到期复�
     return route.fulfill({ status: 404 });
   });
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto('/');
+  await page.goto('/#/');
   await expect(page.locator('.activity')).toHaveCount(2);
   await page.screenshot({ path: info.outputPath('overview.png') });
   await page.getByRole('searchbox').fill('运动');
@@ -97,7 +97,7 @@ test('从总览进入路径与复习，恢复草稿并从后端读取到期复�
   await page.goBack();
   await page.getByRole('link', { name: '开始学习', exact: true }).click();
   await expect(page.getByLabel('我的解释')).toHaveValue('我先考虑方向');
-  await page.goto('/');
+  await page.goto('/#/');
   await page.getByRole('button', { name: '练习', exact: true }).click();
   await page.locator('.activity').filter({ hasText: data.title }).click();
   await expect(page.getByRole('heading', { name: '今日复习' })).toBeVisible();

@@ -10,7 +10,17 @@ export function Overview({ projects }: { projects: Project[] }) {
     (p.title + ' ' + p.goal).toLowerCase().includes(search.trim().toLowerCase()),
   );
   return (
-    <section aria-label="全部学习">
+    <section className="overview-page" aria-label="全部工作区">
+      <header className="overview-heading">
+        <div>
+          <span className="eyebrow">工作区</span>
+          <h1>全部工作区</h1>
+          <p>为不同的学习目标保留各自的工作区、资料和对话。</p>
+        </div>
+        <a className="primary" href="#/new">
+          <Icon name="plus" size={16} />新建工作区
+        </a>
+      </header>
       <div className="overview-tools">
         <div className="filters" aria-label="活动类型">
           {(
@@ -29,12 +39,12 @@ export function Overview({ projects }: { projects: Project[] }) {
           className="search"
           type="search"
           aria-label="搜索学习内容"
-          placeholder="搜索学习内容"
+          placeholder="搜索工作区或学习内容"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
       </div>
-      <h1 className="shelf-heading">我的学习</h1>
+      <h2 className="shelf-heading">学习入口</h2>
       <div className="activity-grid">
         {matches.flatMap((p) =>
           (['chat', 'path', 'practice'] as const)
@@ -42,11 +52,12 @@ export function Overview({ projects }: { projects: Project[] }) {
             .map((type) => (
               <a className="activity" href={projectLink(p.id, type)} key={p.id + type}>
                 <span className="tile-icon">
-                  <Icon name={type === 'path' ? 'target' : 'notes'} size={21} />
+                  <Icon name={type === 'path' ? 'target' : type === 'chat' ? 'chat' : 'notes'} size={21} />
                 </span>
                 <span className="tile-body">
                   <strong>{p.title}</strong>
                   <small>{type === 'chat' ? '普通聊天' : type === 'path' ? '掌握路径' : '练习'}</small>
+                  {filter === 'all' && p.goal && <span className="tile-goal" aria-hidden="true">{p.goal}</span>}
                 </span>
                 <Icon name="right" size={15} />
               </a>
@@ -56,9 +67,9 @@ export function Overview({ projects }: { projects: Project[] }) {
       {!projects.length ? (
         <div className="overview-empty">
           <Icon name="book" size={26} />
-          <h2>还没有学习活动</h2>
+          <h2>还没有工作区</h2>
           <a className="primary" href="#/new">
-            创建第一个学习项目 <Icon name="arrow" size={15} />
+            创建第一个工作区 <Icon name="arrow" size={15} />
           </a>
         </div>
       ) : (

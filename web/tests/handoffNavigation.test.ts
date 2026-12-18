@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { projectRoute, settingsLink, studyLink } from '../src/learning/navigation.ts';
+import { projectRoute, sectionLink, settingsLink, studyLink } from '../src/learning/navigation.ts';
 
 test('a saved learning link keeps its own receipt through navigation and settings', () => {
   const origin = {project: 'p', session: 's', message: 'same', receipt: 'a'.repeat(64)};
@@ -13,4 +13,13 @@ test('a saved learning link keeps its own receipt through navigation and setting
   const legacy = studyLink('p', 'learn', {...origin, receipt: undefined}, {pathId: 'path', handoff: true});
   assert.notEqual(legacy, href);
   assert.equal(projectRoute(legacy)?.origin?.receipt, undefined);
+});
+
+
+test('T01 组织与旧链接', () => {
+  const u = sectionLink('#/projects/p/organizer?fromProject=p&fromSession=s', 'calendar');
+  assert.equal(projectRoute(u)?.tab, 'calendar');
+  assert.equal(projectRoute(u)?.origin?.session, 's');
+  assert.equal(projectRoute('#/projects/p/library?tab=unknown')?.tab, null);
+  assert.equal(projectRoute('#/projects/p/activities?run=r')?.params.get('run'), 'r');
 });

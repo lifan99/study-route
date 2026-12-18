@@ -120,9 +120,9 @@ test('窄屏能创建项目并从工作台切换', async ({ page }) => {
     }
     return route.fulfill({ status: 404 });
   });
-  await page.goto('/');
-  await page.getByRole('link', { name: '创建第一个学习项目' }).click();
-  await page.getByLabel('项目名称').fill('生物复习');
+  await page.goto('/#/');
+  await page.getByRole('link', { name: '创建第一个工作区' }).click();
+  await page.getByLabel('工作区名称').fill('生物复习');
   await page.getByLabel('学习目标').fill('区分遗传和变异');
   await page.getByRole('button', { name: '创建项目', exact: true }).click();
   await page.getByRole('link', {name:'学习活动与作品', exact:true}).click();

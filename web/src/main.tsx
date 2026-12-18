@@ -2,6 +2,7 @@ import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { migrateStorage } from './migrateStorage';
 import './style.css';
+import './shell/workspace.css';
 
 const root = document.getElementById('root')!;
 try {

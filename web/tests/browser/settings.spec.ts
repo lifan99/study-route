@@ -225,3 +225,36 @@ test('读取失败不冒充已连接或未配置，设置页仍可返回', async
   await expect(page.getByRole('link', { name: '返回原项目' })).toHaveAttribute('href', chat);
   expect(calls.every(call => call.method === 'GET')).toBe(true);
 });
+
+
+test('T01 根地址打开默认工作区，显式 #/ 进入全部工作区', async ({page}) => {
+  await fixture(page);
+  await page.route('/api/workspace-default', route => route.fulfill({json:{project_id:'p'}}));
+  await page.goto('/');
+  await expect(page).toHaveURL(/#\/projects\/p\/chat/);
+  await page.goto('/#/');
+  await expect(page.getByRole('heading', {name:'全部工作区', exact:true})).toBeVisible();
+  await expect(page).toHaveURL(/#\/$/);
+});
+
+test('T01 项目菜单可用 Escape 关闭并归还焦点', async ({page}) => {
+  await page.setViewportSize({width:390, height:844});
+  await fixture(page);
+  await page.goto('/#/');
+  const menu = page.getByRole('button', {name:'项目菜单', exact:true});
+  await menu.click();
+  await expect(menu).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('#workspace-rail')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(menu).toHaveAttribute('aria-expanded', 'false');
+  await expect(menu).toBeFocused();
+  await expect(page.locator('#workspace-rail')).toBeHidden();
+});
+
+test('T01 未知工作区显示重试和全部工作区入口', async ({page}) => {
+  await fixture(page);
+  await page.goto('/#/projects/missing/chat');
+  await expect(page.getByRole('heading', {name:'找不到这个工作区', exact:true})).toBeVisible();
+  await expect(page.getByRole('button', {name:'重新读取'})).toBeVisible();
+  await expect(page.getByRole('link', {name:'全部工作区'}).first()).toBeVisible();
+});

@@ -1,23 +1,28 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FormEvent, ReactNode } from 'react';
 import { message, modelConfigurationText, post, request } from './api/client';
 import type { ModelStatus, Project } from './api/client';
 import { Overview } from './learning/Overview';
-import { useLearningRoute, projectLink, settingsLink, chatLink, studyLink, type ChatOrigin } from './learning/navigation';
+import { useLearningRoute, projectLink, projectRoute, settingsLink, chatLink, studyLink, type ChatOrigin, type ProjectView } from './learning/navigation';
 import { Settings } from './settings/Settings';
 import { StudyHome } from './study/StudyHome';
 import { ChatHome } from './study/ChatHome';
 import { Workspace } from './study/Workspace';
 import { LibraryPage } from './materials/LibraryPage';
+import { WorkspaceShell } from './shell/WorkspaceShell';
 import { Icon } from './ui/Icon';
 
-function NewProject({
-  onCreate,
-  onCancel,
-}: {
-  onCreate: (p: Project) => void;
-  onCancel?: () => void;
-}) {
+const pageNames: Record<string, string> = {
+  home: '全部工作区', settings: '设置', new: '新建工作区', chat: '普通聊天',
+  learn: '引导学习', path: '路径与复习', study: '引导学习', records: '学习记录', practice: '练习题库',
+  libraries: '资料库', library: '阅读与笔记', activities: '学习活动与作品', organizer: '学习组织',
+  missing: '页面未找到',
+};
+
+type AppRoute = ReturnType<typeof useLearningRoute>;
+type KnownProjectRoute = NonNullable<ReturnType<typeof projectRoute>>;
+
+function NewProject({onCreate, onCancel}: {onCreate: (p: Project) => void; onCancel?: () => void}) {
   const [title, setTitle] = useState('');
   const [goal, setGoal] = useState('');
   const [busy, setBusy] = useState(false);
@@ -40,10 +45,11 @@ function NewProject({
       <span className="section-icon">
         <Icon name="folder" size={24} />
       </span>
-      <h1>新建学习项目</h1>
+      <p className="eyebrow">工作区</p>
+      <h1>新建工作区</h1>
       <p>围绕一个想弄懂的问题，把教材、自己的解释和助教反馈放在一起。</p>
       <form onSubmit={create}>
-        <label htmlFor="title">项目名称</label>
+        <label htmlFor="title">工作区名称</label>
         <input
           id="title"
           required
@@ -74,7 +80,7 @@ function NewProject({
           </button>
           {onCancel && (
             <button type="button" className="quiet" onClick={onCancel}>
-              返回全部学习
+              返回全部工作区
             </button>
           )}
         </div>
@@ -83,220 +89,297 @@ function NewProject({
   );
 }
 
+function WorkspaceSwitch({project, projects, title}: {
+  project?: Project; projects: Project[]; title: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const container = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    setOpen(false);
+  }, [project?.id, title]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      setOpen(false);
+      button.current?.focus();
+    };
+    const onDown = (event: PointerEvent) => {
+      if (!container.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onDown);
+    menu.current?.querySelector<HTMLElement>('a[href]')?.focus();
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onDown);
+    };
+  }, [open]);
+
+  return <div className="workspace-switch-wrap" ref={container}>
+    <button ref={button} type="button" className="workspace-switch" aria-haspopup="menu"
+      aria-expanded={open} aria-controls="workspace-menu" onClick={() => setOpen(value => !value)}>
+      <span className="workspace-switch-brand"><Icon name="book" size={22} /><b>StudyRoute</b></span>
+      <span className="workspace-switch-name">{title}</span>
+      <Icon name="down" size={14} />
+    </button>
+    {open && <nav ref={menu} id="workspace-menu" className="workspace-menu" aria-label="切换工作区" role="menu">
+      <span className="workspace-menu-label" role="presentation">工作区</span>
+      {projects.map(p => <a key={p.id} role="menuitem" href={projectLink(p.id)}
+        aria-current={p.id === project?.id ? 'page' : undefined} onClick={() => setOpen(false)}>
+        <span>{p.title}</span>
+        {p.id === project?.id && <Icon name="check" size={15} />}
+      </a>)}
+      {!projects.length && <span className="workspace-menu-empty" role="presentation">还没有工作区</span>}
+      <span className="workspace-menu-rule" role="separator" />
+      <a role="menuitem" href="#/" aria-current={title === '全部工作区' ? 'page' : undefined} onClick={() => setOpen(false)}>
+        <span>全部工作区</span>
+      </a>
+      <a role="menuitem" href="#/new" onClick={() => setOpen(false)}>
+        <span>新建工作区</span>
+        <Icon name="plus" size={15} />
+      </a>
+    </nav>}
+  </div>;
+}
+
+function NavigationRail({project, projects, route, origin, status, statusFailed, settingsHref, readOnly, recent}: {
+  project?: Project; projects: Project[]; route: AppRoute; origin?: ChatOrigin;
+  status: ModelStatus | null; statusFailed: boolean; settingsHref: string;
+  readOnly?: boolean; recent?: ReactNode;
+}) {
+  const settingsActive = route.view === 'settings';
+  const activeGroup = 'id' in route ? route.view as ProjectView : undefined;
+  const inGroup = (...views: ProjectView[]) => !!activeGroup && views.includes(activeGroup);
+  const nav = project ? [
+    {label: '资料库', icon: 'library' as const, href: studyLink(project.id, 'libraries', origin), active: inGroup('libraries')},
+    {label: '引导学习', icon: 'route' as const, href: studyLink(project.id, 'learn', origin, {
+      pathId: route.view === 'learn' ? route.pathId : null,
+    }), active: inGroup('learn', 'path', 'study', 'records', 'practice')},
+    {label: '阅读与笔记', icon: 'book' as const, href: studyLink(project.id, 'library', origin), active: inGroup('library')},
+    {label: '学习活动与作品', icon: 'grid' as const, href: studyLink(project.id, 'activities', origin), active: inGroup('activities')},
+    {label: '学习组织', icon: 'calendar' as const, href: studyLink(project.id, 'organizer', origin), active: inGroup('organizer')},
+  ] : [];
+  function newChat() {
+    if (!project || readOnly) return;
+    window.location.hash = projectLink(project.id);
+  }
+  return <>
+    <a className="side-brand" href="#/" aria-label="StudyRoute 全部工作区">
+      <Icon name="book" size={23} />
+      <strong>StudyRoute</strong>
+    </a>
+    <button type="button" className="side-new" disabled={!project || !!readOnly} onClick={newChat}>
+      <Icon name="plus" size={18} />新对话
+    </button>
+    {project ? <>
+      <nav className="side-nav" aria-label="学习导航">
+        {nav.map(item => <a key={item.label} href={item.href} aria-current={item.active ? 'page' : undefined}>
+          <Icon name={item.icon} size={18} />
+          <span>{item.label}</span>
+        </a>)}
+      </nav>
+      {recent}
+    </> : <nav className="side-nav" aria-label="工作区导航">
+      <a href="#/" aria-current={route.view === 'home' ? 'page' : undefined}><Icon name="grid" size={18} /><span>全部工作区</span></a>
+      <a href="#/new" aria-current={route.view === 'new' ? 'page' : undefined}><Icon name="plus" size={18} /><span>新建工作区</span></a>
+      {projects.map(p => <a key={p.id} href={projectLink(p.id)}><Icon name="folder" size={18} /><span>{p.title}</span></a>)}
+    </nav>}
+    <div className="rail-footer">
+      {status ? <div className="rail-models">
+        <span className="rail-model-status"><span className={'status-dot ' + (status.chat_model_configured ? 'connected' : '')}
+          aria-hidden="true" />聊天模型{modelConfigurationText(status.chat_model_configured)}</span>
+        <span className="rail-model-status"><span className={'status-dot ' + (status.model_configured ? 'connected' : '')}
+          aria-hidden="true" />教学模型{modelConfigurationText(status.model_configured)}</span>
+      </div> : <span>{statusFailed ? '无法读取模型状态' : '连接服务中'}</span>}
+      <div className="rail-footer-row">
+        <a className="rail-settings" href={settingsHref} aria-current={settingsActive ? 'page' : undefined}>
+          <Icon name="settings" size={17} />设置
+        </a>
+        <span className="rail-owner">个人工作区</span>
+      </div>
+    </div>
+  </>;
+}
+
+function TopBar({project, projects, route, origin, title}: {
+  project?: Project; projects: Project[]; route: AppRoute; origin?: ChatOrigin; title: string;
+}) {
+  const page = pageNames[route.view];
+  const hasProject = 'id' in route && !!project;
+  const showReturn = hasProject && route.view !== 'chat';
+  const returnHref = project && showReturn
+    ? (origin ? chatLink(project.id, origin.session, origin.message) : projectLink(project.id))
+    : undefined;
+  return <div className="topbar">
+    <WorkspaceSwitch project={project} projects={projects} title={title} />
+    {showReturn && <div className="topbar-actions">
+      {page && <span className="topbar-page">{page}</span>}
+      <a className="topbar-return" href={returnHref} aria-label={origin
+        ? '返回原聊天' + (origin.message ? '消息' : '')
+        : '回到对话'}>
+        <Icon name="back" size={16} /><span>回到对话</span>
+      </a>
+    </div>}
+  </div>;
+}
+
+function ProjectWorkspace({project, projects, route, status, readOnly, chatPosition, onPosition}: {
+  project: Project; projects: Project[]; route: KnownProjectRoute; status: ModelStatus; readOnly?: boolean;
+  chatPosition?: ChatOrigin; onPosition: (value: ChatOrigin) => void;
+}) {
+  const anchor = route.params.get('message') || '';
+  const session = route.session || '';
+  const here = route.view === 'chat' && session
+    ? (chatPosition?.project === project.id && chatPosition.session === session ? chatPosition :
+      {project: project.id, session, message: anchor || undefined})
+    : route.origin;
+  const title = project.title;
+  const settingsHref = settingsLink(route);
+  return <WorkspaceShell
+    rail={<NavigationRail project={project} projects={projects} route={route} origin={here}
+      status={status} statusFailed={false} settingsHref={settingsHref} readOnly={readOnly} />}
+    top={<TopBar project={project} projects={projects} route={route} origin={here} title={title} />}>
+    <main className="main">
+      {status.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
+      {route.view === 'learn' ? (
+        <StudyHome key={route.handoff ? route.href : JSON.stringify([project.id, route.pathId])} handoff={route.handoff}
+          path={route.pathId} project={project} modelStatus={status} origin={route.origin} />
+      ) : route.view === 'chat' ? (
+        <ChatHome key={project.id} readOnly={readOnly} project={project} session={session}
+          anchor={anchor} onPosition={onPosition} />
+      ) : route.view === 'libraries' ? (
+        <LibraryPage key={project.id} project={project.id} localFolders={!!status.local_folders_enabled} />
+      ) : (
+        <Workspace key={project.id + '/' + route.view} project={project} modelStatus={status} view={route.view}
+          origin={route.origin} newPath={route.create} />
+      )}
+    </main>
+  </WorkspaceShell>;
+}
+
 export function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState('');
+  const [listFailed, setListFailed] = useState(false);
   const [status, setStatus] = useState<ModelStatus | null>(null);
   const [statusFailed, setStatusFailed] = useState(false);
   const [projectsLoaded, setProjectsLoaded] = useState(false);
-  const [menu, setMenu] = useState(false);
+  const [defaultError, setDefaultError] = useState('');
   const [chatPosition, setChatPosition] = useState<ChatOrigin>();
   const route = useLearningRoute();
-  const project = 'id' in route ? projects.find((p) => p.id === route.id) : undefined;
+  const projectId = 'id' in route ? route.id : undefined;
+  const project = projectId ? projects.find(p => p.id === projectId) : undefined;
   const returnTo = route.view === 'settings' ? route.returnTo : undefined;
-  const settingsProject = projects.find((p) => p.id === returnTo?.id);
+  const settingsProject = returnTo ? projects.find(p => p.id === returnTo.id) : undefined;
+  const contextProject = route.view === 'settings' ? settingsProject : project;
+  const settingsHref = settingsLink(returnTo ?? ('href' in route ? route : undefined));
+  const title = route.view === 'home' ? '全部工作区'
+    : route.view === 'new' ? '新建工作区'
+    : route.view === 'settings' ? '设置'
+    : project?.title ?? 'StudyRoute';
+
   const load = useCallback(async () => {
     setError('');
+    setListFailed(false);
     setStatusFailed(false);
+    setDefaultError('');
+    setReady(false);
+    const needsDefault = !window.location.hash;
     const [list, config, home] = await Promise.allSettled([
       request<Project[]>('/api/projects'),
       request<ModelStatus>('/api/status'),
-      window.location.hash ? null : request<{project_id:string}>('/api/workspace-default'),
+      needsDefault ? request<{project_id: string}>('/api/workspace-default') : Promise.resolve(null),
     ]);
     if (list.status === 'fulfilled') {
       setProjects(list.value);
-      if (!window.location.hash && home.status === 'fulfilled' && home.value &&
-          list.value.some(p => p.id === home.value?.project_id)) {
-        window.location.hash = projectLink(home.value.project_id);
-      }
       setProjectsLoaded(true);
+      if (needsDefault && !window.location.hash) {
+        if (home.status === 'fulfilled' && home.value && list.value.some(p => p.id === home.value?.project_id)) {
+          window.location.hash = projectLink(home.value.project_id);
+        } else if (home.status === 'rejected') {
+          setDefaultError(message(home.reason));
+        } else if (home.status === 'fulfilled') {
+          setDefaultError('找不到默认工作区，请从全部工作区重新选择。');
+        }
+      }
+    } else {
+      setListFailed(true);
+      setError(message(list.reason));
     }
     if (config.status === 'fulfilled') setStatus(config.value);
     else {
       setStatus(null);
       setStatusFailed(true);
+      if (list.status === 'fulfilled') setError(message(config.reason));
     }
-    if (list.status === 'rejected') setError(message(list.reason));
-    else if (config.status === 'rejected') setError(message(config.reason));
-    else setReady(true);
+    if (list.status === 'fulfilled' && config.status === 'fulfilled') setReady(true);
   }, []);
-  useEffect(() => {
-    void load();
-  }, [load]);
-  const pageName = {
-    home: '全部学习',
-    settings: '设置',
-    new: '新建学习活动',
-    chat: '普通聊天',
-    learn: '引导学习',
-    path: '掌握路径',
-    study: '学习对话',
-    records: '学习记录',
-    practice: '练习',
-    libraries:'资料库',library:'阅读与笔记',activities:'学习活动',organizer:'学习组织',
-    missing: '页面未找到',
-  }[route.view];
-  const create = route.view === 'new';
-  const projectParams = 'id' in route ? route.params : undefined;
-  const session = projectParams?.get('session') || '';
-  const origin = 'id' in route ? route.origin : undefined;
-  const chatHere = project && route.view === 'chat' && session
-    ? (chatPosition?.project === project.id && chatPosition.session === session ? chatPosition :
-      {project: project.id, session, message: route.params.get('message') || undefined}) : origin;
-  return (
-    <div className="app-shell">
-      <aside className={'rail' + (menu ? ' expanded' : '')}>
-        <header className="brand">
-          <a href="#/" onClick={() => setMenu(false)}>
-            <Icon name="book" size={21} />
-            <strong>StudyRoute 工作区</strong>
-          </a>
-          <button
-            className="menu-toggle"
-            aria-label="项目菜单"
-            aria-expanded={menu}
-            onClick={() => setMenu(!menu)}
-          >
-            <Icon name="stack" />
-          </button>
-        </header>
-        <div
-          className="rail-content"
-          onClick={(event) => {
-            if ((event.target as Element).closest('a')) setMenu(false);
-          }}
-        >
-          <div className="rail-mode">
-            <Icon name="book" size={16} /> 学习
-          </div>
-          <nav aria-label="学习导航">
-            {project && <a className={'project-link' + (route.view === 'learn' ? ' selected' : '')}
-              href={studyLink(project.id, 'learn', chatHere, {pathId: 'id' in route ? route.pathId : null})}><Icon name="book" />引导学习</a>}
-            {project && <a className={'project-link' + (route.view === 'chat' ? ' selected' : '')}
-              href={origin ? chatLink(project.id, origin.session, origin.message) : projectLink(project.id)}>
-              <Icon name="chat" />普通聊天</a>}
-            {project && <a className={'project-link' + (route.view === 'libraries' ? ' selected' : '')}
-              href={studyLink(project.id, 'libraries', chatHere)}><Icon name="stack" />资料库</a>}
-            <a href="#/new" className={'project-link' + (route.view === 'new' ? ' selected' : '')}>
-              <Icon name="plus" />
-              新建学习活动
-            </a>
-            <a href="#/" className={'project-link' + (route.view === 'home' ? ' selected' : '')}>
-              <Icon name="grid" />
-              全部学习
-            </a>
-          </nav>
-          <div className="rail-label">
-            我的学习 <span>{projects.length}</span>
-          </div>
-          <nav aria-label="我的项目">
-            {projects.map((p) => (
-              <a
-                key={p.id}
-                className={'project-link' + (p.id === project?.id ? ' selected' : '')}
-                href={projectLink(p.id)}
-              >
-                <Icon name="target" size={16} />
-                <span>{p.title}</span>
-              </a>
-            ))}
-          </nav>
-          <div className="rail-footer">
-            {status ? <div className="rail-models">
-              <span className="rail-model-status"><span className={'status-dot ' + (status.chat_model_configured ? 'connected' : '')}
-                aria-hidden="true" />聊天模型{modelConfigurationText(status.chat_model_configured)}</span>
-              <span className="rail-model-status"><span className={'status-dot ' + (status.model_configured ? 'connected' : '')}
-                aria-hidden="true" />教学模型{modelConfigurationText(status.model_configured)}</span>
-            </div> : <span>{statusFailed ? '无法读取模型状态' : '连接服务中'}</span>}
-            <a className="rail-settings" href={settingsLink(returnTo ?? ('href' in route ? route : undefined))}
-              aria-current={route.view === 'settings' ? 'page' : undefined}>
-              <Icon name="settings" size={16} /> 设置
-            </a>
-          </div>
-        </div>
-      </aside>
-      <main className="main">
-        <nav className="path" aria-label="当前位置">
-          <a href="#/">
-            <Icon name="grid" size={15} /> 全部学习
-          </a>
-          {route.view !== 'home' && (
-            <>
-              <Icon name="right" size={13} />
-              {project && <a href={projectLink(project.id)}>{project.title}</a>}
-              <span>{pageName}</span>
-            </>
-          )}
-          {route.view === 'home' && (
-            <a className="new-activity" href="#/new">
-              <Icon name="plus" size={15} /> 新建学习活动
-            </a>
-          )}
-        </nav>
-        {status?.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
-        {route.view === 'settings' ? (
-          <Settings
-            key={returnTo?.href}
-            status={status}
-            statusFailed={statusFailed}
-            projectContext={settingsProject && returnTo ? {
-              project: settingsProject,
-              session: returnTo.session,
-              returnHref: returnTo.href,
-            } : undefined}
-            waitingForProject={!!returnTo && !projectsLoaded && !error}
-            projectListFailed={!!returnTo && !projectsLoaded && !!error}
-          />
-        ) : (
-          <>
-            {project && route.view !== 'chat' && origin && <p>
-              <a href={chatLink(project.id, origin.session, origin.message)}>返回原聊天{origin.message ? '消息' : ''}</a>
-            </p>}
-            {error && (
-              <div className="error" role="alert">
-                {error} <button onClick={load}>重新连接</button>
-              </div>
-            )}
-            {!ready && !error && <p role="status">正在打开工作台…</p>}
-            {ready &&
-              (create ? (
-                <NewProject
-                  onCreate={(p) => {
-                    setProjects((list) => [...list, p]);
-                    window.location.hash = projectLink(p.id);
-                  }}
-                  onCancel={() => {
-                    window.location.hash = '/';
-                  }}
-                />
-              ) : route.view === 'home' ? (
-                <Overview projects={projects} />
-              ) : route.view === 'learn' && project && status ? (
-                <StudyHome key={route.handoff ? route.href : JSON.stringify([project.id, route.pathId])} handoff={route.handoff} path={route.pathId} project={project} modelStatus={status} origin={origin} />
-              ) : route.view === 'chat' && project ? (
-                <ChatHome key={project.id} readOnly={status?.shared_demo} project={project} session={route.params.get('session') || ''}
-                  anchor={route.params.get('message') || ''} onPosition={setChatPosition} />
-              ) : route.view === 'libraries' && project ? (
-                <LibraryPage key={project.id} project={project.id} localFolders={!!status?.local_folders_enabled} />
-              ) : route.view !== 'missing' && project && status ? (
-                <Workspace
-                  key={project.id + '/' + route.view}
-                  project={project}
-                  modelStatus={status}
-                  view={route.view}
-                  origin={origin}
-                  newPath={route.create}
-                />
-              ) : (
-                <section className="empty">
-                  <h1>找不到这个学习活动</h1>
-                  <a href="#/">返回全部学习</a>
-                </section>
-              ))}
-          </>
-        )}
-      </main>
-    </div>
-  );
+  useEffect(() => { void load(); }, [load]);
+
+  const rail = <NavigationRail project={contextProject} projects={projects} route={route}
+    origin={'id' in route ? route.origin : undefined} status={status} statusFailed={statusFailed}
+    settingsHref={settingsHref} readOnly={status?.shared_demo} />;
+  const top = <TopBar project={contextProject} projects={projects} route={route}
+    origin={'id' in route ? route.origin : undefined} title={title} />;
+
+  function recovery(heading: string, body: ReactNode) {
+    return <section className="empty workspace-empty">
+      <h1>{heading}</h1>
+      {body}
+      <div className="workspace-recovery-actions">
+        <button type="button" className="quiet" onClick={() => void load()}>重新读取</button>
+        <a href="#/">全部工作区</a>
+      </div>
+    </section>;
+  }
+
+  let content: ReactNode;
+  if (route.view === 'settings') {
+    content = <Settings key={returnTo?.href} status={status} statusFailed={statusFailed}
+      projectContext={settingsProject && returnTo ? {project: settingsProject, session: returnTo.session, returnHref: returnTo.href} : undefined}
+      waitingForProject={!!returnTo && !projectsLoaded && !listFailed && !error}
+      projectListFailed={!!returnTo && !projectsLoaded && listFailed} />;
+    return <WorkspaceShell rail={rail} top={top}><main className="main">
+      {status?.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
+      {content}
+    </main></WorkspaceShell>;
+  }
+  if (route.view === 'default' && defaultError) {
+    content = recovery('无法打开默认工作区', <p>{defaultError}</p>);
+  } else if (error) {
+    content = recovery('无法打开工作台', <p role="alert">{error}</p>);
+  } else if (!ready || route.view === 'default') {
+    content = <p role="status">正在打开工作台…</p>;
+  } else if (route.view === 'home') {
+    content = <Overview projects={projects} />;
+  } else if (route.view === 'new') {
+    content = <NewProject
+      onCreate={(p) => {
+        setProjects(list => [...list, p]);
+        window.location.hash = projectLink(p.id);
+      }}
+      onCancel={() => { window.location.hash = '/'; }} />;
+  } else if (project && 'id' in route && status) {
+    content = <ProjectWorkspace key={project.id} project={project} projects={projects} route={route}
+      status={status} readOnly={status.shared_demo} chatPosition={chatPosition}
+      onPosition={setChatPosition} />;
+    return <>{content}</>;
+  } else if (projectId) {
+    content = recovery('找不到这个工作区', <p>这个地址指向的工作区不在当前列表中。</p>);
+  } else if (route.view === 'missing') {
+    content = recovery('页面未找到', <p>这个地址无法打开。可以回到全部工作区重新选择。</p>);
+  } else {
+    content = recovery('无法打开工作台', <p>没有找到可显示的工作区。</p>);
+  }
+
+  return <WorkspaceShell rail={rail} top={top}>
+    <main className="main">{content}</main>
+  </WorkspaceShell>;
 }
