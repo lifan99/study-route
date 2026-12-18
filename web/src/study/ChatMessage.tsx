@@ -111,13 +111,13 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
     </p>}
     <ToolProgress base={base} runId={item.id} status={synced ? controls : null} ready={terminal || (ready && synced)}
       refresh={async () => { if (terminal) await refresh(item.id); else reconnect(); }} />
-    <Sources projectId={project} turnId={item.id} sources={item.sources} />
-    {item.visual_sources?.map((ref, i) => <SourceLink key={i} title={'图像解读 · 第 ' + ref.page + ' 页'}
+    <Sources projectId={project} turnId={item.id} sources={item.sources} returnLabel="返回对话" />
+    {item.visual_sources?.map((ref, i) => <SourceLink key={i} returnLabel="返回对话" title={'图像解读 · 第 ' + ref.page + ' 页'}
       href={editionUrl(project, ref) + '/pages/' + ref.page + '/image?turn_id=' + encodeURIComponent(item.id)}>
       图像解读 · 第 {ref.page} 页
     </SourceLink>)}
     <ChatWebSources sources={item.web_sources} />
-    <ChatFileSources base={base} sources={item.file_sources} />
+    <ChatFileSources base={base} sources={item.file_sources} returnLabel="返回对话" />
     <ChatRetrieval turnId={item.id} project={project} trace={item.retrieval} state={item.state} reason={item.reason}
       editions={item.editions} onOpen={() => refresh(item.id)} />
     {page ? <RunStatus page={page} events={events} error={error}

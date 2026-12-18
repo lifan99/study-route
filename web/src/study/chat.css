@@ -601,3 +601,7 @@
 @media (prefers-reduced-motion: reduce) {
   .chat-composer, .chat-quick button { transition: none; }
 }
+
+/* Source preview footer: chat can return to the originating message. */
+.source-drawer-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px 14px; }
+.chat-source-return { min-height: 30px; padding: 5px 10px; font-size: 13px; }

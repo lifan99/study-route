@@ -228,6 +228,18 @@ test('小屏历史展示混合来源编号与快照等级，教材、文件均�
     '/api/projects/p/materials/book/versions/v7/units/42/view?passage_id=passage&turn_id=run#p-passage');
   await expect(page.getByRole('link',{name:/课程\/笔记/})).toHaveAttribute('href','/api/projects/p/workspace-files/notes/versions/8');
   await expect(page.getByRole('link',{name:'官方文档'})).toHaveAttribute('href','https://docs.example.org/pool');
+  const source = page.getByRole('link',{name:/教材 · 第 42 页/});
+  await source.click();
+  const preview = page.getByRole('dialog', {name:'原文预览'});
+  await expect(preview.locator('iframe')).toBeVisible();
+  await expect(preview.getByRole('button', {name:'返回对话', exact:true})).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(preview).toHaveCount(0);
+  await expect(source).toBeFocused();
+  await source.click();
+  await preview.getByRole('button', {name:'返回对话', exact:true}).click();
+  await expect(preview).toHaveCount(0);
+  await expect(source).toBeFocused();
   expect(api.cursors).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
 });

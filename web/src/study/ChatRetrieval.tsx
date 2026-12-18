@@ -81,13 +81,13 @@ export function ChatRetrieval({project, trace, state, reason, editions, onOpen, 
           {steps.map((step, index) => <li key={index}>
             <strong>{stepLabels[step.kind]}</strong> · {stepStates[step.status]}
             {step.attempts > 1 && <small>（执行 {step.attempts} 次）</small>}
-            <Sources projectId={project} turnId={turnId} sources={step.sources} />
+            <Sources projectId={project} turnId={turnId} sources={step.sources} returnLabel="返回对话" />
           </li>)}
         </ol>}
         <ChatWebSources sources={trace?.web_sources} />
         {files.length > 0 && <ul className="sources" aria-label="已读工作区文件">
           {files.map(file => <li key={[file.file_id, file.version, file.offset].join('-')}>
-            <SourceLink title={file.path} href={workspaceFileUrl(projectUrl(project), file.file_id, file.version)}>
+            <SourceLink returnLabel="返回对话" title={file.path} href={workspaceFileUrl(projectUrl(project), file.file_id, file.version)}>
               {file.path} · 版本 {file.version} · 字符 {file.offset}
             </SourceLink>
           </li>)}

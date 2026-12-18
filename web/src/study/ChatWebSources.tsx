@@ -54,14 +54,14 @@ export function ChatWebSources({sources}: {sources?: ChatWebSource[]}) {
   );
 }
 
-export function ChatFileSources({base, sources}: {base: string; sources?: ChatFileSource[]}) {
+export function ChatFileSources({base, sources, returnLabel}: {base: string; sources?: ChatFileSource[]; returnLabel?: string}) {
   if (!sources?.length) return null;
   return <section aria-label="本轮工作区文件来源">
     <h4>工作区文件</h4>
     <ul className="sources">
       {sources.map(ref => <li key={ref.citation_index}>
         <small>[{ref.citation_index + 1}] </small>
-        <SourceLink title={ref.path} href={workspaceFileUrl(base, ref.file_id, ref.version)}>
+        <SourceLink returnLabel={returnLabel} title={ref.path} href={workspaceFileUrl(base, ref.file_id, ref.version)}>
           {ref.path} · 版本 {ref.version} · 字符 {ref.offset}
         </SourceLink>
         <blockquote className="verbatim">{ref.quote}</blockquote>

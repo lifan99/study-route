@@ -7,14 +7,21 @@ export function SourceLink({
   title,
   children,
   className,
+  returnLabel,
 }: {
   href: string;
   title: string;
   children: ReactNode;
   className?: string;
+  returnLabel?: string;
 }) {
   const [open, setOpen] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
+  const trigger = useRef<HTMLAnchorElement>(null);
+  const close = () => {
+    setOpen(false);
+    requestAnimationFrame(() => trigger.current?.focus());
+  };
   useEffect(() => {
     if (!open || !dialog.current) return;
     const panel = dialog.current;
@@ -26,6 +33,7 @@ export function SourceLink({
   return (
     <>
       <a
+        ref={trigger}
         href={href}
         target="_blank"
         rel="noreferrer"
@@ -43,7 +51,8 @@ export function SourceLink({
           ref={dialog}
           className="source-drawer"
           aria-label="原文预览"
-          onCancel={() => setOpen(false)}
+          onCancel={event => { event.preventDefault(); close(); }}
+          onClose={() => trigger.current?.focus()}
         >
           <header>
             <div>
@@ -54,16 +63,19 @@ export function SourceLink({
               className="quiet"
               autoFocus
               aria-label="关闭原文预览"
-              onClick={() => setOpen(false)}
+              onClick={close}
             >
               <Icon name="close" />
             </button>
           </header>
           <iframe key={href} title={title} src={href} />
           <footer>
-            <a href={href} target="_blank" rel="noreferrer">
-              在新窗口打开 <Icon name="link" size={14} />
-            </a>
+            <div className="source-drawer-actions">
+              {returnLabel && <button type="button" className="quiet chat-source-return" onClick={close}>{returnLabel}</button>}
+              <a href={href} target="_blank" rel="noreferrer">
+                在新窗口打开 <Icon name="link" size={14} />
+              </a>
+            </div>
           </footer>
         </dialog>
       )}
