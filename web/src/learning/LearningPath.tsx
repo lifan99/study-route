@@ -20,7 +20,7 @@ export function LearningPath({
 }) {
   const { project, study_state, turns } = snapshot;
   return (
-    <section aria-label="掌握路径">
+    <section aria-label="路径与复习">
       <div className="next-step">
         <div>
           <small>当前问题</small>

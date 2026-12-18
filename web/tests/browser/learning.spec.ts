@@ -97,6 +97,14 @@ test('从总览进入路径与复习，恢复草稿并从后端读取到期复�
   await page.goBack();
   await page.getByRole('link', { name: '开始学习', exact: true }).click();
   await expect(page.getByLabel('我的解释')).toHaveValue('我先考虑方向');
+  const nav = page.getByRole('navigation', { name: '引导学习分区' });
+  await nav.getByRole('link', { name: '练习题库', exact: true }).click();
+  await expect(page).toHaveURL(/\/practice(?:\?|$)/);
+  await expect(page.getByRole('heading', { name: '今日复习' })).toBeVisible();
+  await expect(page.getByRole('region', { name: '题库与组卷' })).toBeVisible();
+  await nav.getByRole('link', { name: '路径与复习', exact: true }).click();
+  await expect(page).toHaveURL(/\/path(?:\?|$)/);
+  await expect(page.getByRole('heading', { name: '运动与速度' })).toBeVisible();
   await page.goto('/#/');
   await page.getByRole('button', { name: '练习', exact: true }).click();
   await page.locator('.activity').filter({ hasText: data.title }).click();

@@ -403,8 +403,8 @@ export function QuizPractice({
     });
   }
   return (
-    <section>
-      <h2>练习题库</h2>
+    <section aria-label="题库与组卷">
+      <h2>题库与组卷</h2>
       <fieldset disabled={busy || !objective}>
         <legend>导入所选知识点</legend>
         <label>

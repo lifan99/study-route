@@ -329,7 +329,7 @@ export function LearningPaths({
   }
   return (
     <section>
-      <h2>学习路径与复习</h2>
+      <h2>路径与复习</h2>
       {error && <p role="alert">{error}</p>}
       <fieldset disabled={busy}>
         <label>
@@ -536,6 +536,7 @@ export function LearningPaths({
                   <div key={id}>
                     <h4>{title(id)}</h4>
                     {path.basis?.[id] && <a href={unitViewUrl(editionUrl(projectId,path.basis[id]),path.basis[id].unit,path.basis[id].parser,path.basis[id].passage_id)} target="_blank" rel="noreferrer">查看课程依据</a>}
+                    {g.prerequisites.length > 0 && <p>先修：{g.prerequisites.map(title).join('、')}</p>}
                     <p>
                       {kindNames[g.kind]} ·{' '}
                       {p.assessed_mastered
