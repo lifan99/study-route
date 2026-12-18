@@ -25,3 +25,29 @@
   .reading-desk fieldset { padding: 14px 13px; }
   .notebook-heading h2, .reading-heading h2 { font-size: 20px; }
 }
+
+/* Activity catalog and the works layout keep the same controls while changing their order. */
+.activity-desk { display: grid; gap: 14px; min-width: 0; }
+.activity-heading h2 { margin: 0; font-size: clamp(21px, 2.2vw, 24px); font-weight: 620; line-height: 1.35; }
+.activity-heading .eyebrow { margin: 0 0 3px; color: var(--muted); font-size: 12px; }
+.activity-desk > .section-tabs { margin-bottom: 0; }
+.activity-desk > fieldset { margin: 0; padding: 15px 17px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); display: grid; gap: 10px; min-width: 0; }
+.activity-desk > fieldset legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
+.activity-desk > fieldset label { display: grid; gap: 4px; min-width: 0; font-weight: 550; }
+.activity-desk > fieldset input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), .activity-desk > fieldset select, .activity-desk > fieldset textarea { width: 100%; min-width: 0; min-height: 38px; padding: 7px 9px; border: 1px solid #c8cacd; border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
+.activity-desk > fieldset textarea { min-height: 76px; }
+.activity-catalog { margin: 0; padding: 0; border: 0; display: grid; gap: 9px; }
+.activity-catalog > legend { padding: 0; font-size: 13px; font-weight: 600; }
+.activity-catalog-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.activity-catalog-grid button { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--ink); text-align: left; font: inherit; }
+.activity-catalog-grid button strong { font-size: 13px; font-weight: 600; }
+.activity-catalog-grid button small { color: var(--muted); font-size: 11px; }
+.activity-catalog-grid button[aria-pressed="true"] { border-color: #2563eb; background: #eff6ff; box-shadow: inset 0 0 0 1px #2563eb; }
+.activity-catalog-grid button:disabled { opacity: .55; }
+.activity-desk.works-mode .activity-saved { order: 1; }
+.activity-desk.works-mode .activity-create { order: 2; }
+.activity-desk.works-mode .activity-create > legend::after { content: ' · 新建'; color: var(--muted); font-weight: 400; }
+@media (max-width: 680px) {
+  .activity-catalog-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .activity-desk > fieldset { padding: 13px 12px; }
+}

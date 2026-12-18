@@ -5,7 +5,7 @@ import type { ActivityDraft, Citation, Material, Snapshot } from '../api/client'
 import { DeliveryMark, Sources } from './Feedback';
 import { ChatRetrieval, type RetrievalTrace } from './ChatRetrieval';
 import { ChatFileSources, ChatWebSources, type ChatFileSource, type ChatWebSource } from './ChatWebSources';
-import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningChoice, type ReasoningEffort } from './ChatReasoningChoice';
+import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningChoice } from './ChatReasoningChoice';
 import { useVisibleReceipt } from './useVisibleReceipt';
 import { chapterQuiz, repeatablePost, sessionFor, useActivityView } from './activitySession';
 import { rememberActivity, selectedActivity, type ActivityLocation } from './activitySelection';
@@ -13,20 +13,15 @@ import {
   acceptChatReceipt, clearChatSubmission, listChatSubmissions, startChatSubmission, type ChatSubmission,
 } from './chatSubmission';
 import type { StudySelection } from './LearningPaths';
+import { ActivityCatalog, names, type Capability } from './ActivityCatalog';
+import { SectionTabs } from '../shell/SectionTabs';
+import { sectionLink } from '../learning/navigation';
 
 import {useRunProgress} from './useRunProgress';
 import { ToolProgress } from './ToolProgress';
 import {RunStatus} from './RunStatus';
 import {runStates,runUrl,type RunPage} from './runProgress';
 
-const names: Record<string, string> = {
-  chat: '资料问答',
-  solve: '分步解题',
-  book: '制作教材',
-  research: '研究报告',
-  diagram: '教学图示',
-  audio: '双人音频',
-};
 const emptyParts: Part[] = [];
 const states: Record<string, string> = {
   queued: '待继续',
@@ -38,7 +33,6 @@ const states: Record<string, string> = {
   failed: '失败，可重试',
   canceled: '已取消',
 };
-type Capability = { name: string; enabled: boolean; tools: string[]; reasoning_efforts?: ReasoningEffort[] };
 type Part = {
   title?: string;
   text: string;
@@ -365,6 +359,7 @@ export function ActivityDesk({
   explicitSelection,
   snapshot,
   selection,
+  tab,
 }: {
   projectId: string;
   materials: Material[];
@@ -372,6 +367,7 @@ export function ActivityDesk({
   explicitSelection: boolean;
   snapshot: Snapshot;
   selection: StudySelection | null;
+  tab?: string | null;
 }) {
   const endpoint = projectUrl(projectId),
     session = sessionFor(projectId, selection);
@@ -676,9 +672,19 @@ export function ActivityDesk({
     ? actionsReady && (actions ? actions.includes('cancel') : oldCanCancel)
     : oldCanCancel;
   const canAnswer = actionsReady && !controls?.pending && (!controls || controls.allowed_actions.includes('answer'));
+  const worksMode = tab === 'works';
+  const here = window.location.hash;
+  const activitiesHref = sectionLink(here, '');
+  const worksHref = sectionLink(here, 'works');
   return (
-    <section>
-      <h2>学习活动与作品</h2>
+    <section className={worksMode ? 'activity-desk works-mode' : 'activity-desk'}>
+      <header className="activity-heading">
+        <div><p className="eyebrow">学习活动与作品</p><h2>学习活动与作品</h2></div>
+      </header>
+      <SectionTabs label="学习活动分区" current={worksMode ? worksHref : activitiesHref} items={[
+        {label:'学习活动', href:activitiesHref},
+        {label:'我的作品', href:worksHref},
+      ]} />
       {error && <p role="alert">{error}</p>}
       {pending.map(sent => <fieldset key={sent.id} disabled={busy}>
         <legend>上一条聊天发送</legend>
@@ -695,25 +701,9 @@ export function ActivityDesk({
           <p>不再找回不会取消后端可能已经收到的消息，你仍可从已保存活动中查看。</p>
         </>}
       </fieldset>)}
-      <fieldset disabled={busy}>
+      <fieldset className="activity-create" disabled={busy}>
         <legend>创建活动</legend>
-        <label>
-          活动
-          <select
-            value={kind}
-            onChange={(e) => {
-              setKind(e.target.value);
-              setExtra([]);
-            }}
-          >
-            {caps.map((c) => (
-              <option key={c.name} value={c.name} disabled={!c.enabled}>
-                {names[c.name]}
-                {c.enabled ? '' : '（未启用）'}
-              </option>
-            ))}
-          </select>
-        </label>
+        <ActivityCatalog items={caps} selected={kind} onSelect={(name) => { setKind(name); setExtra([]); }} />
         <label>
           学习任务
           <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} />
@@ -798,7 +788,7 @@ export function ActivityDesk({
           创建活动
         </button>
       </fieldset>
-      <fieldset disabled={busy}>
+      <fieldset className="activity-saved" disabled={busy}>
         <legend>继续任务或打开作品</legend>
         <select
           aria-label="已保存活动"
