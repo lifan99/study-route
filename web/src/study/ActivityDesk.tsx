@@ -139,6 +139,8 @@ function JobOutput({
   run,
   update,
   latestRevision,
+  versionState,
+  onRecheckLatest,
   initiallyOpened,
   onOpenLatest,
 }: {
@@ -148,7 +150,9 @@ function JobOutput({
   session: string;
   update:()=>Promise<void>;
   run: (f: () => Promise<void>) => Promise<void>;
-  latestRevision?: number;
+  latestRevision?: number | null;
+  versionState?: 'checking' | 'ready' | 'failed';
+  onRecheckLatest?: () => void;
   initiallyOpened?: boolean;
   onOpenLatest?: () => void;
 }) {
@@ -280,12 +284,19 @@ function JobOutput({
               link.download='';link.click();
             })}>下载此版成稿</button>}
           {job.state==='completed' && job.workflow_state==='completed' && ['book','diagram'].includes(job.activity) && (
-            (latestRevision || 1) > (job.revision || 1)
+            versionState !== 'ready' || latestRevision == null
               ? <section className="version-note" role="note">
-                  <p><strong>历史版本</strong> · 正在查看第 {job.revision || 1} 版，最新为第 {latestRevision} 版。修改只会在最新版上进行。</p>
-                  <button type="button" onClick={() => onOpenLatest ? onOpenLatest() : void run(update)}>去最新版修改</button>
+                  {versionState === 'failed'
+                    ? <><p>无法确认最新版本，暂不能修改。</p>
+                        {onRecheckLatest && <button type="button" onClick={() => onRecheckLatest()}>重新核对最新版</button>}</>
+                    : <p>正在确认最新版本，确认前不能修改。</p>}
                 </section>
-              : <EditArtifact key={chapter+'.'+job.revision} job={job} base={endpoint} chapter={chapter} update={update} run={run}/>
+              : latestRevision > (job.revision || 1)
+                ? <section className="version-note" role="note">
+                    <p><strong>历史版本</strong> · 正在查看第 {job.revision || 1} 版，最新为第 {latestRevision} 版。修改只会在最新版上进行。</p>
+                    <button type="button" onClick={() => onOpenLatest ? onOpenLatest() : void run(update)}>去最新版修改</button>
+                  </section>
+                : <EditArtifact key={chapter+'.'+job.revision} job={job} base={endpoint} chapter={chapter} update={update} run={run}/>
           )}
 
           {chatHelp && (
@@ -416,6 +427,11 @@ export function ActivityDesk({
   const [busy, setBusy] = useState(false),
     [error, setError] = useState('');
   const [openAfterLatest, setOpenAfterLatest] = useState<string | null>(null);
+  const [latestCheck, setLatestCheck] = useState<{id:string; revision:number; latest:number|null; state:'checking'|'ready'|'failed'} | null>(null);
+  const latestCheckRef = useRef(latestCheck);
+  latestCheckRef.current = latestCheck;
+  const jobRevisionRef = useRef(0);
+  jobRevisionRef.current = job?.revision || 1;
   const [hash, setHash] = useState(() => window.location.hash);
   const requestedRun = new URLSearchParams(hash.split('?')[1] ?? '').get('run');
   const lastRun = useRef<string | null>(requestedRun);
@@ -453,17 +469,30 @@ export function ActivityDesk({
         setRegenerateMemory(true);
       }
       selectionRef.current={id,revision};
+      setLatestCheck({id, revision: revision ?? 0, latest: null, state: 'checking'});
       const base = endpoint + '/activities/' + id;
+      const latestRequest = revision !== undefined
+        ? request<Job>(base, {signal, cache:'no-store'}).catch(() => null)
+        : Promise.resolve(null);
       const found = await request<Job>(revision ? base+'?revision='+revision : base, {signal, cache:'no-store'});
       if (ticket !== openGeneration.current || found.id !== id || signal.aborted) return;
       if (!rememberActivity(projectId, {id, revision}, signal)) return;
+      const foundRevision = typeof found.revision === 'number' && found.revision > 0 ? found.revision : 1;
       setJob(found);
-      // 查看历史版本时，不用该版本的状态覆盖活动列表中的当前状态。
       if (revision === undefined) {
+        const latestRevision = typeof found.revision === 'number' && found.revision > 0 ? found.revision : null;
+        setLatestCheck({id, revision: foundRevision, latest: latestRevision, state: latestRevision === null ? 'failed' : 'ready'});
         setJobs(previous => previous.map(item => item.id === found.id
           ? { ...item, state: found.state, workflow_state: found.workflow_state }
           : item));
+        return true;
       }
+      setLatestCheck({id, revision: foundRevision, latest: null, state: 'checking'});
+      const latest = await latestRequest;
+      if (ticket !== openGeneration.current || signal.aborted) return;
+      const latestRevision = latest && latest.id === id && typeof latest.revision === 'number' && latest.revision > 0
+        ? latest.revision : null;
+      setLatestCheck({id, revision: foundRevision, latest: latestRevision, state: latestRevision === null ? 'failed' : 'ready'});
       return true;
     },
     [endpoint, projectId, view],
@@ -535,6 +564,8 @@ export function ActivityDesk({
   useEffect(()=>{
     const selected=selectionRef.current;
     if(!observedRevision || !selected || selected.id!==job?.id)return;
+    const checking=latestCheckRef.current;
+    if(checking?.id===selected.id && checking.revision===jobRevisionRef.current && checking.state==='checking')return;
     void open(selected.id,selected.revision).catch(e=>setError(message(e)));
   },[observedRevision,job?.id,open]);
   async function run(f: () => Promise<void>) {
@@ -686,12 +717,14 @@ export function ActivityDesk({
     }
   }
   const allowed = caps.find((c) => c.name === kind);
-  const latestForJob = job
-    ? Math.max(job.revision || 1, ...jobs.filter(item => item.id === job.id).map(item => item.revision || 1))
-    : 1;
+  const viewedRevision = job?.revision || 1;
+  const versionState = job && latestCheck?.id === job.id && latestCheck.revision === viewedRevision
+    ? latestCheck.state : 'checking';
+  const latestForJob = versionState === 'ready' ? latestCheck?.latest ?? null : null;
   useEffect(() => {
-    if (openAfterLatest && job?.id === openAfterLatest && (job.revision || 1) >= latestForJob) setOpenAfterLatest(null);
-  }, [job?.id, job?.revision, latestForJob, openAfterLatest]);
+    if (openAfterLatest && job?.id === openAfterLatest && versionState === 'ready'
+      && (job.revision || 1) >= (latestForJob ?? 0)) setOpenAfterLatest(null);
+  }, [job?.id, job?.revision, latestForJob, openAfterLatest, versionState]);
   const isChat = job?.activity === 'chat';
   const controls = isChat ? progress?.chat_runtime : null;
   const actions = controls?.allowed_actions ?? progress?.allowed_actions;
@@ -918,7 +951,9 @@ export function ActivityDesk({
               session={session}
               run={run}
               latestRevision={latestForJob}
-              initiallyOpened={openAfterLatest === job.id && (job.revision || 1) >= latestForJob}
+              versionState={versionState}
+              onRecheckLatest={() => { void run(async () => { await open(job.id, job.revision || 1); }); }}
+              initiallyOpened={openAfterLatest === job.id && versionState === 'ready' && (job.revision || 1) >= (latestForJob ?? 0)}
               onOpenLatest={() => {
                 setOpenAfterLatest(job.id);
                 void run(async () => { await open(job.id); });

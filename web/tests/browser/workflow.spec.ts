@@ -244,7 +244,11 @@ test('F11 历史版本只提示旧版并提供去最新版修改入口', async (
     if (path === '/api/projects') return json([project]);
     if (path === '/api/projects/p') return json({project, objective:{id:'goal'}, turns:[]});
     if (path.endsWith('/materials') || path.endsWith('/capabilities')) return json([]);
-    if (path.endsWith('/activities')) return json([product(2)]);
+    if (path.endsWith('/activities')) {
+      const listed = {...product(2)} as Partial<ReturnType<typeof product>>;
+      delete listed.revision;
+      return json([listed]);
+    }
     if (path === '/api/projects/p/activities/d1/display') return route.fulfill({status:204});
     if (path === '/api/projects/p/activities/d1/file') return route.fulfill({contentType:'image/png', body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/atEAAAAASUVORK5CYII=','base64')});
     if (path.includes('/runs/activity/')) {
@@ -271,4 +275,70 @@ test('F11 历史版本只提示旧版并提供去最新版修改入口', async (
   await expect(page.getByRole('button', {name:'去最新版修改', exact:true})).toHaveCount(0);
   expect(reads).toContain('?revision=1');
   expect(reads).toContain('');
+});
+
+
+test('F11 最新版核对失败时不开放编辑，重试确认后才能去最新版', async ({page}) => {
+  const project = {id:'p', title:'年度读数', goal:'比较年度读数'};
+  const product = (revision:number) => ({
+    id:'d1', revision, activity:'diagram', prompt:'画一张观测关系图', state:'completed', workflow_state:'completed',
+    output:{kind:'image', title:'观测关系', text:'', file_type:'image/png', sources:[],
+      nodes:[{title:'观测关系', text:revision === 1 ? '第一版条件' : '最新版条件', sources:[]}]}, material_ids:[],
+    editions:{}, parent_run_id:null, source:null, question_id:null, objective_id:'goal',
+    session_id:'session', attachment_ids:[], tools:['materials'], can_undo:revision > 1,
+  });
+  let latestFails = true, holdLatest = true, releaseLatest!: () => void, latestSeen!: () => void;
+  const latestGate = new Promise<void>(resolve => { releaseLatest = resolve; });
+  const latestStarted = new Promise<void>(resolve => { latestSeen = resolve; });
+  const detailQueries: string[] = [];
+  await page.addInitScript(() => {
+    sessionStorage.setItem('studyroute.activity.selected.p', JSON.stringify({id:'d1', revision:1}));
+  });
+  await page.route('/api/**', async route => {
+    const url = new URL(route.request().url());
+    const path = decodeURIComponent(url.pathname), json = (data:unknown) => route.fulfill({json:data});
+    if (path === '/api/status') return json({model_configured:true, model:'test'});
+    if (path === '/api/projects') return json([project]);
+    if (path === '/api/projects/p') return json({project, objective:{id:'goal'}, turns:[]});
+    if (path.endsWith('/materials') || path.endsWith('/capabilities')) return json([]);
+    if (path.endsWith('/activities')) {
+      const listed = {...product(2)} as Partial<ReturnType<typeof product>>;
+      delete listed.revision;
+      return json([listed]);
+    }
+    if (path === '/api/projects/p/activities/d1/display') return route.fulfill({status:204});
+    if (path === '/api/projects/p/activities/d1/file') return route.fulfill({contentType:'image/png', body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/atEAAAAASUVORK5CYII=','base64')});
+    if (path.includes('/runs/activity/')) return json(progressPage('activity', 'd1', ['completed'], Number(url.searchParams.get('after'))));
+    if (path === '/api/projects/p/activities/d1') {
+      detailQueries.push(url.search);
+      if (url.searchParams.get('revision') === '1') return json(product(1));
+      if (latestFails) {
+        if (holdLatest) { holdLatest = false; latestSeen(); await latestGate; }
+        return route.fulfill({status:503, json:{detail:'无法读取详情'}});
+      }
+      return json(product(2));
+    }
+    return route.fulfill({status:404});
+  });
+  await page.goto('/#/projects/p/activities');
+  await page.getByRole('button', {name:'打开教学图示内容', exact:true}).click();
+  await latestStarted;
+  await expect(page.getByText('正在确认最新版本，确认前不能修改。', {exact:true})).toBeVisible();
+  await expect(page.getByLabel('修改正文')).toHaveCount(0);
+  releaseLatest();
+  await expect(page.getByText('无法确认最新版本，暂不能修改。', {exact:true})).toBeVisible();
+  await expect(page.getByLabel('修改正文')).toHaveCount(0);
+  await expect(page.getByRole('button', {name:'去最新版修改', exact:true})).toHaveCount(0);
+  expect(detailQueries).toContain('?revision=1');
+  expect(detailQueries).toContain('');
+
+  latestFails = false;
+  await page.getByRole('button', {name:'重新核对最新版', exact:true}).click();
+  await expect(page.getByRole('button', {name:'去最新版修改', exact:true})).toBeVisible();
+  await expect(page.getByText(/历史版本|旧版/).first()).toBeVisible();
+  await expect(page.getByLabel('修改正文')).toHaveCount(0);
+  await page.getByRole('button', {name:'去最新版修改', exact:true}).click();
+  await expect(page.getByLabel('修改正文')).toBeVisible();
+  await expect(page.getByLabel('修改正文')).toHaveValue('最新版条件');
+  await expect(page.getByRole('button', {name:'去最新版修改', exact:true})).toHaveCount(0);
 });
