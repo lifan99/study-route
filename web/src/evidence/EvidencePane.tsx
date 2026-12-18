@@ -54,7 +54,7 @@ export function EvidencePane({ snapshot }: { snapshot: Snapshot }) {
     });
   }
   return (
-    <section className="card evidence">
+    <section className="card evidence" aria-label="本轮判定依据">
       <div className="card-heading">
         <h2>
           <Icon name="notes" />

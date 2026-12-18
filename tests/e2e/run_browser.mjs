@@ -129,9 +129,9 @@ async function runAcceptance(page, url) {
   }
   if (migration) return verifyMigration(page, url, expect, { transcriptOnly: migrationDev });
   if (multi) return verifyMaterials(page, data, expect);
-  await page.getByRole("navigation", {name: "学习导航"}).getByRole("link", { name: "新建学习活动" }).click();
-  await page.getByLabel("项目名称").fill("汽车转弯");
-  await page.getByLabel("学习目标").fill("用自己的话解释转弯时速度是否变化");
+  await page.goto(url + '/#/new');
+  await page.getByLabel('工作区名称').fill('汽车转弯');
+  await page.getByLabel('学习目标').fill('用自己的话解释转弯时速度是否变化');
   const created = page.waitForResponse(
     (r) => r.url().endsWith("/api/projects") && r.request().method() === "POST",
   );
@@ -227,7 +227,7 @@ async function runAcceptance(page, url) {
       ).toBeVisible();
     }
     if (review && index === 1) {
-      await page.getByRole("button", { name: "学习记录", exact: true }).click();
+      await page.getByRole("navigation", { name: "引导学习分区" }).getByRole("link", { name: "学习记录", exact: true }).click();
       const seen = page.waitForResponse(
         (r) =>
           r.url().endsWith("/reviews") &&
@@ -242,7 +242,7 @@ async function runAcceptance(page, url) {
         .first()
         .scrollIntoViewIfNeeded();
       assert.equal((await seen).status(), 204);
-      await page.getByRole("button", { name: "学习对话", exact: true }).click();
+      await page.getByRole("navigation", { name: "引导学习分区" }).getByRole("link", { name: "继续学习", exact: true }).click();
     }
     if (turn.next_action === "complete_goal") break;
   }
@@ -270,7 +270,7 @@ async function runAcceptance(page, url) {
     assert.ok(observed[0].citations >= 1);
     assert.equal(observed.at(-1).action, "complete_goal");
   }
-  await page.getByRole("button", { name: "学习记录", exact: true }).click();
+  await page.getByRole("navigation", { name: "引导学习分区" }).getByRole("link", { name: "学习记录", exact: true }).click();
   await expect(page.getByRole("heading", { name: "学习记录" })).toBeVisible();
   await expect(
     page.getByText(explanations[0], { exact: true }).first(),
@@ -350,7 +350,7 @@ async function verifyLostSubmitResponse(page, projectUrl, projectId) {
       return draft && [draft.answer, draft.pending];
     });
   }, projectId)).toEqual([["", null], ["", null]]);
-  await page.getByRole("button", { name: "学习记录", exact: true }).click();
+  await page.getByRole("navigation", { name: "引导学习分区" }).getByRole("link", { name: "学习记录", exact: true }).click();
   await expect(page.getByRole("heading", { name: "学习记录", exact: true })).toBeVisible();
   const record = page.getByText(answer, { exact: true });
   await expect(record).toHaveCount(1);

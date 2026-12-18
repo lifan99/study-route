@@ -92,7 +92,7 @@ export function ReviewRow({
 export function ReviewHistory({ snapshot }: { snapshot: Snapshot }) {
   const anchor = snapshot.in_reply_to;
   return (
-    <section className="card evidence">
+    <section className="card evidence" aria-label="本轮判定依据">
       <div className="card-heading">
         <h2>
           <Icon name="notes" />

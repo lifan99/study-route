@@ -4,9 +4,9 @@ import { join } from "node:path";
 import { submitExplanation } from "./study-run.mjs";
 
 export async function verifyMaterials(page, samples, expect) {
-  await page.getByRole("navigation", {name: "学习导航"}).getByRole("link", { name: "新建学习活动" }).click();
-  await page.getByLabel("项目名称").fill("讲义和课件");
-  await page.getByLabel("学习目标").fill("解释汽车转弯时速度的方向，以及第3张的转弯例子");
+  await page.goto(new URL('/#/new', page.url()).href);
+  await page.getByLabel('工作区名称').fill('讲义和课件');
+  await page.getByLabel('学习目标').fill('解释汽车转弯时速度的方向，以及第3张的转弯例子');
   await page.getByRole("button", {name:"创建项目", exact:true}).click();
   await page.getByRole("link", { name: "学习活动与作品", exact: true }).click();
   await page.getByRole("button", { name: "学习路径与复习", exact: true }).click();

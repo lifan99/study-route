@@ -98,6 +98,11 @@ test('迁移回看先登记，看到引文才确认；完成目标后可以完�
   });
   await page.goto('/#/projects/p/study');
   await page.getByRole('navigation', { name: '引导学习分区' }).getByRole('link', { name: '学习记录', exact: true }).click();
+  await expect(page.getByRole('navigation', { name: '引导学习分区' }).getByRole('link', { name: '学习记录', exact: true })).toHaveAttribute('aria-current', 'page');
+  await expect(page.getByRole('region', { name: '本轮判定依据' })).toBeVisible();
+  expect(deliveries).toEqual([]);
+  await expect(page.getByText(old.text, { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '导出', exact: true })).toBeDisabled();
   await expect(page.getByText(old.answer, { exact: true })).toHaveCount(0);
   await expect(page.getByText(newer.answer, { exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: '导出', exact: true })).toBeDisabled();
