@@ -244,8 +244,8 @@ function NavigationRail({project, projects, route, origin, status, statusFailed,
   </>;
 }
 
-function TopBar({project, projects, route, origin, title, fileEntry}: {
-  project?: Project; projects: Project[]; route: AppRoute; origin?: ChatOrigin; title: string; fileEntry?: ReactNode;
+function TopBar({project, projects, route, origin, title, fileEntry, taskEntry}: {
+  project?: Project; projects: Project[]; route: AppRoute; origin?: ChatOrigin; title: string; fileEntry?: ReactNode; taskEntry?: ReactNode;
 }) {
   const page = pageNames[route.view];
   const hasProject = 'id' in route && !!project;
@@ -255,11 +255,12 @@ function TopBar({project, projects, route, origin, title, fileEntry}: {
     : undefined;
   return <div className="topbar">
     <WorkspaceSwitch project={project} projects={projects} title={title} />
-    {(showReturn || fileEntry) && <div className="topbar-actions">
+    {(showReturn || fileEntry || taskEntry) && <div className="topbar-actions">
       {showReturn && page && <span className="topbar-page">{page}</span>}
       {showReturn && <a className="topbar-return" href={returnHref}>
         <Icon name="back" size={16} /><span>回到对话</span>
       </a>}
+      {taskEntry}
       {fileEntry}
     </div>}
   </div>;
@@ -282,6 +283,11 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
   const [newChatError, setNewChatError] = useState('');
   const creatingNewChat = useRef(false);
   useEffect(() => { setNewChatError(''); }, [route.view, route.session]);
+  const chatTab = route.view === 'chat' ? route.tab : null;
+  function changeChatTab(value: 'jobs' | 'workfiles' | null) {
+    if (route.view !== 'chat' || !session) return;
+    window.location.hash = chatLink(project.id, session, anchor || undefined, value);
+  }
   async function newChat() {
     if (creatingNewChat.current) return;
     creatingNewChat.current = true;
@@ -302,6 +308,13 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
       onNewChat={() => void newChat()} newChatBusy={newChatBusy} newChatError={newChatError}
       recent={<RecentSessions project={project} route={route} sessions={sessions} />} />}
     top={<TopBar project={project} projects={projects} route={route} origin={here} title={title}
+      taskEntry={route.view === 'chat' && session && !readOnly
+        ? <button type="button" className="topbar-task" aria-expanded={chatTab === 'jobs'}
+            aria-label={chatTab === 'jobs' ? '收起会话任务' : '展开会话任务'}
+            onClick={() => changeChatTab(chatTab === 'jobs' ? null : 'jobs')}>
+            <Icon name="list" size={16} /><span>任务</span>
+          </button>
+        : undefined}
       fileEntry={route.view === 'chat' && !readOnly ? <WorkspaceFiles project={project.id} /> : undefined} />}>
     <main className="main">
       {status.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
@@ -310,7 +323,8 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
           path={route.pathId} project={project} modelStatus={status} origin={route.origin} />
       ) : route.view === 'chat' ? (
         <ChatHome key={project.id} readOnly={readOnly} project={project} session={session}
-          anchor={anchor} onPosition={onPosition} sessions={sessions} />
+          anchor={anchor} onPosition={onPosition} sessions={sessions} tab={chatTab}
+          onTabChange={changeChatTab} />
       ) : route.view === 'libraries' ? (
         <LibraryPage key={project.id} project={project.id} localFolders={!!status.local_folders_enabled} />
       ) : (

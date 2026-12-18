@@ -13,6 +13,7 @@ export type TaskPanelProps = {
   onCommand:(cmd:TaskCommand)=>Promise<void>;
   project:string; session:string; recipient?:ChatRecipientStatus; unverified?:boolean;
   refresh:()=>Promise<void>; pending:TaskCommand[]; forget:(id:string)=>void;
+  expanded?:boolean; onExpandedChange?:(value:boolean)=>void;
 };
 
 const changes: Record<string,string> = {
@@ -42,8 +43,8 @@ function Results({task,project,session}: {task:TaskView; project:string; session
   });
 }
 
-function TaskRow({task, owner, project, session, onCommand, refresh, recipient, pending, forget, unverified}:
-  Omit<TaskPanelProps,'items'> & {task:TaskView; owner?:TaskView}) {
+function TaskRow({task, owner, project, session, onCommand, refresh, recipient, pending, forget, unverified, expanded = false}:
+  Omit<TaskPanelProps,'items'|'onExpandedChange'> & {task:TaskView; owner?:TaskView}) {
   const base = projectUrl(project);
   const run = task.current_turn_id;
   const allowed = (kind:string) => task.allowed.includes(kind);
@@ -107,9 +108,9 @@ function TaskRow({task, owner, project, session, onCommand, refresh, recipient, 
     {!!task.scope_diff.length && <p className="model-note">
       已变化 · {task.scope_diff.map(key => changes[key] || '授权范围').join('、')}
     </p>}
-    {plan.length > 0 && <Plan plan={{revision:task.goal_revision,steps:plan}} stopped={['partial','failed','completed','canceled'].includes(task.state)}
+    {expanded && plan.length > 0 && <Plan plan={{revision:task.goal_revision,steps:plan}} stopped={['partial','failed','completed','canceled'].includes(task.state)}
       suspended={task.state !== 'running' || !!task.pause_reason} />}
-    {task.progress.length > 0 && <details>
+    {expanded && task.progress.length > 0 && <details>
       <summary>实际操作 · {task.progress.length} 步</summary>
       <ol>{task.progress.map(({turn_id,step,state},i) => <li key={i}>
         {operations[String(step).split('.')[0]] || String(step)} · {states[String(state)] || '待核对'}
@@ -124,7 +125,7 @@ function TaskRow({task, owner, project, session, onCommand, refresh, recipient, 
     {task.missing.length > 0 && <div className="task-missing"><h4>尚缺</h4>
       <ul>{task.missing.map((goal,i) => <li key={i}>{goal}</li>)}</ul></div>}
     {task.state === 'partial' && !task.missing.length && <p>仍有部分要求未能核实。</p>}
-    <TaskBudget budget={task.budget} />
+    {expanded && <TaskBudget budget={task.budget} />}
     {task.explanation && <p role="status">{task.explanation}</p>}
     {error && <p role="alert">{error}</p>}
     {problem && <p className="error" role="alert">{problem}</p>}
@@ -135,7 +136,7 @@ function TaskRow({task, owner, project, session, onCommand, refresh, recipient, 
         <button className="quiet" disabled={busy} onClick={() => void submit(cmd)}>重试原命令</button>}
       <button className="quiet" disabled={busy} onClick={() => forget(cmd.command_id)}>放弃本地记录</button>
     </p>)}
-    <fieldset disabled={busy} className="task-controls">
+    {expanded && <fieldset disabled={busy} className="task-controls">
       {allowed('explain') && <button onClick={() => send('explain')}>解释这一步</button>}
       {allowed('clarify') && <button onClick={() => send('clarify')}>暂停并澄清</button>}
       {canEdit && <>
@@ -151,8 +152,8 @@ function TaskRow({task, owner, project, session, onCommand, refresh, recipient, 
         {!needsConsent && <button onClick={() => setOptions(options === 'limits' ? undefined : 'limits')}>调整额度</button>}
       </>}
       {allowed('cancel') && <button onClick={() => send('cancel')}>取消任务</button>}
-    </fieldset>
-    {edit && canEdit && <form onSubmit={e => {
+    </fieldset>}
+    {expanded && edit && canEdit && <form onSubmit={e => {
       e.preventDefault();
       if (!changed && text.trim() && target.length <= 2000) send('amend',{text:target});
     }}>
@@ -167,18 +168,35 @@ function TaskRow({task, owner, project, session, onCommand, refresh, recipient, 
         <button type="button" className="quiet" onClick={() => setEdit(undefined)}>收起</button>
       </div>
     </form>}
-    {allowed('resume') && options && <TaskOptions key={task.scope_digest + viewOptions} project={project}
+    {expanded && allowed('resume') && options && <TaskOptions key={task.scope_digest + viewOptions} project={project}
       session={session} task={task} recipient={recipient} authorize={viewOptions === 'authorize'}
       busy={busy} limits={limits} onLimits={setLimits} submit={input => send('resume',input)} />}
   </article>;
 }
 
-export function TaskPanel({items,...props}:TaskPanelProps):React.JSX.Element {
+export function TaskPanel({items, expanded = false, onExpandedChange, ...props}:TaskPanelProps):React.JSX.Element {
   const owner = items.find(t => t.active);
   const shown = items.filter(t => t.state !== 'completed' || t.plan.length || t.results.some(r => r.kind !== 'answer')
     || t.progress.some(p => !/^(plan|answer|verify)\b/.test(String(p.step))) || props.pending.some(c => c.task_id === t.task_id));
-  if (!shown.length) return <></>;
-  return <section className="task-panel" aria-label="会话任务">
-    {shown.map(task => <TaskRow key={task.task_id} {...props} task={task} owner={owner} />)}
+  if (!shown.length) {
+    if (!expanded) return <></>;
+    return <section className="task-panel" aria-label="会话任务" data-expanded="true">
+      <div className="task-panel-head">
+        <h2>会话任务</h2>
+        {onExpandedChange && <button type="button" className="quiet task-panel-collapse"
+          onClick={() => onExpandedChange(false)}>收起任务详情</button>}
+      </div>
+      <p className="task-empty">当前会话还没有任务。</p>
+    </section>;
+  }
+  return <section className="task-panel" aria-label="会话任务" data-expanded={expanded}>
+    {expanded && <div className="task-panel-head">
+      <h2>会话任务</h2>
+      {onExpandedChange && <button type="button" className="quiet task-panel-collapse"
+        onClick={() => onExpandedChange(false)}>收起任务详情</button>}
+    </div>}
+    {shown.map(task => <TaskRow key={task.task_id} {...props} expanded={expanded} task={task} owner={owner} />)}
+    {!expanded && onExpandedChange && <button type="button" className="quiet task-panel-expand"
+      onClick={() => onExpandedChange(true)}>查看完整任务</button>}
   </section>;
 }

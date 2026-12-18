@@ -3,13 +3,15 @@ import { chatLink, projectLink, type ChatOrigin } from '../learning/navigation';
 import { ChatThread } from './ChatThread';
 import type { ChatSessions } from './useChatSessions';
 
-export function ChatHome({project, session, anchor, onPosition, readOnly, sessions}: {
+export function ChatHome({project, session, anchor, onPosition, readOnly, sessions, tab, onTabChange}: {
   readOnly?: boolean;
   project: {id: string; title: string};
   session: string;
   anchor: string;
   onPosition: (value: ChatOrigin) => void;
   sessions: ChatSessions;
+  tab?: string | null;
+  onTabChange?: (value: 'jobs' | 'workfiles' | null) => void;
 }) {
   const [position, setPosition] = useState<ChatOrigin>();
   const [topicDraft, setTopicDraft] = useState({session: '', text: ''});
@@ -71,6 +73,7 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
       onClick={() => document.getElementById('chat-composer')?.focus()}>写消息</button>}
     <ChatThread key={JSON.stringify([project.id, session, anchor])} readOnly={readOnly} project={project.id}
       session={session} anchor={anchor} onSent={refresh} onPosition={updatePosition}
+      tab={tab} onTabChange={onTabChange}
       topic={topic} onTopicChange={text => setTopicDraft({session, text})} />
   </section>;
 }

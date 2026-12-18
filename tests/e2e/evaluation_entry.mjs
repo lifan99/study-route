@@ -118,6 +118,8 @@ try {
   }
   if (cid === "H02") {
     await page.reload();
+    await page.getByRole("button",{name:"展开会话任务",exact:true}).click();
+    await expect(page).toHaveURL(/tab=jobs/);
     await expect(button(task,"取消任务")).toBeVisible();
     await expect(button(task,"确认覆盖这一版")).toHaveCount(0);
     await button(task,"取消任务").click();

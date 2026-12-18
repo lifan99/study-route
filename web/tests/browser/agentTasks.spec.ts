@@ -5,6 +5,12 @@ import { progressPage } from './runPage';
 type Task = components['schemas']['TaskView'];
 type Command = components['schemas']['TaskCommand'];
 const button = (page: Page, name: string) => page.getByRole('button', {name, exact:true});
+async function openTasks(page: Page) {
+  const toggle = page.locator('.topbar-task');
+  await expect(toggle).toBeVisible();
+  if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+  await expect(page).toHaveURL(/tab=jobs/);
+}
 const chat = '/#/projects/p/chat?session=s';
 async function openComposerOptions(page: Page) {
   const options = page.getByRole('button', {name:'本轮选项', exact:true});
@@ -135,6 +141,12 @@ test('失效等待卡只提交原修订，409 后不代签替换卡', async ({pa
   const api = await scenario(page);
   await page.goto(chat);
   await expect(button(page,'确认覆盖这一版')).toBeEnabled();
+  await openTasks(page);
+  await expect(page.locator('.task-row[data-active="true"]')).toHaveCount(1);
+  await expect(button(page,'确认覆盖这一版')).toHaveCount(1);
+  await page.getByRole('button', {name:'收起会话任务', exact:true}).click();
+  await expect(page.getByRole('button', {name:'展开会话任务', exact:true})).toHaveAttribute('aria-expanded','false');
+  await expect(button(page,'确认覆盖这一版')).toBeEnabled();
   await page.route('**/tool-response', async route => {
     api.tasks = [{...proposal, revision:6, pending:{...proposal.pending!, expected_revision:40, wait_id:'new-card',
       preview:{...proposal.pending!.preview!, target:'第二份.md'}}}];
@@ -149,6 +161,7 @@ test('失效等待卡只提交原修订，409 后不代签替换卡', async ({pa
 test('解释、补充和改目标用任务修订，冲突保留两处草稿', async ({page}) => {
   const api = await scenario(page);
   await page.goto(chat);
+  await openTasks(page);
   await button(page,'解释这一步').click();
   await expect(page.getByText('正在核对你的选择。')).toBeVisible();
   await page.getByRole('textbox', {name:'消息',exact:true}).fill('另外的问题');
@@ -181,6 +194,7 @@ test('插队只发给当前主任务，暂停命令断线后按原编号显式�
     position:1, state:'queued', pending:null, active:false, allowed:['pause','cancel']};
   const api = await scenario(page, [{...proposal, allowed:[...proposal.allowed,'prioritize']}, queued]);
   await page.goto(chat);
+  await openTasks(page);
   await button(page,'先做这项').click();
   await expect.poll(() => api.commands.length).toBe(1);
   expect(api.commands[0]).toMatchObject({kind:'prioritize', task_id:'a', other_task_id:'b', expected_revision:5});
@@ -207,6 +221,7 @@ test('接收方和资料库已变时先核对，选择和额度只给本任务',
   api.history = [];
   api.recipient = {...api.recipient, revision:'r2', recipient:'新接收方'};
   await page.goto(chat);
+  await openTasks(page);
   await expect(page.getByText(/接收方、资料库/)).toBeVisible();
   await expect(button(page,'继续任务')).toHaveCount(0);
   await expect(page.getByText('进行中',{exact:true})).toHaveCount(0);
@@ -254,6 +269,7 @@ test('斜杠会话所有历史读、任务列表及命令用同一查询值', as
   const api = await scenario(page, [proposal], 'team/tasks');
   await page.goto('/#/projects/p/chat?session=team%2Ftasks');
   await expect(page.getByText('消息 m29')).toBeVisible();
+  await openTasks(page);
   await button(page,'更早的消息').click();
   await expect(page.getByText('消息 first')).toBeVisible();
   await button(page,'取消任务').click();
@@ -267,6 +283,7 @@ test('切换回合重置游标，分阶段和部分交付不能显示整体完�
   api.history = [{...saved('first'),task_id:'a',current_turn_id:'first',reason:'continued',
     prompt:'在进度.md 里补上“复习链表”，再整理明天的计划。',text:'已将“复习链表”追加到进度.md。'}];
   await page.goto(chat);
+  await openTasks(page);
   await expect(button(page,'确认覆盖这一版')).toBeEnabled();
   api.tasks = [{...proposal, revision:7, current_turn_id:'next'}];
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
@@ -368,6 +385,7 @@ test('正在修改目标时，另一处修订不能替草稿换上新版本号',
   const api = await scenario(page);
   api.history = [];
   await page.goto(chat);
+  await openTasks(page);
   await button(page,'修改目标').click();
   const input = page.getByRole('textbox',{name:'完整目标'});
   await input.fill('只整理讲义');
@@ -390,6 +408,7 @@ test('接收方授权在核对过程中变更，早先返回的资料范围不�
     {id:'one',name:'复习讲义'},{id:'two',name:'其他课程'}],default_library_ids:['one']}}));
   await page.route('**/chat-library-selection/s',route => route.fulfill({json:{mode:'inherit',library_ids:[]}}));
   await page.goto(chat);
+  await openTasks(page);
   await button(page,'核对本任务授权').click();
   const mode = page.getByLabel('本任务资料库');
   await mode.selectOption('selected');
@@ -600,6 +619,7 @@ for (const conflict of [false,true]) {
     const api = await scenario(page);
     api.history = [];
     await page.goto(chat);
+    await openTasks(page);
     await button(page,conflict ? '补充要求' : '修改目标').click();
     const input = page.getByRole('textbox',{name:conflict ? '补充内容' : '完整目标'});
     await input.fill('尚未送达的文字');
@@ -628,6 +648,7 @@ test('继续任务遇接收方失联也保留费用上限', async ({page}) => {
   const api = await scenario(page,[{...proposal,...paused}]);
   api.recipient.cost_limit_available = true;
   await page.goto(chat);
+  await openTasks(page);
   await button(page,'调整额度').click();
   const amount = page.locator('.task-options').getByLabel('费用（微单位）上限');
   await amount.fill('125');
@@ -766,6 +787,7 @@ test('工具模型不可用时保留原任务，切换后先核对授权', async
   api.native = true;
   api.tasks = [waiting];
   await page.reload();
+  await openTasks(page);
   await expect(button(page,'核对本任务授权')).toBeEnabled();
   await expect(button(page,'继续任务')).toHaveCount(0);
   expect(api.commands).toEqual([]);
@@ -1298,3 +1320,33 @@ for (const [width,height] of [[340,760],[390,844],[1380,880],[560,844],[561,844]
     await expect(page.locator('.chat-scroll .chat-message').first()).toBeVisible();
   });
 }
+
+
+test('T04 只展开同一任务', async ({page}) => {
+  const api = await scenario(page);
+  await page.goto(chat);
+  await expect(page.locator('.task-row[data-active="true"]')).toHaveCount(1);
+  await expect(button(page,'确认覆盖这一版')).toBeVisible();
+  await expect(button(page,'取消任务')).toHaveCount(0);
+  await expect(page.locator('.task-panel .tool-plan')).toHaveCount(0);
+  const expand = page.getByRole('button', {name:'展开会话任务', exact:true});
+  await expand.click();
+  await expect(page).toHaveURL(/tab=jobs/);
+  await expect(page.locator('.task-row[data-active="true"]')).toHaveCount(1);
+  await expect(button(page,'确认覆盖这一版')).toHaveCount(1);
+  await expect(button(page,'取消任务')).toBeVisible();
+  const collapse = page.getByRole('button', {name:'收起会话任务', exact:true});
+  await expect(collapse).toHaveAttribute('aria-expanded','true');
+  await collapse.click();
+  await expect(page).not.toHaveURL(/tab=jobs/);
+  await expect(page.locator('.task-row[data-active="true"]')).toHaveCount(1);
+  await expect(button(page,'确认覆盖这一版')).toBeVisible();
+  await expect(button(page,'取消任务')).toHaveCount(0);
+  expect(api.commands).toHaveLength(0);
+  await expand.click();
+  await expect(page).toHaveURL(/tab=jobs/);
+  await expect(page.locator('.task-row[data-active="true"]')).toHaveCount(1);
+  await expect(button(page,'确认覆盖这一版')).toHaveCount(1);
+  await expect(button(page,'取消任务')).toHaveCount(1);
+  expect(api.commands).toHaveLength(0);
+});

@@ -59,10 +59,11 @@ function ChatScenery() {
   </svg>;
 }
 
-export function ChatThread({project, session, anchor, onSent, onPosition, readOnly, topic, onTopicChange}: {
+export function ChatThread({project, session, anchor, onSent, onPosition, readOnly, topic, onTopicChange, tab, onTabChange}: {
   readOnly?: boolean;
   project: string; session: string; anchor: string; onSent: () => void; onPosition: (value: ChatOrigin) => void;
   topic: string; onTopicChange: (value: string) => void;
+  tab?: string | null; onTabChange?: (value: 'jobs' | 'workfiles' | null) => void;
 }) {
   const base = projectUrl(project);
   const endpoint = chatHistoryUrl(project,session);
@@ -363,9 +364,10 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       else { setPending(readPending()); setBusy(false); }
     }
   }
+  const tasksExpanded = !readOnly && tab === 'jobs';
   const welcome = !!history && !archivedPage && history.messages.length === 0 && pending.length === 0 &&
     composer.saved.length === 0 && queue.items.length === 0 && !active && !queue.error && !error &&
-    !historyError && !capsError && !docsError && !hadMessages.current;
+    !historyError && !capsError && !docsError && !hadMessages.current && !tasksExpanded;
   const previousUnlinked = !!previous && !linked && !(serverScope && previous.can_link);
   const notice: ReactNode = (!history?.can_send || !scopeReady || native === false || unverified ||
     recipientChanged || missingPrice || missingEdition || previousUnlinked || active) ? <>
@@ -398,7 +400,8 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
         {queue.error && <p role="alert" className="error">任务状态待核对。{queue.error}
           <button onClick={() => void queue.refresh()}>刷新任务</button></p>}
         {!readOnly && <TaskPanel items={queue.items} unverified={!!queue.error} project={project} session={session}
-          onCommand={queue.send} recipient={queue.recipientVerified ? recipient : undefined} refresh={queue.refresh} pending={queue.pending} forget={queue.forget} />}
+          onCommand={queue.send} recipient={queue.recipientVerified ? recipient : undefined} refresh={queue.refresh} pending={queue.pending} forget={queue.forget}
+          expanded={tasksExpanded} onExpandedChange={value => onTabChange?.(value ? 'jobs' : null)} />}
         {history?.before && <button onClick={() => void earlier()}>更早的消息</button>}
         {history?.messages.map(item => queue.error && item.task_id ? null : <ChatMessage key={item.id} project={project} item={item} refresh={refresh}
           taskSettled={!!item.task_id && settled.has(item.id)}
