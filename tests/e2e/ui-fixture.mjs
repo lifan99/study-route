@@ -19,8 +19,19 @@ export async function openNewProject(page, expect) {
 
 export async function openRail(page) {
   const settings = page.locator(".rail-settings");
-  if (!(await settings.isVisible())) {
-    await page.getByRole("button", { name: "打开导航", exact: true }).click();
+  const toggle = page.getByRole("button", { name: "打开导航", exact: true });
+  // A hashchange closes the dialog asynchronously. After returning from settings
+  // a visibility check can race that close, leaving a click that opens nothing.
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (await settings.isVisible().catch(() => false)) {
+      await page.waitForTimeout(120);
+      if (await settings.isVisible().catch(() => false)) return;
+    }
+    if (await toggle.isVisible().catch(() => false)) {
+      await toggle.click().catch(() => undefined);
+      await page.waitForTimeout(120);
+    }
+    if (await settings.isVisible().catch(() => false)) return;
   }
   await settings.waitFor({ state: "visible" });
 }

@@ -1,6 +1,6 @@
 // Fixed structured replies, real browser controls and a new local SQLite workspace.
 import assert from 'node:assert/strict';
-import { confirmChatRecipient, openNewProject } from "./ui-fixture.mjs";
+import { confirmChatRecipient } from "./ui-fixture.mjs";
 
 export async function verifyMigration(page, base, expect, { transcriptOnly = false } = {}) {
   const button = (name) => page.getByRole('button', { name, exact: true });
@@ -11,18 +11,15 @@ export async function verifyMigration(page, base, expect, { transcriptOnly = fal
     console.log(JSON.stringify(trace.at(-1)));
     return evidence;
   };
+  const fixture = (await (await page.request.get(base + '/fixture')).json()).chat_fixture;
+  const seeded = new Map(fixture.projects.map(item => [item.title, item]));
   for (const example of [
     { title: '植物观察', goal: '观测叶片', text: '观测叶片：晨间记录叶片，午后再次比较。' },
     { title: '地层观察', goal: '观测地层', text: '观测地层：上层为砂岩，下层为泥岩。' },
   ]) {
-    await openNewProject(page, expect);
-    await page.getByLabel('工作区名称').fill(example.title);
-    await page.getByLabel('学习目标', { exact: true }).fill(example.goal);
-    const create = page.waitForResponse(
-      (r) => r.url().endsWith('/api/projects') && r.request().method() === 'POST',
-    );
-    await button('创建项目').click();
-    const pid = (await (await create).json()).id;
+    const project = seeded.get(example.title);
+    assert.ok(project, 'seeded migration project: ' + example.title);
+    const pid = project.id;
     const api = base + '/api/projects/' + pid;
     const state = async () => await (await page.request.get(api)).json();
     const first = await state();

@@ -27,6 +27,7 @@ const organizer = process.argv.includes("--organizer");
 const workflowLearning = process.argv.includes("--workflow-learning");
 const migrationDev = workflowLearning || process.argv.includes("--migration-dev");
 const migration = migrationDev || process.argv.includes("--migration");
+const chatFixture = organizer ? "organizer" : workflowLearning ? "workflow" : migration ? "migration" : null;
 const multi = process.argv.includes("--multi-materials");
 const real = process.argv.includes("--real-model");
 const review = process.argv.includes("--review-old-hint");
@@ -56,7 +57,7 @@ const server = spawn(
     ...(studyV2 ? ["--study-v2"] : []),
     ...(migration || learningSubmitRetry || studyV2 ? ["--migration"] : []),
     ...(migrationDev ? ["--transcript-only"] : []),
-    ...(organizer ? ["--chat-fixture"] : []),
+    ...(chatFixture ? ["--chat-fixture", chatFixture] : []),
   ],
   { cwd: repo, env: { ...process.env, STUDYROUTE_WEB_DIR: join(repo, "web/dist"), PYTHONPATH: [join(repo, "src"), join(repo, "tests"), process.env.PYTHONPATH].filter(Boolean).join(delimiter) }, stdio: [studyV2 ? "pipe" : "ignore", "pipe", "inherit"] },
 );
@@ -106,9 +107,10 @@ async function runAcceptance(page, url) {
   }
   if (workflowLearning) return verifyLearningWorkflow(page, url, expect);
   if (organizer) {
-    const project = await page.request.post(url + "/api/projects", {data:{title:"合成地质观察",goal:"解释地层记录"}});
-    assert.equal(project.status(),201);
-    const {id} = await project.json();
+    const fixture = (await (await page.request.get(url + "/fixture")).json()).chat_fixture;
+    const project = fixture.projects.find(item => item.title === "合成地质观察");
+    assert.ok(project, "seeded organizer project");
+    const {id} = project;
     await page.goto(url+"/#/projects/"+id+"/organizer");
     await page.getByLabel("标题",{exact:true}).fill("核对砂岩记录");
     await page.getByLabel("日期",{exact:true}).fill("2026-12-08");
@@ -133,16 +135,34 @@ async function runAcceptance(page, url) {
     await expect(page.getByText("先比较两份记录",{exact:true})).toBeVisible();
     await page.getByLabel("续聊问题").fill("这段讨论留下什么问题？");
     await page.getByLabel('续聊时允许使用记忆').uncheck();
-    const sent = page.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/runs/activity'));
-    await page.getByRole("button",{name:"用这份对话续聊"}).click();
-    const body = (await sent).postDataJSON();
+    const [sent] = await Promise.all([
+      page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/runs/activity')),
+      page.getByRole("button",{name:"用这份对话续聊"}).click(),
+    ]);
+    assert.equal(sent.status(), 202);
+    const body = sent.request().postDataJSON();
+    const {run_id: runId} = await sent.json();
+    assert.ok(runId);
     assert.ok(body.import_id && body.session_id);
     assert.equal(body.memory, false);
     assert.equal(body.prompt, '这段讨论留下什么问题？');
     await expect(page).toHaveURL(new RegExp("/activities$"));
+    const runUrl = url+"/api/projects/"+id+"/runs/activity/"+runId;
+    await expect.poll(async () => (await (await page.request.get(runUrl)).json()).state, {timeout:15000})
+      .toBe('completed');
+    const activity = await (await page.request.get(url+"/api/projects/"+id+"/activities/"+runId)).json();
+    assert.equal(activity.state, 'completed');
+    assert.equal(activity.import_id, body.import_id);
+    assert.equal(activity.session_id, body.session_id);
+    assert.equal(activity.prompt, '这段讨论留下什么问题？');
+    assert.ok(activity.output?.text, '导入续聊应保存最终回答');
+    const reveal = page.getByRole('button', {name:'打开资料问答内容'});
+    await expect(reveal).toBeVisible({timeout:15000});
+    await reveal.click();
+    await expect(page.getByText(activity.output.text, {exact:true}).first()).toBeVisible({timeout:15000});
     const jobs=await (await page.request.get(url+"/api/projects/"+id+"/activities")).json();
-    assert.ok(jobs.some(j=>j.import_id && j.session_id && j.prompt==="这段讨论留下什么问题？"));
-    console.log("任务归档重开、导入来源与续聊入口通过。");
+    assert.ok(jobs.some(j=>j.id===runId && j.state==='completed' && j.import_id && j.session_id && j.prompt==="这段讨论留下什么问题？"));
+    console.log("任务归档重开、导入来源、续聊最终回答与保存结果通过。");
     return;
   }
   if (migration) return verifyMigration(page, url, expect, { transcriptOnly: migrationDev });

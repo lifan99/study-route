@@ -1,68 +1,97 @@
-"""Loopback-only fixed chat model and dynamic fixture authorization."""
+"""Loopback-only fixed model with seeded, explicitly granted synthetic workspaces."""
 
-from collections.abc import Mapping
-from contextlib import closing
 from pathlib import Path
-from uuid import uuid4
 
 from chat_activity_client import clarification
-from study_route.activities.chat_turn import ChatGateway
-from study_route.db import connect
-from test_chat_tool_planning import ModelScript, scripted_model
+from test_chat_tool_planning import ModelScript
 
 
-class _DynamicMaterials(Mapping):
-    """Current material ids are created after the fixture server starts."""
+FIXTURE_PROJECTS = {
+    "organizer": [
+        {"title": "合成地质观察", "goal": "解释地层记录", "files": []},
+    ],
+    "migration": [
+        {
+            "title": "植物观察",
+            "goal": "观测叶片",
+            "files": [
+                ("观测.txt", "观测叶片：晨间记录叶片，午后再次比较。"),
+                ("复测.txt", "观测叶片：复测记录与首份记录不同。"),
+            ],
+        },
+        {
+            "title": "地层观察",
+            "goal": "观测地层",
+            "files": [("观测.txt", "观测地层：上层为砂岩，下层为泥岩。")],
+        },
+    ],
+    "workflow": [
+        {
+            "title": "植物观察",
+            "goal": "比较叶片观测",
+            "files": [("植物观察.txt", "同一株植物的两次叶片观测需要记录光照条件。")],
+        },
+        {
+            "title": "地层观察",
+            "goal": "比较地层观测",
+            "files": [("地层观察.txt", "比较两次地层观测需要记录岩层顺序。")],
+        },
+    ],
+}
 
-    def __init__(self, root: Path):
-        self.root = Path(root)
 
-    def get(self, project_id: str, default=None):
-        try:
-            with closing(connect(self.root)) as db:
-                rows = db.execute(
-                    "SELECT id FROM current_materials WHERE project_id=?", (project_id,)
-                ).fetchall()
-            return frozenset(row[0] for row in rows)
-        except Exception:
-            return default if default is not None else frozenset()
+def seed_chat_fixture(root: Path, mode: str) -> dict:
+    """Create synthetic projects before the app is built so grants are explicit.
 
-    def __getitem__(self, project_id: str):
-        return self.get(project_id)
+    Only the fixed model response is scripted. Projects, materials, imports,
+    retrieval and every HTTP/UI write use the ordinary product code.
+    """
+    from fastapi.testclient import TestClient
 
-    def __iter__(self):
-        return iter(())
+    from migration_fixture import MigrationTutor
+    from study_route.app import create_app
+    from test_runtime_kernel import BASE
 
-    def __len__(self):
-        return 0
-
-
-class _AnyProject:
-    def __contains__(self, _item):
-        return True
-
-
-def dynamic_chat_gateway(root: Path, script, *, open_admission: bool = False):
-    """Allow the temp server's own projects without hard-coding ids before UI creation."""
+    if mode not in FIXTURE_PROJECTS:
+        raise ValueError("unknown chat fixture mode: " + mode)
     root = Path(root)
+    projects = []
+    with TestClient(create_app(root, MigrationTutor(), research_sources={}), base_url=BASE) as client:
+        for spec in FIXTURE_PROJECTS[mode]:
+            created = client.post("/api/projects", json={"title": spec["title"], "goal": spec["goal"]})
+            created.raise_for_status()
+            project_id = created.json()["id"]
+            base = "/api/projects/" + project_id
+            materials = []
+            for name, text in spec["files"]:
+                uploaded = client.post(base + "/materials", files={"file": (name, text.encode())})
+                uploaded.raise_for_status()
+                material = uploaded.json()
+                materials.append({"id": material["id"], "name": name, "version": material["version"]})
+            projects.append({"id": project_id, "title": spec["title"], "goal": spec["goal"], "materials": materials})
+    return {
+        "mode": mode,
+        "projects": projects,
+        # Imports are private input. Only the organizer fixture authorizes that queue;
+        # migration/workflow fixtures authorize their material ids but no private input.
+        "private_input_projects": [item["id"] for item in projects] if mode == "organizer" else [],
+    }
 
-    class FixtureGateway(ChatGateway):
-        def __post_init__(self):
-            super().__post_init__()
-            object.__setattr__(self, "model_materials", _DynamicMaterials(root))
-            object.__setattr__(self, "private_input_projects", _AnyProject())
 
-        def dispatch_blocker(self, pid, editions):
-            if self.model is None or not self.model.enabled:
-                return "model_disabled"
-            if not self.model_project(pid):
-                return "egress_denied"
-            return None
+def strict_chat_gateway(grant: dict):
+    """Build the real ChatGateway; scripted_model only stands in for model responses."""
+    from study_route.activities.chat_turn import ChatGateway
+    from test_chat_tool_planning import scripted_model
 
-    return FixtureGateway(
-        model=scripted_model(script),
-        all_model_projects=True,
-        open_admission=open_admission,
+    materials = {
+        item["id"]: frozenset(material["id"] for material in item["materials"])
+        for item in grant["projects"]
+    }
+    return ChatGateway(
+        model=scripted_model(fixture_chat_script()),
+        allowed_projects=frozenset(materials),
+        model_materials=materials,
+        private_input_projects=frozenset(grant["private_input_projects"]),
     )
 
 
