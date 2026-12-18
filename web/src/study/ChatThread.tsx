@@ -2,8 +2,8 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import type { FormEvent, ReactNode } from 'react';
 import { ApiError, chatHistoryUrl, message, post, projectUrl, request } from '../api/client';
 import type { ActivityDraft, Material } from '../api/client';
-import { chatLink, studyLink, type ChatOrigin } from '../learning/navigation';
-import { ChatLibrarySelection } from '../materials/ChatLibrarySelection';
+import { chatLink, settingsLink, studyLink, type ChatOrigin } from '../learning/navigation';
+import { ChatLibrarySelection, type ChatLibraryScope } from '../materials/ChatLibrarySelection';
 import { ChatMessage, type SavedChat } from './ChatMessage';
 import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningEffort } from './ChatReasoningChoice';
 import { acceptChatReceipt, chatDrafts, clearChatSubmission, listChatSubmissions, startChatSubmission, type ChatDraft, type ChatSubmission } from './chatSubmission';
@@ -89,9 +89,12 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   // choice of its own, preserve any unacknowledged memory opt-out on reload.
   const memory = draft.memory ?? !pending.some(sent => !sent.runId && sent.body.memory === false);
   const [error, setError] = useState('');
-  const [scopeReady, setScopeReady] = useState(false);
+  const [libraryScope, setLibraryScope] = useState<ChatLibraryScope>({ready:false, selection:null, effective:null});
+  const scopeReady = libraryScope.ready;
   const [busy, setBusy] = useState(false);
   const sending = useRef<string | undefined>(undefined);
+
+  const preparing = useRef(false);
   const [generation, setGeneration] = useState(0);
   const refreshes = useRef(new Map<string, symbol>());
   const scope = useRef(0);
@@ -294,7 +297,8 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   }
   const {unverified,recipientChanged,missingPrice,blocked} = requestStatus(draft.recipientRevision,limits);
   const missingEdition = selected.some(id => !materials.some(m => m.id === id && m.version === editions[id]));
-  const canSend = !blocked && !missingEdition;
+  const libraryNeedsRecipient = libraryScope.effective?.mode === 'selected' && !recipient?.enabled;
+  const canSend = !blocked && !missingEdition && !libraryNeedsRecipient;
   function canDispatch(sent:ChatSubmission) {
     const {recipient_revision,limits} = sent.body;
     const status = requestStatus(recipient_revision,limits as ChatDraft['limits']);
@@ -316,21 +320,51 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   // The server resolves library membership and checks the prior turn against the current scope.
   const serverScope = history?.modern && selected.length === 0;
   const linked = !serverScope && previous?.can_link && sameEditions && (history?.modern || previous.engine === 1);
+  async function webForPinnedScope() {
+    // Without a selection the server derives web availability from chat settings.
+    // A pinned TaskSelection carries web_requested explicitly, so mirror that
+    // auto-grant: public mode allows web even with library text; summary mode
+    // remains available only to non-library (non-mixed) ordinary chat.
+    try {
+      const settings = await request<{web_mode:'off'|'summary'|'public'; web_search_available?:boolean; web_fetch_available?:boolean}>(
+        '/api/chat-settings', {cache:'no-store'});
+      const available = settings.web_mode !== 'off' && (settings.web_search_available === true || settings.web_fetch_available === true);
+      if (!available) return false;
+      return settings.web_mode === 'public'
+        || (settings.web_mode === 'summary' && libraryScope.effective?.mode === 'none');
+    } catch {
+      return false;
+    }
+  }
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (sending.current || !canSend || !prompt.trim() || duplicate) return;
-    scrollOnUpdate.current = true;
-    const effort = supportedReasoning(options, choice);
-    const body: ActivityDraft = {activity: 'chat', ...(memory ? {} : {memory:false}), session_id: session, prompt: prompt.trim(), tools: ['materials'],
-      ...(limits && {limits}),
-      ...(recipient?.enabled && recipient.task_limits && {recipient_revision:recipient.revision}),
-      material_ids: selected, editions, ...(linked ? {parent_run_id: previous.id} : {}),
-      ...(effort === 'auto' ? {} : {reasoning_effort: effort})};
+    if (sending.current || preparing.current || !canSend || !prompt.trim() || duplicate) return;
+    preparing.current = true;
     try {
-      const sent = startChatSubmission(sessionStorage, project, body);
-      setComposer(drafts.replace({prompt:''}));
-      await dispatch(sent);
-    } catch (e) { setError(message(e)); }
+      scrollOnUpdate.current = true;
+      const effort = supportedReasoning(options, choice);
+      // An ordinary new chat pins the saved library choice in the submission itself.
+      // The server still validates it against the session's effective scope, so an
+      // old snapshot or a concurrent tab can never silently widen what is read.
+      const pinnedLibrary = !linked && selected.length === 0 && recipient?.enabled && recipient.task_limits
+        && libraryScope.effective;
+      const webRequested = pinnedLibrary ? await webForPinnedScope() : false;
+      const pinned = pinnedLibrary && libraryScope.effective
+        ? {selection: {...libraryScope.effective, memory, web_requested:webRequested}}
+        : {};
+      const body: ActivityDraft = {activity: 'chat', ...(memory ? {} : {memory:false}), session_id: session, prompt: prompt.trim(), tools: ['materials'],
+        ...(limits && {limits}),
+        ...(recipient?.enabled && recipient.task_limits && {recipient_revision:recipient.revision}),
+        material_ids: selected, editions, ...(linked ? {parent_run_id: previous.id} : {}), ...pinned,
+        ...(effort === 'auto' ? {} : {reasoning_effort: effort})};
+      try {
+        const sent = startChatSubmission(sessionStorage, project, body);
+        setComposer(drafts.replace({prompt:''}));
+        await dispatch(sent);
+      } catch (e) { setError(message(e)); }
+    } finally {
+      preparing.current = false;
+    }
   }
   async function dispatch(sent: ChatSubmission) {
     if (sending.current || !canDispatch(sent)) return;
@@ -372,7 +406,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     !historyError && !capsError && !docsError && !hadMessages.current && !tasksExpanded;
   const previousUnlinked = !!previous && !linked && !(serverScope && previous.can_link);
   const notice: ReactNode = (!history?.can_send || !scopeReady || native === false || unverified ||
-    recipientChanged || missingPrice || missingEdition || previousUnlinked || active) ? <>
+    recipientChanged || missingPrice || missingEdition || previousUnlinked || active || libraryNeedsRecipient) ? <>
       {!history?.can_send && <p className="chat-composer-note chat-composer-blocker">
         {history?.send_blocker || '聊天模型尚未配置或此项目未启用聊天。可查看历史和学习内容。'}
       </p>}
@@ -386,6 +420,8 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       {!unverified && missingPrice && <p className="chat-composer-note">当前接收方没有报价，无法按已填的费用上限发送。</p>}
       {missingEdition && <p className="chat-composer-note">选材已变，请重新确认。
         <button type="button" onClick={() => updateDraft({editions:undefined})}>清除选材</button></p>}
+      {libraryNeedsRecipient && <p className="chat-composer-note">所选资料库需要先核对并授权聊天接收方。
+        <a href={settingsLink({href: chatLink(project, session, anchor || undefined)}, '')}>前往设置</a></p>}
       {previousUnlinked && <p className="chat-composer-note">{history?.modern && previous?.can_link
         ? '选材已变，续聊只沿用当前授权范围内的历史。' : '上一轮的上下文无法安全续接，请在新消息中重述必要约定。'}</p>}
       {active && <p className="chat-composer-note">新任务会在本会话排队。要修改当前任务，请使用上方的补充或修改按钮。</p>}
@@ -458,7 +494,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
         placeholder={welcome ? '让我查资料、讲概念，或整理一份笔记…' : '继续提问…'}
         notice={notice}
         tools={<>
-          <ChatLibrarySelection project={project} session={session} locked={busy} onReady={setScopeReady} />
+          <ChatLibrarySelection project={project} session={session} locked={busy} onChange={setLibraryScope} />
           <WebAccess returnHref={chatLink(project, session, anchor || undefined)} />
           <div className="chat-options-wrap" ref={optionsWrap}>
             <button ref={optionsButton} type="button" className="chat-tool" aria-label="本轮选项"

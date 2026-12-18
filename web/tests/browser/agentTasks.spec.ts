@@ -1672,3 +1672,96 @@ test('F10 普通聊天完成后的回答在一个活跃轮询周期内展示，�
   expect(phase).toBe('completed');
   expect(posts).toBe(1);
 });
+
+
+test('F01 迟到的旧选库提交不能覆盖后来保存的不用资料库，发送固定本轮范围', async ({page}) => {
+  const api = await scenario(page, []);
+  type Choice = {mode:'inherit'|'selected'|'none'; library_ids:string[]};
+  await page.route('**/library-access', route => route.fulfill({json:{
+    libraries:[{id:'a',name:'合成受限库'}], default_library_ids:[],
+  }}));
+  let stored: Choice = {mode:'inherit', library_ids:[]};
+  const puts: Choice[] = [];
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let started!: () => void;
+  const began = new Promise<void>(resolve => { started = resolve; });
+  await page.route('**/chat-library-selection/s', async route => {
+    if (route.request().method() !== 'PUT') return route.fulfill({json:stored});
+    const payload = route.request().postDataJSON() as Choice;
+    puts.push(payload);
+    // The first old save is held before reaching the server, then commits after
+    // the newer "none" save. That order reproduces the stale server scope.
+    if (puts.length === 1) { started(); await held; }
+    stored = payload;
+    return route.fulfill({json:stored});
+  });
+  await page.goto(chat);
+  const input = page.getByLabel('消息', {exact:true});
+  await input.fill('普通聊天核对');
+  const send = page.getByRole('button', {name:'发送', exact:true});
+  const trigger = page.getByRole('button', {name:'会话资料库', exact:true});
+  const mode = page.getByLabel('选库方式');
+  await expect(send).toBeEnabled();
+  await trigger.click();
+  await mode.selectOption('selected');
+  await page.getByLabel('合成受限库', {exact:true}).check();
+  await page.getByRole('button', {name:'保存会话选库', exact:true}).click();
+  await began;
+  await page.keyboard.press('Escape');
+  await page.locator('.workspace-files summary').click();
+  await page.getByRole('button', {name:'展开文件管理', exact:true}).click();
+  await expect(page.locator('.workspace-files-page')).toBeVisible();
+  await page.getByRole('button', {name:'返回对话', exact:true}).click();
+  await trigger.click();
+  await expect(mode).toHaveValue('inherit');
+  await mode.selectOption('none');
+  await expect(send).toBeDisabled();
+  await page.getByRole('button', {name:'保存会话选库', exact:true}).click();
+  await expect(send).toBeEnabled();
+  expect(stored).toEqual({mode:'none', library_ids:[]});
+  release();
+  await expect.poll(() => puts.length).toBe(3);
+  await expect.poll(() => stored.mode).toBe('none');
+  await page.waitForTimeout(250);
+  await expect(trigger).toContainText('不用');
+  await expect(mode).toHaveValue('none');
+  await expect(send).toBeEnabled();
+  await page.keyboard.press('Escape');
+  await input.press('Enter');
+  await expect.poll(() => api.posts.length).toBe(1);
+  expect(api.posts[0].recipient_revision).toBe('r1');
+  expect(api.posts[0].selection).toEqual({mode:'none', library_ids:[], memory:true, web_requested:false});
+  expect(api.posts[0].material_ids).toEqual([]);
+});
+
+test('F01 另一标签页更新选库后当前页先核对再发送所选范围', async ({page}) => {
+  const api = await scenario(page, []);
+  await page.route('**/library-access', route => route.fulfill({json:{
+    libraries:[{id:'a',name:'合成受限库'}], default_library_ids:[],
+  }}));
+  let stored: {mode:'none'|'selected'|'inherit'; library_ids:string[]} = {mode:'none', library_ids:[]};
+  await page.route('**/chat-library-selection/s', route => route.fulfill({json:stored}));
+  await page.goto(chat);
+  const input = page.getByLabel('消息', {exact:true});
+  await input.fill('请按新选库回答');
+  const send = page.getByRole('button', {name:'发送', exact:true});
+  const trigger = page.getByRole('button', {name:'会话资料库', exact:true});
+  await expect(send).toBeEnabled();
+  stored = {mode:'selected', library_ids:['a']};
+  await page.evaluate(({key, value}) => {
+    window.dispatchEvent(new StorageEvent('storage', {key, newValue:value}));
+  }, {key:'studyroute.chat-library.changed', value:JSON.stringify({
+    endpoint:'/api/projects/p/chat-library-selection/s', at:Date.now(), nonce:1,
+  })});
+  await expect(trigger).toContainText(/·\s*1/);
+  await expect(send).toBeEnabled();
+  await trigger.click();
+  await expect(page.getByLabel('选库方式')).toHaveValue('selected');
+  await expect(page.getByLabel('合成受限库', {exact:true})).toBeChecked();
+  await page.keyboard.press('Escape');
+  await input.press('Enter');
+  await expect.poll(() => api.posts.length).toBe(1);
+  expect(api.posts[0].recipient_revision).toBe('r1');
+  expect(api.posts[0].selection).toEqual({mode:'selected', library_ids:['a'], memory:true, web_requested:false});
+});

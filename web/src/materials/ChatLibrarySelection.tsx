@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { message, projectUrl, request } from '../api/client';
 import { Icon } from '../ui/Icon';
 import { useViewportPopover } from '../ui/useViewportPopover';
@@ -9,8 +9,81 @@ function validSelection(value: LibrarySelection, list: LibraryList | null) {
   return value.library_ids.length > 0 && value.library_ids.every(id => !!list?.libraries.some(library => library.id === id));
 }
 
-export function ChatLibrarySelection({project, session, locked, onReady}: {
-  project: string; session: string; locked: boolean; onReady: (ready: boolean) => void;
+export type ChatLibraryScope = {
+  ready: boolean;
+  selection: LibrarySelection | null;
+  effective: LibrarySelection | null;
+};
+
+// The selection is a per-session server value, so two mounted components (or
+// two tabs) can hold different snapshots. Writes are ordered per endpoint here:
+// a response that lost a race reasserts the latest confirmed choice instead of
+// leaving the server on the earlier value.
+type SelectionWrite = { seq: number; desired: LibrarySelection; reconciling?: Promise<void> };
+const selectionWrites = new Map<string, SelectionWrite>();
+const selectionChangedKey = 'studyroute.chat-library.changed';
+
+function sameSelection(left: LibrarySelection | null | undefined, right: LibrarySelection) {
+  if (!left || left.mode !== right.mode || left.library_ids.length !== right.library_ids.length) return false;
+  const ids = new Set(left.library_ids);
+  return right.library_ids.every(id => ids.has(id));
+}
+
+function effectiveSelection(selection: LibrarySelection, list: LibraryList): LibrarySelection | null {
+  if (!validSelection(selection, list)) return null;
+  if (selection.mode === 'selected') return { mode: 'selected', library_ids: [...selection.library_ids] };
+  if (selection.mode === 'none') return { mode: 'none', library_ids: [] };
+  const ids = list.default_library_ids.filter(id => list.libraries.some(library => library.id === id));
+  return ids.length ? { mode: 'selected', library_ids: ids } : { mode: 'none', library_ids: [] };
+}
+
+function beginSelectionWrite(endpoint: string, desired: LibrarySelection) {
+  const entry = selectionWrites.get(endpoint) ?? { seq: 0, desired };
+  entry.seq += 1;
+  entry.desired = desired;
+  selectionWrites.set(endpoint, entry);
+  return entry.seq;
+}
+
+async function settleSelectionWrite(endpoint: string, ticket: number) {
+  const entry = selectionWrites.get(endpoint);
+  if (!entry || entry.seq === ticket) return;
+  const reconcile = async () => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const seq = entry.seq;
+      const target = entry.desired;
+      let current: LibrarySelection;
+      try {
+        current = await request<LibrarySelection>(endpoint, { cache: 'no-store' });
+      } catch {
+        return;
+      }
+      if (entry.seq !== seq) continue;
+      if (sameSelection(current, target)) return;
+      try {
+        await putJson<LibrarySelection>(endpoint, target);
+      } catch {
+        return;
+      }
+      if (entry.seq === seq) return;
+    }
+  };
+  if (!entry.reconciling) entry.reconciling = reconcile();
+  const active = entry.reconciling;
+  try { await active; } finally { if (entry.reconciling === active) entry.reconciling = undefined; }
+}
+
+function announceSelection(endpoint: string) {
+  try {
+    localStorage.setItem(selectionChangedKey, JSON.stringify({ endpoint, at: Date.now(), nonce: Math.random() }));
+  } catch {
+    // Storage may be unavailable in a private context; the selection still travels by HTTP.
+  }
+}
+
+
+export function ChatLibrarySelection({project, session, locked, onChange}: {
+  project: string; session: string; locked: boolean; onChange: (scope: ChatLibraryScope) => void;
 }) {
   const endpoint = projectUrl(project) + '/chat-library-selection/' + encodeURIComponent(session);
   const [list, setList] = useState<LibraryList | null>(null);
@@ -20,6 +93,8 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [generation, setGeneration] = useState(0);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
   const live = useRef(true);
@@ -30,6 +105,10 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
   const panel = useRef<HTMLDivElement>(null);
   const panelId = useId();
   const placement = useViewportPopover(open, panel, 'left');
+  const publish = useCallback((base: LibrarySelection | null, available: LibraryList | null, ready: boolean) => {
+    const effective = ready && base && available ? effectiveSelection(base, available) : null;
+    onChangeRef.current({ ready: !!effective, selection: base, effective });
+  }, []);
 
   useEffect(() => {
     live.current = true;
@@ -38,7 +117,7 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
     const loadedFor = identity.current;
     const current = () => live.current && !signal.aborted && identity.current === loadedFor;
     setNotice('');
-    onReady(false);
+    publish(null, null, false);
     Promise.all([request<LibraryList>(librariesUrl(project), {signal}), request<LibrarySelection>(endpoint, {signal})])
       .then(([available, selection]) => {
         if (!current()) return;
@@ -46,19 +125,19 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
         setSaved(selection);
         setDraft(selection);
         setError('');
-        onReady(validSelection(selection, available));
+        publish(selection, available, validSelection(selection, available));
       }).catch(err => {
         if (current()) {
           setError(message(err));
-          onReady(false);
+          publish(null, null, false);
         }
       });
     return () => {
       controller.abort();
       live.current = false;
-      onReady(false);
+      publish(null, null, false);
     };
-  }, [project, endpoint, generation, onReady]);
+  }, [project, endpoint, generation, publish]);
 
   useEffect(() => {
     const onPopover = (event: Event) => {
@@ -93,6 +172,28 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
       value.library_ids.every(id => saved.library_ids.includes(id));
   }
   const dirty = !!draft && !!saved && !matchesSaved(draft!);
+  const dirtyRef = useRef(false), savingRef = useRef(false);
+  dirtyRef.current = dirty;
+  savingRef.current = saving;
+  useEffect(() => {
+    const refresh = () => {
+      if (dirtyRef.current || savingRef.current) return;
+      setGeneration(value => value + 1);
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== selectionChangedKey || !event.newValue) return;
+      try {
+        if (JSON.parse(event.newValue)?.endpoint === endpoint) refresh();
+      } catch { /* Ignore a malformed cross-tab notification. */ }
+    };
+    const onVisibility = () => { if (document.visibilityState === 'visible') refresh(); };
+    window.addEventListener('storage', onStorage);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [endpoint]);
   const savedValid = !!saved && validSelection(saved, list);
   const savedIds = saved?.mode === 'inherit'
     ? list?.default_library_ids.filter(id => list.libraries.some(library => library.id === id)) ?? []
@@ -112,7 +213,7 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
     setDraft(value);
     setError('');
     setNotice('');
-    onReady(matchesSaved(value) && validSelection(value, list));
+    publish(saved, list, matchesSaved(value) && validSelection(value, list));
   }
   async function save() {
     if (!draft || saving || !validSelection(draft, list) && !emptySelected) return;
@@ -121,18 +222,23 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
     setNotice('');
     const savedFor = identity.current;
     const settled = () => live.current && identity.current === savedFor;
+    const payload: LibrarySelection = emptySelected ? {mode: 'none', library_ids: []} : draft;
+    const ticket = beginSelectionWrite(endpoint, payload);
     try {
-      const payload: LibrarySelection = emptySelected ? {mode: 'none', library_ids: []} : draft;
-      const selection = await putJson<LibrarySelection>(endpoint, payload);
+      const returned = await putJson<LibrarySelection>(endpoint, payload);
+      await settleSelectionWrite(endpoint, ticket);
+      announceSelection(endpoint);
       if (!settled()) return;
-      setSaved(selection);
-      setDraft(selection);
+      setSaved(returned);
+      setDraft(returned);
       setNotice('已保存');
-      onReady(validSelection(selection, list));
+      publish(returned, list, validSelection(returned, list));
     } catch (err) {
+      await settleSelectionWrite(endpoint, ticket);
+      announceSelection(endpoint);
       if (!settled()) return;
       setError(message(err));
-      onReady(false);
+      publish(saved, list, false);
     } finally {
       if (settled()) setSaving(false);
     }
@@ -142,7 +248,7 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
     setDraft(saved);
     setError('');
     setNotice('');
-    onReady(validSelection(saved, list));
+    publish(saved, list, validSelection(saved, list));
   }
   function close() {
     setOpen(false);
