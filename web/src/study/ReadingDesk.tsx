@@ -85,6 +85,8 @@ export function ReadingDesk({
   const [pendingSource, setPendingSource] = useState<Pointer | null>(null);
   const tabRef = useRef(tab);
   tabRef.current = tab;
+  const pendingSourceRef = useRef<Pointer | null>(null);
+  pendingSourceRef.current = pendingSource;
   const openTicket = useRef(0);
   async function act(fn: () => Promise<unknown>) {
     if (busy) return;
@@ -102,7 +104,15 @@ export function ReadingDesk({
     async (p: Pointer) => {
       const signal = view.current;
       const ticket = ++openTicket.current;
+      let selected = p;
       const current = () => !signal.aborted && ticket === openTicket.current && tabRef.current !== 'notebook';
+      const interrupted = () => !signal.aborted && ticket === openTicket.current && tabRef.current === 'notebook';
+      // A PUT may already be stored server-side while its response is still in
+      // flight. Remember the pointer so returning to this tab can load exactly
+      // that selection again; a newer open or a pending notebook source wins.
+      const keepForReturn = () => {
+        if (interrupted() && !pendingSourceRef.current) setDeferredPlace(selected);
+      };
       try {
         const edition = editionUrl(projectId, p);
         const params = new URLSearchParams();
@@ -110,10 +120,10 @@ export function ReadingDesk({
         if (p.passage_id) params.set('passage_id', p.passage_id);
         const suffix = params.size ? '?' + params.toString() : '';
         const result = await request<Unit>(edition + '/units/' + p.unit + suffix, {signal});
-        if (!current()) return false;
+        if (!current()) { keepForReturn(); return false; }
         const block = p.passage_id ? result.blocks.find((b) => b.id === p.passage_id) : result.blocks[0];
         if (p.passage_id && !block) throw new Error('原选段已失效。');
-        const selected = block ? { ...p, passage_id: block.id } : p;
+        selected = block ? { ...p, passage_id: block.id } : p;
         const display = block
           ? await request<{ id: string | null }>(endpoint + '/reading/display', {
               method: 'POST',
@@ -127,15 +137,16 @@ export function ReadingDesk({
               signal,
             })
           : null;
-        if (!current()) return false;
+        if (!current()) { keepForReturn(); return false; }
         await jsonPut(endpoint + '/reading', selected, signal);
-        if (!current()) return false;
+        if (!current()) { keepForReturn(); return false; }
         setPlace(selected);
         setPage(result);
         setShown(block ? { block, id: display?.id || null } : null);
         return true;
       } catch (err) {
         if (signal.aborted || ticket !== openTicket.current) return false;
+        if (interrupted()) { keepForReturn(); return false; }
         throw err;
       }
     },
@@ -174,20 +185,20 @@ export function ReadingDesk({
   const latest = notes.find((n) => n.id === note.id);
   const historical = !!note.id && !!latest && latest.revision !== note.revision;
   useEffect(() => {
-    if (tab === 'notebook' || !deferredPlace) return;
+    if (tab === 'notebook' || !deferredPlace || pendingSource) return;
     let live = true;
     void open(deferredPlace).then(opened => {
-      if (live && opened) setDeferredPlace(null);
+      if (live && opened) { setDeferredPlace(null); setPendingSource(null); }
     }).catch(e => {
       if (live && !view.current.aborted) setError(message(e));
     });
     return () => { live = false; };
-  }, [deferredPlace, open, tab, view]);
+  }, [deferredPlace, pendingSource, open, tab, view]);
   useEffect(() => {
     if (tab === 'notebook' || !pendingSource) return;
     let live = true;
     void open(pendingSource).then(opened => {
-      if (live && opened) setPendingSource(null);
+      if (live && opened) { setPendingSource(null); setDeferredPlace(null); }
     }).catch(e => {
       if (live && !view.current.aborted) setError(message(e));
     });
@@ -197,6 +208,11 @@ export function ReadingDesk({
   const notebook = tab === 'notebook';
   const readingHref = sectionLink(here, '');
   const notebookHref = sectionLink(here, 'notebook');
+  function choose(pointer: Pointer) {
+    setDeferredPlace(null);
+    setPendingSource(null);
+    return act(() => open(pointer));
+  }
   const openSource = (source: Pointer) => {
     const target = sectionLink(window.location.hash, '');
     setDeferredPlace(null);
@@ -283,7 +299,7 @@ export function ReadingDesk({
             value={place ? place.material_id + '.' + place.version : ''}
             onChange={(e) => {
               const m = materials.find((x) => x.id + '.' + x.version === e.target.value);
-              if (m) void act(() => open({ material_id: m.id, version: m.version, unit: 1 }));
+              if (m) void choose({ material_id: m.id, version: m.version, unit: 1 });
             }}
           >
             <option value="">选择材料</option>
@@ -338,7 +354,7 @@ export function ReadingDesk({
                 onBlur={(e) => {
                   const unit = Number(e.target.value);
                   if (unit >= 1 && unit !== place.unit)
-                    void act(() => open({ ...place, unit, passage_id: undefined }));
+                    void choose({ ...place, unit, passage_id: undefined });
                 }}
               />
             </label>
@@ -346,7 +362,7 @@ export function ReadingDesk({
               选段
               <select
                 value={place.passage_id || ''}
-                onChange={(e) => void act(() => open({ ...place, passage_id: e.target.value }))}
+                onChange={(e) => void choose({ ...place, passage_id: e.target.value })}
               >
                 {page?.blocks.map((b, i) => (
                   <option key={b.id} value={b.id}>
@@ -412,7 +428,7 @@ export function ReadingDesk({
         {relocation && <p role="status">{relocation}</p>}
         {annotations.map((a) => (
           <p key={a.id}>
-            <button onClick={() => void act(() => open(a.source))}>回到批注位置</button> {a.text}
+            <button onClick={() => void choose(a.source)}>回到批注位置</button> {a.text}
             <button onClick={()=>void act(async()=>{
               const result=await post<{source:Pointer;status:'located'|'ambiguous'|'missing'}>(endpoint+'/annotations/'+a.id+'/relocate',{});
               setAnnotations(annotations.map(item=>item.id===a.id?{...item,source:result.source}:item));
