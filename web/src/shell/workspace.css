@@ -612,7 +612,7 @@
 .preferences-fields button { justify-self: start; }
 
 /* The rail is a native dialog: non-modal in the desktop grid, modal on compact screens. */
-dialog.workspace-rail { inset: auto; margin: 0; width: auto; height: auto; max-width: none; max-height: none; border: 0; border-right: 1px solid var(--line); }
+dialog.workspace-rail { inset: auto; margin: 0; width: auto; height: auto; max-width: none; max-height: none; border: 0; border-right: 1px solid var(--line); color: var(--ink); }
 dialog.workspace-rail:not([open]) { display: none; }
 .workspace-rail::backdrop { background: #11182744; }
 @media (max-width: 1120px) {
