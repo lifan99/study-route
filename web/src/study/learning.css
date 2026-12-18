@@ -1,0 +1,25 @@
+/* Guided learning pages share the chat's quiet surfaces and generous reading width. */
+.guided-page { width: min(100%, 1210px); margin: 0 auto; display: grid; gap: 16px; min-width: 0; }
+.learning-heading {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 20px;
+  padding: 2px 0 0;
+}
+.learning-heading .eyebrow { margin: 0 0 4px; color: var(--muted); font-size: 12px; }
+.learning-heading h1 { margin: 0; font-size: clamp(24px, 2.4vw, 26px); font-weight: 620; line-height: 1.35; letter-spacing: -.02em; }
+.learning-origin { margin: 0; color: var(--muted); font-size: 13px; }
+.learning-back { justify-self: start; }
+.guided-page > .section-tabs { margin-bottom: 0; }
+.learning-home-card { width: min(100%, 900px); }
+.guided-page .project-heading { padding-top: 2px; padding-bottom: 2px; }
+.guided-page .project-heading h1 { font-size: clamp(22px, 2.4vw, 26px); line-height: 1.35; }
+.guided-page .study-layout { gap: 22px; }
+.guided-page .project-heading + .section-tabs { margin-top: 2px; }
+@media (max-width: 850px) {
+  .guided-page { gap: 12px; }
+  .learning-heading h1 { font-size: 22px; }
+  .guided-page .study-layout { gap: 14px; }
+}

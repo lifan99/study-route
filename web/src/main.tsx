@@ -4,6 +4,7 @@ import { migrateStorage } from './migrateStorage';
 import './style.css';
 import './shell/workspace.css';
 import './study/chat.css';
+import './study/learning.css';
 
 const root = document.getElementById('root')!;
 try {

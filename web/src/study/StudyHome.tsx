@@ -4,6 +4,7 @@ import { ApiError, message, projectUrl, request } from '../api/client';
 import type { Material, ModelStatus, Project, Snapshot } from '../api/client';
 import type { components } from '../api/generated';
 import { studyLink, type ChatOrigin } from '../learning/navigation';
+import { SectionTabs } from '../shell/SectionTabs';
 import { AnswerCard } from './QuizPractice';
 import { guidedDraftKey, questionDraft, loadDraft, saveDraft, emptyDraft } from './draft';
 import { SelectedWorkspace, type BoundQuestion } from './Workspace';
@@ -57,6 +58,13 @@ export function StudyHome({project, modelStatus, origin, path, handoff}: {projec
   const [error, setError] = useState('');
   const [generation, setGeneration] = useState(0);
   const [busy, setBusy] = useState(false);
+  const here = window.location.hash;
+  const learningNav = <SectionTabs label="引导学习分区" current={here} items={[
+    {label:'继续学习', href:here},
+    {label:'路径与复习', href:studyLink(project.id,'path',origin)},
+    {label:'练习题库', href:studyLink(project.id,'practice',origin)},
+    {label:'学习记录', href:studyLink(project.id,'records',origin)},
+  ]} />;
   const selectedEditions = savedStudyEditions(project.id, home);
   const currentSelection = materials.filter(m => selectedEditions[m.id] === m.version);
   const unavailable = currentSelection.length !== Object.keys(selectedEditions).length;
@@ -143,24 +151,35 @@ export function StudyHome({project, modelStatus, origin, path, handoff}: {projec
   function homeAgain() {
     setReceipt(null); setActivity(null); setHome(null); setGeneration(n => n + 1);
   }
-  if (receipt) return <section><button onClick={homeAgain}>回学习首页</button><StudyReceipt endpoint={base} id={receipt} /></section>;
-  if (activity) return <section>
-    <button onClick={homeAgain}>回学习首页</button>
+  if (receipt) return <section className="guided-page">
+    <header className="learning-heading"><div><p className="eyebrow">学习</p><h1>引导学习</h1></div></header>
+    {learningNav}
+    <button className="quiet learning-back" onClick={homeAgain}>回学习首页</button>
+    <StudyReceipt endpoint={base} id={receipt} />
+  </section>;
+  if (activity) return <section className="guided-page">
+    <header className="learning-heading"><div><p className="eyebrow">学习</p><h1>引导学习</h1></div></header>
+    {learningNav}
+    <button className="quiet learning-back" onClick={homeAgain}>回学习首页</button>
     {activity.paper ? <AnswerCard endpoint={base} paper={activity.paper} card={activity.card}
       selection={activity.selection} confirmed={activity.bound.materials} alreadyIssued={activity.bound.issued}
       onSettled={() => setGeneration(n => n + 1)} />
       : <SelectedWorkspace project={project} modelStatus={modelStatus} view="study"
         selection={activity.selection} bound={activity.bound} origin={origin} onStudy={homeAgain} />}
   </section>;
-  return <section><h1>引导学习</h1>
-    {origin?.topic && <p>来自聊天的主题 · {origin.topic}</p>}
+  return <section className="guided-page">
+    <header className="learning-heading">
+      <div><p className="eyebrow">学习</p><h1>引导学习</h1></div>
+      {origin?.topic && <p className="learning-origin">来自聊天的主题 · {origin.topic}</p>}
+    </header>
+    {learningNav}
     {error && <p role="alert">{error} <button onClick={() => setGeneration(n => n + 1)}>刷新</button></p>}
     {!home ? error ? ((path || handoff) && <a href={studyLink(project.id, 'learn', origin)}>返回默认路径重新选择</a>) : <p role="status">正在读取路径…</p> : <>
       {handoff ? <p>学习路径 · {home.paths[0]?.name}</p> : home.paths.length > 0 ? <label>学习路径<select value={home.path_id || ''} disabled={busy}
         onChange={e => { window.location.hash = studyLink(project.id, 'learn', origin, {pathId: e.target.value}); }}>
         {home.paths.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
       </select></label> : <p>这个项目还没有学习路径。</p>}
-      <article className="card"><h2>{home.next?.goal || '暂无待学知识点'}</h2>
+      <article className="card learning-home-card"><h2>{home.next?.goal || '暂无待学知识点'}</h2>
         {!handoff && <p>上次结果 · {home.last ? [home.last.prompt, results[home.last.score || ''], results[home.last.status || '']]
           .filter(Boolean).join(' · ') : '还没有正式作答'}</p>}
         {home.last && <details key={home.last.id}>

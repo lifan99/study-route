@@ -59,6 +59,7 @@ test('编辑、断线、刷新、重试、展示回执与原页引用', async ({
     return route.fulfill({ status: 404 });
   });
   await page.goto('/#/projects/p/study');
+  await expect(page.getByRole('navigation', { name: '引导学习分区' })).toBeVisible();
   await page.getByRole('textbox', { name: '我的解释' }).fill('方向变了');
   await page.getByRole('button', { name: '提交解释' }).click();
   await expect(page.getByRole('alert').filter({hasText:'连接中断'})).toBeVisible();
@@ -74,7 +75,7 @@ test('编辑、断线、刷新、重试、展示回执与原页引用', async ({
     'href',
     '/api/projects/p/materials/m/versions/version-a/pdf#page=2',
   );
-  await page.getByRole('button', { name: '学习记录', exact: true }).click();
+  await page.getByRole('navigation', { name: '引导学习分区' }).getByRole('link', { name: '学习记录', exact: true }).click();
   await expect(page.getByText('待确认', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: /方向变了/ }).click();
   await expect(page.getByText('本次材料只支持判断目标的一部分。', { exact: true })).toBeVisible();
@@ -241,7 +242,7 @@ test('失败的作答保留在记录中，原请求和依据不会伪装为判�
   });
   await page.goto('/#/projects/p/study');
   await expect(page.getByRole('textbox', { name: '我的解释' })).toHaveValue(failed.answer);
-  await page.getByRole('button', { name: '学习记录', exact: true }).click();
+  await page.getByRole('navigation', { name: '引导学习分区' }).getByRole('link', { name: '学习记录', exact: true }).click();
   await expect(page.getByText('回复失败', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: /我认为方向改变/ }).click();
   await expect(page.getByText(failed.prompt, { exact: true })).toBeVisible();

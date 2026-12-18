@@ -338,6 +338,10 @@ test('任务中的继续待答题、设置返回和手动入口共用原记录�
   const opened: string[] = [];
   const hints: unknown[] = [];
   const answers: unknown[] = [];
+  const issues: string[] = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && /\/questions(?:\?|$)/.test(request.url())) issues.push(request.url());
+  });
   await page.route('**/learning-handoffs/first?*',route => {
     opened.push(new URL(route.request().url()).searchParams.get('receipt')!);
     return route.fulfill({json:home});
@@ -356,6 +360,11 @@ test('任务中的继续待答题、设置返回和手动入口共用原记录�
   });
   await page.goto(chat);
   await page.getByRole('link',{name:'继续待答题'}).click();
+  await expect(page.getByRole('navigation',{name:'引导学习分区'})).toBeVisible();
+  await expect(page.getByText('链表如何查找？',{exact:true})).toBeVisible();
+  expect(issues).toEqual([]);
+  expect(hints).toEqual([]);
+  expect(answers).toEqual([]);
   await expect(button(page,'继续原待答题')).toBeVisible();
   const original = page.url();
   await page.getByRole('link',{name:'设置',exact:true}).click();

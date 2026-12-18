@@ -38,6 +38,9 @@ export async function verifyHandoff({tab, url, pid, send, article, expect, cards
   await card.click();
   await expect(tab.getByRole('heading', {name: '纸轮的部件号'})).toBeVisible();
   await expect(tab.getByText(a.prompt, {exact: true})).toBeVisible();
+  await expect(tab.getByRole('navigation', {name: '引导学习分区'})).toBeVisible();
+  await expect(tab.getByRole('navigation', {name: '引导学习分区'}).getByRole('link', {name: '继续学习', exact:true})).toHaveAttribute('aria-current', 'page');
+  assert.equal(activity.filter(x => x.method === 'POST' && !x.url.includes('/lessons/')).length, 0);
   const material = tab.getByRole('checkbox', {name: /规程.txt/});
   await material.check();
   await tab.getByRole('button', {name: '继续原待答题'}).click();

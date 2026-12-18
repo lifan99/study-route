@@ -97,7 +97,7 @@ test('迁移回看先登记，看到引文才确认；完成目标后可以完�
     mount.observe(document, { childList: true, subtree: true });
   });
   await page.goto('/#/projects/p/study');
-  await page.getByRole('button', { name: '学习记录', exact: true }).click();
+  await page.getByRole('navigation', { name: '引导学习分区' }).getByRole('link', { name: '学习记录', exact: true }).click();
   await expect(page.getByText(old.answer, { exact: true })).toHaveCount(0);
   await expect(page.getByText(newer.answer, { exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: '导出', exact: true })).toBeDisabled();
@@ -116,10 +116,10 @@ test('迁移回看先登记，看到引文才确认；完成目标后可以完�
   await expect(page.getByText(old.answer, { exact: true })).toHaveCount(0);
   complete = true;
   const prior = reads;
-  await page.getByRole('button', { name: '学习对话', exact: true }).click();
+  await page.getByRole('navigation', { name: '引导学习分区' }).getByRole('link', { name: '继续学习', exact: true }).click();
   await expect.poll(() => reads).toBeGreaterThan(prior);
   await expect(page.getByText('已完成本次学习目标', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: '学习记录', exact: true }).click();
+  await page.getByRole('navigation', { name: '引导学习分区' }).getByRole('link', { name: '学习记录', exact: true }).click();
   await page.getByRole('button', { name: new RegExp(newer.answer) }).click();
   await expect(page.getByRole('heading', { name: '判读参考材料' })).toBeVisible();
   await expect(page.getByText('仅用于判读的原文', { exact: true })).toBeVisible();

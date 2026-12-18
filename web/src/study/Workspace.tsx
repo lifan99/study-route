@@ -10,6 +10,7 @@ import { Icon } from '../ui/Icon';
 import { LearningPath } from '../learning/LearningPath';
 import { Practice } from '../learning/Practice';
 import { studyLink, type ChatOrigin, type ProjectView } from '../learning/navigation';
+import { SectionTabs } from '../shell/SectionTabs';
 import { sessionFor, rememberSelection } from './activitySession';
 import { Organizer } from './Organizer';
 import { ReadingDesk } from './ReadingDesk';
@@ -339,6 +340,14 @@ export function SelectedWorkspace({
     snapshot?.stage === 'transfer' && latest && latest.delivery !== 'delivered';
   const stale =
     draft.pending && (draft.pending.in_reply_to ?? null) !== (snapshot?.in_reply_to ?? null);
+  const learningView = ['path','practice','records','study'].includes(view);
+  const here = window.location.hash;
+  const learningNav = [
+    {label:'继续学习', href: view === 'study' ? here : studyLink(project.id, 'study', origin)},
+    {label:'路径与复习', href: view === 'path' ? here : studyLink(project.id, 'path', origin)},
+    {label:'练习题库', href: view === 'practice' ? here : studyLink(project.id, 'practice', origin)},
+    {label:'学习记录', href: view === 'records' ? here : studyLink(project.id, 'records', origin)},
+  ];
   if (originalRun && view === 'study') return <StudyReceipt endpoint={endpoint} id={originalRun}
     continueLabel="继续学习" onAgain={() => {
       setOriginalRun(null); setChosenRun(null);
@@ -346,7 +355,7 @@ export function SelectedWorkspace({
       updateDraft(old => ({...old, pending: null, answer: ''}));
     }} />;
   return (
-    <>
+    <div className="guided-page">
       <header className="project-heading">
         <h1>{project.title}</h1>
         <div className="goal">
@@ -357,7 +366,7 @@ export function SelectedWorkspace({
           </p>
         </div>
       </header>
-      {!bound && <nav className="tabs" aria-label="项目视图">
+      {!bound && (learningView ? <SectionTabs label="引导学习分区" current={here} items={learningNav} /> : <nav className="tabs" aria-label="项目视图">
         <button
           className={view === 'study' ? 'active' : ''}
           aria-pressed={view === 'study'}
@@ -387,7 +396,7 @@ export function SelectedWorkspace({
         <button aria-pressed={view === 'activities'} onClick={() => showFresh('activities')}>
           学习活动与作品
         </button>
-      </nav>}
+      </nav>)}
       {error && (
         <div className="error" role="alert">
           {error}{' '}
@@ -592,6 +601,6 @@ export function SelectedWorkspace({
           )}
         </>
       )}
-    </>
+    </div>
   );
 }
