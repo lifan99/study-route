@@ -121,6 +121,13 @@ test('上传保留相对路径，删除前确认影响，展示环境关闭本�
     return json([]);
   });
   await page.goto('/#/projects/p/libraries');
+  await page.getByRole('link',{name:'工作区选库',exact:true}).click();
+  await expect(page).toHaveURL(/libraries\?.*tab=allow/);
+  await expect(page.getByLabel('教材 可用')).toBeChecked();
+  await expect(page.getByLabel('教材 可用')).toBeDisabled();
+  await page.getByRole('link',{name:'个人资料库',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'资料库',exact:true})).toBeVisible();
+  expect(deletes).toBe(0);
   await expect(page.getByText('关联本机文件夹')).toHaveCount(0);
   await expect(page.getByText('单元/a.txt',{exact:true})).toBeVisible();
   await page.getByLabel('上传文件',{exact:true}).setInputFiles({name:'a.txt',mimeType:'text/plain',buffer:Buffer.from('spec')});
@@ -138,6 +145,37 @@ test('上传保留相对路径，删除前确认影响，展示环境关闭本�
   await expect.poll(()=>deletes).toBe(1);
 });
 
+
+test('T07 只读资料库只展示范围，不请求目录也不写库', async ({page}) => {
+  const paths: string[] = [];
+  let writes = 0;
+  await page.route('/api/**', route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    paths.push(path);
+    if (req.method() !== 'GET' && req.method() !== 'HEAD') writes++;
+    const json = (value: unknown) => route.fulfill({json:value});
+    if (path === '/api/status') return json({shared_demo:true, model_configured:false, chat_model_configured:false});
+    if (path === '/api/projects') return json([{id:'p', title:'只读样例', goal:'阅读'}]);
+    if (path === '/api/source-libraries') return json([{id:'a', name:'只读资料库', file_count:2}]);
+    if (path.endsWith('/library-access')) return json({home:false, library_ids:['a'], default_library_ids:['a'],
+      libraries:[{id:'a', name:'只读资料库'}]});
+    return route.fulfill({status:404});
+  });
+  await page.goto('/#/projects/p/libraries');
+  await expect(page.getByRole('heading', {name:'资料库', exact:true})).toBeVisible();
+  await expect(page.getByText(/共享样例.*只读/).first()).toBeVisible();
+  await expect(page.getByLabel('新建个人资料库')).toHaveCount(0);
+  await expect(page.getByText('只读资料库', {exact:true})).toBeVisible();
+  await expect(page.getByText('2 份资料', {exact:true})).toBeVisible();
+  await page.getByRole('link', {name:'工作区选库', exact:true}).click();
+  await expect(page).toHaveURL(/tab=allow/);
+  await expect(page.getByLabel('只读资料库 可用')).toBeDisabled();
+  await expect(page.getByRole('button', {name:'保存工作区选库', exact:true})).toHaveCount(0);
+  await page.getByRole('link', {name:'个人资料库', exact:true}).click();
+  expect(paths.filter(path => /\/(files|impact|folders)(\/|$)/.test(path))).toEqual([]);
+  expect(writes).toBe(0);
+});
 
 test('首次进入默认工作区，取消最后一个库后记为不用', async ({page}) => {
   let mode = 'selected';
@@ -226,6 +264,7 @@ test('T02 空列表只自动新建一次且访问工作区不建会话', async (
   });
   await page.goto('/#/projects/home/libraries');
   await expect(page.getByRole('heading', {name:'资料库', exact:true})).toBeVisible();
+  await expect(page.getByLabel('新建个人资料库')).toBeVisible();
   expect(chatPosts).toBe(0);
   await page.goto('/#/projects/home/chat');
   await expect(page).toHaveURL(/\/projects\/home\/chat\?session=s1/);

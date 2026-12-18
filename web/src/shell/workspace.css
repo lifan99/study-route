@@ -595,3 +595,33 @@
   .workspace-shell .overview-tools .search { width: 100%; }
   .overview-heading { align-items: flex-start; }
 }
+
+/* Shared section tabs for in-page workspaces. */
+.section-tabs {
+  display: flex;
+  gap: 24px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  margin: 0 0 20px;
+  padding: 0;
+  border-bottom: 1px solid var(--line);
+}
+.section-tabs::-webkit-scrollbar { display: none; }
+.section-tabs a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 0 2px 10px;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.section-tabs a:hover { color: var(--accent); }
+.section-tabs a[aria-current="page"] { color: var(--accent); border-bottom-color: var(--accent); font-weight: 630; }
+@media (max-width: 680px) {
+  .section-tabs { gap: 19px; margin-bottom: 17px; }
+  .section-tabs a { min-height: 32px; padding-bottom: 8px; font-size: 13px; }
+}

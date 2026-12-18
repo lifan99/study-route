@@ -328,7 +328,8 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
           anchor={anchor} onPosition={onPosition} sessions={sessions} tab={chatTab}
           onTabChange={changeChatTab} />
       ) : route.view === 'libraries' ? (
-        <LibraryPage key={project.id} project={project.id} localFolders={!!status.local_folders_enabled} />
+        <LibraryPage key={project.id} project={project.id} localFolders={!!status.local_folders_enabled}
+          tab={route.tab} readOnly={!!readOnly} />
       ) : (
         <Workspace key={project.id + '/' + route.view} project={project} modelStatus={status} view={route.view}
           origin={route.origin} newPath={route.create} />

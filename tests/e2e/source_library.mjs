@@ -12,11 +12,15 @@ export async function verifySourceLibrary(page, url, data, expect) {
   await open();
   await page.getByLabel("新建个人资料库").fill("共享教材");
   await page.getByRole("button", {name: "创建资料库"}).click();
+  await page.getByRole("link", {name:"工作区选库", exact:true}).click();
+  await expect(page).toHaveURL(/tab=allow/);
   await expect(page.getByLabel("共享教材 可用")).toBeChecked();
   await expect(page.getByLabel("共享教材 默认")).not.toBeChecked();
   await page.getByLabel("共享教材 默认").check();
   await page.getByRole("button", {name: "保存工作区选库"}).click();
   await expect(page.getByText("已保存工作区选库")).toBeVisible();
+  await page.getByRole("link", {name:"个人资料库", exact:true}).click();
+  await expect(page.getByRole("heading", {name:"资料库", exact:true})).toBeVisible();
   const folder = join(data,"合成教材");
   for (const branch of ["第一册","第二册"]) {
     await mkdir(join(folder,branch),{recursive:true});

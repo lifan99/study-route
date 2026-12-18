@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {message, post, request} from '../api/client';
 import type {Library} from './libraries';
 import {SourceLink} from './SourceLink';
@@ -24,6 +24,7 @@ export function SourceFiles({library,localFolders,reload,revision}:{
   const [results,setResults]=useState<Result[]>([]);
   const [busy,setBusy]=useState(false);
   const [pending,setPending]=useState<{info:Impact;file?:DocumentRow}>();
+  const removing=useRef(false);
   useEffect(()=>{
     const controller=new AbortController();
     const options={signal:controller.signal};
@@ -59,15 +60,20 @@ export function SourceFiles({library,localFolders,reload,revision}:{
       setPending({info,file});
     });
   }
+  useEffect(()=>{ setPending(undefined); },[revision]);
   async function remove(){
-    if(!pending)return;
-    const path=pending.file?root+'/files/'+encodeURIComponent(pending.file.id):root;
+    if(!pending||removing.current)return;
+    removing.current=true;
+    const target=pending;
+    const path=target.file?root+'/files/'+encodeURIComponent(target.file.id):root;
     setPending(undefined);
-    const res=await request<{status:string}>(path,{method:'DELETE',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({confirmed:pending.info.revision})});
-    setNotice(res.status==='deleted'?'已永久删除':'已停止访问，磁盘清理将在重启时重试。');
-    if(res.status==='cleanup_pending')window.alert('已停止访问，磁盘清理将在重启时重试。');
-    reload();
+    try {
+      const res=await request<{status:string}>(path,{method:'DELETE',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({confirmed:target.info.revision})});
+      setNotice(res.status==='deleted'?'已永久删除':'已停止访问，磁盘清理将在重启时重试。');
+      if(res.status==='cleanup_pending')window.alert('已停止访问，磁盘清理将在重启时重试。');
+      reload();
+    } finally { removing.current=false; }
   }
   return <section className="card source-files">
     <h2>{library.name}</h2>
