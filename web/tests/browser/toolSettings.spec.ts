@@ -145,6 +145,29 @@ test('聊天接收方变化后先重读，绝不把旧授权静默转给新模�
   ]);
 });
 
+test('T06 目录只读展开', async ({page}) => {
+  const api = await fixture(page);
+  await page.goto(chat);
+  await files(page).click();
+  await page.getByRole('button', {name:'展开文件管理', exact:true}).click();
+  await expect(page).toHaveURL(/tab=workfiles/);
+  await expect(page.getByRole('heading', {name:'工作区文件', exact:true})).toBeVisible();
+  await expect(page.getByRole('region', {name:'管理工作区文件'})).toHaveCount(1);
+  await expect(page.locator('.file-manager')).toHaveCount(1);
+  await expect(page.getByText('课堂/甲区独有.md', {exact:true})).toBeVisible();
+  await expect(page.getByRole('button', {name:'查看任务等待卡', exact:true})).toHaveCount(0);
+  expect(api.writes).toHaveLength(0);
+  await page.reload();
+  await expect(page).toHaveURL(/tab=workfiles/);
+  await expect(page.getByRole('region', {name:'管理工作区文件'})).toHaveCount(1);
+  await expect(page.getByText('课堂/甲区独有.md', {exact:true})).toBeVisible();
+  expect(api.writes).toHaveLength(0);
+  await page.getByRole('button', {name:'返回对话', exact:true}).click();
+  await expect(page).not.toHaveURL(/tab=workfiles/);
+  await expect(page.locator('.file-manager')).toHaveCount(0);
+  await expect(page.getByRole('textbox', {name:'消息', exact:true})).toBeVisible();
+});
+
 test('切换到乙区撤销甲区迟到的目录和文件预览', async ({page}) => {
   await fixture(page);
   for (const preview of [false, true]) {
@@ -251,6 +274,9 @@ test('停用模型访问后仍可按目录翻页、看预览和下载，删除�
   });
   await page.goto(chat);
   await files(page).click();
+  await page.getByRole('button', {name:'展开文件管理', exact:true}).click();
+  await expect(page).toHaveURL(/tab=workfiles/);
+  await expect(page.getByRole('region', {name:'管理工作区文件'})).toHaveCount(1);
   await expect(page.getByText(/old.example/)).toBeVisible();
   const control = page.getByRole('checkbox', {name:'允许 Agent 使用本区文件'});
   await control.click();

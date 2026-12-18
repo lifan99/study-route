@@ -19,15 +19,32 @@ function checkAccess(value: Schemas['FileAccess']) {
   }
 }
 
-export function WorkspaceFiles({project}: {project:string}): ReactElement {
+export function WorkspaceFiles({project, expanded = false, onExpandedChange}: {
+  project:string; expanded?:boolean; onExpandedChange?:(value:boolean)=>void;
+}): ReactElement {
   const [open, setOpen] = useState(false);
+  useEffect(() => { if (expanded) setOpen(false); }, [expanded]);
+  if (expanded) {
+    return <section className="workspace-files-page" aria-label="工作区文件">
+      <header className="workspace-files-page-head">
+        <div>
+          <p className="eyebrow">当前工作区</p>
+          <h1>工作区文件</h1>
+        </div>
+        {onExpandedChange && <button type="button" className="quiet"
+          onClick={() => onExpandedChange(false)}><Icon name="back" size={16} /><span>返回对话</span></button>}
+      </header>
+      <FileManager key={project} project={project} />
+    </section>;
+  }
   return <details className="workspace-files" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary><Icon name="folder" size={18} /> 工作区文件</summary>
-    {open && <FileManager key={project} project={project} />}
+    {open && <FileManager key={project} project={project}
+      onExpand={onExpandedChange ? () => onExpandedChange(true) : undefined} />}
   </details>;
 }
 
-function FileManager({project}: {project:string}) {
+function FileManager({project, onExpand}: {project:string; onExpand?:()=>void}) {
   const base = projectUrl(project);
   const endpoint = base + '/workspace-files';
   const view = useActivityView();
@@ -174,6 +191,11 @@ function FileManager({project}: {project:string}) {
   }
 
   return <section className="file-manager" aria-label="管理工作区文件" aria-busy={busy}>
+    {onExpand && <div className="workspace-files-expand-row">
+      <button type="button" className="quiet workspace-files-expand" onClick={onExpand}>
+        展开文件管理 <Icon name="arrow" size={14} />
+      </button>
+    </div>}
     <p>放入这里的文件可由当前工作区的 Agent 按需读取。必要的文件名和片段会交给当前聊天模型。这里的文件与资料库原件和临时附件分开保存。</p>
     <ChatRecipient project={project} />
     {notice && <p role="status">{notice}</p>}

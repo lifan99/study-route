@@ -315,7 +315,9 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
             <Icon name="list" size={16} /><span>任务</span>
           </button>
         : undefined}
-      fileEntry={route.view === 'chat' && !readOnly ? <WorkspaceFiles project={project.id} /> : undefined} />}>
+      fileEntry={route.view === 'chat' && !readOnly && chatTab !== 'workfiles'
+        ? <WorkspaceFiles project={project.id} onExpandedChange={value => changeChatTab(value ? 'workfiles' : null)} />
+        : undefined} />}>
     <main className="main">
       {status.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
       {route.view === 'learn' ? (

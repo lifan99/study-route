@@ -1350,3 +1350,21 @@ test('T04 只展开同一任务', async ({page}) => {
   await expect(button(page,'取消任务')).toHaveCount(1);
   expect(api.commands).toHaveLength(0);
 });
+
+
+test('T06 文件页只在存在文件决定时引导回等待卡', async ({page}) => {
+  const api = await scenario(page);
+  await page.goto(chat);
+  await page.locator('.workspace-files summary').click();
+  await page.getByRole('button', {name:'展开文件管理', exact:true}).click();
+  await expect(page).toHaveURL(/tab=workfiles/);
+  await expect(page.getByRole('region', {name:'管理工作区文件'})).toHaveCount(1);
+  const back = page.getByRole('button', {name:'查看任务等待卡', exact:true});
+  await expect(back).toBeVisible();
+  await expect(button(page,'确认覆盖这一版')).toHaveCount(0);
+  await back.click();
+  await expect(page).toHaveURL(/tab=jobs/);
+  await expect(page.locator('.task-row[data-active="true"]')).toHaveCount(1);
+  await expect(button(page,'确认覆盖这一版')).toBeVisible();
+  expect(api.commands).toHaveLength(0);
+});

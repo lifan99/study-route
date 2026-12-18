@@ -16,6 +16,7 @@ import { Icon } from '../ui/Icon';
 import { useViewportPopover } from '../ui/useViewportPopover';
 import { ChatComposer } from './ChatComposer';
 import { WebAccess } from '../settings/WebAccess';
+import { WorkspaceFiles } from './WorkspaceFiles';
 
 type History = {messages: SavedChat[]; before: number | null; modern: boolean; can_send: boolean; send_blocker?: string | null};
 type Capability = {name: string; native_tools?: boolean; reasoning_efforts?: ReasoningEffort[]};
@@ -388,6 +389,22 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
         ? '选材已变，续聊只沿用当前授权范围内的历史。' : '上一轮的上下文无法安全续接，请在新消息中重述必要约定。'}</p>}
       {active && <p className="chat-composer-note">新任务会在本会话排队。要修改当前任务，请使用上方的补充或修改按钮。</p>}
     </> : null;
+
+  if (!readOnly && tab === 'workfiles') {
+    const pendingFileDecision = !queue.error && queue.items.some(task => task.pending?.preview?.area === 'file');
+    return <div className="chat-thread chat-files-view">
+      <div className="chat-files-scroll">
+        <div className="chat-files-inner">
+          {pendingFileDecision && <div className="chat-files-decision" role="note">
+            <span>有一项文件变更在会话任务中等待确认。</span>
+            <button type="button" className="quiet" onClick={() => onTabChange?.('jobs')}>查看任务等待卡</button>
+          </div>}
+          <WorkspaceFiles project={project} expanded
+            onExpandedChange={value => onTabChange?.(value ? 'workfiles' : null)} />
+        </div>
+      </div>
+    </div>;
+  }
 
   return <div className={'chat-thread' + (welcome ? ' chat-empty' : '')}>
     <div className="chat-scroll" ref={scrollBox}>

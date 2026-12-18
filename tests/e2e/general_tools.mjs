@@ -127,7 +127,7 @@ try {
   }
   async function newChat() {
     const created = changed(root + '/chats');
-    await button(page,'新建聊天').click();
+    await button(page,'新对话').click();
     const sid = (await (await created).json()).session_id;
     await expect(page).toHaveURL(new RegExp('session=' + sid));
     await expect(message).toBeVisible();
@@ -135,6 +135,7 @@ try {
   await page.goto(origin);
   await expect(message).toBeVisible();
   await consent(true);
+  await page.getByRole('button', {name:'会话资料库'}).click();
   await page.getByLabel('选库方式').selectOption('selected');
   await page.getByRole('checkbox', {name:'数据库教材'}).check();
   const selected = page.waitForResponse(r => r.url().includes('/chat-library-selection/') && r.request().method() === 'PUT');
@@ -142,6 +143,7 @@ try {
   const selection = await selected;
   assert.ok(selection.ok());
   assert.deepEqual((await selection.json()).library_ids, [library]);
+  await page.keyboard.press('Escape');
   const first = await send(prompts[0]);
   assert.ok(selection.url().endsWith('/' + first.session));
   const done = await wait(first, 'completed');
@@ -242,6 +244,7 @@ try {
   await consent(false);
   await consent(true);
   await page.reload();
+  await page.getByRole('button', {name:'展开会话任务', exact:true}).click();
   const revoked = page.locator('.task-row');
   await expect(button(revoked,'取消任务')).toBeVisible();
   await expect(revoked).toContainText('已变化 · 网页授权');
@@ -275,8 +278,8 @@ try {
   const demo = await server(true);
   local.add(demo);
   await page.goto(demo);
-  await expect(page.getByRole('heading', {name:'共享样例（只读）'})).toBeVisible();
-  await expect(button(page,'新建聊天')).toBeDisabled();
+  await expect(page.getByRole('button', {name:'共享样例（只读）', exact:true}).first()).toBeVisible();
+  await expect(button(page,'新对话')).toBeDisabled();
   await expect(message).toHaveCount(0);
   await expect(page.getByText('工作区文件')).toHaveCount(0);
   const projects = await (await page.request.get(demo + '/api/projects')).json();
