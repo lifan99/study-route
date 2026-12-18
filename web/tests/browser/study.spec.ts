@@ -127,9 +127,11 @@ test('窄屏能创建项目并从工作台切换', async ({ page }) => {
   await page.getByLabel('学习目标').fill('区分遗传和变异');
   await page.getByRole('button', { name: '创建项目', exact: true }).click();
   await expect(page).toHaveURL(/#\/projects\/new\/chat/);
-  await page.getByRole('button', {name:'项目菜单', exact:true}).click();
+  await page.getByRole('button', {name:'打开导航', exact:true}).click();
   await page.getByRole('link', {name:'学习活动与作品', exact:true}).click();
-  await page.getByRole('button', {name:'学习路径与复习', exact:true}).click();
+  await page.getByRole('button', {name:'打开导航', exact:true}).click();
+  await page.getByRole('link', {name:'引导学习', exact:true}).click();
+  await page.getByRole('navigation', {name:'引导学习分区'}).getByRole('link', {name:'路径与复习', exact:true}).click();
   await expect(page.getByRole('heading', { name: '生物复习' })).toBeVisible();
   await page.getByRole('link', { name: '开始学习', exact: true }).click();
   await expect(page.getByLabel('我的解释')).toBeVisible();

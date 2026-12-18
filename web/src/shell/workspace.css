@@ -364,7 +364,6 @@
   overflow: hidden;
 }
 .workspace-shell .workspace-main > .main > .sample-notice { flex: none; }
-.workspace-shade { display: none; }
 
 .workspace-empty {
   display: grid;
@@ -398,18 +397,6 @@
     box-shadow: 12px 0 38px #1e293b1c;
   }
   .workspace-shell:not(.chat-mode).rail-open .workspace-rail { display: flex; }
-  .workspace-shell:not(.chat-mode).rail-open .workspace-shade {
-    display: block;
-    position: absolute;
-    inset: 0;
-    z-index: 40;
-    width: 100%;
-    height: 100%;
-    padding: 0;
-    border: 0;
-    border-radius: 0;
-    background: #11182744;
-  }
 }
 @media (max-width: 850px) {
   .workspace-shell.chat-mode { grid-template-columns: minmax(0, 1fr); }
@@ -422,18 +409,6 @@
     box-shadow: 12px 0 38px #1e293b1c;
   }
   .workspace-shell.chat-mode.rail-open .workspace-rail { display: flex; }
-  .workspace-shell.chat-mode.rail-open .workspace-shade {
-    display: block;
-    position: absolute;
-    inset: 0;
-    z-index: 40;
-    width: 100%;
-    height: 100%;
-    padding: 0;
-    border: 0;
-    border-radius: 0;
-    background: #11182744;
-  }
   .workspace-top { height: 57px; padding: 0 12px; }
   .workspace-rail .side-brand { height: 57px; padding: 0 8px; }
   .workspace-rail .side-new { margin-top: 2px; }
@@ -635,3 +610,18 @@
 .preferences-fields label { display: grid; gap: 4px; font-weight: 550; min-width: 0; }
 .preferences-fields select { width: 100%; min-height: 38px; padding: 7px 9px; border: 1px solid #c8cacd; border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
 .preferences-fields button { justify-self: start; }
+
+/* The rail is a native dialog: non-modal in the desktop grid, modal on compact screens. */
+dialog.workspace-rail { inset: auto; margin: 0; width: auto; height: auto; max-width: none; max-height: none; border: 0; border-right: 1px solid var(--line); }
+dialog.workspace-rail:not([open]) { display: none; }
+.workspace-rail::backdrop { background: #11182744; }
+@media (max-width: 1120px) {
+  .workspace-shell:not(.chat-mode) dialog.workspace-rail[open] {
+    position: fixed; inset: 0 auto 0 0; width: min(245px, calc(100vw - 24px)); height: 100dvh; max-height: none; margin: 0;
+  }
+}
+@media (max-width: 850px) {
+  .workspace-shell.chat-mode dialog.workspace-rail[open] {
+    position: fixed; inset: 0 auto 0 0; width: min(245px, calc(100vw - 24px)); height: 100dvh; max-height: none; margin: 0;
+  }
+}

@@ -83,7 +83,7 @@ try {
       assert.ok(saved.ok());
     }
     await page.goto(base);
-    if (label === 'narrow') await page.getByRole('button', {name: '项目菜单'}).click();
+    if (label === 'narrow') await page.getByRole('button', {name: '打开导航'}).click();
     await page.getByRole('navigation', {name: '学习导航'}).getByRole('link', {name: '新建学习活动'}).click();
     const projectTitle = '合成观测站 ' + label;
     await page.getByLabel('项目名称').fill(projectTitle);

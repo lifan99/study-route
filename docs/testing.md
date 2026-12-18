@@ -75,6 +75,12 @@ make check-web
 | `node tests/e2e/workflow_integration.mjs` | 单独检查专项流程集成。未包含在 `make e2e` 中 |
 | `git diff --check` | 检查未暂存修改中的空白错误。已提交的分支可用 `git diff --check main...HEAD` |
 
+界面分区与窄屏导航可先跑以下针对性浏览器用例（需要已安装 Chromium）：
+
+```bash
+(cd web && npm run test:browser -- tests/browser/agentTasks.spec.ts tests/browser/settings.spec.ts tests/browser/learning.spec.ts tests/browser/study.spec.ts --workers=1)
+```
+
 记录执行的命令、退出码和跳过原因。缺少页面产物时，普通 pytest 可能跳过浏览器对照。
 `make check-evals` 会先构建页面，并检查四组对照确实执行。
 

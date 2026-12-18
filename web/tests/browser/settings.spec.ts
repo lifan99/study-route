@@ -189,7 +189,7 @@ test('真实可读字段区分未确认、旧聊天和不可发送；移动端�
   await page.setViewportSize({ width: 375, height: 812 });
   const calls = await fixture(page, { modern: false, canSend: false, oldWeb: false });
   await page.goto('/#/');
-  const menu = page.getByRole('button', { name: '项目菜单' });
+  const menu = page.getByRole('button', { name: '打开导航' });
   await menu.click();
   await page.getByRole('link', { name: '设置' }).click();
   await expect(menu).toHaveAttribute('aria-expanded', 'false');
@@ -245,7 +245,7 @@ test('T01 根地址打开默认工作区，显式 #/ 进入全部工作区', asy
   await expect(page).toHaveURL(/#\/$/);
 });
 
-test('T01 项目菜单可用 Escape 关闭并归还焦点', async ({page}) => {
+test('T16 导航对话框可用 Escape 关闭并归还焦点', async ({page}) => {
   await page.setViewportSize({width:390, height:844});
   await fixture(page);
   await page.goto('/#/');

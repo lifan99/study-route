@@ -16,14 +16,13 @@ export function TeachingPreferences({project, readOnly}: {project: string; readO
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  async function load() {
-    const board = await request<{settings: Preferences}>(base);
-    setSaved(board.settings);
-    setDraft(board.settings);
-  }
   useEffect(() => {
     let live = true;
-    void load().catch(e => { if (live) setError(message(e)); });
+    request<{settings: Preferences}>(base).then(board => {
+      if (!live) return;
+      setSaved(board.settings);
+      setDraft(board.settings);
+    }).catch(e => { if (live) setError(message(e)); });
     return () => { live = false; };
   }, [base]);
 

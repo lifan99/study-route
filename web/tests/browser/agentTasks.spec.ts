@@ -1136,7 +1136,7 @@ for (const [width,height] of [[340,760],[390,844],[850,844]] as const) {
     const active = () => page.evaluate(() => {
       const el = document.activeElement as HTMLElement | null;
       return {text:(el?.getAttribute('aria-label') || el?.textContent || '').replace(/\s+/g,' ').trim().slice(0,32),
-        inMenu:!!el?.closest('#workspace-rail') || !!el?.classList.contains('workspace-shade'),
+        inMenu:!!el?.closest('#workspace-rail'),
         inMain:!!el?.closest('.workspace-main')};
     });
     const start = await active();
@@ -1376,4 +1376,21 @@ test('T06 文件页只在存在文件决定时引导回等待卡', async ({page}
   await expect(page.locator('.task-row[data-active="true"]')).toHaveCount(1);
   await expect(button(page,'确认覆盖这一版')).toBeVisible();
   expect(api.commands).toHaveLength(0);
+});
+
+test('T16 窄屏导航与焦点', async ({page}) => {
+  const api = await scenario(page, []);
+  api.history = [];
+  await page.setViewportSize({width:340, height:760});
+  await page.goto(chat);
+  await expect(page.locator('#chat-composer')).toHaveCount(1);
+  const menu = page.getByRole('button', {name:'打开导航', exact:true});
+  await menu.click();
+  await expect(page.getByRole('dialog', {name:'工作区导航'})).toHaveCount(1);
+  await expect(page.getByRole('dialog', {name:'工作区导航'})).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog', {name:'工作区导航'})).toHaveCount(0);
+  await expect(menu).toBeFocused();
+  await expect(page.locator('#chat-composer')).toHaveCount(1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });

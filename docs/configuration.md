@@ -28,7 +28,7 @@
    study-route --port 8787 --chat-v2-project "$PROJECT_ID"
    ```
 
-3. 刷新页面，在**设置**中检查**私有内容接收方**。核对地址和模型。
+3. 刷新页面，在**设置 → 连接与授权**中检查**私有内容接收方**。核对地址和模型。
    如果显示**未授权发送私有内容**，确认无误后点击**确认接收方并允许发送**。
 4. 在**普通聊天**中选择所需资料库。用[示例请求](../README.md)核对结果。
    用完后停止服务，运行 `unset STUDYROUTE_CHAT_MODEL_API_KEY` 清除当前终端中的密钥。
@@ -133,11 +133,11 @@ export STUDYROUTE_LOCAL_FOLDER_ROOTS="$HOME/StudyMaterials"
   通过服务端的密钥管理方式注入 `STUDYROUTE_DEEPSEEK_SEARCH_API_KEY`。独立搜索按次计费，
   不会自动使用聊天密钥。使用自托管的 SearXNG 时，设置支持 JSON 的 `STUDYROUTE_SEARXNG_URL`。
   两项同时设置会阻止启动，服务出错或没搜到时不会转发给另一家。
-  重启服务后，在设置中选择**仅搜索摘要**或**允许搜索并阅读公开网页**并保存。
+  重启服务后，在**设置 → 联网与看图**中选择**仅搜索摘要**或**允许搜索并阅读公开网页**并保存。
   聊天只发送获准的公开搜索词，最多展示 5 条搜索摘要。阅读原文由应用单独访问目标网站。
   不配置搜索服务也能授权阅读你提供的公开链接。
   查看来源时区分**仅摘要**与**已读正文**。避免在查询词或网址中包含个人资料。
 - **图片**。主聊天模型支持图像时可用 `STUDYROUTE_CHAT_MODEL_VISION=1`。
   独立视觉服务使用 `STUDYROUTE_VISION_MODEL_BASE_URL`、`STUDYROUTE_VISION_MODEL`
-  和按需提供的 `STUDYROUTE_VISION_MODEL_API_KEY`。在**设置**的**单页看图**中确认接收方。
+  和按需提供的 `STUDYROUTE_VISION_MODEL_API_KEY`。在**设置 → 联网与看图**的**单页看图**中确认接收方。
   逐页解读可能额外计费。接收方变更后重新确认。

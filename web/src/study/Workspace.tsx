@@ -367,30 +367,7 @@ export function SelectedWorkspace({
           </p>
         </div>
       </header>
-      {!bound && (learningView ? <SectionTabs label="引导学习分区" current={here} items={learningNav} /> : view !== 'library' && view !== 'activities' && view !== 'organizer' ? <nav className="tabs" aria-label="项目视图">
-        <button
-          className={view === 'study' ? 'active' : ''}
-          aria-pressed={view === 'study'}
-          onClick={() => showFresh('study')}
-        >
-          <Icon name="chat" />
-          学习对话
-        </button>
-        <button
-          className={view === 'records' ? 'active' : ''}
-          aria-pressed={view === 'records'}
-          onClick={() => showFresh('records')}
-        >
-          <Icon name="notes" />
-          学习记录
-        </button>
-        <button aria-pressed={view === 'path'} onClick={() => showFresh('path')}>
-          学习路径与复习
-        </button>
-        <button aria-pressed={view === 'practice'} onClick={() => showFresh('practice')}>
-          练习题库
-        </button>
-      </nav> : null)}
+      {!bound && learningView && <SectionTabs label="引导学习分区" current={here} items={learningNav} />}
       {error && (
         <div className="error" role="alert">
           {error}{' '}

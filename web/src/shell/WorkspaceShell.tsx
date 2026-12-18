@@ -4,8 +4,7 @@ import { Icon } from '../ui/Icon';
 
 export function WorkspaceShell({rail, top, children}: {rail:ReactNode; top:ReactNode; children:ReactNode}) {
   const shell = useRef<HTMLDivElement>(null);
-  const railRef = useRef<HTMLElement>(null);
-  const shadeRef = useRef<HTMLButtonElement>(null);
+  const railRef = useRef<HTMLDialogElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const restoreFocus = useRef(false);
   const [open, setOpen] = useState(false);
@@ -37,10 +36,20 @@ export function WorkspaceShell({rail, top, children}: {rail:ReactNode; top:React
     };
   }, [chat]);
 
-  function close(returnFocus = false) {
-    if (returnFocus) restoreFocus.current = true;
-    setOpen(false);
-  }
+  // One native dialog serves both layouts: non-modal on the desktop rail and
+  // modal on compact screens, where the browser owns top-layer focus and inertness.
+  useLayoutEffect(() => {
+    const dialog = railRef.current;
+    if (!dialog) return;
+    if (!compact) {
+      if (dialog.open) dialog.close();
+      dialog.show();
+    } else if (open) {
+      if (!dialog.open) dialog.showModal();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [compact, open]);
 
   useEffect(() => {
     const closeOnNavigation = () => setOpen(false);
@@ -56,19 +65,12 @@ export function WorkspaceShell({rail, top, children}: {rail:ReactNode; top:React
 
   useLayoutEffect(() => {
     if (!modalOpen) return;
-    const rail = railRef.current;
-    const shade = shadeRef.current;
-    if (!rail || !shade) return;
-    // While the compact rail is open the whole main plane is inert. Keep Tab
-    // and Shift+Tab inside the visible rail and its close shade.
+    const dialog = railRef.current;
+    if (!dialog) return;
     const selector = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-    const items = () => {
-      const inside = Array.from(rail.querySelectorAll<HTMLElement>(selector))
-        .filter(el => !el.hasAttribute('inert') && el.getClientRects().length > 0);
-      return [...inside, shade];
-    };
-    const first = items()[0];
-    first?.focus();
+    const items = () => Array.from(dialog.querySelectorAll<HTMLElement>(selector))
+      .filter(el => !el.hasAttribute('inert') && el.getClientRects().length > 0);
+    items()[0]?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -90,8 +92,17 @@ export function WorkspaceShell({rail, top, children}: {rail:ReactNode; top:React
       if (event.shiftKey && current === start) { event.preventDefault(); end.focus(); }
       else if (!event.shiftKey && current === end) { event.preventDefault(); start.focus(); }
     };
+    const onCancel = (event: Event) => {
+      event.preventDefault();
+      restoreFocus.current = true;
+      setOpen(false);
+    };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    dialog.addEventListener('cancel', onCancel);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      dialog.removeEventListener('cancel', onCancel);
+    };
   }, [modalOpen]);
 
   function toggle() {
@@ -106,18 +117,16 @@ export function WorkspaceShell({rail, top, children}: {rail:ReactNode; top:React
 
   return <div ref={shell} className={'workspace-shell' + (chat ? ' chat-mode' : '') + (compact ? ' rail-compact' : '') +
     (open ? ' rail-open' : '') + (collapsed ? ' rail-collapsed' : '')}>
-    <aside ref={railRef} id="workspace-rail" className="workspace-rail" aria-label="工作区导航"
+    <dialog ref={railRef} id="workspace-rail" className="workspace-rail" aria-label="工作区导航"
       onClick={event => {
         const target = event.target as Element;
         if (target.closest('a')) setOpen(false);
       }}>
       {rail}
-    </aside>
-    {compact && open && <button ref={shadeRef} type="button" className="workspace-shade" aria-label="关闭项目菜单"
-      onClick={() => close(true)} />}
+    </dialog>
     <div className="workspace-main" inert={modalOpen}>
       <header className="workspace-top">
-        <button ref={toggleRef} type="button" className="workspace-menu-toggle" aria-label="项目菜单"
+        <button ref={toggleRef} type="button" className="workspace-menu-toggle" aria-label="打开导航"
           aria-controls="workspace-rail" aria-expanded={visible} title="切换侧栏" onClick={toggle}>
           <Icon name="menu" size={20} />
         </button>
