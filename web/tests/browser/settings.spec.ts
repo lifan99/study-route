@@ -307,3 +307,114 @@ test('F08 权限状态未知时教学偏好不可写，重新核对后可恢复'
   await expect.poll(() => writes.length).toBe(1);
   expect(writes).toEqual([{method:'PUT', path:'/api/projects/p/organizer/settings', body:{style:'questions', week_start:1}}]);
 });
+
+
+test('F08 实例状态未知时只允许安全撤回，恢复后可正常授权', async ({page}) => {
+  let healthy = false;
+  let recipientEnabled = false;
+  let webMode: 'off' | 'summary' | 'public' = 'off';
+  let visionEnabled = false;
+  let recipientRevision = 1, webRevision = 1, visionRevision = 1;
+  const writes: {method:string; path:string; body:unknown}[] = [];
+  const project = {id:'p', title:'甲区', goal:'阅读'};
+  const limits = {max_model_calls:8,max_searches:2,max_external:4,max_actions:12,stage_output_tokens:8000,turn_output_tokens:48000};
+  const recipient = () => ({enabled:recipientEnabled, recipient:'固定模型', revision:'r'+recipientRevision, task_limits:limits, cost_limit_available:false});
+  const web = () => ({web_mode:webMode, web_search_enabled:webMode !== 'off', web_search_configured:true,
+    web_search_available:true, web_fetch_available:true, revision:webRevision});
+  const vision = () => ({revision:'v'+visionRevision, main_can_see:false, configured:true, enabled:visionEnabled, recipient:'固定视觉模型'});
+  await page.route('/api/**', async route => {
+    const req = route.request(), url = new URL(req.url()), path = url.pathname, method = req.method();
+    const json = (value:unknown) => route.fulfill({json:value});
+    if (method !== 'GET') writes.push({method, path, body:req.postDataJSON()});
+    if (path === '/api/status') return healthy
+      ? json({model_configured:true, chat_model_configured:true, model:'fixed'})
+      : route.fulfill({status:503, json:{detail:'状态暂不可用'}});
+    if (path === '/api/projects') return json([project]);
+    if (path === '/api/projects/p') return json({project, objective:{id:'g'}, turns:[]});
+    if (path === '/api/projects/p/chats') return json({sessions:[{session_id:'s', title:'阅读笔记'}], before:null});
+    if (path === '/api/projects/p/chats/s') return json({modern:true, can_send:true, messages:[], before:null});
+    if (path.endsWith('/capabilities')) return json([{name:'chat', enabled:true, tools:['materials']}]);
+    if (path.endsWith('/chat-recipient')) {
+      if (method === 'PUT') { recipientEnabled = !!req.postDataJSON().enabled; recipientRevision++; }
+      return json(recipient());
+    }
+    if (path === '/api/chat-settings') {
+      if (method === 'PUT') {
+        const body = req.postDataJSON();
+        webMode = body.web_mode ?? (body.web_search_enabled ? 'summary' : 'off');
+        webRevision++;
+      }
+      return json(web());
+    }
+    if (path === '/api/settings/vision') {
+      if (method === 'PUT') { visionEnabled = !!req.postDataJSON().enabled; visionRevision++; }
+      return json(vision());
+    }
+    if (path === '/api/projects/p/organizer') return json({entries:[], references:[], imports:[], memories:[],
+      settings:{style:'standard', week_start:1}});
+    if (path === '/api/projects/p/organizer/settings' && method === 'PUT') return json(req.postDataJSON());
+    return route.fulfill({status:404});
+  });
+  const settings = (tab?: string) => '/#/settings?' + new URLSearchParams({return:'#/projects/p/chat?session=s', ...(tab ? {tab} : {})});
+
+  await page.goto(settings());
+  await expect(page.getByText('状态暂不可用')).toBeVisible();
+  const allow = page.getByRole('button', {name:'确认接收方并允许发送', exact:true});
+  await expect(allow).toBeDisabled();
+  await expect(page.getByRole('button', {name:'停止发送私有内容', exact:true})).toHaveCount(0);
+  expect(writes).toEqual([]);
+
+  await page.getByRole('link', {name:'联网与看图', exact:true}).click();
+  for (const name of ['允许搜索并阅读公开网页', '仅搜索摘要', '允许使用独立视觉模型']) {
+    await expect(page.getByRole('checkbox', {name, exact:true})).toBeDisabled();
+  }
+  await page.getByRole('button', {name:'保存', exact:true}).waitFor().catch(() => undefined);
+  await expect(page.getByRole('button', {name:'保存', exact:true})).toBeDisabled();
+  expect(writes).toEqual([]);
+
+  await page.getByRole('link', {name:'教学偏好', exact:true}).click();
+  await expect(page.locator('main select')).toHaveCount(0);
+  await expect(page.getByRole('button', {name:'重新读取状态', exact:true})).toBeEnabled();
+  expect(writes).toEqual([]);
+
+  healthy = true;
+  await page.getByRole('button', {name:'重新读取状态', exact:true}).click();
+  await expect(page.getByRole('combobox', {name:'教学风格', exact:true})).toBeEnabled();
+  await page.getByRole('link', {name:'连接与授权', exact:true}).click();
+  await expect(page.getByRole('button', {name:'确认接收方并允许发送', exact:true})).toBeEnabled();
+
+  recipientEnabled = true; webMode = 'public'; visionEnabled = true; healthy = false;
+  await page.goto(settings());
+  await page.reload();
+  const stop = page.getByRole('button', {name:'停止发送私有内容', exact:true});
+  await expect(stop).toBeEnabled();
+  await stop.click();
+  await expect.poll(() => recipientEnabled).toBe(false);
+  expect(writes.at(-1)).toEqual({method:'PUT', path:'/api/projects/p/chat-recipient', body:{enabled:false, revision:'r1'}});
+  await expect(stop).toHaveCount(0);
+
+  await page.getByRole('link', {name:'联网与看图', exact:true}).click();
+  const publicMode = page.getByRole('checkbox', {name:'允许搜索并阅读公开网页', exact:true});
+  await expect(publicMode).toBeChecked();
+  await expect(publicMode).toBeEnabled();
+  await publicMode.uncheck();
+  await page.getByRole('button', {name:'保存', exact:true}).click();
+  await expect.poll(() => webMode).toBe('off');
+  expect(writes.at(-1)).toEqual({method:'PUT', path:'/api/chat-settings', body:{web_mode:'off', revision:1}});
+  const visionBox = page.getByRole('checkbox', {name:'允许使用独立视觉模型', exact:true});
+  await expect(visionBox).toBeChecked();
+  await expect(visionBox).toBeEnabled();
+  await visionBox.click();
+  await expect.poll(() => visionEnabled).toBe(false);
+  expect(writes.at(-1)).toEqual({method:'PUT', path:'/api/settings/vision', body:{enabled:false, revision:'v1'}});
+  expect(writes.filter(write => write.method === 'PUT').map(write => write.path)).toEqual([
+    '/api/projects/p/chat-recipient', '/api/chat-settings', '/api/settings/vision',
+  ]);
+
+  healthy = true;
+  await page.getByRole('button', {name:'重新读取状态', exact:true}).click();
+  await expect(publicMode).toBeEnabled();
+  await publicMode.check();
+  await page.getByRole('button', {name:'保存', exact:true}).click();
+  await expect.poll(() => webMode).toBe('public');
+});

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ApiError, request, type ChatSettingsUpdate } from '../api/client';
 import { chatSettingsEndpoint as endpoint, readSettings, savedSettings, type ChatSettings, type WebSettingsState as State } from './WebAccess';
 
-export function WebSearchSetting() {
+export function WebSearchSetting({writesAllowed = true}: {writesAllowed?: boolean}) {
   const [state, setState] = useState<State>('loading');
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string>();
@@ -28,11 +28,14 @@ export function WebSearchSetting() {
     setFeedback(notice);
   }
 
+  const rank = (mode: 'off' | 'summary' | 'public') => mode === 'off' ? 0 : mode === 'summary' ? 1 : 2;
+  const canDraft = (mode: 'off' | 'summary' | 'public') => writesAllowed || typeof state === 'string' || rank(mode) <= rank(state.mode);
+
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const signal = scope.current?.signal;
     if (!signal || signal.aborted || saving || typeof state === 'string' ||
-        state.draft === state.mode ||
+        state.draft === state.mode || !canDraft(state.draft) ||
         (state.draft === 'summary' && !state.saved.web_search_available) ||
         (state.draft === 'public' && !state.saved.web_fetch_available)) return;
 
@@ -83,6 +86,7 @@ export function WebSearchSetting() {
 
   return (
     <div className="settings-web-search">
+      {!writesAllowed && <p className="model-note">实例状态尚未确认，暂不能新增或扩大联网授权；可关闭已开启的联网。</p>}
       {!state.saved.web_search_available && !state.saved.web_fetch_available && state.mode === 'off' ? (
         <div className="settings-value">{unavailable}</div>
       ) : (
@@ -92,7 +96,7 @@ export function WebSearchSetting() {
           {(state.saved.web_fetch_available || state.mode === 'public') && (
             <label className="settings-checkbox">
               <input type="checkbox" checked={state.draft === 'public'} aria-describedby="web-search-detail"
-                disabled={saving || (!state.saved.web_fetch_available && state.draft !== 'public')}
+                disabled={saving || !canDraft('public') || (!state.saved.web_fetch_available && state.draft !== 'public')}
                 onChange={event => {
                   setState({...state, draft:event.target.checked ? 'public' : 'off'});
                   setFeedback(undefined);
@@ -103,7 +107,7 @@ export function WebSearchSetting() {
           {(state.saved.web_search_available || state.mode === 'summary') && (
             <label className="settings-checkbox">
               <input type="checkbox" checked={state.draft === 'summary'} aria-describedby="web-search-detail"
-                disabled={saving || (!state.saved.web_search_available && state.draft !== 'summary')}
+                disabled={saving || !canDraft('summary') || (!state.saved.web_search_available && state.draft !== 'summary')}
                 onChange={event => {
                   setState({...state, draft:event.target.checked ? 'summary' : 'off'});
                   setFeedback(undefined);
@@ -122,7 +126,7 @@ export function WebSearchSetting() {
             <p>仅搜索摘要时，搜索服务会收到从本条消息选出的简短搜索词，不会收到所选资料或聊天记录。请不要在要联网的消息里写入密码、密钥等敏感信息。</p>
             <p>普通聊天沿用此设置，活动页聊天还需逐轮勾选。关闭后，尚未发出的搜索不会开始，也不会继续访问网页。未发布的联网结果不再用于回答或写入文件。已发出的请求无法撤回，已保存的引用不变。</p>
           </div>
-          <button className="primary" disabled={saving || state.draft === state.mode}>
+          <button className="primary" disabled={saving || state.draft === state.mode || !canDraft(state.draft)}>
             {saving ? '保存中…' : '保存'}
           </button>
         </form>

@@ -19,7 +19,7 @@ type ProjectContext = {
 
 type Recipient = components['schemas']['RecipientStatus'];
 
-export function ChatRecipient({project}: {project:string}) {
+export function ChatRecipient({project, writesAllowed = true}: {project:string; writesAllowed?: boolean}) {
   const endpoint = projectUrl(project) + '/chat-recipient';
   const [status, setStatus] = useState<Recipient>();
   const [notice, setNotice] = useState('');
@@ -41,6 +41,7 @@ export function ChatRecipient({project}: {project:string}) {
   async function change() {
     const signal = controller.current?.signal;
     if (!signal || signal.aborted || busy || !status || (!status.enabled && !status.recipient)) return;
+    if (!writesAllowed && !status.enabled) return;
     setBusy(true);
     setNotice('');
     const body: components['schemas']['RecipientChoice'] = {enabled:!status.enabled, revision:status.revision};
@@ -68,9 +69,11 @@ export function ChatRecipient({project}: {project:string}) {
         外部调用 {status.task_limits.max_external} 次、工具行动 {status.task_limits.max_actions} 次。调整额度只影响指定任务。
         {!status.cost_limit_available && '当前接收方没有可确认的计费上界。'}</p>}
       <p>授权后，本区聊天可按需向该模型发送已授权的资料、工作区文件和记忆，以及历史消息、附件或导入内容。各来源的限制仍然有效。搜索服务、目标网站和独立视觉模型不在此授权范围内。</p>
+      {!writesAllowed && <p className="model-note">实例状态尚未确认，暂不能新增或扩大授权；如已授权，可先停止发送。</p>}
       <div className="actions">
         <span role="status">{status.enabled ? '允许发送私有内容' : '未授权发送私有内容'}</span>
-        {(status.enabled || status.recipient) && <button type="button" className="quiet" disabled={busy}
+        {(status.enabled || status.recipient) && <button type="button" className="quiet"
+          disabled={busy || (!writesAllowed && !status.enabled)}
           onClick={event => { if (event.detail < 2) void change(); }}>
           {status.enabled ? '停止发送私有内容' : '确认接收方并允许发送'}
         </button>}
@@ -140,6 +143,7 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
   const here = window.location.hash;
   const active = tab === 'net' ? 'net' : tab === 'habit' ? 'habit' : 'base';
   const permissionsKnown = !!status && !statusFailed;
+  const writesAllowed = permissionsKnown && !status?.shared_demo;
   const baseHref = sectionLink(here, '');
   const netHref = sectionLink(here, 'net');
   const habitHref = sectionLink(here, 'habit');
@@ -161,6 +165,16 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
         {label:'联网与看图', href:netHref},
         {label:'教学偏好', href:habitHref},
       ]} />
+
+      {!permissionsKnown && (
+        <div className="settings-unknown" role={statusFailed ? 'alert' : 'status'}>
+          <p>{statusFailed
+            ? (statusError || '无法确认实例状态，已暂停新增或扩大授权。')
+            : '正在核对实例状态；确认前暂不能新增或扩大授权。'}</p>
+          {statusFailed && onRetryStatus && <button type="button" className="quiet" onClick={onRetryStatus}>重新读取状态</button>}
+        </div>
+      )}
+      {status?.shared_demo && <p role="note" className="sample-notice">共享样例为只读；实例设置和授权不可修改。</p>}
 
       {active === 'base' && <>
       <section className="settings-panel" aria-labelledby="settings-connection">
@@ -201,7 +215,7 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
             <dl className="settings-list">
               <div className="settings-row">
                 <dt>私有内容接收方</dt>
-                <dd><ChatRecipient project={projectId} key={projectId} /></dd>
+                <dd><ChatRecipient project={projectId} key={projectId} writesAllowed={writesAllowed} /></dd>
               </div>
             </dl>
             <p className="settings-project-links">
@@ -221,12 +235,12 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
             <dl className="settings-list">
               <div className="settings-row">
                 <dt>单页看图</dt>
-                <dd><VisionSetting /></dd>
+                <dd><VisionSetting writesAllowed={writesAllowed} /></dd>
               </div>
               <div className="settings-row">
                 <dt>网页搜索</dt>
                 <dd>
-                  <WebSearchSetting />
+                  <WebSearchSetting writesAllowed={writesAllowed} />
                   <p aria-live="polite">
                     {projectContext
                       ? webStatus ?? '正在读取活动页聊天的网页检索状态…'
@@ -243,10 +257,7 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
         <section className="settings-panel" aria-labelledby="settings-habit">
           <h2 id="settings-habit">教学偏好</h2>
           {!permissionsKnown
-            ? <div className="settings-unknown">
-                <p role="alert">{statusError || '无法确认当前权限，教学偏好已暂停修改。'}</p>
-                {onRetryStatus && <button type="button" className="quiet" onClick={onRetryStatus}>重新读取状态</button>}
-              </div>
+            ? <p>实例状态确认前，教学偏好暂不可修改。</p>
             : projectId ? <TeachingPreferences project={projectId} readOnly={!!status?.shared_demo} />
               : <p>从工作区打开设置，可以调整教学风格和每周首日。</p>}
         </section>
