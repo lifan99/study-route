@@ -172,3 +172,103 @@ test('旧版交接标记在刷新后保留，选另一活动后读取其当前�
   await page.reload();
   await expect(newest).toBeVisible();
 });
+
+
+test('F09 同页 run 深链切换立即打开目标并支持后退', async ({page}) => {
+  const project = {id:'p', title:'地层', goal:'核对观测条件'};
+  const product = (id:string, revision:number) => ({
+    id, revision, activity:'research', prompt:id, state:'completed', workflow_state:'completed',
+    output:{text:id + ' 的第 ' + revision + ' 版', sources:[]}, material_ids:[],
+    editions:{}, parent_run_id:null, source:null, question_id:null, objective_id:'goal',
+    session_id:'session', attachment_ids:[], tools:['materials'],
+  });
+  const opens: string[] = [];
+  const writes: string[] = [];
+  await page.route('/api/**', async route => {
+    const url = new URL(route.request().url());
+    const path = decodeURIComponent(url.pathname), json = (data:unknown) => route.fulfill({json:data});
+    if (route.request().method() !== 'GET') writes.push(route.request().method() + ' ' + path);
+    if (path === '/api/status') return json({model_configured:true, model:'test'});
+    if (path === '/api/projects') return json([project]);
+    if (path === '/api/projects/p') return json({project, objective:{id:'goal'}, turns:[]});
+    if (path.endsWith('/materials') || path.endsWith('/capabilities')) return json([]);
+    if (path.endsWith('/activities')) return json([product('旧报告', 4), product('新报告', 3)]);
+    if (path.endsWith('/chat-recipient')) return json({enabled:false});
+    const id = path.split('/').at(-1)!;
+    if (path.includes('/runs/activity/')) {
+      const after = Number(url.searchParams.get('after'));
+      return json(progressPage('activity', id, ['queued','running','completed'], after));
+    }
+    if (path.includes('/activities/')) {
+      opens.push(id + url.search);
+      const revision = Number(url.searchParams.get('revision')) || (id === '旧报告' ? 4 : 3);
+      return json(product(id, revision));
+    }
+    return route.fulfill({status:404});
+  });
+  await page.goto('/#/projects/p/activities');
+  await page.getByLabel('已保存活动').selectOption('新报告');
+  await expect(page.getByText('新报告 的第 3 版', {exact:true})).toBeVisible();
+  opens.length = 0;
+  await page.evaluate(() => { window.location.hash = '/projects/p/activities?run=' + encodeURIComponent('旧报告'); });
+  await expect(page.getByText('旧报告 的第 4 版', {exact:true})).toBeVisible();
+  await expect(page.getByLabel('已保存活动')).toHaveValue('旧报告');
+  await page.evaluate(() => { window.location.hash = '/projects/p/activities?run=' + encodeURIComponent('新报告'); });
+  await expect(page.getByText('新报告 的第 3 版', {exact:true})).toBeVisible();
+  await expect(page.getByLabel('已保存活动')).toHaveValue('新报告');
+  await page.goBack();
+  await expect(page.getByText('旧报告 的第 4 版', {exact:true})).toBeVisible();
+  await expect(page.getByLabel('已保存活动')).toHaveValue('旧报告');
+  expect(opens.every(value => value === '旧报告' || value === '新报告')).toBe(true);
+  expect(writes).toEqual([]);
+});
+
+
+test('F11 历史版本只提示旧版并提供去最新版修改入口', async ({page}) => {
+  const project = {id:'p', title:'年度读数', goal:'比较年度读数'};
+  const product = (revision:number) => ({
+    id:'d1', revision, activity:'diagram', prompt:'画一张观测关系图', state:'completed', workflow_state:'completed',
+    output:{kind:'image', title:'观测关系', text:'', file_type:'image/png', sources:[],
+      nodes:[{title:'观测关系', text:'条件与结果', sources:[]}]}, material_ids:[],
+    editions:{}, parent_run_id:null, source:null, question_id:null, objective_id:'goal',
+    session_id:'session', attachment_ids:[], tools:['materials'], can_undo:revision > 1,
+  });
+  const reads: string[] = [];
+  await page.addInitScript(() => {
+    sessionStorage.setItem('studyroute.activity.selected.p', JSON.stringify({id:'d1', revision:1}));
+  });
+  await page.route('/api/**', async route => {
+    const url = new URL(route.request().url());
+    const path = decodeURIComponent(url.pathname), json = (data:unknown) => route.fulfill({json:data});
+    if (path === '/api/status') return json({model_configured:true, model:'test'});
+    if (path === '/api/projects') return json([project]);
+    if (path === '/api/projects/p') return json({project, objective:{id:'goal'}, turns:[]});
+    if (path.endsWith('/materials') || path.endsWith('/capabilities')) return json([]);
+    if (path.endsWith('/activities')) return json([product(2)]);
+    if (path === '/api/projects/p/activities/d1/display') return route.fulfill({status:204});
+    if (path === '/api/projects/p/activities/d1/file') return route.fulfill({contentType:'image/png', body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/atEAAAAASUVORK5CYII=','base64')});
+    if (path.includes('/runs/activity/')) {
+      const after = Number(url.searchParams.get('after'));
+      return json(progressPage('activity', 'd1', ['completed'], after));
+    }
+    if (path === '/api/projects/p/activities/d1') {
+      reads.push(url.search);
+      const revision = Number(url.searchParams.get('revision')) || 2;
+      return json(product(revision));
+    }
+    return route.fulfill({status:404});
+  });
+  await page.goto('/#/projects/p/activities');
+  await expect(page.getByLabel('已保存活动')).toHaveValue('d1');
+  await page.getByRole('button', {name:'打开教学图示内容', exact:true}).click();
+  await expect(page.getByRole('button', {name:'去最新版修改', exact:true})).toBeVisible();
+  await expect(page.getByText(/历史版本|旧版/).first()).toBeVisible();
+  await expect(page.getByLabel('修改正文')).toHaveCount(0);
+  await expect(page.getByRole('button', {name:'预览修改', exact:true})).toHaveCount(0);
+  await page.getByRole('button', {name:'去最新版修改', exact:true}).click();
+  await expect(page.getByLabel('修改正文')).toBeVisible();
+  await expect(page.getByText('编辑第 2 版', {exact:true})).toBeVisible();
+  await expect(page.getByRole('button', {name:'去最新版修改', exact:true})).toHaveCount(0);
+  expect(reads).toContain('?revision=1');
+  expect(reads).toContain('');
+});

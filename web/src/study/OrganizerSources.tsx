@@ -75,26 +75,28 @@ export function OrganizerSources({tab, board, base, act, readOnly = false, busy 
   readOnly?: boolean; busy?: boolean;
   continueChat: (id: string, prompt: string, memory: boolean) => Promise<void>;
 }) {
-  const [source, setSource] = useState('');
-  const [text, setText] = useState('');
+  const [memorySource, setMemorySource] = useState('');
+  const [memoryText, setMemoryText] = useState('');
+  const [memoryScope, setMemoryScope] = useState<Memory['scope']>('workspace');
+  const [importSource, setImportSource] = useState('');
+  const [importText, setImportText] = useState('');
   const [prompt, setPrompt] = useState('');
-  const [scope, setScope] = useState<Memory['scope']>('workspace');
   const [memory, setMemory] = useState(true);
   const [referenceSource, setReferenceSource] = useState('');
   async function remember() {
     const body = {
-      source: scope === 'personal' ? '本人' : source.trim() || '本人',
-      text: text.trim(), enabled: false, scope,
+      source: memoryScope === 'personal' ? '本人' : memorySource.trim() || '本人',
+      text: memoryText.trim(), enabled: false, scope: memoryScope,
     };
     await repeatablePost(base + '/memories', body);
-    setScope('workspace');
-    setText('');
-    setSource('');
+    setMemoryScope('workspace');
+    setMemoryText('');
+    setMemorySource('');
   }
   async function importDialog() {
-    await repeatablePost(base + '/imports', {source, text});
-    setSource('');
-    setText('');
+    await repeatablePost(base + '/imports', {source: importSource, text: importText});
+    setImportSource('');
+    setImportText('');
   }
   async function continueWith(id: string) {
     await continueChat(id, prompt, memory);
@@ -110,22 +112,22 @@ export function OrganizerSources({tab, board, base, act, readOnly = false, busy 
           record={record} base={base} act={act} />)}
       </ul>
       <h3>添加记忆</h3>
-      <label>来源<input value={source} maxLength={160} placeholder="记忆默认为本人"
-        onChange={e => setSource(e.target.value)} /></label>
-      <label>内容<textarea value={text} maxLength={4000} onChange={e => setText(e.target.value)} /></label>
-      <MemoryScope scope={scope} change={setScope} creating />
+      <label>来源<input value={memorySource} maxLength={160} placeholder="记忆默认为本人"
+        onChange={e => setMemorySource(e.target.value)} /></label>
+      <label>内容<textarea value={memoryText} maxLength={4000} onChange={e => setMemoryText(e.target.value)} /></label>
+      <MemoryScope scope={memoryScope} change={setMemoryScope} creating />
       <div className="actions">
-        <button className="primary" disabled={!text.trim()} onClick={() => void act(remember)}>保存为待启用记忆</button>
+        <button className="primary" disabled={!memoryText.trim()} onClick={() => void act(remember)}>保存为待启用记忆</button>
       </div>
     </section>}
     {tab === 'imports' && <section className="organizer-imports" aria-label="导入对话与续聊">
       <h3>导入对话</h3>
       <p className="muted small">先保存一段对话，再选择是否带着本轮记忆继续提问。原文只在展开时显示。</p>
-      <label>来源<input value={source} maxLength={160} placeholder="导入对话时必填"
-        onChange={e => setSource(e.target.value)} /></label>
-      <label>内容<textarea value={text} maxLength={4000} onChange={e => setText(e.target.value)} /></label>
+      <label>来源<input value={importSource} maxLength={160} placeholder="导入对话时必填"
+        onChange={e => setImportSource(e.target.value)} /></label>
+      <label>内容<textarea value={importText} maxLength={4000} onChange={e => setImportText(e.target.value)} /></label>
       <div className="actions">
-        <button className="primary" disabled={!text.trim() || !source.trim()}
+        <button className="primary" disabled={!importText.trim() || !importSource.trim()}
           onClick={() => void act(importDialog)}>导入对话</button>
       </div>
       <label>续聊问题<input value={prompt} onChange={e => setPrompt(e.target.value)} /></label>

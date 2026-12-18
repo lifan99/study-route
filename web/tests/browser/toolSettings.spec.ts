@@ -330,6 +330,30 @@ test('手动上传仅新建，遇重名可保留原文件并改名后再次提�
   expect(posts[1]).toContain('笔记/新名.md');
 });
 
+test('F07 记忆与导入对话的草稿彼此隔离，切换不写入', async ({page}) => {
+  const api = await fixture(page);
+  await page.goto(organizer);
+  await page.getByRole('link', {name:'导入对话', exact:true}).click();
+  const imports = page.locator('.organizer-imports');
+  await imports.getByLabel('来源', {exact:true}).fill('课堂临时对话');
+  await imports.getByRole('textbox', {name:'内容', exact:true}).fill('只打算导入这段对话，尚未保存。');
+  await expect(imports.getByRole('button', {name:'导入对话', exact:true})).toBeEnabled();
+  await page.getByRole('link', {name:'记忆', exact:true}).click();
+  const memory = page.locator('.memory-manager');
+  await expect(memory.getByLabel('来源', {exact:true})).toHaveValue('');
+  await expect(memory.getByRole('textbox', {name:'内容', exact:true})).toHaveValue('');
+  await expect(memory.getByRole('button', {name:'保存为待启用记忆', exact:true})).toBeDisabled();
+  await memory.getByLabel('来源', {exact:true}).fill('我自己的记忆');
+  await memory.getByRole('textbox', {name:'内容', exact:true}).fill('只打算添加到记忆');
+  await page.getByRole('link', {name:'导入对话', exact:true}).click();
+  await expect(imports.getByLabel('来源', {exact:true})).toHaveValue('课堂临时对话');
+  await expect(imports.getByRole('textbox', {name:'内容', exact:true})).toHaveValue('只打算导入这段对话，尚未保存。');
+  await page.getByRole('link', {name:'记忆', exact:true}).click();
+  await expect(memory.getByLabel('来源', {exact:true})).toHaveValue('我自己的记忆');
+  await expect(memory.getByRole('textbox', {name:'内容', exact:true})).toHaveValue('只打算添加到记忆');
+  expect(api.writes).toEqual([]);
+});
+
 test('旧记忆管理入口提交实际观察到的版本，个人共享前能核对范围和正文', async ({page}) => {
   const api = await fixture(page);
   await page.goto(organizer);
