@@ -32,9 +32,10 @@ export function Organizer({projectId, readOnly, tab}:{projectId:string; readOnly
   const [title,setTitle]=useState(''),[day,setDay]=useState(''),[kind,setKind]=useState('task');
   useEffect(()=>{
     const signal=view.current;
-    Promise.all([request<Board>(base,{signal}),request<Ops>(project+'/operations',{signal}),request<typeof products>(project+'/activities',{signal})]).then(([b,o,items])=>{
-      if(!signal.aborted){setBoard(b);setOps(o);setProducts(items.filter(item=>item.state==="completed"));}
+    Promise.all([request<Board>(base,{signal}),request<typeof products>(project+'/activities',{signal})]).then(([b,items])=>{
+      if(!signal.aborted){setBoard(b);setProducts(items.filter(item=>item.state==="completed"));}
     }).catch(e=>{if(!signal.aborted)setError(message(e));});
+    request<Ops>(project+'/operations',{signal}).then(o=>{if(!signal.aborted)setOps(o);}).catch(()=>{});
   },[base,project,view]);
   async function act(work:()=>Promise<unknown>) {
     const signal=view.current;
@@ -112,13 +113,6 @@ export function Organizer({projectId, readOnly, tab}:{projectId:string; readOnly
       <section className="organizer-board-wrap" aria-label="学习看板与日历">
         <OrganizerBoard board={board} calendar={false} onState={(id,state)=>void setState(id,state)} onOpen={openEntry} readOnly={!!readOnly} busy={busy} />
       </section>
-      <h3>项目设置</h3>
-      <label>教学风格<select value={board.settings.style} onChange={e=>void act(()=>request(base+'/settings',jsonBody('PUT',{...board.settings,style:e.target.value})))}>
-        <option value="standard">标准</option><option value="questions">多提问</option><option value="examples">多举例</option>
-      </select></label>
-      <label>日历周首日<select value={board.settings.week_start} onChange={e=>void act(()=>request(base+'/settings',jsonBody('PUT',{...board.settings,week_start:Number(e.target.value)})))}>
-        <option value="1">星期一</option><option value="7">星期日</option>
-      </select></label>
     </fieldset>}
     {board && (orgTab === 'mem' || orgTab === 'imports' || orgTab === 'refs') && <OrganizerSources
       tab={orgTab} board={board} base={base} act={act} readOnly={!!readOnly} busy={busy} continueChat={continueChat} />}

@@ -625,3 +625,13 @@
   .section-tabs { gap: 19px; margin-bottom: 17px; }
   .section-tabs a { min-height: 32px; padding-bottom: 8px; font-size: 13px; }
 }
+
+/* Settings pages use the same tab grammar as learning and organizer sections. */
+.settings-page > .section-tabs { margin-bottom: -2px; }
+.settings-project-links { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 0 0 15px; font-size: .9rem; }
+.preferences-form { display: grid; gap: 12px; padding: 2px 0 16px; }
+.preferences-fields { border: 0; margin: 0; padding: 0; display: grid; gap: 12px; min-width: 0; }
+.preferences-fields legend { padding: 0; font-size: 13px; font-weight: 600; }
+.preferences-fields label { display: grid; gap: 4px; font-weight: 550; min-width: 0; }
+.preferences-fields select { width: 100%; min-height: 38px; padding: 7px 9px; border: 1px solid #c8cacd; border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
+.preferences-fields button { justify-self: start; }

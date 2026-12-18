@@ -420,7 +420,7 @@ export function App() {
     content = <Settings key={returnTo?.href} status={status} statusFailed={statusFailed}
       projectContext={settingsProject && returnTo ? {project: settingsProject, session: returnTo.session, returnHref: returnTo.href} : undefined}
       waitingForProject={!!returnTo && !projectsLoaded && !listFailed && !error}
-      projectListFailed={!!returnTo && !projectsLoaded && listFailed} />;
+      projectListFailed={!!returnTo && !projectsLoaded && listFailed} tab={route.tab} />;
     return <WorkspaceShell rail={rail} top={top}><main className="main">
       {status?.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
       {content}

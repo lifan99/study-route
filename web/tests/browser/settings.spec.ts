@@ -145,12 +145,14 @@ test('设置在侧栏模型状态旁，从聊天打开、刷新、返回均不�
   await expect(connection.getByText('base-demo')).toBeVisible();
   await expect(connection.locator('.settings-row').filter({has:page.getByText('聊天模型',{exact:true})})).toContainText('待配置');
   await expect(connection.getByText('新聊天 · 服务器标记可发送')).toBeVisible();
-  const tools = page.getByRole('region', { name: '聊天工具' });
-  await expect(tools.getByText('新聊天尚未接入网页搜索')).toBeVisible();
-  await expect(tools.getByText('活动页聊天的网页检索已启用')).toBeVisible();
   await expect(page.getByText('不显示服务端状态原文')).toHaveCount(0);
   await expect(page.locator('main').getByRole('button')).toHaveCount(0);
   await expect(page.locator('main').locator('input, select, [role="switch"]')).toHaveCount(0);
+  await page.getByRole('link', {name:'联网与看图', exact:true}).click();
+  const tools = page.getByRole('region', { name: '联网与看图' });
+  await expect(tools.getByText('新聊天尚未接入网页搜索')).toBeVisible();
+  await expect(tools.getByText('活动页聊天的网页检索已启用')).toBeVisible();
+  await page.getByRole('link', {name:'连接与授权', exact:true}).click();
   expect(calls).toEqual(expect.arrayContaining([
     { method: 'GET', path: '/api/projects/p/capabilities', search: '' },
     { method: 'GET', path: '/api/projects/p/chats/kept-session', search: '?before=1' },
@@ -170,9 +172,10 @@ test('无有效项目时仅显示全局信息，拒绝外部或不存在的返�
   const calls = await fixture(page);
   await page.goto('/' + settings('https://example.invalid/'));
   const connection = page.getByRole('region', { name: '连接状态' });
-  const tools = page.getByRole('region', { name: '聊天工具' });
   await expect(connection.getByText('已配置',{exact:true})).toBeVisible();
   await expect(connection.getByText('未选择项目')).toBeVisible();
+  await page.getByRole('link', {name:'联网与看图', exact:true}).click();
+  const tools = page.getByRole('region', { name: '联网与看图' });
   await expect(tools.getByText('新聊天尚未接入网页搜索')).toBeVisible();
   await expect(page.getByRole('link', { name: '返回原项目' })).toHaveCount(0);
   await expect(page.getByRole('link', { name: '返回全部学习' })).toHaveAttribute('href', '#/');
@@ -196,10 +199,12 @@ test('真实可读字段区分未确认、旧聊天和不可发送；移动端�
   const connection = page.getByRole('region', { name: '连接状态' });
   await expect(connection.getByText('未确认该项目的聊天状态')).toBeVisible();
   await expect(page.getByRole('link', { name: '返回原项目' })).toHaveAttribute('href', '#/projects/p/activities?run=preserved-run');
+  await page.getByRole('link', { name: '联网与看图', exact: true }).click();
   await expect(page.getByText('活动页聊天的网页检索未启用')).toBeVisible();
   expect(calls.some(call => call.path.includes('/chats'))).toBe(false);
   await page.goto('/' + settings(chat));
   await expect(connection.getByText('旧聊天 · 服务器标记暂不可发送')).toBeVisible();
+  await page.getByRole('link', { name: '联网与看图', exact: true }).click();
   await expect(page.getByText('新聊天尚未接入网页搜索')).toBeVisible();
   expect(calls.every(call => call.method === 'GET')).toBe(true);
 });
@@ -222,7 +227,8 @@ test('读取失败不冒充已连接或未配置，设置页仍可返回', async
   const connection = page.getByRole('region', { name: '连接状态' });
   await expect(connection.getByText('无法读取模型状态',{exact:true})).toHaveCount(2);
   await expect(connection.getByText('无法读取该项目的聊天状态')).toBeVisible();
-  await expect(page.getByRole('region', { name: '聊天工具' }).getByText('无法读取活动页聊天的网页检索状态')).toBeVisible();
+  await page.getByRole('link', { name: '联网与看图', exact: true }).click();
+  await expect(page.getByRole('region', { name: '联网与看图' }).getByText('无法读取活动页聊天的网页检索状态')).toBeVisible();
   await expect(page.getByText('新聊天尚未接入网页搜索')).toBeVisible();
   await expect(page.getByRole('link', { name: '返回原项目' })).toHaveAttribute('href', chat);
   expect(calls.every(call => call.method === 'GET')).toBe(true);

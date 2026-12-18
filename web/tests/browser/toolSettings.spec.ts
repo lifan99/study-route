@@ -95,6 +95,7 @@ async function fixture(page:Page, demo=false) {
 test('旧摘要许可保持原范围，主动开启网页阅读后可关闭，且旧说明不再限制选库', async ({page}) => {
   const api = await fixture(page);
   await page.goto(settings);
+  await page.getByRole('link', {name:'联网与看图', exact:true}).click();
   const browse = page.getByRole('checkbox', {name:'允许搜索并阅读公开网页'});
   await expect(browse).not.toBeChecked();
   await expect(page.getByText(/当前.*仅搜索摘要/)).toBeVisible();
@@ -120,6 +121,7 @@ test('没有搜索服务时仍能单独授权直读公开链接', async ({page})
   const api = await fixture(page);
   Object.assign(api.grant, {web_search_available:false, web_search_configured:false, web_search_enabled:false, web_mode:'off'});
   await page.goto(settings);
+  await page.getByRole('link', {name:'联网与看图', exact:true}).click();
   await expect(page.getByText(/只能.*公开链接/)).toBeVisible();
   await page.getByRole('checkbox', {name:'允许搜索并阅读公开网页'}).check();
   await button(page,'保存').click();
@@ -201,8 +203,11 @@ test('共享样例从服务端状态标明只读，不提供文件、记忆或�
   await expect(button(page,'新对话')).toBeDisabled();
   await expect(files(page)).toHaveCount(0);
   await page.goto(settings);
+  await page.getByRole('link', {name:'联网与看图', exact:true}).click();
+  await expect(page).toHaveURL(/tab=net/);
   await expect(page.getByText(/共享样例.*只读/).first()).toBeVisible();
   await expect(button(page,'保存')).toHaveCount(0);
+  expect(api.writes).toEqual([]);
   await page.goto(organizer);
   await page.getByRole('link', {name:'记忆', exact:true}).click();
   await expect(button(page,'清除这条记忆').and(page.locator(':enabled'))).toHaveCount(0);
@@ -476,6 +481,7 @@ for (const failRead of [false, true]) {
         web_mode:puts.length ? 'public' : 'off', web_search_enabled:!!puts.length}});
     });
     await page.goto(settings);
+    await page.getByRole('link', {name:'联网与看图', exact:true}).click();
     const browse = page.getByRole('checkbox', {name:'允许搜索并阅读公开网页'});
     await expect(page.getByText('当前已关闭联网')).toBeVisible();
     await browse.check();

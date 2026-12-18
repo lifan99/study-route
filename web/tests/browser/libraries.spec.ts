@@ -224,6 +224,7 @@ test('明确开关独立视觉服务，展示接收方和可能费用', async ({
     return route.fulfill({status:404});
   });
   await page.goto('/#/settings');
+  await page.getByRole('link', {name:'联网与看图', exact:true}).click();
   await expect(page.getByText(/localhost .*test-eye.*额外费用/)).toBeVisible();
   const control=page.getByLabel('允许使用独立视觉模型');
   await control.click();

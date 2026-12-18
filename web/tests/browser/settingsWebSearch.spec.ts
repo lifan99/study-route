@@ -47,6 +47,7 @@ const save = '保存';
 test('网页搜索只在设置中保存，重新打开读取服务器保存的开关', async ({ page }) => {
   const server = await preferences(page, available);
   await page.goto('/#/settings');
+  await page.getByRole('link', {name:'联网与看图', exact:true}).click();
   const setting = page.getByRole('checkbox', { name: allow });
   const button = page.getByRole('button', { name: save, exact: true });
   await expect(setting).not.toBeChecked();
@@ -74,6 +75,7 @@ test('网页搜索只在设置中保存，重新打开读取服务器保存的�
 test('服务器未配置时显示状态，不展示不能使用的开关或保存按钮', async ({ page }) => {
   const server = await preferences(page, { ...available, web_search_available: false, web_search_configured: false });
   await page.goto('/#/settings');
+  await page.getByRole('link', {name:'联网与看图', exact:true}).click();
   await expect(page.getByText('服务器尚未配置网页搜索。')).toBeVisible();
   await expect(page.getByRole('checkbox', { name: allow })).toHaveCount(0);
   await expect(page.getByRole('button', { name: save, exact: true })).toHaveCount(0);
@@ -85,6 +87,7 @@ test('已经打开的网页搜索失去能力时仍能关闭，关闭后不提�
     ...available, web_search_enabled: true, web_search_available: false,
   });
   await page.goto('/#/settings');
+  await page.getByRole('link', {name:'联网与看图', exact:true}).click();
   await expect(page.getByText(/仍可关闭已保存的开关/)).toBeVisible();
   await page.getByRole('checkbox', { name: allow }).uncheck();
   await page.getByRole('button', { name: save, exact: true }).click();
@@ -96,6 +99,7 @@ test('已经打开的网页搜索失去能力时仍能关闭，关闭后不提�
 test('409 冲突重新读取已保存状态，不静默覆盖，也不保留旧选择待保存', async ({ page }) => {
   const server = await preferences(page, available, true);
   await page.goto('/#/settings');
+  await page.getByRole('link', {name:'联网与看图', exact:true}).click();
   const setting = page.getByRole('checkbox', { name: allow });
   const button = page.getByRole('button', { name: save, exact: true });
   await setting.check();

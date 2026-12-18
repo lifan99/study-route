@@ -4,6 +4,9 @@ import type { components } from '../api/generated';
 import { Icon } from '../ui/Icon';
 import { VisionSetting } from './VisionSetting';
 import { WebSearchSetting } from './WebSearchSetting';
+import { TeachingPreferences } from './TeachingPreferences';
+import { SectionTabs } from '../shell/SectionTabs';
+import { sectionLink } from '../learning/navigation';
 
 type ChatStatus = { modern: boolean; can_send: boolean };
 type Capability = { native_tools?: boolean; name: string; enabled: boolean; tools: string[] };
@@ -77,12 +80,13 @@ export function ChatRecipient({project}: {project:string}) {
   </div>;
 }
 
-export function Settings({ status, statusFailed, projectContext, waitingForProject, projectListFailed }: {
+export function Settings({ status, statusFailed, projectContext, waitingForProject, projectListFailed, tab }: {
   status: ModelStatus | null;
   statusFailed: boolean;
   projectContext?: ProjectContext;
   waitingForProject: boolean;
   projectListFailed: boolean;
+  tab?: string | null;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   const [chatStatus, setChatStatus] = useState<string>();
@@ -131,12 +135,17 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
     ? session ? chatStatus ?? '正在读取聊天状态…' : '未确认该项目的聊天状态'
     : waitingForProject ? '正在查找原项目…' : projectListFailed ? '无法读取项目列表' : '未选择项目';
 
+  const here = window.location.hash;
+  const active = tab === 'net' ? 'net' : tab === 'habit' ? 'habit' : 'base';
+  const baseHref = sectionLink(here, '');
+  const netHref = sectionLink(here, 'net');
+  const habitHref = sectionLink(here, 'habit');
   return (
     <div className="settings-page">
       <header className="settings-header">
         <div>
           <h1 tabIndex={-1} ref={heading}>设置</h1>
-          <p>查看模型配置和聊天工具状态。</p>
+          <p>核对连接与授权范围，管理联网、视觉和教学偏好。</p>
         </div>
         <a className="settings-return" href={projectContext?.returnHref ?? '#/'}>
           <Icon name="back" size={16} />
@@ -144,6 +153,13 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
         </a>
       </header>
 
+      <SectionTabs label="设置分区" current={active === 'net' ? netHref : active === 'habit' ? habitHref : baseHref} items={[
+        {label:'连接与授权', href:baseHref},
+        {label:'联网与看图', href:netHref},
+        {label:'教学偏好', href:habitHref},
+      ]} />
+
+      {active === 'base' && <>
       <section className="settings-panel" aria-labelledby="settings-connection">
         <h2 id="settings-connection">连接状态</h2>
         <dl className="settings-list">
@@ -176,31 +192,57 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
           </div>
         </dl>
       </section>
+        {projectId && !status?.shared_demo && (
+          <section className="settings-panel" aria-labelledby="settings-recipient">
+            <h2 id="settings-recipient">授权与项目入口</h2>
+            <dl className="settings-list">
+              <div className="settings-row">
+                <dt>私有内容接收方</dt>
+                <dd><ChatRecipient project={projectId} key={projectId} /></dd>
+              </div>
+            </dl>
+            <p className="settings-project-links">
+              <a href={'#/projects/' + projectId + '/libraries'}>资料库与工作区选库</a>
+              <a href={'#/projects/' + projectId + '/chat' + (session ? '?session=' + encodeURIComponent(session) + '&tab=workfiles' : '?tab=workfiles')}>本区文件</a>
+            </p>
+          </section>
+        )}
+      </>}
 
-      {(status || statusFailed) && !status?.shared_demo && <section className="settings-panel" aria-labelledby="settings-tools">
-        <h2 id="settings-tools">聊天工具</h2>
-        <dl className="settings-list">
-          <div className="settings-row">
-            <dt>私有内容接收方</dt>
-            <dd>{projectId ? <ChatRecipient project={projectId} key={projectId} /> : <p>从工作区打开设置，可以核对聊天模型和发送范围。</p>}</dd>
-          </div>
-          <div className="settings-row">
-            <dt>单页看图</dt>
-            <dd><VisionSetting /></dd>
-          </div>
-          <div className="settings-row">
-            <dt>网页搜索</dt>
-            <dd>
-              <WebSearchSetting />
-              <p aria-live="polite">
-                {projectContext
-                  ? webStatus ?? '正在读取活动页聊天的网页检索状态…'
-                  : '从项目打开设置，可以查看活动页聊天的网页检索状态。'}
-              </p>
-            </dd>
-          </div>
-        </dl>
-      </section>}
+      {active === 'net' && (
+        <section className="settings-panel" aria-labelledby="settings-tools">
+          <h2 id="settings-tools">联网与看图</h2>
+          {status?.shared_demo ? (
+            <p>共享样例为只读；联网与独立视觉设置不可用。</p>
+          ) : (
+            <dl className="settings-list">
+              <div className="settings-row">
+                <dt>单页看图</dt>
+                <dd><VisionSetting /></dd>
+              </div>
+              <div className="settings-row">
+                <dt>网页搜索</dt>
+                <dd>
+                  <WebSearchSetting />
+                  <p aria-live="polite">
+                    {projectContext
+                      ? webStatus ?? '正在读取活动页聊天的网页检索状态…'
+                      : '从项目打开设置，可以查看活动页聊天的网页检索状态。'}
+                  </p>
+                </dd>
+              </div>
+            </dl>
+          )}
+        </section>
+      )}
+
+      {active === 'habit' && (
+        <section className="settings-panel" aria-labelledby="settings-habit">
+          <h2 id="settings-habit">教学偏好</h2>
+          {projectId ? <TeachingPreferences project={projectId} readOnly={!!status?.shared_demo} />
+            : <p>从工作区打开设置，可以调整教学风格和每周首日。</p>}
+        </section>
+      )}
     </div>
   );
 }
