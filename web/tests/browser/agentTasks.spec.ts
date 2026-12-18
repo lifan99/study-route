@@ -47,7 +47,8 @@ async function scenario(page: Page, tasks: Task[] = [proposal], session = 's') {
     if (path === root) return json({project, objective:{id:'goal'}, turns:[]});
     if (path.endsWith('/materials')) return json([]);
     if (path.endsWith('/capabilities')) return json([{name:'chat', enabled:true, tools:['materials'], native_tools:api.native}]);
-    if (path.endsWith('/library-access')) return json({libraries:[], default_library_ids:[]});
+    if (path === '/api/source-libraries') return json([]);
+    if (path.endsWith('/library-access')) return json({home:false, library_ids:[], libraries:[], default_library_ids:[]});
     if (path.includes('/chat-library-selection/')) return json({mode:'none', library_ids:[]});
     if (path.endsWith('/chat-recipient')) return json(api.recipient);
     if (path.endsWith('/chats')) return json({sessions:[{session_id:session, title:'本周进度'}], before:null});
@@ -576,6 +577,7 @@ test('延迟 409 时保留前后两份草稿，切换编辑不能自动补交或
   await page.reload();
   await button(page,'编辑这条草稿').click();
   await expect(composer(page)).toHaveValue('问题甲');
+  await page.getByText(/本次接收方与额度/).click();
   await expect(page.getByLabel('模型调用上限')).toHaveValue('2');
   await button(page,'编辑这条草稿').click();
   await expect(composer(page)).toHaveValue('问题乙');
@@ -732,6 +734,7 @@ test('返回会话后旧页面收到 409，继续写乙不能覆盖已退回的�
   await page.reload();
   await button(page,'编辑这条草稿').click();
   await expect(composer(page)).toHaveValue('先写的甲');
+  await page.getByText(/本次接收方与额度/).click();
   await expect(page.getByLabel('模型调用上限')).toHaveValue('2');
   await button(page,'编辑这条草稿').click();
   await expect(composer(page)).toHaveValue('回来写的乙，接着写');
@@ -761,4 +764,17 @@ test('网页查空后刷新仍能看到部分完成和原因', async ({page}) =>
   await page.reload();
   await expect(page.getByText('部分完成',{exact:true})).toBeVisible();
   await expect(page.getByText('网页检索没有找到可核对的结果')).toBeVisible();
+});
+
+
+test('T02 空会话不重发', async ({page}) => {
+  const api = await scenario(page, []);
+  api.history = [];
+  await page.goto(chat);
+  await expect(page.getByRole('heading',{name:'今天想学点什么？'})).toBeVisible();
+  await page.getByLabel('消息',{exact:true}).fill('尚未发送');
+  await page.getByRole('link',{name:'资料库',exact:true}).click();
+  await page.getByRole('link',{name:'回到对话',exact:true}).click();
+  await expect(page.getByLabel('消息',{exact:true})).toHaveValue('尚未发送');
+  expect(api.posts).toHaveLength(0);
 });

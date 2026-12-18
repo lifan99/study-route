@@ -135,6 +135,28 @@
   font-size: 12px;
   line-height: 1.6;
 }
+.workspace-rail .side-recent-empty button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+}
+.workspace-rail .side-recent-more {
+  display: block;
+  width: 100%;
+  min-height: 32px;
+  margin-top: 2px;
+  padding: 6px 13px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: left;
+}
+.workspace-rail .side-recent-more:hover { background: #ececea; color: var(--ink); }
 .workspace-rail .side-new-error {
   margin: 0 8px 9px;
   color: #a03224;

@@ -52,7 +52,7 @@ test('从引导学习打开设置并刷新，返回后仍能回到原聊天消�
   await page.goto('/' + chat);
   await expect(page.getByText('保留这段聊天')).toBeVisible();
   await page.getByRole('navigation', { name: '学习导航' }).getByRole('link', { name: '引导学习' }).click();
-  const backToChat = page.getByRole('link', { name: '返回原聊天消息' });
+  const backToChat = page.getByRole('link', { name: '回到对话' });
   await expect(backToChat).toHaveAttribute('href', chat);
 
   const learning = '#/projects/p/learn?' + new URLSearchParams({
@@ -65,7 +65,7 @@ test('从引导学习打开设置并刷新，返回后仍能回到原聊天消�
   await page.getByRole('link', { name: '返回原项目' }).click();
   await expect(page).toHaveURL(url => url.hash === learning);
   await expect(backToChat).toHaveAttribute('href', chat);
-  expect(calls.some(call => call.path.includes('/chats'))).toBe(false);
+  expect(calls.filter(call => call.path.startsWith('/api/projects/p/chats/'))).toEqual([]);
   await backToChat.click();
   await expect(page).toHaveURL(url => url.hash === chat);
   await expect(page.locator('#chat-message-reply-1')).toBeFocused();
@@ -88,7 +88,7 @@ for (const completed of [false, true]) {
     await page.getByRole('link', {name: '返回原项目'}).click();
     await expect(editor).toBeVisible();
     await page.getByRole('link', {name: completed ? '回看学习记录' : '开始学习'}).click();
-    await page.getByRole('link', {name: '返回原聊天消息'}).click();
+    await page.getByRole('link', {name: '回到对话'}).click();
     await expect(page.locator('#chat-message-reply-1')).toBeFocused();
   });
 }
@@ -107,7 +107,7 @@ test('从已有试卷进入复习作答，再返回原聊天消息', async ({ pa
   await page.goto('/#/projects/p/practice?fromProject=p&fromSession=kept-session&fromMessage=reply-1');
   await page.getByRole('button', {name: '进入复习作答'}).click();
   await expect(page.getByLabel('已保存题组')).toHaveValue('paper');
-  await page.getByRole('link', {name: '返回原聊天消息'}).click();
+  await page.getByRole('link', {name: '回到对话'}).click();
   await expect(page.locator('#chat-message-reply-1')).toBeFocused();
 });
 
@@ -231,7 +231,7 @@ test('T01 根地址打开默认工作区，显式 #/ 进入全部工作区', asy
   await fixture(page);
   await page.route('/api/workspace-default', route => route.fulfill({json:{project_id:'p'}}));
   await page.goto('/');
-  await expect(page).toHaveURL(/#\/projects\/p\/chat/);
+  await expect(page).toHaveURL(/#\/projects\/p\/chat\?session=kept-session/);
   await page.goto('/#/');
   await expect(page.getByRole('heading', {name:'全部工作区', exact:true})).toBeVisible();
   await expect(page).toHaveURL(/#\/$/);

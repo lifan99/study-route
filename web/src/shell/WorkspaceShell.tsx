@@ -40,6 +40,12 @@ export function WorkspaceShell({rail, top, children}: {rail:ReactNode; top:React
   }
 
   useEffect(() => {
+    const closeOnNavigation = () => setOpen(false);
+    window.addEventListener('hashchange', closeOnNavigation);
+    return () => window.removeEventListener('hashchange', closeOnNavigation);
+  }, []);
+
+  useEffect(() => {
     if (!open || !compact) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;

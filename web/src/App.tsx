@@ -7,6 +7,7 @@ import { useLearningRoute, projectLink, projectRoute, settingsLink, chatLink, st
 import { Settings } from './settings/Settings';
 import { StudyHome } from './study/StudyHome';
 import { ChatHome } from './study/ChatHome';
+import { useChatSessions, type ChatSessions } from './study/useChatSessions';
 import { Workspace } from './study/Workspace';
 import { LibraryPage } from './materials/LibraryPage';
 import { WorkspaceShell } from './shell/WorkspaceShell';
@@ -148,10 +149,47 @@ function WorkspaceSwitch({project, projects, title}: {
   </div>;
 }
 
-function NavigationRail({project, projects, route, origin, status, statusFailed, settingsHref, readOnly, recent}: {
+function RecentSessions({project, route, sessions}: {
+  project: Project; route: AppRoute; sessions: ChatSessions;
+}) {
+  const activeSession = route.view === 'chat' ? route.session : null;
+  const activeRun = route.view === 'activities' ? route.params.get('run') : null;
+  const current = activeSession && !sessions.sessions.some(session => session.session_id === activeSession)
+    ? <a className="side-recent-item" href={chatLink(project.id, activeSession)} aria-current="page">当前会话</a>
+    : null;
+  return <>
+    <div className="side-group">最近对话</div>
+    <nav className="side-recent" aria-label="最近对话">
+      {current}
+      {sessions.sessions.map((session, index) => {
+        const href = session.session_id
+          ? chatLink(project.id, session.session_id)
+          : session.legacy_id
+            ? projectLink(project.id, 'activities') + '?' + new URLSearchParams({run: session.legacy_id})
+            : '';
+        if (!href) return null;
+        const active = session.session_id
+          ? session.session_id === activeSession
+          : !!session.legacy_id && session.legacy_id === activeRun;
+        return <a key={session.session_id || session.legacy_id || index} className="side-recent-item"
+          href={href} aria-current={active ? 'page' : undefined}>{session.title}</a>;
+      })}
+      {sessions.loading && !sessions.sessions.length && <p className="side-recent-empty">正在读取最近对话…</p>}
+      {sessions.error && !sessions.loading && !sessions.sessions.length && <p className="side-recent-empty">
+        最近对话读取失败 <button type="button" onClick={sessions.refresh}>重新读取最近对话</button>
+      </p>}
+      {sessions.before !== null && <button type="button" className="side-recent-more"
+        onClick={() => void sessions.more()}>更多会话</button>}
+    </nav>
+  </>;
+}
+
+function NavigationRail({project, projects, route, origin, status, statusFailed, settingsHref, readOnly, recent,
+  onNewChat, newChatBusy, newChatError}: {
   project?: Project; projects: Project[]; route: AppRoute; origin?: ChatOrigin;
   status: ModelStatus | null; statusFailed: boolean; settingsHref: string;
   readOnly?: boolean; recent?: ReactNode;
+  onNewChat?: () => void; newChatBusy?: boolean; newChatError?: string;
 }) {
   const settingsActive = route.view === 'settings';
   const activeGroup = 'id' in route ? route.view as ProjectView : undefined;
@@ -165,18 +203,16 @@ function NavigationRail({project, projects, route, origin, status, statusFailed,
     {label: '学习活动与作品', icon: 'grid' as const, href: studyLink(project.id, 'activities', origin), active: inGroup('activities')},
     {label: '学习组织', icon: 'calendar' as const, href: studyLink(project.id, 'organizer', origin), active: inGroup('organizer')},
   ] : [];
-  function newChat() {
-    if (!project || readOnly) return;
-    window.location.hash = projectLink(project.id);
-  }
   return <>
     <a className="side-brand" href="#/" aria-label="StudyRoute 全部工作区">
       <Icon name="book" size={23} />
       <strong>StudyRoute</strong>
     </a>
-    <button type="button" className="side-new" disabled={!project || !!readOnly} onClick={newChat}>
+    <button type="button" className="side-new" disabled={!project || !!readOnly || !!newChatBusy}
+      aria-busy={newChatBusy || undefined} onClick={() => onNewChat?.()}>
       <Icon name="plus" size={18} />新对话
     </button>
+    {newChatError && <p className="side-new-error" role="alert">{newChatError}</p>}
     {project ? <>
       <nav className="side-nav" aria-label="学习导航">
         {nav.map(item => <a key={item.label} href={item.href} aria-current={item.active ? 'page' : undefined}>
@@ -220,9 +256,7 @@ function TopBar({project, projects, route, origin, title}: {
     <WorkspaceSwitch project={project} projects={projects} title={title} />
     {showReturn && <div className="topbar-actions">
       {page && <span className="topbar-page">{page}</span>}
-      <a className="topbar-return" href={returnHref} aria-label={origin
-        ? '返回原聊天' + (origin.message ? '消息' : '')
-        : '回到对话'}>
+      <a className="topbar-return" href={returnHref}>
         <Icon name="back" size={16} /><span>回到对话</span>
       </a>
     </div>}
@@ -241,9 +275,30 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
     : route.origin;
   const title = project.title;
   const settingsHref = settingsLink(route);
+  const sessions = useChatSessions(project.id, !!readOnly);
+  const [newChatBusy, setNewChatBusy] = useState(false);
+  const [newChatError, setNewChatError] = useState('');
+  const creatingNewChat = useRef(false);
+  useEffect(() => { setNewChatError(''); }, [route.view, route.session]);
+  async function newChat() {
+    if (creatingNewChat.current) return;
+    creatingNewChat.current = true;
+    setNewChatBusy(true);
+    setNewChatError('');
+    try {
+      await sessions.create();
+    } catch (error) {
+      setNewChatError(message(error));
+    } finally {
+      creatingNewChat.current = false;
+      setNewChatBusy(false);
+    }
+  }
   return <WorkspaceShell
     rail={<NavigationRail project={project} projects={projects} route={route} origin={here}
-      status={status} statusFailed={false} settingsHref={settingsHref} readOnly={readOnly} />}
+      status={status} statusFailed={false} settingsHref={settingsHref} readOnly={readOnly}
+      onNewChat={() => void newChat()} newChatBusy={newChatBusy} newChatError={newChatError}
+      recent={<RecentSessions project={project} route={route} sessions={sessions} />} />}
     top={<TopBar project={project} projects={projects} route={route} origin={here} title={title} />}>
     <main className="main">
       {status.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
@@ -252,7 +307,7 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
           path={route.pathId} project={project} modelStatus={status} origin={route.origin} />
       ) : route.view === 'chat' ? (
         <ChatHome key={project.id} readOnly={readOnly} project={project} session={session}
-          anchor={anchor} onPosition={onPosition} />
+          anchor={anchor} onPosition={onPosition} sessions={sessions} />
       ) : route.view === 'libraries' ? (
         <LibraryPage key={project.id} project={project.id} localFolders={!!status.local_folders_enabled} />
       ) : (

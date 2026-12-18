@@ -42,10 +42,11 @@ test('空会话在服务端保存选库，切换时晚到的回复不能串到�
   delayOld = true;
   await page.reload();
   await expect.poll(() => releases.length).toBe(1);
-  await page.getByLabel('聊天会话').selectOption('chat:new');
-  await expect(mode).toHaveValue('inherit');
+  const recent = page.getByRole('navigation', {name:'最近对话'});
+  await recent.getByRole('link', {name:'new', exact:true}).click();
+  await expect(page).toHaveURL(/session=new/);
   releases[0]();
-  await expect(page.getByLabel('聊天会话')).toHaveValue('chat:new');
+  await expect(recent.getByRole('link', {name:'new', exact:true})).toHaveAttribute('aria-current','page');
   await expect(mode).toHaveValue('inherit');
 });
 
@@ -142,7 +143,7 @@ test('首次进入默认工作区，取消最后一个库后记为不用', async
     if (path === '/api/workspace-default') return json({project_id:'home'});
     if (path === '/api/projects') return json([{id:'other',title:'别的工作区',goal:'学习'},{id:'home',title:'默认工作区',goal:'自习'}]);
     if (path === '/api/status') return json({model_configured:false});
-    if (path.endsWith('/library-access')) return json({libraries:[{id:'a',name:'高数'}],default_library_ids:['a']});
+    if (path.endsWith('/library-access')) return json({home:false,library_ids:[],libraries:[{id:'a',name:'高数'}],default_library_ids:['a']});
     if (path.endsWith('/chats')) return json({sessions:[{session_id:'s',title:'自习'}],before:null});
     if (path.includes('/chats/')) return json({messages:[],before:null,modern:true,can_send:true});
     if (path.includes('/chat-library-selection/')) {
@@ -186,4 +187,158 @@ test('明确开关独立视觉服务，展示接收方和可能费用', async ({
   await expect(control).toBeChecked();
   await control.click();
   await expect.poll(()=>enabled).toBe(false);
+});
+
+
+test('T02 空列表只自动新建一次且访问工作区不建会话', async ({page}) => {
+  let chatPosts = 0;
+  let sessions: {session_id:string; legacy_id:string|null; title:string}[] = [];
+  await page.route('/api/**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    const json = (value:unknown) => route.fulfill({json:value});
+    if (path === '/api/status') return json({model_configured:false});
+    if (path === '/api/projects') return json([{id:'home',title:'默认工作区',goal:'自习'}]);
+    if (path === '/api/source-libraries') return json([]);
+    if (path.endsWith('/library-access')) return json({home:false,library_ids:[],libraries:[],default_library_ids:[]});
+    if (path.endsWith('/capabilities')) return json([{name:'chat',enabled:true,tools:['materials']}]);
+    if (path.endsWith('/materials')) return json([]);
+    if (path.endsWith('/chats')) {
+      if (req.method() === 'POST') {
+        chatPosts++;
+        sessions = [{session_id:'s1',legacy_id:null,title:'新对话'}];
+        return json({session_id:'s1'});
+      }
+      return json({sessions,before:null});
+    }
+    if (path.endsWith('/chats/s1')) return json({messages:[],before:null,modern:true,can_send:true});
+    if (path.includes('/chat-library-selection/')) return json({mode:'none',library_ids:[]});
+    if (path.endsWith('/chat-recipient')) return route.fulfill({status:404});
+    if (path.endsWith('/tasks')) return json({tasks:[]});
+    return route.fulfill({status:404});
+  });
+  await page.goto('/#/projects/home/libraries');
+  await expect(page.getByRole('heading', {name:'资料库', exact:true})).toBeVisible();
+  expect(chatPosts).toBe(0);
+  await page.goto('/#/projects/home/chat');
+  await expect(page).toHaveURL(/\/projects\/home\/chat\?session=s1/);
+  await expect(page.getByRole('heading',{name:'今天想学点什么？'})).toBeVisible();
+  expect(chatPosts).toBe(1);
+  await page.reload();
+  await expect(page.getByRole('heading',{name:'今天想学点什么？'})).toBeVisible();
+  expect(chatPosts).toBe(1);
+  await page.goto('/#/projects/home/libraries');
+  await expect(page.getByRole('heading', {name:'资料库', exact:true})).toBeVisible();
+  expect(chatPosts).toBe(1);
+});
+
+test('T02 同名会话跨区隔离，返回后仍读自己的草稿', async ({page}) => {
+  const projects = [{id:'p',title:'甲区',goal:'复习'},{id:'q',title:'乙区',goal:'复习'}];
+  const session = 'team/old';
+  let releaseA!:()=>void;
+  const gateA = new Promise<void>(resolve => { releaseA = resolve; });
+  let startedA = false;
+  await page.addInitScript(() => {
+    sessionStorage.setItem('studyroute.chat.composer.' + JSON.stringify(['p','team/old']),
+      JSON.stringify({current:{prompt:'甲区草稿'},saved:[]}));
+  });
+  await page.route('/api/**', async route => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    const json = (value:unknown) => route.fulfill({json:value});
+    if (path === '/api/status') return json({model_configured:true,chat_model_configured:true});
+    if (path === '/api/projects') return json(projects);
+    if (path === '/api/source-libraries') return json([]);
+    const match = /^\/api\/projects\/(p|q)(?:\/(.*))?$/.exec(path);
+    if (!match) return route.fulfill({status:404});
+    const pid = match[1];
+    const rest = match[2] || '';
+    if (rest === 'chats') return json({sessions:[{session_id:session,legacy_id:null,
+      title:pid === 'p' ? '甲区同名' : '乙区同名'}],before:null});
+    if (rest === 'chat-history') {
+      if (url.searchParams.get('session_id') !== session) return route.fulfill({status:404});
+      if (pid === 'p') { startedA = true; await gateA; }
+      const message = {
+        id:pid + '-message', request_id:'request-' + pid, state:'completed', prompt:'问题' + pid,
+        engine:2, text:pid === 'p' ? '甲区消息' : '乙区消息', sources:[], web_sources:[], editions:{},
+        clarifications:[], notice:'', can_link:false,
+      };
+      return route.fulfill({json:{messages:[message],before:null,modern:true,can_send:true}}).catch(() => undefined);
+    }
+    if (rest === 'chat-tasks' || rest.endsWith('/tasks')) return json({tasks:[]});
+    if (rest === 'capabilities') return json([{name:'chat',enabled:true,tools:['materials']}]);
+    if (rest === 'materials') return json([]);
+    if (rest === 'library-access') return json({home:false,library_ids:[],libraries:[],default_library_ids:[]});
+    if (rest.startsWith('chat-library-selection/')) return json({mode:'none',library_ids:[]});
+    return route.fulfill({status:404});
+  });
+  await page.goto('/#/projects/p/chat?session=team%2Fold');
+  await expect(page.getByText('甲区同名')).toBeVisible();
+  await expect.poll(() => startedA).toBe(true);
+  await page.getByRole('button',{name:'甲区', exact:true}).click();
+  await page.getByRole('menuitem',{name:'乙区', exact:true}).click();
+  await page.waitForURL(/\/projects\/q\/chat/);
+  await expect(page.getByText('乙区同名')).toBeVisible();
+  await expect(page.getByText('乙区消息')).toBeVisible();
+  await expect(page.getByText('甲区同名')).toHaveCount(0);
+  await expect(page.getByText('甲区消息')).toHaveCount(0);
+  await expect(page.getByRole('textbox',{name:'消息',exact:true})).toHaveValue('');
+  releaseA();
+  await expect(page.getByText('乙区消息')).toBeVisible();
+  await expect(page.getByRole('textbox',{name:'消息',exact:true})).toHaveValue('');
+  await page.getByRole('button',{name:'乙区', exact:true}).click();
+  await page.getByRole('menuitem',{name:'甲区', exact:true}).click();
+  await page.waitForURL(/\/projects\/p\/chat/);
+  await expect(page.getByText('甲区消息')).toBeVisible();
+  await expect(page.getByRole('textbox',{name:'消息',exact:true})).toHaveValue('甲区草稿');
+});
+
+
+test('T02 新对话双击只提交一次，失败保留当前会话和草稿', async ({page}) => {
+  let createPosts = 0;
+  let release!:()=>void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route('/api/**', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname;
+    const json = (value:unknown) => route.fulfill({json:value});
+    if (path === '/api/status') return json({model_configured:true,chat_model_configured:true});
+    if (path === '/api/projects') return json([{id:'p',title:'甲区',goal:'复习'}]);
+    if (path === '/api/source-libraries') return json([]);
+    if (path.endsWith('/chats') && request.method() === 'POST') {
+      createPosts++;
+      await gate;
+      return route.fulfill({status:500, json:{detail:'创建失败'}});
+    }
+    if (path.endsWith('/chats')) return json({sessions:[{session_id:'s',legacy_id:null,title:'原标题'}],before:null});
+    if (path.endsWith('/chats/s')) return json({messages:[{
+      id:'old',request_id:'req-old',state:'completed',prompt:'旧问题',engine:2,text:'原有消息',
+      sources:[],web_sources:[],editions:{},clarifications:[],notice:'',can_link:false,
+    }],before:null,modern:true,can_send:true});
+    if (path.endsWith('/capabilities')) return json([{name:'chat',enabled:true,tools:['materials']}]);
+    if (path.endsWith('/materials')) return json([]);
+    if (path.endsWith('/library-access')) return json({home:false,library_ids:[],libraries:[],default_library_ids:[]});
+    if (path.includes('/chat-library-selection/')) return json({mode:'none',library_ids:[]});
+    if (path.endsWith('/tasks')) return json({tasks:[]});
+    if (path.endsWith('/chat-recipient')) return route.fulfill({status:404});
+    return route.fulfill({status:404});
+  });
+  await page.goto('/#/projects/p/chat?session=s');
+  await expect(page.getByText('原有消息')).toBeVisible();
+  const input = page.getByLabel('消息',{exact:true});
+  await input.fill('编辑中的草稿');
+  const newChat = page.getByRole('button',{name:'新对话',exact:true});
+  await newChat.evaluate(button => {
+    (button as HTMLButtonElement).click();
+    (button as HTMLButtonElement).click();
+  });
+  await expect.poll(() => createPosts).toBe(1);
+  await expect(newChat).toBeDisabled();
+  release();
+  await expect(page.getByText('创建失败')).toBeVisible();
+  await expect(newChat).toBeEnabled();
+  await expect(page).toHaveURL(/#\/projects\/p\/chat\?session=s$/);
+  await expect(input).toHaveValue('编辑中的草稿');
+  expect(createPosts).toBe(1);
 });

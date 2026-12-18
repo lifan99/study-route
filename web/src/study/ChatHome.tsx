@@ -1,93 +1,80 @@
-import { useCallback, useEffect, useState } from 'react';
-import { message, post, projectUrl, request } from '../api/client';
-import type { Project } from '../api/client';
-import { chatLink, projectLink, studyLink, type ChatOrigin } from '../learning/navigation';
-import { WorkspaceFiles } from './WorkspaceFiles';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { chatLink, projectLink, type ChatOrigin } from '../learning/navigation';
 import { ChatThread } from './ChatThread';
+import { WorkspaceFiles } from './WorkspaceFiles';
+import type { ChatSessions } from './useChatSessions';
+import './chat.css';
 
-type Session = {session_id: string | null; legacy_id: string | null; title: string};
-type SessionPage = {sessions: Session[]; before: number | null};
-
-export function ChatHome({project, session, anchor, onPosition, readOnly}: {
+export function ChatHome({project, session, anchor, onPosition, readOnly, sessions}: {
   readOnly?: boolean;
-  project: Project; session: string; anchor: string; onPosition: (value: ChatOrigin) => void;
+  project: {id: string; title: string};
+  session: string;
+  anchor: string;
+  onPosition: (value: ChatOrigin) => void;
+  sessions: ChatSessions;
 }) {
-  const endpoint = projectUrl(project.id) + '/chats';
-  const newSession = useCallback(() => post<{session_id: string}>(endpoint, {}), [endpoint]);
-  const [list, setList] = useState<SessionPage>({sessions: [], before: null});
   const [position, setPosition] = useState<ChatOrigin>();
   const [topicDraft, setTopicDraft] = useState({session: '', text: ''});
   const topic = topicDraft.session === session ? topicDraft.text : '';
-  const here = position?.project === project.id && position.session === session ? position :
-    {project: project.id, session, message: anchor || undefined};
-  const updatePosition = useCallback((value: ChatOrigin) => {
-    setPosition(value);
-  }, []);
+  const addressed = useRef('');
+  const updatePosition = useCallback((value: ChatOrigin) => { setPosition(value); }, []);
+  const {loading: sessionsLoading, error: sessionsError, sessions: list, before, create, refresh} = sessions;
+
   useEffect(() => {
     if (position?.session === session) onPosition({...position, topic});
   }, [onPosition, position, session, topic]);
-  const [error, setError] = useState('');
-  const [generation, setGeneration] = useState(0);
-  const refreshList = useCallback(() => setGeneration(n => n + 1), []);
+
+  // ChatHome, not the rail, owns the one automatic "new conversation" action.
+  // The address is remembered so a failed or late response cannot create twice.
   useEffect(() => {
-    const signal = new AbortController();
-    async function load() {
-      const page = await request<SessionPage>(endpoint, {signal: signal.signal});
-      if (signal.signal.aborted) return;
-      setList(page);
-      setError('');
-      if (!session) {
-        const first = page.sessions.find(s => s.session_id)?.session_id || (!readOnly && (await newSession()).session_id);
-        if (first && !signal.signal.aborted) window.location.replace(chatLink(project.id, first));
-      }
-    }
-    void load().catch(e => { if (!signal.signal.aborted) setError(message(e)); });
-    return () => signal.abort();
-  }, [endpoint, generation, project.id, session, newSession, readOnly]);
-  async function create() {
+    if (session || sessionsLoading || sessionsError) return;
     const address = window.location.hash;
-    try {
-      const result = await newSession();
-      if (window.location.hash === address) window.location.hash = chatLink(project.id, result.session_id);
-    } catch (e) { setError(message(e)); }
+    if (addressed.current === address) return;
+    const first = list.find(item => item.session_id || item.legacy_id);
+    if (first) {
+      addressed.current = address;
+      if (window.location.hash !== address) return;
+      if (first.session_id) {
+        window.location.replace(chatLink(project.id, first.session_id));
+      } else if (first.legacy_id) {
+        window.location.replace(projectLink(project.id, 'activities') + '?' +
+          new URLSearchParams({run: first.legacy_id}));
+      }
+      return;
+    }
+    if (before !== null || readOnly) {
+      addressed.current = address;
+      return;
+    }
+    addressed.current = address;
+    void create().catch(() => undefined);
+  }, [before, create, list, project.id, readOnly, session, sessionsError, sessionsLoading]);
+
+  function retry() {
+    addressed.current = '';
+    refresh();
   }
-  async function more() {
-    try {
-      const page = await request<SessionPage>(endpoint + '?before=' + list.before);
-      setList(old => old.before === list.before ? {
-        sessions: [...old.sessions, ...page.sessions.filter(s => !old.sessions.some(o => o.session_id === s.session_id && o.legacy_id === s.legacy_id))],
-        before: page.before,
-      } : old);
-    } catch (e) { setError(message(e)); }
+
+  if (!session) {
+    return <section className="chat-home" aria-label={`${project.title} 对话`}>
+      {!readOnly && <div className="chat-home-tools"><WorkspaceFiles project={project.id} /></div>}
+      {sessionsError
+        ? <div className="chat-home-state">
+          <p role="alert">{sessionsError}</p>
+          <button type="button" className="quiet" onClick={retry}>重新读取对话</button>
+        </div>
+        : <p role="status" className="chat-home-state">
+          {!readOnly || sessionsLoading ? '正在准备对话…' : '只读样例暂无可恢复的对话。'}
+        </p>}
+    </section>;
   }
-  return <section className="chat-home">
-    <h1>{project.title}</h1>
-    <nav className="actions chat-navigation" aria-label="聊天导航">
-        <a className="primary" href={studyLink(project.id, 'learn', {...here, topic})}>去学习</a>
-        <label>学习主题（可选）<input maxLength={120} value={topic} onChange={e => setTopicDraft({session, text: e.target.value})} /></label>
-        <a href={projectLink(project.id, 'activities')}>学习活动与作品</a>
-        {!readOnly && session && <button className="quiet"
-          onClick={() => document.getElementById('chat-composer')?.focus()}>写消息</button>}
-    </nav>
-    <div className="actions">
-      <label>聊天会话 <select value={'chat:' + session} onChange={e => {
-        const value = e.target.value;
-        window.location.hash = value.startsWith('run:')
-          ? projectLink(project.id, 'activities') + '?' + new URLSearchParams({run: value.slice(4)})
-          : chatLink(project.id, value.slice(5));
-      }}>
-        {!list.sessions.some(s => s.session_id === session) && <option value={'chat:' + session}>当前会话</option>}
-        {list.sessions.map(s => {
-          const value = s.session_id ? 'chat:' + s.session_id : 'run:' + s.legacy_id;
-          return <option key={value} value={value}>{s.title}{!s.session_id && '（旧活动）'}</option>;
-        })}
-      </select></label>
-      <button disabled={readOnly} onClick={() => void create()}>新建聊天</button>
-      {list.before !== null && <button onClick={() => void more()}>更多会话</button>}
-    </div>
-    {error && <p role="alert">{error} <button onClick={refreshList}>重新读取</button></p>}
-    {!readOnly && <WorkspaceFiles project={project.id} />}
-    {session && <ChatThread readOnly={readOnly} key={JSON.stringify([project.id, session, anchor])} project={project.id}
-      session={session} anchor={anchor} onSent={refreshList} onPosition={updatePosition} />}
+
+  return <section className="chat-home" aria-label={`${project.title} 对话`}>
+    {!readOnly && <button type="button" className="chat-write-skip"
+      onClick={() => document.getElementById('chat-composer')?.focus()}>写消息</button>}
+    {!readOnly && <div className="chat-home-tools"><WorkspaceFiles project={project.id} /></div>}
+    <ChatThread key={JSON.stringify([project.id, session, anchor])} readOnly={readOnly} project={project.id}
+      session={session} anchor={anchor} onSent={refresh} onPosition={updatePosition}
+      topic={topic} onTopicChange={text => setTopicDraft({session, text})} />
   </section>;
 }
