@@ -139,4 +139,4 @@ study-route --port 8787
 
 ## 许可证
 
-StudyRoute 目前未声明项目许可证。仓库中的第三方许可说明仅适用于相应依赖。
+StudyRoute 采用 [MIT 许可证](LICENSE)。第三方组件遵循各自的许可证。
