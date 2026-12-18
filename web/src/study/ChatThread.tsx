@@ -356,6 +356,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       if (signal.aborted) return;
       reload();
       void queue.refresh();
+      queue.nudge();
       onSent();
     } catch (e) {
       if (!signal.aborted) setError(message(e));

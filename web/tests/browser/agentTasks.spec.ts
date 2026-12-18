@@ -1574,3 +1574,101 @@ test('F05 340px 顶栏入口与 390px 引导学习长版本都不越界', async 
   expect(box.docSw).toBeLessThanOrEqual(box.inner);
   expect(api.posts).toEqual([]);
 });
+
+
+test('F06 设置中的新对话复用会话创建并防止重复提交', async ({page}) => {
+  const api = await scenario(page, []);
+  api.history = [];
+  let creates = 0, release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/projects/p/chats', async route => {
+    if (route.request().method() === 'POST') {
+      creates++;
+      await gate;
+      return route.fulfill({status:201, json:{session_id:'fresh'}});
+    }
+    return route.fallback();
+  });
+  await page.goto(chat);
+  await page.locator('.rail-settings').click();
+  await expect(page.getByRole('heading', {name:'设置', exact:true})).toBeFocused();
+  const newChat = page.getByRole('button', {name:'新对话', exact:true});
+  await expect(newChat).toBeEnabled();
+  await newChat.click();
+  await expect.poll(() => creates).toBe(1);
+  await expect(newChat).toBeDisabled();
+  release();
+  await expect(page).toHaveURL(/\/chat\?session=fresh$/);
+  expect(creates).toBe(1);
+});
+
+test('F06 资料库经设置进入本区文件保留分区，并处理空会话与旧版活动', async ({page}) => {
+  const api = await scenario(page, []);
+  let mode: 'existing' | 'empty' | 'legacy' = 'existing';
+  let creates = 0;
+  await page.route('**/api/projects/p/chats', async route => {
+    if (route.request().method() === 'POST') {
+      creates++;
+      return route.fulfill({status:201, json:{session_id:'fresh' + creates}});
+    }
+    if (mode === 'empty') return route.fulfill({json:{sessions:[], before:null}});
+    if (mode === 'legacy') return route.fulfill({json:{sessions:[{session_id:null, legacy_id:'old-activity', title:'旧活动'}], before:null}});
+    return route.fallback();
+  });
+  await page.route('**/api/projects/p/chats/fresh*', route => route.fulfill({json:{messages:[], before:null, modern:true, can_send:false}}));
+  await page.goto('/#/projects/p/libraries');
+  await expect(page.locator('.library-heading')).toBeVisible();
+  await page.locator('.rail-settings').click();
+  const files = page.getByRole('link', {name:'本区文件', exact:true});
+  await expect(files).toHaveAttribute('href', '#/projects/p/chat?tab=workfiles');
+  await files.click();
+  await expect(page).toHaveURL(/chat\?session=s&tab=workfiles/);
+  await expect(page.locator('.workspace-files-page')).toBeVisible();
+  await expect(page.locator('#chat-composer')).toHaveCount(0);
+  mode = 'empty';
+  await page.goto('/#/projects/p/chat?tab=workfiles');
+  await page.reload();
+  await expect(page).toHaveURL(/chat\?session=fresh1&tab=workfiles/);
+  await expect(page.locator('.workspace-files-page')).toBeVisible();
+  expect(creates).toBe(1);
+  mode = 'legacy';
+  await page.goto('/#/projects/p/chat?tab=workfiles');
+  await page.reload();
+  await expect(page).toHaveURL(/activities\?run=old-activity/);
+  expect(creates).toBe(1);
+  expect(api.posts).toEqual([]);
+});
+
+
+test('F10 普通聊天完成后的回答在一个活跃轮询周期内展示，且只提交一次', async ({page}) => {
+  const api = await scenario(page, []);
+  api.history = [];
+  let posts = 0;
+  let phase: 'idle' | 'queued' | 'completed' = 'idle';
+  await page.route('**/runs/activity', async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    posts++;
+    api.posts.push(route.request().postDataJSON());
+    phase = 'queued';
+    api.tasks = [{...proposal, state:'queued', active:false, position:1, pending:null, allowed:[]}];
+    setTimeout(() => {
+      phase = 'completed';
+      api.tasks = [];
+      api.history = [{...saved('r1'), prompt:'只用普通聊天回答', text:'离线固定回答。'}];
+    }, 500);
+    return route.fulfill({status:202, json:{run_id:'r1'}});
+  });
+  await page.goto(chat);
+  await expect(page.locator('#chat-composer')).toBeVisible();
+  await page.locator('#chat-composer').fill('只用普通聊天回答');
+  const send = button(page, '发送');
+  await expect(send).toBeEnabled();
+  const started = Date.now();
+  await send.click();
+  await expect.poll(() => posts).toBe(1);
+  await expect(page.getByText('离线固定回答。', {exact:true})).toBeVisible({timeout:4500});
+  const elapsed = Date.now() - started;
+  expect(elapsed).toBeLessThan(4500);
+  expect(phase).toBe('completed');
+  expect(posts).toBe(1);
+});

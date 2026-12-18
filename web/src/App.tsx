@@ -7,7 +7,7 @@ import { useLearningRoute, projectLink, projectRoute, settingsLink, chatLink, st
 import { Settings } from './settings/Settings';
 import { StudyHome } from './study/StudyHome';
 import { ChatHome } from './study/ChatHome';
-import { useChatSessions, type ChatSessions } from './study/useChatSessions';
+import { useChatSessions, useNewChat, type ChatSessions } from './study/useChatSessions';
 import { Workspace } from './study/Workspace';
 import { WorkspaceFiles } from './study/WorkspaceFiles';
 import { LibraryPage } from './materials/LibraryPage';
@@ -91,8 +91,8 @@ function NewProject({onCreate, onCancel}: {onCreate: (p: Project) => void; onCan
   );
 }
 
-function WorkspaceSwitch({project, projects, title}: {
-  project?: Project; projects: Project[]; title: string;
+function WorkspaceSwitch({project, projects, title, readOnly}: {
+  project?: Project; projects: Project[]; title: string; readOnly?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const container = useRef<HTMLDivElement>(null);
@@ -142,10 +142,10 @@ function WorkspaceSwitch({project, projects, title}: {
       <a role="menuitem" href="#/" aria-current={title === '全部工作区' ? 'page' : undefined} onClick={() => setOpen(false)}>
         <span>全部工作区</span>
       </a>
-      <a role="menuitem" href="#/new" onClick={() => setOpen(false)}>
+      {!readOnly && <a role="menuitem" href="#/new" onClick={() => setOpen(false)}>
         <span>新建工作区</span>
         <Icon name="plus" size={15} />
-      </a>
+      </a>}
     </nav>}
   </div>;
 }
@@ -224,7 +224,7 @@ function NavigationRail({project, projects, route, origin, status, statusFailed,
       {recent}
     </> : <nav className="side-nav" aria-label="工作区导航">
       <a href="#/" aria-current={route.view === 'home' ? 'page' : undefined}><Icon name="grid" size={18} /><span>全部工作区</span></a>
-      <a href="#/new" aria-current={route.view === 'new' ? 'page' : undefined}><Icon name="plus" size={18} /><span>新建工作区</span></a>
+      {!readOnly && <a href="#/new" aria-current={route.view === 'new' ? 'page' : undefined}><Icon name="plus" size={18} /><span>新建工作区</span></a>}
       {projects.map(p => <a key={p.id} href={projectLink(p.id)}><Icon name="folder" size={18} /><span>{p.title}</span></a>)}
     </nav>}
     <div className="rail-footer">
@@ -244,8 +244,8 @@ function NavigationRail({project, projects, route, origin, status, statusFailed,
   </>;
 }
 
-function TopBar({project, projects, route, origin, title, fileEntry, taskEntry}: {
-  project?: Project; projects: Project[]; route: AppRoute; origin?: ChatOrigin; title: string; fileEntry?: ReactNode; taskEntry?: ReactNode;
+function TopBar({project, projects, route, origin, title, fileEntry, taskEntry, readOnly}: {
+  project?: Project; projects: Project[]; route: AppRoute; origin?: ChatOrigin; title: string; fileEntry?: ReactNode; taskEntry?: ReactNode; readOnly?: boolean;
 }) {
   const page = pageNames[route.view];
   const hasProject = 'id' in route && !!project;
@@ -254,7 +254,7 @@ function TopBar({project, projects, route, origin, title, fileEntry, taskEntry}:
     ? (origin ? chatLink(project.id, origin.session, origin.message) : projectLink(project.id))
     : undefined;
   return <div className="topbar">
-    <WorkspaceSwitch project={project} projects={projects} title={title} />
+    <WorkspaceSwitch project={project} projects={projects} title={title} readOnly={readOnly} />
     {(showReturn || fileEntry || taskEntry) && <div className="topbar-actions">
       {showReturn && page && <span className="topbar-page">{page}</span>}
       {showReturn && <a className="topbar-return" href={returnHref}>
@@ -279,35 +279,19 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
   const title = project.title;
   const settingsHref = settingsLink(route);
   const sessions = useChatSessions(project.id, !!readOnly);
-  const [newChatBusy, setNewChatBusy] = useState(false);
-  const [newChatError, setNewChatError] = useState('');
-  const creatingNewChat = useRef(false);
-  useEffect(() => { setNewChatError(''); }, [route.view, route.session]);
+  const creator = useNewChat(sessions, !!readOnly);
+  useEffect(() => { creator.clearNewChatError(); }, [route.view, route.session, creator.clearNewChatError]);
   const chatTab = route.view === 'chat' ? route.tab : null;
   function changeChatTab(value: 'jobs' | 'workfiles' | null) {
     if (route.view !== 'chat' || !session) return;
     window.location.hash = chatLink(project.id, session, anchor || undefined, value);
   }
-  async function newChat() {
-    if (creatingNewChat.current) return;
-    creatingNewChat.current = true;
-    setNewChatBusy(true);
-    setNewChatError('');
-    try {
-      await sessions.create();
-    } catch (error) {
-      setNewChatError(message(error));
-    } finally {
-      creatingNewChat.current = false;
-      setNewChatBusy(false);
-    }
-  }
   return <WorkspaceShell
     rail={<NavigationRail project={project} projects={projects} route={route} origin={here}
       status={status} statusFailed={false} settingsHref={settingsHref} readOnly={readOnly}
-      onNewChat={() => void newChat()} newChatBusy={newChatBusy} newChatError={newChatError}
+      onNewChat={() => void creator.newChat()} newChatBusy={creator.newChatBusy} newChatError={creator.newChatError}
       recent={<RecentSessions project={project} route={route} sessions={sessions} />} />}
-    top={<TopBar project={project} projects={projects} route={route} origin={here} title={title}
+    top={<TopBar project={project} projects={projects} route={route} origin={here} title={title} readOnly={readOnly}
       taskEntry={route.view === 'chat' && session && !readOnly
         ? <button type="button" className="topbar-task" aria-expanded={chatTab === 'jobs'}
             aria-label={chatTab === 'jobs' ? '收起会话任务' : '展开会话任务'}
@@ -336,6 +320,18 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
       )}
     </main>
   </WorkspaceShell>;
+}
+
+function SettingsRail({project, projects, route, status, statusFailed, settingsHref}: {
+  project: Project; projects: Project[]; route: AppRoute; status: ModelStatus | null; statusFailed: boolean; settingsHref: string;
+}) {
+  const readOnly = !status || statusFailed || !!status.shared_demo;
+  const sessions = useChatSessions(project.id, readOnly);
+  const creator = useNewChat(sessions, readOnly);
+  return <NavigationRail project={project} projects={projects} route={route}
+    status={status} statusFailed={statusFailed} settingsHref={settingsHref} readOnly={readOnly}
+    onNewChat={() => void creator.newChat()} newChatBusy={creator.newChatBusy} newChatError={creator.newChatError}
+    recent={<RecentSessions project={project} route={route} sessions={sessions} />} />;
 }
 
 export function App() {
@@ -402,7 +398,7 @@ export function App() {
     origin={'id' in route ? route.origin : undefined} status={status} statusFailed={statusFailed}
     settingsHref={settingsHref} readOnly={status?.shared_demo} />;
   const top = <TopBar project={contextProject} projects={projects} route={route}
-    origin={'id' in route ? route.origin : undefined} title={title} />;
+    origin={'id' in route ? route.origin : undefined} title={title} readOnly={!!status?.shared_demo} />;
 
   function recovery(heading: string, body: ReactNode) {
     return <section className="empty workspace-empty">
@@ -420,8 +416,13 @@ export function App() {
     content = <Settings key={returnTo?.href} status={status} statusFailed={statusFailed}
       projectContext={settingsProject && returnTo ? {project: settingsProject, session: returnTo.session, returnHref: returnTo.href} : undefined}
       waitingForProject={!!returnTo && !projectsLoaded && !listFailed && !error}
-      projectListFailed={!!returnTo && !projectsLoaded && listFailed} tab={route.tab} />;
-    return <WorkspaceShell rail={rail} top={top}><main className="main">
+      projectListFailed={!!returnTo && !projectsLoaded && listFailed} tab={route.tab}
+      onRetryStatus={() => void load()} statusError={statusFailed ? error : undefined} />;
+    const settingsRail = settingsProject
+      ? <SettingsRail project={settingsProject} projects={projects} route={route} status={status}
+          statusFailed={statusFailed} settingsHref={settingsHref} />
+      : rail;
+    return <WorkspaceShell rail={settingsRail} top={top}><main className="main">
       {status?.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
       {content}
     </main></WorkspaceShell>;
@@ -433,14 +434,16 @@ export function App() {
   } else if (!ready || route.view === 'default') {
     content = <p role="status">正在打开工作台…</p>;
   } else if (route.view === 'home') {
-    content = <Overview projects={projects} />;
+    content = <Overview projects={projects} readOnly={!!status?.shared_demo} />;
   } else if (route.view === 'new') {
-    content = <NewProject
-      onCreate={(p) => {
-        setProjects(list => [...list, p]);
-        window.location.hash = projectLink(p.id);
-      }}
-      onCancel={() => { window.location.hash = '/'; }} />;
+    content = status?.shared_demo
+      ? recovery('共享样例 · 只读', <p>共享样例只读，不能新建工作区。请从已有工作区继续浏览。</p>)
+      : <NewProject
+          onCreate={(p) => {
+            setProjects(list => [...list, p]);
+            window.location.hash = projectLink(p.id);
+          }}
+          onCancel={() => { window.location.hash = '/'; }} />;
   } else if (project && 'id' in route && status) {
     content = <ProjectWorkspace key={project.id} project={project} projects={projects} route={route}
       status={status} readOnly={status.shared_demo} chatPosition={chatPosition}
@@ -455,6 +458,9 @@ export function App() {
   }
 
   return <WorkspaceShell rail={rail} top={top}>
-    <main className="main">{content}</main>
+    <main className="main">
+      {status?.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
+      {content}
+    </main>
   </WorkspaceShell>;
 }

@@ -80,13 +80,15 @@ export function ChatRecipient({project}: {project:string}) {
   </div>;
 }
 
-export function Settings({ status, statusFailed, projectContext, waitingForProject, projectListFailed, tab }: {
+export function Settings({ status, statusFailed, projectContext, waitingForProject, projectListFailed, tab, onRetryStatus, statusError }: {
   status: ModelStatus | null;
   statusFailed: boolean;
   projectContext?: ProjectContext;
   waitingForProject: boolean;
   projectListFailed: boolean;
   tab?: string | null;
+  onRetryStatus?: () => void;
+  statusError?: string;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   const [chatStatus, setChatStatus] = useState<string>();
@@ -137,6 +139,7 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
 
   const here = window.location.hash;
   const active = tab === 'net' ? 'net' : tab === 'habit' ? 'habit' : 'base';
+  const permissionsKnown = !!status && !statusFailed;
   const baseHref = sectionLink(here, '');
   const netHref = sectionLink(here, 'net');
   const habitHref = sectionLink(here, 'habit');
@@ -239,8 +242,13 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
       {active === 'habit' && (
         <section className="settings-panel" aria-labelledby="settings-habit">
           <h2 id="settings-habit">教学偏好</h2>
-          {projectId ? <TeachingPreferences project={projectId} readOnly={!!status?.shared_demo} />
-            : <p>从工作区打开设置，可以调整教学风格和每周首日。</p>}
+          {!permissionsKnown
+            ? <div className="settings-unknown">
+                <p role="alert">{statusError || '无法确认当前权限，教学偏好已暂停修改。'}</p>
+                {onRetryStatus && <button type="button" className="quiet" onClick={onRetryStatus}>重新读取状态</button>}
+              </div>
+            : projectId ? <TeachingPreferences project={projectId} readOnly={!!status?.shared_demo} />
+              : <p>从工作区打开设置，可以调整教学风格和每周首日。</p>}
         </section>
       )}
     </div>

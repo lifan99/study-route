@@ -67,6 +67,9 @@ export function useTaskQueue(project:string, session:string, readOnly:boolean, o
   const last = useRef<TaskView[] | undefined>(undefined);
   const requestId = useRef(0);
   const active = useRef<AbortController | null>(null);
+  const polling = useRef(false);
+  const wake = useRef<() => void>(() => {});
+  const wakeQueued = useRef(false);
   const refresh = useCallback(async () => {
     const signal = active.current?.signal;
     if (!signal || signal.aborted) return;
@@ -96,6 +99,9 @@ export function useTaskQueue(project:string, session:string, readOnly:boolean, o
         return old?.current_turn_id !== t.current_turn_id || old?.state !== t.state;
       }))) onChanged();
       failed.current = false;
+      // A send or a foreground refresh may discover a live task while the queue
+      // is still on its idle timer. Re-arm that same poller for the active cadence.
+      if (tasks.some(t => t.active || t.position !== null) && !document.hidden) wake.current();
       const status = await request<ChatRecipientStatus>(projectUrl(project) + '/chat-recipient',
         {signal,cache:'no-store'}).catch(() => undefined);
       if (current()) {
@@ -119,12 +125,29 @@ export function useTaskQueue(project:string, session:string, readOnly:boolean, o
     const controller = new AbortController();
     active.current = controller;
     let timer: ReturnType<typeof setTimeout>;
+    wakeQueued.current = false;
     async function poll() {
-      if (!document.hidden) await refresh();
+      if (controller.signal.aborted) return;
+      polling.current = true;
+      try {
+        if (!document.hidden) await refresh();
+      } finally {
+        polling.current = false;
+      }
       if (controller.signal.aborted) return;
       const busy = last.current?.some(t => t.active || t.position !== null);
-      timer = setTimeout(() => void poll(), busy ? 1400 : 8000);
+      const soon = busy || wakeQueued.current;
+      wakeQueued.current = false;
+      clearTimeout(timer);
+      timer = setTimeout(() => void poll(), soon ? 1400 : 8000);
     }
+    const wakeNow = () => {
+      if (controller.signal.aborted) return;
+      if (polling.current) { wakeQueued.current = true; return; }
+      clearTimeout(timer);
+      timer = setTimeout(() => void poll(), 1400);
+    };
+    wake.current = wakeNow;
     const reconnect = () => { if (!document.hidden) void refresh(); };
     void poll();
     window.addEventListener('online',reconnect);
@@ -133,6 +156,7 @@ export function useTaskQueue(project:string, session:string, readOnly:boolean, o
     return () => {
       controller.abort();
       clearTimeout(timer);
+      if (wake.current === wakeNow) wake.current = () => {};
       window.removeEventListener('online',reconnect);
       window.removeEventListener('focus',reconnect);
       document.removeEventListener('visibilitychange',reconnect);
@@ -167,11 +191,12 @@ export function useTaskQueue(project:string, session:string, readOnly:boolean, o
       }
     }
   }
+  const nudge = useCallback(() => wake.current(), []);
   return {
     items:items.map(t => {
       const result = replies[t.task_id];
       return result?.explanation && result.revision === t.revision ? {...t,explanation:result.explanation} : t;
     }),
-    refresh,send,pending,forget,error,recipient,recipientVerified,
+    refresh,nudge,send,pending,forget,error,recipient,recipientVerified,
   };
 }

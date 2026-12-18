@@ -35,7 +35,7 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
       addressed.current = address;
       if (window.location.hash !== address) return;
       if (first.session_id) {
-        window.location.replace(chatLink(project.id, first.session_id));
+        window.location.replace(chatLink(project.id, first.session_id, undefined, tab));
       } else if (first.legacy_id) {
         window.location.replace(projectLink(project.id, 'activities') + '?' +
           new URLSearchParams({run: first.legacy_id}));
@@ -47,8 +47,8 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
       return;
     }
     addressed.current = address;
-    void create().catch(() => undefined);
-  }, [before, create, list, project.id, readOnly, session, sessionsError, sessionsLoading]);
+    void create(tab).catch(() => undefined);
+  }, [before, create, list, project.id, readOnly, session, sessionsError, sessionsLoading, tab]);
 
   function retry() {
     addressed.current = '';

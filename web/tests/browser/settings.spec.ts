@@ -158,7 +158,8 @@ test('设置在侧栏模型状态旁，从聊天打开、刷新、返回均不�
     { method: 'GET', path: '/api/projects/p/chats/kept-session', search: '?before=1' },
   ]));
   expect(calls.every(call => call.method === 'GET')).toBe(true);
-  expect(calls.filter(call => call.path.includes('/chats')).map(call => call.search)).toEqual(['?before=1']);
+  expect(calls.filter(call => call.path.endsWith('/chats')).map(call => call.search)).toEqual(['']);
+  expect(calls.filter(call => call.path.includes('/chats') && call.search === '?before=1')).toHaveLength(1);
   expect(await storage()).toEqual(before);
   await page.reload();
   await expect(connection.getByText('新聊天 · 服务器标记可发送')).toBeVisible();
@@ -201,7 +202,7 @@ test('真实可读字段区分未确认、旧聊天和不可发送；移动端�
   await expect(page.getByRole('link', { name: '返回原项目' })).toHaveAttribute('href', '#/projects/p/activities?run=preserved-run');
   await page.getByRole('link', { name: '联网与看图', exact: true }).click();
   await expect(page.getByText('活动页聊天的网页检索未启用')).toBeVisible();
-  expect(calls.some(call => call.path.includes('/chats'))).toBe(false);
+  expect(calls.some(call => call.path.includes('/chats/') || call.search === '?before=1')).toBe(false);
   await page.goto('/' + settings(chat));
   await expect(connection.getByText('旧聊天 · 服务器标记暂不可发送')).toBeVisible();
   await page.getByRole('link', { name: '联网与看图', exact: true }).click();
@@ -266,4 +267,43 @@ test('T01 未知工作区显示重试和全部工作区入口', async ({page}) =
   await expect(page.getByRole('heading', {name:'找不到这个工作区', exact:true})).toBeVisible();
   await expect(page.getByRole('button', {name:'重新读取'})).toBeVisible();
   await expect(page.getByRole('link', {name:'全部工作区'}).first()).toBeVisible();
+});
+
+
+test('F08 权限状态未知时教学偏好不可写，重新核对后可恢复', async ({page}) => {
+  let healthy = false;
+  const writes: {method:string; path:string; body:unknown}[] = [];
+  const project = {id:'p', title:'甲区', goal:'阅读'};
+  await page.route('/api/**', async route => {
+    const req = route.request(), url = new URL(req.url()), path = url.pathname, method = req.method();
+    const json = (value:unknown) => route.fulfill({json:value});
+    if (method !== 'GET') writes.push({method, path, body:req.postDataJSON()});
+    if (path === '/api/status') return healthy
+      ? json({model_configured:true, chat_model_configured:false, model:'base-demo'})
+      : route.fulfill({status:503, json:{detail:'状态暂不可用'}});
+    if (path === '/api/projects') return json([project]);
+    if (path === '/api/projects/p') return json({project, objective:{id:'g'}, turns:[]});
+    if (path === '/api/projects/p/chats') return json({sessions:[{session_id:'s', title:'阅读笔记'}], before:null});
+    if (path === '/api/projects/p/chats/s') return json({modern:true, can_send:true, messages:[], before:null});
+    if (path.endsWith('/capabilities')) return json([{name:'chat', enabled:true, tools:['materials']}]);
+    if (path.endsWith('/chat-recipient')) return json({enabled:false, recipient:null, revision:'r'});
+    if (path === '/api/projects/p/organizer') return json({entries:[], references:[], imports:[], memories:[],
+      settings:{style:'standard', week_start:1}});
+    if (path === '/api/projects/p/organizer/settings' && method === 'PUT') return json(req.postDataJSON());
+    return route.fulfill({status:404});
+  });
+  const returnTo = '#/projects/p/chat?session=s';
+  await page.goto('/#/settings?' + new URLSearchParams({return:returnTo, tab:'habit'}));
+  await expect(page.getByText(/无法确认.*权限|状态暂不可用|教学偏好.*暂停/).first()).toBeVisible();
+  await expect(page.locator('main select')).toHaveCount(0);
+  await expect(page.getByRole('button', {name:'保存', exact:true})).toHaveCount(0);
+  expect(writes).toEqual([]);
+  healthy = true;
+  await page.getByRole('button', {name:'重新读取状态', exact:true}).click();
+  const style = page.getByRole('combobox', {name:'教学风格', exact:true});
+  await expect(style).toBeEnabled();
+  await style.selectOption('questions');
+  await page.getByRole('button', {name:'保存', exact:true}).click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes).toEqual([{method:'PUT', path:'/api/projects/p/organizer/settings', body:{style:'questions', week_start:1}}]);
 });

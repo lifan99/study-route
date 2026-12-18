@@ -202,6 +202,17 @@ test('共享样例从服务端状态标明只读，不提供文件、记忆或�
   await expect(page.getByText(/共享样例.*只读/).first()).toBeVisible();
   await expect(button(page,'新对话')).toBeDisabled();
   await expect(files(page)).toHaveCount(0);
+  await page.goto('/#/');
+  await expect(page.getByText(/共享样例.*只读/).first()).toBeVisible();
+  await expect(page.locator('a[href="#/new"]')).toHaveCount(0);
+  await page.locator('.workspace-switch').click();
+  await expect(page.getByRole('menuitem', {name:'新建工作区', exact:true})).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await page.goto('/#/new');
+  await expect(page.getByLabel('工作区名称')).toHaveCount(0);
+  await expect(page.getByText(/共享样例.*只读/).first()).toBeVisible();
+  expect(api.writes).toEqual([]);
+  await page.goto(chat);
   await page.goto(settings);
   await page.getByRole('link', {name:'联网与看图', exact:true}).click();
   await expect(page).toHaveURL(/tab=net/);

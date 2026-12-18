@@ -14,7 +14,7 @@ export type ChatSessions = {
   loading: boolean;
   error: string;
   more(): Promise<void>;
-  create(): Promise<void>;
+  create(tab?: string | null): Promise<void>;
   refresh(): void;
 };
 
@@ -93,7 +93,7 @@ export function useChatSessions(project: string, readOnly: boolean): ChatSession
     }
   }, [endpoint, project, state.before]);
 
-  const create = useCallback(async () => {
+  const create = useCallback(async (tab?: string | null) => {
     const signal = scope.current?.signal;
     if (!signal || signal.aborted || readOnly || creating.current) return;
     creating.current = true;
@@ -114,7 +114,7 @@ export function useChatSessions(project: string, readOnly: boolean): ChatSession
           ? old.sessions
           : [{session_id: result.session_id, legacy_id: null, title: '新对话'}, ...old.sessions],
       }));
-      window.location.hash = chatLink(project, result.session_id);
+      window.location.hash = chatLink(project, result.session_id, undefined, tab);
     } catch (err) {
       if (!signal.aborted && alive.current) {
         setState(old => ({...old, error: message(err)}));
@@ -126,4 +126,29 @@ export function useChatSessions(project: string, readOnly: boolean): ChatSession
   }, [endpoint, project, readOnly]);
 
   return {sessions: state.sessions, before: state.before, loading: state.loading, error: state.error, more, create, refresh};
+}
+
+
+/** Reuse the session hook's guarded create path from any shell action. */
+export function useNewChat(sessions: ChatSessions, readOnly = false) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const creating = useRef(false);
+  const createSession = sessions.create;
+  const clearError = useCallback(() => setError(''), []);
+  const newChat = useCallback(async () => {
+    if (creating.current || readOnly) return;
+    creating.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      await createSession();
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      creating.current = false;
+      setBusy(false);
+    }
+  }, [createSession, readOnly]);
+  return {newChat, newChatBusy:busy, newChatError:error, clearNewChatError:clearError};
 }

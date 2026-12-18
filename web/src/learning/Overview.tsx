@@ -3,7 +3,7 @@ import type { Project } from '../api/client';
 import { Icon } from '../ui/Icon';
 import { projectLink } from './navigation';
 
-export function Overview({ projects }: { projects: Project[] }) {
+export function Overview({ projects, readOnly = false }: { projects: Project[]; readOnly?: boolean }) {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'path' | 'practice'>('all');
   const matches = projects.filter((p) =>
@@ -17,9 +17,9 @@ export function Overview({ projects }: { projects: Project[] }) {
           <h1>全部工作区</h1>
           <p>为不同的学习目标保留各自的工作区、资料和对话。</p>
         </div>
-        <a className="primary" href="#/new">
+        {!readOnly && <a className="primary" href="#/new">
           <Icon name="plus" size={16} />新建工作区
-        </a>
+        </a>}
       </header>
       <div className="overview-tools">
         <div className="filters" aria-label="活动类型">
@@ -68,9 +68,9 @@ export function Overview({ projects }: { projects: Project[] }) {
         <div className="overview-empty">
           <Icon name="book" size={26} />
           <h2>还没有工作区</h2>
-          <a className="primary" href="#/new">
+          {!readOnly && <a className="primary" href="#/new">
             创建第一个工作区 <Icon name="arrow" size={15} />
-          </a>
+          </a>}
         </div>
       ) : (
         !matches.length && <p className="empty">没有找到匹配的学习活动。</p>
