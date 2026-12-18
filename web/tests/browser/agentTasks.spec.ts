@@ -850,6 +850,66 @@ test('T03 选择未保存不发送', async ({page}) => {
   expect(api.posts).toHaveLength(0);
 });
 
+test('F01 过期选库保存不能放行未保存的选择或读取旧范围', async ({page}) => {
+  const api = await scenario(page, []);
+  type Choice = {mode:'inherit'|'selected'|'none'; library_ids:string[]};
+  await page.route('**/library-access', route => route.fulfill({json:{
+    libraries:[{id:'a',name:'合成受限库'}], default_library_ids:[],
+  }}));
+  let stored: Choice = {mode:'inherit', library_ids:[]};
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let started!: () => void;
+  const began = new Promise<void>(resolve => { started = resolve; });
+  let responded = false, puts = 0;
+  await page.route('**/chat-library-selection/s', async route => {
+    if (route.request().method() === 'PUT') {
+      puts++;
+      stored = route.request().postDataJSON() as Choice;
+      started();
+      await held;
+      await route.fulfill({json: stored});
+      responded = true;
+      return;
+    }
+    return route.fulfill({json: stored});
+  });
+  await page.goto(chat);
+  const input = page.getByLabel('消息', {exact:true});
+  await input.fill('请直接核对第一段的纸轮记录');
+  const send = page.getByRole('button', {name:'发送', exact:true});
+  await expect(send).toBeEnabled();
+  await page.getByRole('button', {name:'会话资料库', exact:true}).click();
+  await page.getByLabel('选库方式').selectOption('selected');
+  await page.getByLabel('合成受限库', {exact:true}).check();
+  await expect(send).toBeDisabled();
+  await page.getByRole('button', {name:'保存会话选库'}).click();
+  await began;
+  await page.keyboard.press('Escape');
+  await page.locator('.workspace-files summary').click();
+  await page.getByRole('button', {name:'展开文件管理', exact:true}).click();
+  await expect(page.locator('.workspace-files-page')).toBeVisible();
+  await page.getByRole('button', {name:'返回对话', exact:true}).click();
+  const trigger = page.getByRole('button', {name:'会话资料库', exact:true});
+  await trigger.click();
+  await expect(page.getByLabel('选库方式')).toHaveValue('selected');
+  await page.getByLabel('选库方式').selectOption('none');
+  await expect(send).toBeDisabled();
+  release();
+  await expect.poll(() => responded).toBe(true);
+  await page.waitForTimeout(300);
+  await expect(page.getByLabel('选库方式')).toHaveValue('none');
+  await expect(trigger).toContainText('未保存');
+  await expect(send).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await input.press('Enter');
+  await page.waitForTimeout(250);
+  expect(api.posts).toEqual([]);
+  expect(puts).toBe(1);
+  expect(stored).toEqual({mode:'selected',library_ids:['a']});
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
 test('T03 中文输入法组词期间不误发送', async ({page}) => {
   const api = await scenario(page, []);
   api.history = [];

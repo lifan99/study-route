@@ -17,11 +17,12 @@ const blank = (): Page => ({ title: '', blocks: [{ text: '' }] });
 function original(project: string, p: Pointer) {
   return unitViewUrl(editionUrl(project, p), p.unit, p.parser, p.passage_id);
 }
-function jsonPut<T>(url: string, body: unknown) {
+function jsonPut<T>(url: string, body: unknown, signal?: AbortSignal) {
   return request<T>(url, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   });
 }
 
@@ -80,7 +81,12 @@ export function ReadingDesk({
     [instruction, setInstruction] = useState('');
   const [error, setError] = useState(''),
     [busy, setBusy] = useState(false);
-  async function act(fn: () => Promise<void>) {
+  const [deferredPlace, setDeferredPlace] = useState<Pointer | null>(null);
+  const [pendingSource, setPendingSource] = useState<Pointer | null>(null);
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const openTicket = useRef(0);
+  async function act(fn: () => Promise<unknown>) {
     if (busy) return;
     setBusy(true);
     setError('');
@@ -94,29 +100,46 @@ export function ReadingDesk({
   }
   const open = useCallback(
     async (p: Pointer) => {
-      const edition = editionUrl(projectId, p);
-      const params = new URLSearchParams();
-      if (p.parser) params.set('parser', p.parser);
-      if (p.passage_id) params.set('passage_id', p.passage_id);
-      const suffix = params.size ? '?' + params.toString() : '';
-      const result = await request<Unit>(edition + '/units/' + p.unit + suffix);
-      const block = p.passage_id ? result.blocks.find((b) => b.id === p.passage_id) : result.blocks[0];
-      if (p.passage_id && !block) throw new Error('原选段已失效。');
-      const selected = block ? { ...p, passage_id: block.id } : p;
-      const display = block
-        ? await post<{ id: string | null }>(endpoint + '/reading/display', {
-            source: selected,
-            session_id: session,
-            objective_id: objective,
-            open_id: crypto.randomUUID(),
-          })
-        : null;
-      await jsonPut(endpoint + '/reading', selected);
-      setPlace(selected);
-      setPage(result);
-      setShown(block ? { block, id: display?.id || null } : null);
+      const signal = view.current;
+      const ticket = ++openTicket.current;
+      const current = () => !signal.aborted && ticket === openTicket.current && tabRef.current !== 'notebook';
+      try {
+        const edition = editionUrl(projectId, p);
+        const params = new URLSearchParams();
+        if (p.parser) params.set('parser', p.parser);
+        if (p.passage_id) params.set('passage_id', p.passage_id);
+        const suffix = params.size ? '?' + params.toString() : '';
+        const result = await request<Unit>(edition + '/units/' + p.unit + suffix, {signal});
+        if (!current()) return false;
+        const block = p.passage_id ? result.blocks.find((b) => b.id === p.passage_id) : result.blocks[0];
+        if (p.passage_id && !block) throw new Error('原选段已失效。');
+        const selected = block ? { ...p, passage_id: block.id } : p;
+        const display = block
+          ? await request<{ id: string | null }>(endpoint + '/reading/display', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                source: selected,
+                session_id: session,
+                objective_id: objective,
+                open_id: crypto.randomUUID(),
+              }),
+              signal,
+            })
+          : null;
+        if (!current()) return false;
+        await jsonPut(endpoint + '/reading', selected, signal);
+        if (!current()) return false;
+        setPlace(selected);
+        setPage(result);
+        setShown(block ? { block, id: display?.id || null } : null);
+        return true;
+      } catch (err) {
+        if (signal.aborted || ticket !== openTicket.current) return false;
+        throw err;
+      }
     },
-    [endpoint, objective, projectId, session],
+    [endpoint, objective, projectId, session, view],
   );
   useEffect(() => {
     let live = true;
@@ -131,7 +154,10 @@ export function ReadingDesk({
           setExtensions(available);
           setNotes(n);
           setAnnotations(a);
-          if (p) await open(p);
+          if (p) {
+            if (tabRef.current === 'notebook') setDeferredPlace(p);
+            else await open(p);
+          }
         }
       })
       .catch((e) => {
@@ -147,14 +173,36 @@ export function ReadingDesk({
   }
   const latest = notes.find((n) => n.id === note.id);
   const historical = !!note.id && !!latest && latest.revision !== note.revision;
+  useEffect(() => {
+    if (tab === 'notebook' || !deferredPlace) return;
+    let live = true;
+    void open(deferredPlace).then(opened => {
+      if (live && opened) setDeferredPlace(null);
+    }).catch(e => {
+      if (live && !view.current.aborted) setError(message(e));
+    });
+    return () => { live = false; };
+  }, [deferredPlace, open, tab, view]);
+  useEffect(() => {
+    if (tab === 'notebook' || !pendingSource) return;
+    let live = true;
+    void open(pendingSource).then(opened => {
+      if (live && opened) setPendingSource(null);
+    }).catch(e => {
+      if (live && !view.current.aborted) setError(message(e));
+    });
+    return () => { live = false; };
+  }, [pendingSource, open, tab, view]);
   const here = window.location.hash;
   const notebook = tab === 'notebook';
   const readingHref = sectionLink(here, '');
   const notebookHref = sectionLink(here, 'notebook');
-  const openSource = (source: Pointer) => void act(async () => {
-    await open(source);
-    window.location.hash = sectionLink(window.location.hash, '');
-  });
+  const openSource = (source: Pointer) => {
+    const target = sectionLink(window.location.hash, '');
+    setDeferredPlace(null);
+    setPendingSource(source);
+    window.location.hash = target;
+  };
   const notebookActions = <>
     {note.id && <button onClick={()=>void act(async()=>{
       const p=await post<{id:string}>(endpoint+'/courses',{name:note.title,note_id:note.id,note_revision:note.revision});

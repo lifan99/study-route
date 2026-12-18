@@ -22,6 +22,9 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
   const [generation, setGeneration] = useState(0);
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
+  const live = useRef(true);
+  const identity = useRef('');
+  identity.current = project + '\0' + session + '\0' + endpoint;
   const trigger = useRef<HTMLButtonElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -29,25 +32,32 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
   const placement = useViewportPopover(open, panel, 'left');
 
   useEffect(() => {
+    live.current = true;
     const controller = new AbortController();
     const signal = controller.signal;
+    const loadedFor = identity.current;
+    const current = () => live.current && !signal.aborted && identity.current === loadedFor;
     setNotice('');
     onReady(false);
     Promise.all([request<LibraryList>(librariesUrl(project), {signal}), request<LibrarySelection>(endpoint, {signal})])
       .then(([available, selection]) => {
-        if (signal.aborted) return;
+        if (!current()) return;
         setList(available);
         setSaved(selection);
         setDraft(selection);
         setError('');
         onReady(validSelection(selection, available));
       }).catch(err => {
-        if (!signal.aborted) {
+        if (current()) {
           setError(message(err));
           onReady(false);
         }
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      live.current = false;
+      onReady(false);
+    };
   }, [project, endpoint, generation, onReady]);
 
   useEffect(() => {
@@ -105,22 +115,26 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
     onReady(matchesSaved(value) && validSelection(value, list));
   }
   async function save() {
-    if (!draft || saving || (!validSelection(draft, list) && !emptySelected)) return;
+    if (!draft || saving || !validSelection(draft, list) && !emptySelected) return;
     setSaving(true);
     setError('');
     setNotice('');
+    const savedFor = identity.current;
+    const settled = () => live.current && identity.current === savedFor;
     try {
       const payload: LibrarySelection = emptySelected ? {mode: 'none', library_ids: []} : draft;
       const selection = await putJson<LibrarySelection>(endpoint, payload);
+      if (!settled()) return;
       setSaved(selection);
       setDraft(selection);
       setNotice('已保存');
       onReady(validSelection(selection, list));
     } catch (err) {
+      if (!settled()) return;
       setError(message(err));
       onReady(false);
     } finally {
-      setSaving(false);
+      if (settled()) setSaving(false);
     }
   }
   function revert() {
