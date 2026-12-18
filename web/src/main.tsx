@@ -6,6 +6,7 @@ import './shell/workspace.css';
 import './study/chat.css';
 import './study/learning.css';
 import './study/desks.css';
+import './study/organizer.css';
 
 const root = document.getElementById('root')!;
 try {

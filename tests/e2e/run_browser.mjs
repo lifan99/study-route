@@ -111,7 +111,15 @@ async function runAcceptance(page, url) {
     await page.getByLabel("标题",{exact:true}).fill("核对砂岩记录");
     await page.getByLabel("日期",{exact:true}).fill("2026-12-08");
     await page.getByRole("button",{name:"保存",exact:true}).click();
+    await page.getByRole('link',{name:'日历',exact:true}).click();
+    await expect(page).toHaveURL(/tab=calendar/);
+    await page.getByLabel('显示月份').fill('2026-12');
+    await page.getByRole('button',{name:'2026-12-08',exact:true}).click();
+    await expect(page.getByText('核对砂岩记录',{exact:true}).first()).toBeVisible();
+    await page.getByRole('link',{name:'学习看板',exact:true}).click();
+    const archive = page.waitForRequest(r => r.method() === 'PATCH' && r.url().includes('/organizer/entries/'));
     await page.getByLabel("状态 核对砂岩记录").selectOption("archived");
+    assert.deepEqual((await archive).postDataJSON(), {state:'archived'});
     await page.reload();
     await expect(page.getByLabel("状态 核对砂岩记录")).toHaveValue("archived");
     await page.getByLabel("来源",{exact:true}).fill("合成讨论");

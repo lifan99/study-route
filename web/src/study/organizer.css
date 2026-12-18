@@ -1,0 +1,49 @@
+/* Organizer: one shared board, a date-based calendar, and focused memory/source pages. */
+.organizer-desk { display: grid; gap: 14px; min-width: 0; }
+.organizer-heading h2 { margin: 0; font-size: clamp(21px, 2.2vw, 24px); font-weight: 620; line-height: 1.35; }
+.organizer-heading .eyebrow { margin: 0 0 3px; color: var(--muted); font-size: 12px; }
+.organizer-desk > .section-tabs { margin-bottom: 0; }
+.organizer-desk > fieldset { margin: 0; padding: 15px 17px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); display: grid; gap: 10px; min-width: 0; }
+.organizer-desk > fieldset > legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
+.organizer-desk > fieldset label { display: grid; gap: 4px; min-width: 0; font-weight: 550; }
+.organizer-desk > fieldset input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), .organizer-desk > fieldset select, .organizer-desk > fieldset textarea { width: 100%; min-width: 0; min-height: 38px; padding: 7px 9px; border: 1px solid #c8cacd; border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
+.organizer-board-wrap { display: grid; gap: 12px; min-width: 0; }
+.organizer-board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; align-items: start; min-width: 0; }
+.organizer-column { min-width: 0; display: grid; gap: 8px; padding: 11px; border: 1px solid var(--line); border-radius: 12px; background: #fbfbfc; }
+.organizer-column h3 { margin: 0; display: flex; justify-content: space-between; align-items: center; font-size: 13px; }
+.organizer-column .count { color: var(--muted); font-size: 11px; font-weight: 500; }
+.organizer-entry { display: grid; gap: 5px; padding: 9px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); min-width: 0; }
+.organizer-entry strong { font-size: 13px; overflow-wrap: anywhere; }
+.organizer-entry small { color: var(--muted); font-size: 11px; }
+.organizer-entry p { margin: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.organizer-entry-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.organizer-entry-actions label { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); }
+.organizer-entry-actions select { min-height: 28px; padding: 3px 5px; font-size: 12px; }
+.organizer-board-wrap .empty, .organizer-calendar .empty { margin: 0; color: var(--muted); font-size: 12px; }
+.organizer-calendar-wrap { display: grid; gap: 12px; }
+.organizer-calendar { display: grid; gap: 12px; }
+.organizer-calendar-controls { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px 18px; flex-wrap: wrap; }
+.organizer-calendar-controls p { margin: 0; }
+.organizer-calendar-controls label { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 550; }
+.organizer-calendar-controls input { min-height: 36px; padding: 5px 8px; border: 1px solid #c8cacd; border-radius: 8px; }
+.calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
+.calendar-grid > strong { text-align: center; color: var(--muted); font-size: 12px; padding: 4px 0; }
+.calendar-grid > button { min-height: 62px; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 6px 7px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); color: var(--ink); text-align: left; font: inherit; }
+.calendar-grid > button span { font-size: 13px; font-weight: 600; }
+.calendar-grid > button small { color: var(--muted); font-size: 11px; }
+.calendar-grid > button.selected { border-color: #2563eb; background: #eff6ff; box-shadow: inset 0 0 0 1px #2563eb; }
+.calendar-blank { min-height: 62px; }
+.organizer-day { display: grid; gap: 8px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.organizer-day h3 { margin: 0; font-size: 14px; }
+.organizer-day > p { margin: 0; }
+@media (max-width: 900px) {
+  .organizer-board { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .organizer-board { grid-template-columns: minmax(0, 1fr); }
+  .organizer-desk > fieldset { padding: 13px 12px; }
+  .calendar-grid { gap: 3px; }
+  .calendar-grid > button { min-height: 52px; padding: 4px; }
+  .calendar-grid > button small { font-size: 10px; }
+  .calendar-blank { min-height: 52px; }
+}

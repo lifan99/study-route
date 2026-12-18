@@ -1,16 +1,18 @@
 import {useEffect, useState} from 'react';
 import {ApiError, message, projectUrl, request, type ActivityDraft} from '../api/client';
 import type {components} from '../api/generated';
-import {projectLink} from '../learning/navigation';
+import {projectLink, sectionLink} from '../learning/navigation';
+import {SectionTabs} from '../shell/SectionTabs';
+import {OrganizerBoard} from './OrganizerBoard';
 import {repeatablePost, sessionFor, useActivityView} from './activitySession';
 import {rememberActivity} from './activitySelection';
 
 type Memory = components['schemas']['Record'];
 type MemoryChange = components['schemas']['study_route__activities__memory__Edit'];
 type Source = {id:string; source:string; text:string; enabled:boolean};
-type Entry = {id:string; title:string; note?:string; day?:string; kind:string; state:string; url?:string; activity_id?:string; revision?:number};
+export type Entry = {id:string; title:string; note?:string; day?:string; kind:string; state:string; url?:string; activity_id?:string; revision?:number};
 type Settings = {style:string; week_start:number};
-type Board = {references:{id:string;source:string;original_json:string;item:{title:string;DOI?:string}}[];entries:Entry[];memories:Memory[];imports:Source[];settings:Settings};
+export type Board = {references:{id:string;source:string;original_json:string;item:{title:string;DOI?:string}}[];entries:Entry[];memories:Memory[];imports:Source[];settings:Settings};
 type Ops = {usage:Record<string,number>;turns:Record<string,number>;modules:string[];version:{source_sha256:string;web_sha256:string|null}};
 function jsonBody(method:string, value:unknown) {
   return {method,headers:{'Content-Type':'application/json'},body:JSON.stringify(value)};
@@ -82,7 +84,9 @@ function MemoryRow({record, base, act}: {
   </li>;
 }
 
-export function Organizer({projectId, readOnly}:{projectId:string; readOnly?:boolean}) {
+export type Act = (work:()=>Promise<unknown>)=>Promise<void>;
+
+export function Organizer({projectId, readOnly, tab}:{projectId:string; readOnly?:boolean; tab?:string|null}) {
   const project=projectUrl(projectId), base=project+'/organizer';
   const view = useActivityView();
   const [board,setBoard]=useState<Board|null>(null);
@@ -96,7 +100,6 @@ export function Organizer({projectId, readOnly}:{projectId:string; readOnly?:boo
   const [source,setSource]=useState(''),[text,setText]=useState(''),[prompt,setPrompt]=useState('');
   const [scope,setScope]=useState<Memory['scope']>('workspace');
   const [memory,setMemory]=useState(true);
-  const [month,setMonth]=useState(()=>new Date().toISOString().slice(0,7));
   useEffect(()=>{
     const signal=view.current;
     Promise.all([request<Board>(base,{signal}),request<Ops>(project+'/operations',{signal}),request<typeof products>(project+'/activities',{signal})]).then(([b,o,items])=>{
@@ -151,11 +154,28 @@ export function Organizer({projectId, readOnly}:{projectId:string; readOnly?:boo
     if (rememberActivity(projectId, { id: run.run_id }, signal))
       window.location.hash=projectLink(projectId,'activities');
   }
-  const first=new Date(month+'-01T12:00:00');
-  const days=new Date(first.getFullYear(),first.getMonth()+1,0).getDate();
-  const offset=(first.getDay()-(board?.settings.week_start||1)+7)%7;
-  return <section><h2>学习组织</h2>{error && <p role="alert">{error}</p>}
-    {board && <fieldset disabled={busy || readOnly}>
+  const here = window.location.hash;
+  const orgTab = tab === 'calendar' || tab === 'mem' || tab === 'imports' || tab === 'refs' ? tab : 'board';
+  async function setState(id:string, state:string) {
+    await act(() => request(base + '/entries/' + id, jsonBody('PATCH', {state})));
+  }
+  function openEntry(entry: Board['entries'][number]) {
+    if (entry.activity_id) {
+      rememberActivity(projectId, {id: entry.activity_id, revision: entry.revision});
+      window.location.hash = projectLink(projectId, 'activities');
+    } else if (entry.url) window.open(entry.url, '_blank', 'noopener,noreferrer');
+  }
+  return <section className="organizer-desk">
+    <header className="organizer-heading"><div><p className="eyebrow">学习组织</p><h2>学习组织</h2></div></header>
+    <SectionTabs label="学习组织分区" current={here} items={[
+      {label:'学习看板', href:sectionLink(here, '')},
+      {label:'日历', href:sectionLink(here, 'calendar')},
+      {label:'记忆', href:sectionLink(here, 'mem')},
+      {label:'导入对话', href:sectionLink(here, 'imports')},
+      {label:'参考文献', href:sectionLink(here, 'refs')},
+    ]} />
+    {error && <p role="alert">{error}</p>}
+    {board && orgTab !== 'calendar' && <fieldset disabled={busy || readOnly}>
       <legend>项目看板与交接</legend>
       <section className="memory-manager" aria-label="记忆管理">
         <h3>个人与工作区记忆</h3>
@@ -193,22 +213,9 @@ export function Organizer({projectId, readOnly}:{projectId:string; readOnly?:boo
       <label>备注<textarea value={note} maxLength={2000} onChange={e=>setNote(e.target.value)}/></label>
       <label>日期<input type="date" value={day} onChange={e=>setDay(e.target.value)}/></label>
       <button disabled={!title.trim()} onClick={()=>void act(addEntry)}>保存</button>
-      {(['todo','active','done','archived'] as const).map((state,i)=><section key={state}><h3>{['待办','进行中','已完成','已归档'][i]}</h3>
-        {board.entries.filter(e=>e.state===state).map(e=><p key={e.id}>{e.title} {e.day} {e.note}
-          {e.activity_id && <button onClick={()=>{
-            rememberActivity(projectId, { id: e.activity_id!, revision: e.revision });
-            window.location.hash=projectLink(projectId,'activities');
-          }}>打开第 {e.revision} 版产物</button>}
-          {!e.activity_id && e.url && <a href={e.url} target="_blank" rel="noreferrer">打开原版本</a>}
-          <select aria-label={'状态 '+e.title} value={state} onChange={v=>void act(()=>request(base+'/entries/'+e.id,jsonBody('PATCH',{state:v.target.value})))}>
-            <option value="todo">待办</option><option value="active">进行中</option><option value="done">已完成</option><option value="archived">已归档</option>
-          </select></p>)}</section>)}
-      <label>学习日历<input type="month" value={month} onChange={e=>{if(e.target.value)setMonth(e.target.value);}}/></label>
-      <div className="study-calendar">
-        {Array.from({length:7},(_,i)=><strong key={'weekday'+i}>{'日一二三四五六'[(board.settings.week_start+i)%7]}</strong>)}
-        {Array.from({length:offset},(_,i)=><span key={'space'+i}/>)}
-        {Array.from({length:days},(_,i)=>{const date=month+'-'+String(i+1).padStart(2,'0');return <button key={date} onClick={()=>setDay(date)}>{i+1} {board.entries.filter(e=>e.day===date && e.state!=='archived').map(e=>e.title).join('、')}</button>;})}
-      </div>
+      <section className="organizer-board-wrap" aria-label="学习看板与日历">
+        <OrganizerBoard board={board} calendar={false} onState={(id,state)=>void setState(id,state)} onOpen={openEntry} readOnly={!!readOnly} busy={busy} />
+      </section>
       <h3>参考资料</h3>
       <label>来源库名称<input value={referenceSource} onChange={e=>setReferenceSource(e.target.value)} maxLength={160}/></label>
       <label>导入 CSL-JSON 文件<input type="file" accept=".json,application/json" disabled={!referenceSource.trim()} onChange={e=>{
@@ -230,6 +237,9 @@ export function Organizer({projectId, readOnly}:{projectId:string; readOnly?:boo
         <option value="1">星期一</option><option value="7">星期日</option>
       </select></label>
     </fieldset>}
+    {board && orgTab === 'calendar' && <section className="organizer-calendar-wrap">
+      <OrganizerBoard board={board} calendar onState={(id,state)=>void setState(id,state)} onOpen={openEntry} readOnly={!!readOnly} busy={busy} />
+    </section>}
     {ops && <details><summary>本地运行诊断</summary>
       <p>学习回合已报告的用量 {JSON.stringify(ops.usage)}。启用模块 {ops.modules.join('、')}。</p>
       <a href={project+'/operations'} target="_blank" rel="noreferrer">查看诊断与版本摘要</a>
