@@ -30,13 +30,15 @@ export async function verifySourceLibrary(page, url, data, expect) {
   await page.getByRole("link",{name:"合成教材/第二册/a.txt"}).click();
   await expect(page.frameLocator("dialog iframe").locator("main")).toContainText("第二册 local signal");
   await page.getByRole("button",{name:"关闭原文预览"}).click();
-  await rail.getByRole("link",{name:"普通聊天"}).click();
+  await page.getByRole("link",{name:"回到对话", exact:true}).click();
+  await page.getByRole("button",{name:"会话资料库"}).click();
   await expect(page.getByText("当前默认：共享教材")).toBeVisible();
   await page.getByLabel("选库方式").selectOption("none");
   const saved = page.waitForResponse(r => r.url().includes("/chat-library-selection/") && r.request().method()==="PUT");
   await page.getByRole("button",{name:"保存会话选库"}).click();
   assert.ok((await saved).ok());
   await page.reload();
+  await page.getByRole("button",{name:"会话资料库"}).click();
   await expect(page.getByLabel("选库方式")).toHaveValue("none");
   await open();
   await page.getByRole("button",{name:"删除资料库"}).click();

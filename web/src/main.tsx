@@ -3,6 +3,7 @@ import { App } from './App';
 import { migrateStorage } from './migrateStorage';
 import './style.css';
 import './shell/workspace.css';
+import './study/chat.css';
 
 const root = document.getElementById('root')!;
 try {

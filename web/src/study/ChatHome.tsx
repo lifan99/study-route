@@ -3,7 +3,6 @@ import { chatLink, projectLink, type ChatOrigin } from '../learning/navigation';
 import { ChatThread } from './ChatThread';
 import { WorkspaceFiles } from './WorkspaceFiles';
 import type { ChatSessions } from './useChatSessions';
-import './chat.css';
 
 export function ChatHome({project, session, anchor, onPosition, readOnly, sessions}: {
   readOnly?: boolean;

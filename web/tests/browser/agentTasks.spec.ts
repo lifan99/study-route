@@ -6,6 +6,10 @@ type Task = components['schemas']['TaskView'];
 type Command = components['schemas']['TaskCommand'];
 const button = (page: Page, name: string) => page.getByRole('button', {name, exact:true});
 const chat = '/#/projects/p/chat?session=s';
+async function openComposerOptions(page: Page) {
+  const options = page.getByRole('button', {name:'本轮选项', exact:true});
+  if (await options.getAttribute('aria-expanded') !== 'true') await options.click();
+}
 const paused: Partial<Task> = {active:false, pause_reason:'user', pending:null, allowed:['amend','explain','resume','cancel']};
 const limits = {max_model_calls:8, max_searches:2, max_external:4, max_actions:12, stage_output_tokens:8000, turn_output_tokens:48000};
 const proposal: Task = {
@@ -460,6 +464,7 @@ test('错配的临时回执不锁定错误回合，后续查询按请求编号�
 test('待确认消息保留各自记忆选择，下一份草稿独立设定', async ({page}) => {
   const api = await scenario(page);
   await page.goto(chat);
+  await openComposerOptions(page);
   const input = page.getByRole('textbox',{name:'消息',exact:true});
   const memory = page.getByRole('checkbox',{name:'本轮允许使用记忆'});
   await memory.uncheck();
@@ -485,6 +490,7 @@ test('接收方核对失败和变化时保留费用草稿，确认新接收方�
   const api = await scenario(page,[]);
   api.recipient.cost_limit_available = true;
   await page.goto(chat);
+  await openComposerOptions(page);
   await page.getByText(/本次接收方与额度/).click();
   const amount = page.getByLabel('费用（微单位）上限');
   await amount.fill('1200');
@@ -501,6 +507,7 @@ test('接收方核对失败和变化时保留费用草稿，确认新接收方�
   await page.unroute('**/chat-recipient',unavailable);
   api.recipient = {...api.recipient,recipient:'新线路',revision:'r2',cost_limit_available:false};
   await wake(page);
+  await openComposerOptions(page);
   await page.getByText(/本次接收方与额度/).click();
   await expect(amount).toHaveValue('1200');
   await expect(button(page,'发送')).toBeDisabled();
@@ -564,6 +571,7 @@ test('延迟 409 时保留前后两份草稿，切换编辑不能自动补交或
     return route.fulfill({status:409,json:{detail:'接收方已改变'}});
   });
   await page.goto(chat);
+  await openComposerOptions(page);
   await page.getByText(/本次接收方与额度/).click();
   await page.getByLabel('模型调用上限').fill('2');
   await composer(page).fill('问题甲');
@@ -577,6 +585,7 @@ test('延迟 409 时保留前后两份草稿，切换编辑不能自动补交或
   await page.reload();
   await button(page,'编辑这条草稿').click();
   await expect(composer(page)).toHaveValue('问题甲');
+  await openComposerOptions(page);
   await page.getByText(/本次接收方与额度/).click();
   await expect(page.getByLabel('模型调用上限')).toHaveValue('2');
   await button(page,'编辑这条草稿').click();
@@ -651,6 +660,7 @@ test('核对失联期间开始的草稿仍绑定最后显示的接收方修订',
   const api = await scenario(page,[]);
   api.recipient.cost_limit_available = true;
   await page.goto(chat);
+  await openComposerOptions(page);
   await page.getByText(/本次接收方与额度.*本地测试模型/).click();
   const unavailable = (route:Route) => route.fulfill({status:503});
   await page.route('**/chat-recipient',unavailable);
@@ -675,6 +685,7 @@ test('原编号补交也必须先核对原接收方和费用，单独查询仍�
   const api = await scenario(page,[]);
   api.recipient.cost_limit_available = true;
   await page.goto(chat);
+  await openComposerOptions(page);
   await page.getByText(/本次接收方与额度/).click();
   await composer(page).fill('保留原上限的消息');
   await page.getByLabel('费用（微单位）上限').fill('50');
@@ -714,6 +725,7 @@ test('返回会话后旧页面收到 409，继续写乙不能覆盖已退回的�
     return route.fulfill({status:409,json:{detail:'旧提交被拒绝'}});
   });
   await page.goto(chat);
+  await openComposerOptions(page);
   await page.getByText(/本次接收方与额度/).click();
   await page.getByLabel('模型调用上限').fill('2');
   await composer(page).fill('先写的甲');
@@ -722,6 +734,7 @@ test('返回会话后旧页面收到 409，继续写乙不能覆盖已退回的�
   await page.getByRole('link',{name:'设置',exact:true}).click();
   await page.getByRole('link',{name:'返回原项目',exact:true}).click();
   await composer(page).fill('回来写的乙');
+  await openComposerOptions(page);
   await page.getByText(/本次接收方与额度/).click();
   await page.getByLabel('模型调用上限').fill('4');
   const response = page.waitForResponse('**/runs/activity');
@@ -734,6 +747,7 @@ test('返回会话后旧页面收到 409，继续写乙不能覆盖已退回的�
   await page.reload();
   await button(page,'编辑这条草稿').click();
   await expect(composer(page)).toHaveValue('先写的甲');
+  await openComposerOptions(page);
   await page.getByText(/本次接收方与额度/).click();
   await expect(page.getByLabel('模型调用上限')).toHaveValue('2');
   await button(page,'编辑这条草稿').click();
@@ -776,5 +790,76 @@ test('T02 空会话不重发', async ({page}) => {
   await page.getByRole('link',{name:'资料库',exact:true}).click();
   await page.getByRole('link',{name:'回到对话',exact:true}).click();
   await expect(page.getByLabel('消息',{exact:true})).toHaveValue('尚未发送');
+  expect(api.posts).toHaveLength(0);
+});
+
+
+test('T03 选择未保存不发送', async ({page}) => {
+  const api = await scenario(page, []);
+  await page.route('**/library-access', route => route.fulfill({json:{
+    libraries:[{id:'a',name:'高数'}],default_library_ids:['a'],
+  }}));
+  let mode = 'selected';
+  await page.route('**/chat-library-selection/s', route => {
+    if (route.request().method() === 'PUT') mode = route.request().postDataJSON().mode;
+    return route.fulfill({json:{mode,library_ids:mode === 'selected' ? ['a'] : []}});
+  });
+  await page.goto(chat);
+  await page.getByLabel('消息',{exact:true}).fill('解释导数');
+  const send = page.getByRole('button',{name:'发送',exact:true});
+  await expect(send).toBeEnabled();
+  await page.getByRole('button',{name:'会话资料库'}).click();
+  await page.getByLabel('高数',{exact:true}).uncheck();
+  await expect(send).toBeDisabled();
+  await page.getByRole('button',{name:'保存会话选库'}).click();
+  await expect(send).toBeEnabled();
+  await page.reload();
+  await page.getByRole('button',{name:'会话资料库'}).click();
+  await expect(page.getByLabel('选库方式')).toHaveValue('none');
+  expect(api.posts).toHaveLength(0);
+});
+
+test('T03 中文输入法组词期间不误发送', async ({page}) => {
+  const api = await scenario(page, []);
+  api.history = [];
+  await page.goto(chat);
+  const input = page.getByLabel('消息',{exact:true});
+  await input.fill('导数');
+  await expect(page.getByRole('button',{name:'发送',exact:true})).toBeEnabled();
+  await input.evaluate(el => el.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true,data:'导数'})));
+  await input.press('Enter');
+  expect(api.posts).toHaveLength(0);
+  await input.evaluate(el => el.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true,data:'导数'})));
+  await input.press('Enter');
+  await expect.poll(() => api.posts.length).toBe(1);
+});
+
+
+test('T03 关闭选库不提交未保存选择，刷新后仍是已保存范围', async ({page}) => {
+  const api = await scenario(page, []);
+  await page.route('**/library-access', route => route.fulfill({json:{
+    libraries:[{id:'a',name:'高数'},{id:'b',name:'线代'}],default_library_ids:['a'],
+  }}));
+  let puts = 0;
+  await page.route('**/chat-library-selection/s', route => {
+    if (route.request().method() === 'PUT') puts++;
+    return route.fulfill({json:{mode:'selected',library_ids:['a','b']}});
+  });
+  await page.goto(chat);
+  await page.getByLabel('消息',{exact:true}).fill('解释导数');
+  const send = page.getByRole('button',{name:'发送',exact:true});
+  await expect(send).toBeEnabled();
+  await page.getByRole('button',{name:'会话资料库'}).click();
+  await page.getByLabel('线代',{exact:true}).uncheck();
+  await expect(send).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(page.getByLabel('选库方式')).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'会话资料库'})).toBeFocused();
+  await expect(send).toBeDisabled();
+  expect(puts).toBe(0);
+  await page.reload();
+  await expect(send).toBeEnabled();
+  await expect(page.getByLabel('选库方式')).toHaveCount(0);
+  expect(puts).toBe(0);
   expect(api.posts).toHaveLength(0);
 });

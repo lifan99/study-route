@@ -20,6 +20,10 @@ const invalidActivity: ActivityDraft = {activity:'diagram', prompt:'画图', mem
 void [legacy, modern, missing, invalid, ambiguous, nonChat, chatOff, invalidActivity];
 
 const chat = '/#/projects/p/chat?session=s';
+async function openComposerOptions(page:Page) {
+  const options = page.getByRole('button', {name:'本轮选项', exact:true});
+  if (await options.getAttribute('aria-expanded') !== 'true') await options.click();
+}
 const settings = '/#/settings?' + new URLSearchParams({return:chat.slice(1)});
 const organizer = '/#/projects/p/organizer';
 const button = (page:Page, name:string) => page.getByRole('button', {name, exact:true});
@@ -158,7 +162,7 @@ test('切换到乙区撤销甲区迟到的目录和文件预览', async ({page})
     if (preview) await button(page,'打开').click();
     await requested;
     await page.evaluate(() => { location.hash = '/projects/q/chat?session=s'; });
-    await expect(page.getByRole('heading', {name:'乙区'})).toBeVisible();
+    await expect(page.getByRole('button', {name:'乙区', exact:true})).toBeVisible();
     await files(page).click();
     await expect(page.getByText('乙区文件.md')).toBeVisible();
     release();
@@ -171,7 +175,7 @@ test('共享样例从服务端状态标明只读，不提供文件、记忆或�
   const api = await fixture(page, true);
   await page.goto(chat);
   await expect(page.getByText(/共享样例.*只读/).first()).toBeVisible();
-  await expect(button(page,'新建聊天').and(page.locator(':enabled'))).toHaveCount(0);
+  await expect(button(page,'新对话')).toBeDisabled();
   await expect(files(page)).toHaveCount(0);
   await page.goto(settings);
   await expect(page.getByText(/共享样例.*只读/).first()).toBeVisible();
@@ -191,6 +195,7 @@ test('本轮关闭记忆在刷新补交后保持不变，下一轮恢复默认',
     return route.fulfill({json:progressPage('activity','run',['completed'])});
   });
   await page.goto(chat);
+  await openComposerOptions(page);
   const memory = page.getByRole('checkbox', {name:'本轮允许使用记忆'});
   await expect(memory).toBeChecked();
   await memory.uncheck();
@@ -198,6 +203,7 @@ test('本轮关闭记忆在刷新补交后保持不变，下一轮恢复默认',
   await button(page,'发送').click();
   await expect(button(page,'按原编号补交')).toBeVisible();
   await page.reload();
+  await openComposerOptions(page);
   await expect(memory).not.toBeChecked();
   await button(page,'按原编号补交').click();
   await expect(memory).toBeChecked();
@@ -373,6 +379,7 @@ test('查回丢失的回执后，关闭记忆只影响原回合', async ({page})
     before:null, modern:true, can_send:true, messages:[{id:'received', request_id:key}],
   }}));
   await page.goto(chat);
+  await openComposerOptions(page);
   const memory = page.getByRole('checkbox', {name:'本轮允许使用记忆'});
   await memory.uncheck();
   await page.getByLabel('消息', {exact:true}).fill('仅这次');
@@ -518,11 +525,25 @@ test('丢失响应后核对权限的旧请求不能覆盖乙区目录或访问�
   await checking;
   await expect(button(page,'上传')).toBeDisabled();
   await page.evaluate(() => { location.hash = '/projects/q/chat?session=s'; });
-  await expect(page.getByRole('heading',{name:'乙区'})).toBeVisible();
+  await expect(page.getByRole('button', {name:'乙区', exact:true})).toBeVisible();
   await files(page).click();
   await expect(page.getByText('乙区文件.md')).toBeVisible();
   release();
   await canceled;
   await expect(control).toBeChecked();
   await expect(page.getByText(/甲区独有/)).toHaveCount(0);
+});
+
+
+test('T03 聊天联网徽标只读并链接到实例设置', async ({page}) => {
+  const api = await fixture(page);
+  await page.goto(chat);
+  const badge = page.getByRole('link', {name:'联网', exact:true});
+  await expect(badge).toContainText('摘要');
+  await expect(badge).toHaveAttribute('href', /#\/settings\?return=.*&tab=net$/);
+  expect(api.writes).toEqual([]);
+  await badge.click();
+  await expect(page).toHaveURL(/#\/settings\?return=.*&tab=net$/);
+  await expect(page.getByRole('heading', {name:'设置', exact:true})).toBeVisible();
+  expect(api.writes).toEqual([]);
 });

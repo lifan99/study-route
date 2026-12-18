@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { FormEvent } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import type { FormEvent, ReactNode } from 'react';
 import { ApiError, chatHistoryUrl, message, post, projectUrl, request } from '../api/client';
 import type { ActivityDraft, Material } from '../api/client';
 import { chatLink, studyLink, type ChatOrigin } from '../learning/navigation';
@@ -13,6 +13,8 @@ import { LimitInputs } from './TaskOptions';
 import { useTaskQueue } from './useRunProgress';
 import type { RunPage } from './runProgress';
 import { Icon } from '../ui/Icon';
+import { ChatComposer } from './ChatComposer';
+import { WebAccess } from '../settings/WebAccess';
 
 type History = {messages: SavedChat[]; before: number | null; modern: boolean; can_send: boolean; send_blocker?: string | null};
 type Capability = {name: string; native_tools?: boolean; reasoning_efforts?: ReasoningEffort[]};
@@ -90,6 +92,28 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   const [generation, setGeneration] = useState(0);
   const refreshes = useRef(new Map<string, symbol>());
   const scope = useRef(0);
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const optionsWrap = useRef<HTMLDivElement>(null);
+  const optionsButton = useRef<HTMLButtonElement>(null);
+  const optionsPanelId = useId();
+  useEffect(() => {
+    const onPopover = (event: Event) => {
+      if ((event as CustomEvent<string>).detail !== 'options') setOptionsOpen(false);
+    };
+    window.addEventListener('studyroute:popover', onPopover);
+    return () => window.removeEventListener('studyroute:popover', onPopover);
+  }, []);
+  useEffect(() => {
+    if (!optionsOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      setOptionsOpen(false);
+      optionsButton.current?.focus();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [optionsOpen]);
   const [historyError,setHistoryError] = useState('');
   const [docsError,setDocsError] = useState('');
   const [capsError,setCapsError] = useState('');
@@ -322,6 +346,27 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   const welcome = !!history && !archivedPage && history.messages.length === 0 && pending.length === 0 &&
     composer.saved.length === 0 && queue.items.length === 0 && !active && !queue.error && !error &&
     !historyError && !capsError && !docsError && !hadMessages.current;
+  const previousUnlinked = !!previous && !linked && !(serverScope && previous.can_link);
+  const notice: ReactNode = (!history?.can_send || !scopeReady || native === false || unverified ||
+    recipientChanged || missingPrice || missingEdition || previousUnlinked || active) ? <>
+      {!history?.can_send && <p className="chat-composer-note chat-composer-blocker">
+        {history?.send_blocker || '聊天模型尚未配置或此项目未启用聊天。可查看历史和学习内容。'}
+      </p>}
+      {!scopeReady && <p className="chat-composer-note">会话资料库尚未确认，保存或读取完成后才能发送。</p>}
+      {native === false && <p className="chat-composer-note">当前模型仅支持普通聊天，不能调用工具检索资料或修改文件。</p>}
+      {unverified ? <p className="chat-composer-note">暂时无法核对接收方，草稿和额度已保留。
+        <button type="button" onClick={() => void queue.refresh()}>重新核对接收方</button></p>
+        : recipientChanged && <p className="chat-composer-note">接收方已变化，请核对 {recipient?.recipient || '当前配置'}。
+          {recipient?.enabled ? <button type="button" onClick={() => updateDraft({recipientRevision:recipient.revision})}>
+            已核对新接收方</button> : '请先在设置中核对并授权。'}</p>}
+      {!unverified && missingPrice && <p className="chat-composer-note">当前接收方没有报价，无法按已填的费用上限发送。</p>}
+      {missingEdition && <p className="chat-composer-note">选材已变，请重新确认。
+        <button type="button" onClick={() => updateDraft({editions:undefined})}>清除选材</button></p>}
+      {previousUnlinked && <p className="chat-composer-note">{history?.modern && previous?.can_link
+        ? '选材已变，续聊只沿用当前授权范围内的历史。' : '上一轮的上下文无法安全续接，请在新消息中重述必要约定。'}</p>}
+      {active && <p className="chat-composer-note">新任务会在本会话排队。要修改当前任务，请使用上方的补充或修改按钮。</p>}
+    </> : null;
+
   return <div className={'chat-thread' + (welcome ? ' chat-empty' : '')}>
     <div className="chat-scroll">
       {welcome ? <div className="chat-welcome-head">
@@ -363,58 +408,67 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
           <p role="status" className="chat-thread-state">正在读取对话…</p>}
       </div>}
     </div>
+    {readOnly && history && <div className="chat-dock">
+      <p className="chat-readonly-note">共享样例为只读，当前不能发送消息或保存更改。</p>
+    </div>}
     {!readOnly && history && <div className="chat-dock">
-      <form onSubmit={send} className="card chat-composer">
-        <label className="chat-composer-label" htmlFor="chat-composer">消息</label>
-        <textarea id="chat-composer" value={prompt} maxLength={2000}
-          placeholder={welcome ? '让我查资料、讲概念，或整理一份笔记…' : '继续提问…'} onChange={e => {
-            updateDraft({prompt:e.target.value,memory});
-          }} />
-        {native === false && <p className="model-note">当前模型仅支持普通聊天，不能调用工具检索资料或修改文件。</p>}
-        {(recipient?.task_limits || limits) && <details className="new-task-options">
-          <summary>本次接收方与额度 · {recipient?.recipient || '待核对'}</summary>
-          <LimitInputs current={recipient?.task_limits ?? {}} priced={recipient?.cost_limit_available}
-            draft={limits} onChange={value => updateDraft({limits:value})} />
-        </details>}
-        {unverified ? <p className="model-note">暂时无法核对接收方，草稿和额度已保留。
-          <button type="button" onClick={() => void queue.refresh()}>重新核对接收方</button></p>
-          : recipientChanged && <p className="model-note">接收方已变化，请核对 {recipient?.recipient || '当前配置'}。
-            {recipient?.enabled ? <button type="button" onClick={() => updateDraft({recipientRevision:recipient.revision})}>
-              已核对新接收方</button> : '请先在设置中核对并授权。'}</p>}
-        {!unverified && missingPrice && <p className="model-note">当前接收方没有报价，无法按已填的费用上限发送。</p>}
-        <details className="chat-options">
-          <summary>学习主题（可选）</summary>
-          <label>学习主题<input maxLength={120} value={topic} onChange={e => onTopicChange(e.target.value)} /></label>
-        </details>
-        <ChatLibrarySelection project={project} session={session} locked={busy} onReady={setScopeReady} />
-        <div className="memory-choice">
-          <label className="settings-checkbox"><input type="checkbox" disabled={busy}
-            checked={memory}
-            onChange={event => updateDraft({memory:event.target.checked})} />本轮允许使用记忆</label>
-          <a href={studyLink(project, 'organizer', {project, session})}>管理记忆</a>
-          <small>关闭后，本轮不读写个人和工作区记忆。</small>
-        </div>
-        {materials.length > 0 && <fieldset><legend>本轮选材</legend>
-          {materials.map(m => <label key={m.id}><input type="checkbox" checked={selected.includes(m.id)}
-            onChange={e => {
-              const next = {...editions};
-              if (e.target.checked) next[m.id] = m.version;
-              else delete next[m.id];
-              updateDraft({editions:next});
-            }} />{m.name}</label>)}
-        </fieldset>}
-        {missingEdition && <p>选材已变，请重新确认。
-          <button type="button" onClick={() => updateDraft({editions:undefined})}>清除选材</button></p>}
-        {options.length > 0 && <ChatReasoningChoice label="下一轮思考档位" options={options}
-          value={supportedReasoning(options, choice)} onChange={value => { localStorage.setItem(effortKey, value); setChoice(value); }} />}
-        {!history.can_send && <p>{history.send_blocker || '聊天模型尚未配置或此项目未启用聊天。可查看历史和学习内容。'}</p>}
-        {previous && !linked && !(serverScope && previous.can_link) && <p>{history.modern && previous.can_link
-          ? '选材已变，续聊只沿用当前授权范围内的历史。' : '上一轮的上下文无法安全续接，请在新消息中重述必要约定。'}</p>}
-        {active && <small>新任务会在本会话排队。要修改当前任务，请使用上方的补充或修改按钮。</small>}
-        <button className="primary" disabled={!canSend || busy || duplicate || !prompt.trim()}>
-          {active ? '发送新任务' : '发送'}
-        </button>
-      </form>
+      <ChatComposer prompt={prompt} onPrompt={text => updateDraft({prompt:text, memory})} onSend={send}
+        disabled={!canSend || busy || duplicate} active={active}
+        placeholder={welcome ? '让我查资料、讲概念，或整理一份笔记…' : '继续提问…'}
+        notice={notice}
+        tools={<>
+          <ChatLibrarySelection project={project} session={session} locked={busy} onReady={setScopeReady} />
+          <WebAccess returnHref={chatLink(project, session, anchor || undefined)} />
+          <div className="chat-options-wrap" ref={optionsWrap}>
+            <button ref={optionsButton} type="button" className="chat-tool" aria-label="本轮选项"
+              aria-expanded={optionsOpen} aria-controls={optionsPanelId}
+              onClick={() => {
+                const next = !optionsOpen;
+                setOptionsOpen(next);
+                if (next) window.dispatchEvent(new CustomEvent('studyroute:popover', {detail:'options'}));
+              }}>
+              <Icon name="tune" size={16} /><span>选项</span>
+            </button>
+            {optionsOpen && <div id={optionsPanelId} className="chat-popover chat-options-popover"
+              role="group" aria-label="本轮选项">
+              <div className="chat-popover-head">
+                <strong>本轮选项</strong>
+                <button type="button" className="chat-popover-close" aria-label="关闭本轮选项"
+                  onClick={() => {setOptionsOpen(false); optionsButton.current?.focus();}}>
+                  <Icon name="close" size={16} />
+                </button>
+              </div>
+              <label className="chat-field">学习主题
+                <input maxLength={120} value={topic} onChange={event => onTopicChange(event.target.value)} />
+              </label>
+              {(recipient?.task_limits || limits) && <details className="new-task-options">
+                <summary>本次接收方与额度 · {recipient?.recipient || '待核对'}</summary>
+                <LimitInputs current={recipient?.task_limits ?? {}} priced={recipient?.cost_limit_available}
+                  draft={limits} onChange={value => updateDraft({limits:value})} />
+              </details>}
+              <div className="memory-choice">
+                <label className="settings-checkbox"><input type="checkbox" disabled={busy}
+                  checked={memory}
+                  onChange={event => updateDraft({memory:event.target.checked})} />本轮允许使用记忆</label>
+                <a href={studyLink(project, 'organizer', {project, session})}>管理记忆</a>
+                <small>关闭后，本轮不读写个人和工作区记忆。</small>
+              </div>
+              {materials.length > 0 && <fieldset><legend>本轮选材</legend>
+                {materials.map(m => <label key={m.id}><input type="checkbox" checked={selected.includes(m.id)}
+                  onChange={event => {
+                    const next = {...editions};
+                    if (event.target.checked) next[m.id] = m.version;
+                    else delete next[m.id];
+                    updateDraft({editions:next});
+                  }} />{m.name}</label>)}
+              </fieldset>}
+              {options.length > 0 && <ChatReasoningChoice label="下一轮思考档位" options={options}
+                value={supportedReasoning(options, choice)} onChange={value => {
+                  localStorage.setItem(effortKey, value); setChoice(value);
+                }} />}
+            </div>}
+          </div>
+        </>} />
       {welcome && <div className="chat-quick" aria-label="快捷建议">
         {quickPrompts.map(item => <button key={item.text} type="button" onClick={() => {
           updateDraft({prompt:item.text, memory});

@@ -23,6 +23,8 @@ test('空会话在服务端保存选库，切换时晚到的回复不能串到�
     return route.fulfill({status:404});
   });
   await page.goto('/#/projects/p/chat?session=old');
+  const library = page.getByRole('button', {name:'会话资料库'});
+  await library.click();
   const mode = page.getByLabel('选库方式');
   await expect(mode).toHaveValue('inherit');
   await expect(page.getByText('当前默认：讲义')).toBeVisible();
@@ -33,11 +35,13 @@ test('空会话在服务端保存选库，切换时晚到的回复不能串到�
   await page.getByRole('button', {name:'保存会话选库'}).click();
   await expect.poll(() => choices.get('old')).toEqual({mode:'selected', library_ids:['a','b']});
   await page.reload();
+  await library.click();
   await expect(page.getByLabel('笔记', {exact:true})).toBeChecked();
   await mode.selectOption('none');
   await page.getByRole('button', {name:'保存会话选库'}).click();
   await expect.poll(() => choices.get('old')).toEqual({mode:'none', library_ids:[]});
   await page.reload();
+  await library.click();
   await expect(mode).toHaveValue('none');
   delayOld = true;
   await page.reload();
@@ -47,6 +51,7 @@ test('空会话在服务端保存选库，切换时晚到的回复不能串到�
   await expect(page).toHaveURL(/session=new/);
   releases[0]();
   await expect(recent.getByRole('link', {name:'new', exact:true})).toHaveAttribute('aria-current','page');
+  await library.click();
   await expect(mode).toHaveValue('inherit');
 });
 
@@ -154,10 +159,12 @@ test('首次进入默认工作区，取消最后一个库后记为不用', async
   });
   await page.goto('/');
   await expect(page).toHaveURL(/\/projects\/home\/chat/);
+  await page.getByRole('button', {name:'会话资料库'}).click();
   await page.getByLabel('高数',{exact:true}).click();
   await page.getByRole('button',{name:'保存会话选库'}).click();
   await expect.poll(()=>mode).toBe('none');
   await page.reload();
+  await page.getByRole('button', {name:'会话资料库'}).click();
   await expect(page.getByLabel('选库方式')).toHaveValue('none');
 });
 

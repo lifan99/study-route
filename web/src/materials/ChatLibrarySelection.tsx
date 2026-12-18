@@ -1,6 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { message, projectUrl, request } from '../api/client';
+import { Icon } from '../ui/Icon';
 import { librariesUrl, putJson, type LibraryList, type LibrarySelection } from './libraries';
+
+function validSelection(value: LibrarySelection, list: LibraryList | null) {
+  if (value.mode !== 'selected') return true;
+  return value.library_ids.length > 0 && value.library_ids.every(id => !!list?.libraries.some(library => library.id === id));
+}
 
 export function ChatLibrarySelection({project, session, locked, onReady}: {
   project: string; session: string; locked: boolean; onReady: (ready: boolean) => void;
@@ -11,11 +17,18 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
   const [draft, setDraft] = useState<LibrarySelection | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [generation, setGeneration] = useState(0);
+  const [open, setOpen] = useState(false);
+  const wrap = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
 
   useEffect(() => {
     const controller = new AbortController();
     const signal = controller.signal;
+    setNotice('');
     onReady(false);
     Promise.all([request<LibraryList>(librariesUrl(project), {signal}), request<LibrarySelection>(endpoint, {signal})])
       .then(([available, selection]) => {
@@ -24,61 +37,170 @@ export function ChatLibrarySelection({project, session, locked, onReady}: {
         setSaved(selection);
         setDraft(selection);
         setError('');
-        onReady(true);
-      }).catch(err => { if (!signal.aborted) setError(message(err)); });
+        onReady(validSelection(selection, available));
+      }).catch(err => {
+        if (!signal.aborted) {
+          setError(message(err));
+          onReady(false);
+        }
+      });
     return () => controller.abort();
   }, [project, endpoint, generation, onReady]);
 
-  const matchesSaved = (value: LibrarySelection) => value.mode === saved?.mode &&
-    value.library_ids.length === saved.library_ids.length && value.library_ids.every(id => saved.library_ids.includes(id));
+  useEffect(() => {
+    const onPopover = (event: Event) => {
+      if ((event as CustomEvent<string>).detail !== 'library') setOpen(false);
+    };
+    window.addEventListener('studyroute:popover', onPopover);
+    return () => window.removeEventListener('studyroute:popover', onPopover);
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      setOpen(false);
+      trigger.current?.focus();
+    };
+    const onDown = (event: PointerEvent) => {
+      if (!wrap.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onDown);
+    closeButton.current?.focus();
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onDown);
+    };
+  }, [open]);
+
+  function matchesSaved(value: LibrarySelection) {
+    return !!saved && value.mode === saved.mode && value.library_ids.length === saved.library_ids.length &&
+      value.library_ids.every(id => saved.library_ids.includes(id));
+  }
+  const dirty = !!draft && !!saved && !matchesSaved(draft!);
+  const savedValid = !!saved && validSelection(saved, list);
+  const savedIds = saved?.mode === 'inherit'
+    ? list?.default_library_ids.filter(id => list.libraries.some(library => library.id === id)) ?? []
+    : saved?.mode === 'selected'
+      ? saved.library_ids.filter(id => list?.libraries.some(library => library.id === id))
+      : [];
+  const savedLabel = !saved ? '' : saved.mode === 'none' ? '不用'
+    : saved.mode === 'inherit' ? (savedIds.length ? String(savedIds.length) : '默认')
+      : savedValid ? String(savedIds.length) : '需确认';
+  const active = !!saved && saved.mode !== 'none' && savedValid && savedIds.length > 0;
+  const inherited = list?.libraries.filter(library => list.default_library_ids.includes(library.id)).map(library => library.name);
+  const emptySelected = draft?.mode === 'selected' && draft.library_ids.length === 0;
+  const canSave = dirty && (emptySelected || validSelection(draft!, list)) && !saving;
+
   function edit(value: LibrarySelection) {
+    if (locked || saving) return;
     setDraft(value);
-    onReady(matchesSaved(value));
     setError('');
+    setNotice('');
+    onReady(matchesSaved(value) && validSelection(value, list));
   }
   async function save() {
-    if (!draft || saving) return;
+    if (!draft || saving || (!validSelection(draft, list) && !emptySelected)) return;
     setSaving(true);
     setError('');
+    setNotice('');
     try {
-      const selection = await putJson<LibrarySelection>(endpoint, draft);
+      const payload: LibrarySelection = emptySelected ? {mode: 'none', library_ids: []} : draft;
+      const selection = await putJson<LibrarySelection>(endpoint, payload);
       setSaved(selection);
       setDraft(selection);
-      onReady(true);
-    } catch (err) { setError(message(err)); }
-    finally { setSaving(false); }
+      setNotice('已保存');
+      onReady(validSelection(selection, list));
+    } catch (err) {
+      setError(message(err));
+      onReady(false);
+    } finally {
+      setSaving(false);
+    }
+  }
+  function revert() {
+    if (!saved) return;
+    setDraft(saved);
+    setError('');
+    setNotice('');
+    onReady(validSelection(saved, list));
+  }
+  function close() {
+    setOpen(false);
+    trigger.current?.focus();
   }
 
-  const inherited = list?.libraries.filter(l => list.default_library_ids.includes(l.id)).map(l => l.name);
-  return <fieldset className="chat-library-selection" disabled={locked || saving}>
-    <legend>会话资料库</legend>
-    {list && draft ? <>
-      <label>选库方式<select value={draft.mode} onChange={e => edit({
-        mode: e.target.value as LibrarySelection['mode'], library_ids: [],
-      })}>
-        <option value="inherit">沿用工作区默认</option>
-        <option value="selected">指定资料库</option>
-        <option value="none">不用资料库</option>
-      </select></label>
-      {draft.mode === 'inherit' && <p className="muted small">当前默认：{inherited?.join('、') || '无'}</p>}
-      {draft.mode === 'selected' && <>
-        {list.libraries.map(l => <label key={l.id} className="material-choice">
-          <input type="checkbox" checked={draft.library_ids.includes(l.id)} onChange={e => edit({
-            mode: !e.target.checked && draft.library_ids.length === 1 ? 'none' : 'selected', library_ids: e.target.checked ? [...draft.library_ids, l.id]
-              : draft.library_ids.filter(id => id !== l.id),
-          })} />{l.name}</label>)}
-        {!list.libraries.length && <p>此工作区还没有可选的资料库。</p>}
-        {draft.library_ids.some(id => !list.libraries.some(l => l.id === id)) && <p>
-          部分已选资料库现已不可用。
-          <button type="button" onClick={() => edit({mode: 'selected',
-            library_ids: draft.library_ids.filter(id => list.libraries.some(l => l.id === id))})}>移除不可用的选择</button>
+  return <div className="chat-library-wrap" ref={wrap}>
+    <button ref={trigger} type="button" className={'chat-tool chat-library-trigger' +
+      (active ? ' is-active' : '') + (!savedValid ? ' has-warning' : '')}
+      aria-label="会话资料库" aria-expanded={open} aria-controls={panelId}
+      onClick={() => {
+        const next = !open;
+        setOpen(next);
+        if (next) window.dispatchEvent(new CustomEvent('studyroute:popover', {detail:'library'}));
+      }}>
+      <Icon name="library" size={16} /><span>资料库</span>
+      {savedLabel && <span className="chat-tool-suffix">· {savedLabel}</span>}
+      {dirty && <span className="chat-tool-flag">未保存</span>}
+      {!saved && !error && <span className="chat-tool-suffix">…</span>}
+      {error && !list && <span className="chat-tool-suffix">待核对</span>}
+    </button>
+    {open && <div id={panelId} className="chat-popover chat-library-panel" role="dialog" aria-label="会话资料库">
+      <div className="chat-popover-head">
+        <strong>会话资料库</strong>
+        <button ref={closeButton} type="button" className="chat-popover-close" aria-label="关闭会话资料库"
+          onClick={close}><Icon name="close" size={16} /></button>
+      </div>
+      {error && <p className="error" role="alert">{error} <button type="button"
+        onClick={() => setGeneration(value => value + 1)}>重新读取选库</button></p>}
+      {list && draft ? <>
+        <label className="chat-library-mode">选库方式
+          <select value={draft.mode} disabled={locked || saving} onChange={event => edit({
+            mode: event.target.value as LibrarySelection['mode'], library_ids: [],
+          })}>
+            <option value="inherit">沿用工作区默认</option>
+            <option value="selected">指定资料库</option>
+            <option value="none">不用资料库</option>
+          </select>
+        </label>
+        {draft.mode === 'inherit' && <p className="muted small">当前默认：{inherited?.join('、') || '无'}</p>}
+        {draft.mode === 'selected' && <>
+          <div className="chat-library-options">
+            {list.libraries.map(library => <label key={library.id} className="material-choice">
+              <input type="checkbox" disabled={locked || saving} checked={draft.library_ids.includes(library.id)} onChange={event => edit({
+                mode: 'selected',
+                library_ids: event.target.checked ? [...draft.library_ids, library.id]
+                  : draft.library_ids.filter(id => id !== library.id),
+              })} />{library.name}</label>)}
+          </div>
+          {!list.libraries.length && <p>此工作区还没有可选的资料库。</p>}
+          {draft.library_ids.some(id => !list.libraries.some(library => library.id === id)) && <p className="chat-library-warning">
+            部分已选资料库现已不可用。
+            <button type="button" disabled={locked || saving} onClick={() => {
+              const ids = draft.library_ids.filter(id => list.libraries.some(library => library.id === id));
+              edit({mode: ids.length ? 'selected' : 'none', library_ids: ids});
+            }}>移除不可用的选择</button>
+          </p>}
+        </>}
+        {draft.mode !== 'none' && <p className="muted small chat-library-privacy">
+          使用资料库会按需向已配置的模型发送文件名、相关片段或指定的单页图像。
         </p>}
-      </>}
-      {draft.mode !== 'none' && <p className="muted small">使用资料库会按需向已配置的模型发送文件名、相关片段或指定的单页图像。</p>}
-      {!matchesSaved(draft) && <button type="button" disabled={draft.mode === 'selected' && !draft.library_ids.length}
-        onClick={() => void save()}>保存会话选库</button>}
-    </> : !error && <p role="status">正在读取会话选库…</p>}
-    {error && <p className="error" role="alert">{error} <button type="button"
-      onClick={() => setGeneration(n => n + 1)}>重新读取选库</button></p>}
-  </fieldset>;
+        {dirty && <p className="chat-library-dirty" role="status">
+          {emptySelected ? '还没有选择资料库；保存后将记为不用资料库。'
+            : validSelection(draft, list) ? '有未保存的选择，保存后才能发送。'
+              : '当前选择不可用，请移除不可用的资料库或撤回更改。'}
+        </p>}
+        {notice && <p className="chat-library-saved" role="status">{notice}</p>}
+        {dirty && <div className="chat-library-actions">
+          <button type="button" className="quiet" disabled={locked || saving} onClick={revert}>撤回更改</button>
+          <button type="button" className="primary" disabled={locked || saving || !canSave} onClick={() => void save()}>保存会话选库</button>
+        </div>}
+      </> : !error && <p role="status">正在读取会话选库…</p>}
+      {saved && list && !savedValid && !dirty && <p className="chat-library-warning">
+        已保存的部分资料库现已不可用，请重新选择后保存。
+      </p>}
+    </div>}
+  </div>;
 }

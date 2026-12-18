@@ -1,39 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ApiError, request, type ChatSettingsUpdate } from '../api/client';
-import type { paths } from '../api/generated';
-
-const endpoint = '/api/chat-settings';
-
-type ChatSettings = paths['/api/chat-settings']['get']['responses'][200]['content']['application/json'];
-type Mode = ChatSettings['web_mode'];
-type State = 'loading' | 'unsupported' | 'unreadable' | { saved: ChatSettings; mode: Mode; draft: Mode };
-
-function savedSettings(settings: ChatSettings): State {
-  if (typeof settings.web_search_enabled !== 'boolean' ||
-      typeof settings.web_search_configured !== 'boolean' ||
-      typeof settings.web_search_available !== 'boolean' ||
-      !Number.isSafeInteger(settings.revision) || settings.revision < 0) {
-    throw new Error('无法识别网页搜索设置。');
-  }
-  // Older servers only know the boolean grant. It never authorizes page reads.
-  const mode = settings.web_mode === undefined
-    ? settings.web_search_enabled ? 'summary' : 'off'
-    : settings.web_mode;
-  if (!['off', 'summary', 'public'].includes(mode) ||
-      settings.web_search_enabled !== (mode !== 'off') ||
-      (settings.web_mode !== undefined && typeof settings.web_fetch_available !== 'boolean')) {
-    throw new Error('无法识别联网范围。');
-  }
-  return { saved: settings, mode, draft:mode };
-}
-
-async function readSettings(signal: AbortSignal): Promise<State> {
-  try {
-    return savedSettings(await request<ChatSettings>(endpoint, { signal }));
-  } catch (error) {
-    return error instanceof ApiError && error.status === 404 ? 'unsupported' : 'unreadable';
-  }
-}
+import { chatSettingsEndpoint as endpoint, readSettings, savedSettings, type ChatSettings, type WebSettingsState as State } from './WebAccess';
 
 export function WebSearchSetting() {
   const [state, setState] = useState<State>('loading');
