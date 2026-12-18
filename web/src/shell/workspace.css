@@ -10,7 +10,7 @@
   font-size: 14px;
   line-height: 1.6;
 }
-.workspace-shell button {
+.workspace-shell :where(button) {
   font: inherit;
   color: inherit;
 }
@@ -229,7 +229,7 @@
   gap: 4px;
   flex: none;
   height: 67px;
-  padding: 0 23px 0 12px;
+  padding: 0 23px;
   background: var(--surface);
 }
 .workspace-shell:not(.chat-mode) .workspace-top { border-bottom: 1px solid var(--line); }
@@ -433,7 +433,7 @@
     border-radius: 0;
     background: #11182744;
   }
-  .workspace-top { height: 57px; padding: 0 12px 0 8px; }
+  .workspace-top { height: 57px; padding: 0 12px; }
   .workspace-rail .side-brand { height: 57px; padding: 0 8px; }
   .workspace-rail .side-new { margin-top: 2px; }
   .workspace-switch-brand { display: flex; }
@@ -442,7 +442,6 @@
   .topbar-page { display: none; }
 }
 @media (max-width: 560px) {
-  .workspace-top { padding-right: 8px; }
   .topbar-return { padding: 7px; }
   .topbar-return span { display: none; }
   .workspace-rail { padding: 0 12px; }
