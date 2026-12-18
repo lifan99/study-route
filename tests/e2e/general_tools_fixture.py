@@ -118,7 +118,7 @@ def serve(root, engine):
         app = create_app(
             root,
             runtime_v2=True,
-            chat_gateway=counting_gateway(pid, [], model, searches),
+            chat_gateway=counting_gateway(pid, [doc.material_id], model, searches),
             chat_web_transport=transport,
         )
 

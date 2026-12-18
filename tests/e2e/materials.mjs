@@ -2,14 +2,15 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { submitExplanation } from "./study-run.mjs";
+import { openNewProject } from "./ui-fixture.mjs";
 
 export async function verifyMaterials(page, samples, expect) {
-  await page.goto(new URL('/#/new', page.url()).href);
+  await openNewProject(page, expect);
   await page.getByLabel('工作区名称').fill('讲义和课件');
   await page.getByLabel('学习目标').fill('解释汽车转弯时速度的方向，以及第3张的转弯例子');
   await page.getByRole("button", {name:"创建项目", exact:true}).click();
-  await page.getByRole("link", { name: "学习活动与作品", exact: true }).click();
-  await page.getByRole("button", { name: "学习路径与复习", exact: true }).click();
+  await page.getByRole("link", { name: "引导学习", exact: true }).click();
+  await page.getByRole("navigation", { name: "引导学习分区" }).getByRole("link", { name: "路径与复习", exact: true }).click();
   await page.getByRole("link", { name: "开始学习", exact: true }).click();
   const upload = page.getByLabel("导入学习材料");
   for (const filename of ["direction.docx","curve.pptx"]) {

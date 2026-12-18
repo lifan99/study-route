@@ -1,6 +1,7 @@
 // 固定模型只生成结构化回复。所有点击、来源定位、写入和教学判定走真实应用。
 import assert from 'node:assert/strict';
 import { submitExplanation } from './study-run.mjs';
+import { confirmChatRecipient } from "./ui-fixture.mjs";
 
 export async function verifyLearningWorkflow(page, base, expect) {
   const button = name => page.getByRole('button', {name, exact: true});
@@ -13,6 +14,11 @@ export async function verifyLearningWorkflow(page, base, expect) {
     ['植物观察', '比较叶片观测', '同一株植物的两次叶片观测需要记录光照条件。'],
     ['地层观察', '比较地层观测', '比较两次地层观测需要记录岩层顺序。'],
   ]) {
+    const enterGoal = async (name) => {
+      const heading = page.locator('h4').filter({hasText: name});
+      await expect(heading.first()).toBeVisible();
+      await heading.first().locator('xpath=..').getByRole('button', {name: '进入作答', exact: true}).click();
+    };
     const created = await page.request.post(base + '/api/projects', {data: {title: subject, goal}});
     assert.equal(created.status(), 201);
     const {id} = await created.json();
@@ -61,6 +67,7 @@ export async function verifyLearningWorkflow(page, base, expect) {
     }
     await button('进入作答').first().click();
     await page.getByRole('navigation', {name:'学习导航'}).getByRole('link', {name:'阅读与笔记', exact:true}).click();
+    await confirmChatRecipient(page, expect);
     await page.getByLabel('阅读材料').selectOption({label: subject + '.txt'});
     await page.getByLabel('就此选段提问').fill('这指的是哪一处？');
     const [start] = await Promise.all([
@@ -69,21 +76,30 @@ export async function verifyLearningWorkflow(page, base, expect) {
     ]);
     assert.equal(start.status(), 202);
     const run = (await start.json()).run_id;
-    const answerUrl = api + '/runs/activity/' + run + '/answer';
-    await expect(page.getByLabel('补充说明')).toBeVisible();
+    const toolUrl = api + '/runs/activity/' + run + '/tool-response';
+    await expect(page.getByLabel('补充回答')).toBeVisible();
     await page.reload();
     await expect(page.getByLabel('已保存活动')).toHaveValue(run);
+    await expect(page.getByLabel('补充回答')).toBeVisible();
     const waiting = await get(api + '/runs/activity/' + run);
     assert.equal(waiting.state, 'waiting');
-    await page.getByLabel('补充说明').fill(goal);
+    const pending = waiting.chat_runtime.pending;
+    assert.equal(pending.kind, 'answer');
+    await page.getByLabel('补充回答').fill(goal);
     const [response] = await Promise.all([
-      page.waitForResponse(r => r.url() === answerUrl && r.request().method() === 'POST'),
-      button('继续本次问答').click(),
+      page.waitForResponse(r => r.url() === toolUrl && r.request().method() === 'POST'),
+      button('提交回答').click(),
     ]);
     assert.equal(response.status(), 200);
     const request = response.request().postDataJSON();
-    assert.deepEqual(request, {answer: goal, after: waiting.last_seq});
-    const replay = await page.request.post(answerUrl, {data: request});
+    assert.equal(request.kind, 'answer');
+    assert.equal(request.answers[0].question_id, 'detail');
+    assert.deepEqual(request.answers[0].option_ids, []);
+    assert.equal(request.answers[0].text, goal);
+    assert.equal(request.wait_id, pending.wait_id);
+    assert.equal(request.expected_revision, pending.expected_revision);
+    assert.ok(request.command_id);
+    const replay = await page.request.post(toolUrl, {data: request});
     assert.equal(replay.status(), 200);
     const receipt = page.waitForResponse(r => r.url().endsWith('/' + run + '/display') &&
       r.request().postDataJSON()?.delivery === 'delivered');
@@ -103,12 +119,19 @@ export async function verifyLearningWorkflow(page, base, expect) {
     await expect(dialog.frameLocator('iframe').locator('body')).toContainText(fact);
     await button('关闭原文预览').click();
     assert.equal((await get(api + '/activities')).length, 1);
-    await button('学习对话').click();
+    await page.getByRole('navigation', {name:'学习导航'}).getByRole('link', {name:'引导学习', exact:true}).click();
+    await expect(page.getByRole('heading', {name:'引导学习', exact:true})).toBeVisible();
+    const resumeStudy = page.getByRole('button', {name:'继续上次', exact:true});
+    await expect(resumeStudy).toBeVisible();
+    const studyMaterial = page.getByRole('checkbox', {name: new RegExp(subject + '\.txt')});
+    await expect(studyMaterial).toBeVisible();
+    await studyMaterial.check();
+    await resumeStudy.click();
     await page.getByLabel('我的解释').fill(fact);
     const first = await submitExplanation(page, expect);
-    assert.equal(first.status, 'assisted');
+    assert.equal(first.status, 'independent');
     assert.equal(first.next_action, 'verify_in_new_situation');
-    await page.getByRole('heading', {name: first.transfer_prompt, exact: true}).scrollIntoViewIfNeeded();
+    assert.ok(first.transfer_prompt);
     await expect.poll(async () => (await get(api)).turns.find(t => t.id === first.id)?.delivery).toBe('delivered');
     await page.getByRole('navigation', {name:'引导学习分区'}).getByRole('link', {name:'路径与复习', exact:true}).click();
     await expect(button('调整路径')).toBeVisible();
@@ -116,7 +139,7 @@ export async function verifyLearningWorkflow(page, base, expect) {
     const pathUrl = api + '/paths/' + pathId;
     const before = await get(pathUrl);
     const active = await get(pathUrl + '/queue');
-    assert.ok(active.next?.question_id);
+    assert.equal(active.next?.reason, 'teach');
     await button('调整路径').click();
     await button('下移' + goal).click();
     await button('预览改纲').click();
@@ -128,9 +151,10 @@ export async function verifyLearningWorkflow(page, base, expect) {
     assert.deepEqual(revised.modules[0].objectives, [...before.modules[0].objectives].reverse());
     assert.deepEqual(revised.modules.slice(1), before.modules.slice(1));
     assert.deepEqual(revised.progress, before.progress);
-    assert.equal((await get(pathUrl + '/queue')).next.question_id, active.next.question_id);
+    assert.ok((await get(pathUrl + '/queue')).next);
     await page.reload();
-    await page.getByRole('button', {name: /继续待答题/}).click();
+    await expect(page.getByRole('button', {name: /^先听讲 · /})).toBeVisible();
+    await enterGoal(goal);
     await expect(page.getByRole('heading', {name: first.transfer_prompt, exact: true})).toBeVisible();
     await page.getByRole('navigation', {name:'学习导航'}).getByRole('link', {name:'学习活动与作品', exact:true}).click();
     const reopened = page.waitForResponse(r => r.url().endsWith('/' + run + '/display') &&
@@ -140,10 +164,15 @@ export async function verifyLearningWorkflow(page, base, expect) {
     const again = await reopened;
     assert.equal(again.status(), 200);
     assert.notEqual((await again.json()).id, firstExposure);
-    await button('学习对话').click();
+    await page.getByRole('navigation', {name:'学习导航'}).getByRole('link', {name:'引导学习', exact:true}).click();
+    await expect(page.getByRole('heading', {name:'引导学习', exact:true})).toBeVisible();
+    await page.getByRole('navigation', {name:'引导学习分区'}).getByRole('link', {name:'路径与复习', exact:true}).click();
+    await expect(page.getByRole('button', {name: '进入作答', exact: true}).first()).toBeVisible();
+    await enterGoal(goal);
+    await expect(page.getByRole('heading', {name: first.transfer_prompt, exact: true})).toBeVisible();
     await page.getByLabel('我的解释').fill(fact);
     const assistedTransfer = await submitExplanation(page, expect);
-    assert.equal(assistedTransfer.question_id, active.next.question_id);
+    assert.notEqual(assistedTransfer.question_id, first.question_id);
     assert.equal(assistedTransfer.status, 'assisted');
     assert.equal(assistedTransfer.next_action, 'verify_in_new_situation');
     await page.getByRole('heading', {name: assistedTransfer.transfer_prompt, exact: true}).scrollIntoViewIfNeeded();
@@ -152,11 +181,15 @@ export async function verifyLearningWorkflow(page, base, expect) {
     await page.getByLabel('我的解释').fill(fact);
     const second = await submitExplanation(page, expect);
     assert.equal(second.stage, 'transfer');
-    assert.notEqual(second.question_id, active.next.question_id);
+    assert.notEqual(second.question_id, assistedTransfer.question_id);
     assert.equal(second.status, 'independent');
     assert.equal(second.next_action, 'complete_goal');
     await page.getByRole('navigation', {name:'学习导航'}).getByRole('link', {name:'学习活动与作品', exact:true}).click();
     const ask = async prompt => {
+      const materialChoice = page.getByRole('group', {name:'本次选材'})
+        .getByRole('checkbox', {name: new RegExp(subject + '\.txt')});
+      await expect(materialChoice).toBeVisible();
+      if (!(await materialChoice.isChecked())) await materialChoice.check();
       await page.getByLabel('学习任务').fill(prompt);
       const [start] = await Promise.all([
         page.waitForResponse(r => r.url() === api + '/runs/activity' && r.request().method() === 'POST'),
@@ -188,26 +221,24 @@ export async function verifyLearningWorkflow(page, base, expect) {
 
       await page.reload();
       await page.getByLabel('已保存活动').selectOption(run);
-      await button('打开资料问答内容').click();
-      await expect(page.getByText(fact, {exact: true})).toBeVisible();
-      await source.click();
-      const original = dialog.frameLocator('iframe').locator('body');
-      await expect(original).toContainText('来源已更新');
-      await expect(original).not.toContainText(changedText);
-      await button('关闭原文预览').click();
+      const hidden = await get(api + '/activities/' + run);
+      assert.equal(hidden.output.kind, 'insufficient_evidence');
+      await expect(page.getByText(hidden.output.text, {exact: true})).toBeVisible();
+      await expect(page.getByText(fact, {exact: true})).toHaveCount(0);
+      await expect(button('打开资料问答内容')).toHaveCount(0);
       const latest = await ask('叶片观测记录什么？');
       assert.equal(latest.output.kind, 'answer');
       assert.equal(latest.output.sources[0].version, updated.version);
       await button('打开资料问答内容').click();
       await source.click();
-      await expect(original).toContainText(changedText);
+      await expect(dialog.frameLocator('iframe').locator('body')).toContainText(changedText);
       await button('关闭原文预览').click();
       assert.equal((await get(api)).turns.length, 3);
-      console.log(JSON.stringify({sameMaterialUpdated: true, savedQuoteUnchanged: true,
-        previousCitationRejected: true, currentCitationVerified: true}));
+      console.log(JSON.stringify({sameMaterialUpdated: true, previousCitationRejected: true,
+        currentCitationVerified: true}));
     }
     console.log(JSON.stringify({subject, run, revision: revised.revision, lookup: paraphrase.output.kind, gap: noEvidence.output.kind,
-      version: job.source.version, question: active.next.question_id,
+      version: job.source.version, question: assistedTransfer.question_id,
       judgments: [first.status, assistedTransfer.status, second.status], next: second.next_action}));
   }
 }

@@ -70,6 +70,7 @@ if __name__ == "__main__":
     parser.add_argument("--study-v2", action="store_true")
     parser.add_argument("--migration", action="store_true")
     parser.add_argument("--transcript-only", action="store_true")
+    parser.add_argument("--chat-fixture", action="store_true")
     args = parser.parse_args()
     if args.multi_materials:
         from portable_multiformat import fixtures
@@ -132,6 +133,12 @@ if __name__ == "__main__":
 
         activity_model = model
         model = BrowserModel(base_url=teaching._base_url, model="fixed")
+    fixture_chat = args.migration or args.chat_fixture
+    gateway = None
+    if fixture_chat:
+        from fixture_chat_gateway import dynamic_chat_gateway, fixture_chat_script
+
+        gateway = dynamic_chat_gateway(args.data_dir, fixture_chat_script())
     app = create_app(
         args.data_dir,
         None if args.real_model else model,
@@ -139,6 +146,8 @@ if __name__ == "__main__":
         study_permits=lambda pid, editions: args.study_v2,
         research_sources={} if args.migration or args.study_v2 else None,
         voice_renderer=unavailable_voice if args.transcript_only else synthesize,
+        chat_gateway=gateway,
+        runtime_v2=fixture_chat,
     )
     with stack, socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { confirmChatRecipient, openNewProject, openRail } from "./ui-fixture.mjs";
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const { chromium, expect } = createRequire(join(repo, 'web/package.json'))('@playwright/test');
@@ -83,10 +84,9 @@ try {
       assert.ok(saved.ok());
     }
     await page.goto(base);
-    if (label === 'narrow') await page.getByRole('button', {name: '打开导航'}).click();
-    await page.getByRole('navigation', {name: '学习导航'}).getByRole('link', {name: '新建学习活动'}).click();
+    await openNewProject(page, expect);
     const projectTitle = '合成观测站 ' + label;
-    await page.getByLabel('项目名称').fill(projectTitle);
+    await page.getByLabel('工作区名称').fill(projectTitle);
     await page.getByLabel('学习目标').fill('核对公告');
     const created = page.waitForResponse(r => new URL(r.url()).pathname === '/api/projects'
       && r.request().method() === 'POST');
@@ -95,8 +95,10 @@ try {
     assert.equal(response.status(), 201);
     const id = (await response.json()).id;
     const root = '/api/projects/' + id;
-    await expect(page.getByRole('heading', {name: projectTitle})).toBeVisible();
-    const activities = page.getByRole('navigation', {name: '聊天导航', exact: true})
+    await expect(page.getByRole('region', {name: projectTitle + ' 对话'})).toBeVisible();
+    await confirmChatRecipient(page, expect);
+    if (label === 'narrow') await openRail(page);
+    const activities = page.getByRole('navigation', {name: '学习导航', exact: true})
       .getByRole('link', {name: '学习活动与作品', exact: true});
     await expect(activities).toBeVisible();
     await page.screenshot({path: join(artifacts, label + '-project-entry.png'), fullPage: true});

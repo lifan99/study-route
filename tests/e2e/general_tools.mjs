@@ -8,6 +8,7 @@ import {createRequire} from 'node:module';
 import {tmpdir} from 'node:os';
 import {delimiter, join, resolve} from 'node:path';
 import {createInterface} from 'node:readline';
+import { confirmChatRecipient } from "./ui-fixture.mjs";
 import {fileURLToPath} from 'node:url';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
@@ -75,6 +76,7 @@ try {
   const message = page.getByLabel('消息', {exact:true});
   async function consent(enabled) {
     await page.locator('.rail-settings').click();
+    await page.getByRole('link', {name:'联网与看图', exact:true}).click();
     const form = page.locator('.settings-web-search');
     await form.getByRole('checkbox', {name:'允许搜索并阅读公开网页'}).setChecked(enabled);
     const result = changed('/api/chat-settings','PUT');
@@ -134,6 +136,7 @@ try {
   }
   await page.goto(origin);
   await expect(message).toBeVisible();
+  await confirmChatRecipient(page, expect);
   await consent(true);
   await page.getByRole('button', {name:'会话资料库'}).click();
   await page.getByLabel('选库方式').selectOption('selected');

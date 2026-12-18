@@ -1,5 +1,6 @@
 // Fixed structured replies, real browser controls and a new local SQLite workspace.
 import assert from 'node:assert/strict';
+import { confirmChatRecipient, openNewProject } from "./ui-fixture.mjs";
 
 export async function verifyMigration(page, base, expect, { transcriptOnly = false } = {}) {
   const button = (name) => page.getByRole('button', { name, exact: true });
@@ -14,7 +15,7 @@ export async function verifyMigration(page, base, expect, { transcriptOnly = fal
     { title: '植物观察', goal: '观测叶片', text: '观测叶片：晨间记录叶片，午后再次比较。' },
     { title: '地层观察', goal: '观测地层', text: '观测地层：上层为砂岩，下层为泥岩。' },
   ]) {
-    await page.goto(base + '/#/new');
+    await openNewProject(page, expect);
     await page.getByLabel('工作区名称').fill(example.title);
     await page.getByLabel('学习目标', { exact: true }).fill(example.goal);
     const create = page.waitForResponse(
@@ -131,6 +132,7 @@ export async function verifyMigration(page, base, expect, { transcriptOnly = fal
       question_id: wrongCard.question_id,
     }));
     await page.getByRole('navigation', { name:'学习导航' }).getByRole('link', { name:'阅读与笔记', exact:true }).click();
+    await confirmChatRecipient(page, expect);
     await page.getByRole('combobox', { name: '阅读材料', exact: true }).selectOption({ label: '观测.txt' });
     await page.getByRole('textbox', {name: '就此选段提问'}).fill('这段记录的是什么？');
     const deliveries = [];
@@ -187,10 +189,14 @@ export async function verifyMigration(page, base, expect, { transcriptOnly = fal
     await page.getByLabel('标题', { exact: true }).fill('观测笔记');
     await page.getByLabel('第 1 块').fill('我观察到的条件');
     await button('关联当前选段').click();
+    const createdNote = page.waitForResponse(r => r.url() === api + '/notes' && r.request().method() === 'POST');
     await button('保存笔记').click();
+    assert.equal((await createdNote).status(), 201);
     await expect(page.getByRole('combobox', { name: '修订版本', exact: true })).toHaveValue('1');
     await page.getByLabel('第 1 块').fill('修改后的条件');
+    const revisedNote = page.waitForResponse(r => r.url().startsWith(api + '/notes/') && r.request().method() === 'PUT' && !r.url().includes('/rewrite'));
     await button('保存笔记').click();
+    assert.equal((await revisedNote).status(), 200);
     await page.getByRole('combobox', { name: '修订版本', exact: true }).selectOption('1');
     await expect(page.getByLabel('第 1 块')).toHaveValue('我观察到的条件');
     await check('阅读、批注与修订', async () => {

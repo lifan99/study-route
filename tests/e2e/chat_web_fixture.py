@@ -31,6 +31,7 @@ if __name__ == "__main__":
         counting_gateway("fixture", [], NativeResponder(plan), {"local": 0}),
         all_model_projects=True,
         open_admission=True,
+        private_input_projects=frozenset(),
     )
     app = create_app(Path(sys.argv[1]), chat_gateway=gateway)
     with socket.socket() as sock:

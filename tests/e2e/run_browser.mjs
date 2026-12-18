@@ -17,6 +17,7 @@ import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { confirmChatRecipient, openNewProject } from "./ui-fixture.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const { chromium, expect } = createRequire(join(repo, "web/package.json"))(
@@ -55,6 +56,7 @@ const server = spawn(
     ...(studyV2 ? ["--study-v2"] : []),
     ...(migration || learningSubmitRetry || studyV2 ? ["--migration"] : []),
     ...(migrationDev ? ["--transcript-only"] : []),
+    ...(organizer ? ["--chat-fixture"] : []),
   ],
   { cwd: repo, env: { ...process.env, STUDYROUTE_WEB_DIR: join(repo, "web/dist"), PYTHONPATH: [join(repo, "src"), join(repo, "tests"), process.env.PYTHONPATH].filter(Boolean).join(delimiter) }, stdio: [studyV2 ? "pipe" : "ignore", "pipe", "inherit"] },
 );
@@ -126,6 +128,7 @@ async function runAcceptance(page, url) {
     await page.getByLabel("来源",{exact:true}).fill("合成讨论");
     await page.getByLabel("内容",{exact:true}).fill("先比较两份记录");
     await page.getByRole("button",{name:"导入对话",exact:true}).click();
+    await confirmChatRecipient(page, expect);
     await page.getByText("合成讨论",{exact:true}).click();
     await expect(page.getByText("先比较两份记录",{exact:true})).toBeVisible();
     await page.getByLabel("续聊问题").fill("这段讨论留下什么问题？");
@@ -144,15 +147,15 @@ async function runAcceptance(page, url) {
   }
   if (migration) return verifyMigration(page, url, expect, { transcriptOnly: migrationDev });
   if (multi) return verifyMaterials(page, data, expect);
-  await page.goto(url + '/#/new');
+  await openNewProject(page, expect);
   await page.getByLabel('工作区名称').fill('汽车转弯');
   await page.getByLabel('学习目标').fill('用自己的话解释转弯时速度是否变化');
   const created = page.waitForResponse(
     (r) => r.url().endsWith("/api/projects") && r.request().method() === "POST",
   );
   await page.getByRole("button", { name: "创建项目" }).click();
-  await page.getByRole("link", { name: "学习活动与作品", exact: true }).click();
-  await page.getByRole("button", { name: "学习路径与复习", exact: true }).click();
+  await page.getByRole("link", { name: "引导学习", exact: true }).click();
+  await page.getByRole("navigation", { name: "引导学习分区" }).getByRole("link", { name: "路径与复习", exact: true }).click();
   await page.getByRole("link", { name: "开始学习", exact: true }).click();
   const project = await (await created).json();
   assert.ok(project.id);
