@@ -204,6 +204,7 @@ test('共享样例从服务端状态标明只读，不提供文件、记忆或�
   await expect(page.getByText(/共享样例.*只读/).first()).toBeVisible();
   await expect(button(page,'保存')).toHaveCount(0);
   await page.goto(organizer);
+  await page.getByRole('link', {name:'记忆', exact:true}).click();
   await expect(button(page,'清除这条记忆').and(page.locator(':enabled'))).toHaveCount(0);
   expect(api.writes).toEqual([]);
 });
@@ -327,6 +328,7 @@ test('手动上传仅新建，遇重名可保留原文件并改名后再次提�
 test('旧记忆管理入口提交实际观察到的版本，个人共享前能核对范围和正文', async ({page}) => {
   const api = await fixture(page);
   await page.goto(organizer);
+  await page.getByRole('link', {name:'记忆', exact:true}).click();
   await expect(page.getByText(/本工作区/).first()).toBeVisible();
   await page.getByRole('checkbox', {name:/先举例子/}).click();
   await expect(page.getByRole('checkbox', {name:/先举例子/})).not.toBeChecked();
@@ -347,6 +349,7 @@ test('旧记忆管理入口提交实际观察到的版本，个人共享前能�
 test('记忆版本冲突先读新记录，不能拿过期的删除意图自动重试', async ({page}) => {
   const api = await fixture(page);
   await page.goto(organizer);
+  await page.getByRole('link', {name:'记忆', exact:true}).click();
   await button(page, '清除这条记忆').click();
   api.memories = [{...record, version:3, text:'改用图示'}];
   let deletes = 0;
@@ -364,6 +367,7 @@ test('记忆版本冲突先读新记录，不能拿过期的删除意图自动�
 test('手工记录默认仅本区，选择个人范围后来源不能带出项目或导入信息', async ({page}) => {
   const api = await fixture(page);
   await page.goto(organizer);
+  await page.getByRole('link', {name:'记忆', exact:true}).click();
   const owner = page.getByLabel('新增记忆范围');
   await expect(owner).toHaveValue('workspace');
   await page.getByLabel('来源', {exact:true}).fill('课程里的私有对话');
