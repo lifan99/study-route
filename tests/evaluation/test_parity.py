@@ -161,6 +161,31 @@ def _f01_delivery(item, facts, record):
     return delivery["answer"], saved["text"], [c["quote"] for c in citations]
 
 
+def _scope_at_submit(app, facts, body, *, browser):
+    """Check explicit browser pins against the implicit scope of the same batch scene."""
+    scene = app.case.scene
+    saved = facts.delivery["before"]["selection"]
+    assert saved == {"mode": "inherit", "library_ids": []}
+    names = sorted({item.library for item in scene.materials if item.access == "selected"})
+    expected_ids = {app.libraries[name] for name in names}
+    access = (
+        app.client.get(f"/api/projects/{app.project_id}/library-access").raise_for_status().json()
+    )
+    defaults = access["default_library_ids"]
+    assert set(defaults) == expected_ids and expected_ids <= set(access["library_ids"])
+    scope = {
+        "mode": "selected" if names else "none",
+        "library_ids": defaults,
+        "memory": scene.memory_enabled,
+        "web_requested": scene.web_enabled,
+    }
+    # The HTTP driver relies on the session defaults and verifies its own exact
+    # wire body. The browser must transmit all four fields, including explicit off.
+    if browser:
+        assert body.pop("selection") == scope
+    return {**scope, "library_ids": names}
+
+
 def _snapshot(app, facts, record, fixed):
     item = app.case
     cid = item.case_id
@@ -183,6 +208,7 @@ def _snapshot(app, facts, record, fixed):
     assert task["goal_revision"] == 1 and task["revision"] >= task["goal_revision"]
     if "run" in record:
         assert body.pop("recipient_revision") == task["recipient_revision"]
+    scope = _scope_at_submit(app, facts, body, browser="run" in record)
     assert body == dict(
         activity="chat",
         prompt=item.user.nodes[0].prompt,
@@ -242,6 +268,7 @@ def _snapshot(app, facts, record, fixed):
     assert verdict.independent == "pass" and verdict.delivered, verdict
     return dict(
         body=body,
+        scope=scope,
         revision=task["goal_revision"],
         calls=len(facts.sent),
         command=command,

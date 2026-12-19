@@ -70,7 +70,9 @@ if __name__ == "__main__":
     parser.add_argument("--study-v2", action="store_true")
     parser.add_argument("--migration", action="store_true")
     parser.add_argument("--transcript-only", action="store_true")
-    parser.add_argument("--chat-fixture", choices=["organizer", "migration", "workflow"], default=None)
+    parser.add_argument(
+        "--chat-fixture", choices=["organizer", "migration", "workflow"], default=None
+    )
     args = parser.parse_args()
     if args.multi_materials:
         from portable_multiformat import fixtures
@@ -158,6 +160,7 @@ if __name__ == "__main__":
             if request.url.path == "/fixture":
                 return JSONResponse({"chat_fixture": fixture_grant})
             return await call_next(request)
+
     with stack, socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         sock.listen()

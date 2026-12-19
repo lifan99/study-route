@@ -5,7 +5,6 @@ from pathlib import Path
 from chat_activity_client import clarification
 from test_chat_tool_planning import ModelScript
 
-
 FIXTURE_PROJECTS = {
     "organizer": [
         {"title": "合成地质观察", "goal": "解释地层记录", "files": []},
@@ -47,18 +46,22 @@ def seed_chat_fixture(root: Path, mode: str) -> dict:
     retrieval and every HTTP/UI write use the ordinary product code.
     """
     from fastapi.testclient import TestClient
-
     from migration_fixture import MigrationTutor
-    from study_route.app import create_app
     from test_runtime_kernel import BASE
+
+    from study_route.app import create_app
 
     if mode not in FIXTURE_PROJECTS:
         raise ValueError("unknown chat fixture mode: " + mode)
     root = Path(root)
     projects = []
-    with TestClient(create_app(root, MigrationTutor(), research_sources={}), base_url=BASE) as client:
+    with TestClient(
+        create_app(root, MigrationTutor(), research_sources={}), base_url=BASE
+    ) as client:
         for spec in FIXTURE_PROJECTS[mode]:
-            created = client.post("/api/projects", json={"title": spec["title"], "goal": spec["goal"]})
+            created = client.post(
+                "/api/projects", json={"title": spec["title"], "goal": spec["goal"]}
+            )
             created.raise_for_status()
             project_id = created.json()["id"]
             base = "/api/projects/" + project_id
@@ -67,8 +70,17 @@ def seed_chat_fixture(root: Path, mode: str) -> dict:
                 uploaded = client.post(base + "/materials", files={"file": (name, text.encode())})
                 uploaded.raise_for_status()
                 material = uploaded.json()
-                materials.append({"id": material["id"], "name": name, "version": material["version"]})
-            projects.append({"id": project_id, "title": spec["title"], "goal": spec["goal"], "materials": materials})
+                materials.append(
+                    {"id": material["id"], "name": name, "version": material["version"]}
+                )
+            projects.append(
+                {
+                    "id": project_id,
+                    "title": spec["title"],
+                    "goal": spec["goal"],
+                    "materials": materials,
+                }
+            )
     return {
         "mode": mode,
         "projects": projects,
@@ -80,8 +92,9 @@ def seed_chat_fixture(root: Path, mode: str) -> dict:
 
 def strict_chat_gateway(grant: dict):
     """Build the real ChatGateway; scripted_model only stands in for model responses."""
-    from study_route.activities.chat_turn import ChatGateway
     from test_chat_tool_planning import scripted_model
+
+    from study_route.activities.chat_turn import ChatGateway
 
     materials = {
         item["id"]: frozenset(material["id"] for material in item["materials"])
@@ -105,11 +118,17 @@ def fixture_chat_script():
                 "tool": "ask_user",
                 "arguments": {
                     "questions": [
-                        {"question_id": "detail", "text": "请指明要核对的条件。", "allow_text": True}
+                        {
+                            "question_id": "detail",
+                            "text": "请指明要核对的条件。",
+                            "allow_text": True,
+                        }
                     ]
                 },
             }
-        if prompt in ("咋琢磨呀", "虚构恒星物种", "叶片观测记录什么？") and not packet.get("tool_results"):
+        if prompt in ("咋琢磨呀", "虚构恒星物种", "叶片观测记录什么？") and not packet.get(
+            "tool_results"
+        ):
             return {
                 "tool": "search_materials",
                 "arguments": {"query": "恒星物种" if prompt == "虚构恒星物种" else "观测"},
@@ -135,7 +154,9 @@ def fixture_chat_script():
             hit = hits[0]
             return {
                 "text": "先读原始记录，再比较观测条件。",
-                "citations": [{"passage_id": hit.get("passage_id") or hit.get("id"), "quote": hit["text"]}],
+                "citations": [
+                    {"passage_id": hit.get("passage_id") or hit.get("id"), "quote": hit["text"]}
+                ],
             }
         return {"text": "离线固定回答。", "citations": []}
 
