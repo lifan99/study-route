@@ -1765,3 +1765,176 @@ test('F01 另一标签页更新选库后当前页先核对再发送所选范围'
   expect(api.posts[0].recipient_revision).toBe('r1');
   expect(api.posts[0].selection).toEqual({mode:'selected', library_ids:['a'], memory:true, web_requested:false});
 });
+
+
+test('R3-01 两标签页乱序保存后较晚确认的关闭仍生效，发送固定 none 且无旧库输入', async ({page}) => {
+  const context = page.context();
+  const project = {id:'p', title:'数据结构', goal:'复习本周进度'};
+  const libraries = [{id:'a', name:'合成受限库'}];
+  let stored: {mode:'inherit'|'selected'|'none'; library_ids:string[]} = {mode:'inherit', library_ids:[]};
+  const putBodies: typeof stored[] = [];
+  const posts: Record<string, unknown>[] = [];
+  let holdSelected = true, selectedStarted!: () => void, releaseSelected!: () => void;
+  const sawSelected = new Promise<void>(resolve => { selectedStarted = resolve; });
+  const selectedGate = new Promise<void>(resolve => { releaseSelected = resolve; });
+  await context.route(/^http:\/\/127\.0\.0\.1:4183\/api\//, async route => {
+    const req = route.request(), url = new URL(req.url()), path = url.pathname, method = req.method();
+    const json = (value: unknown) => route.fulfill({json:value});
+    if (path === '/api/status') return json({model_configured:true, chat_model_configured:true});
+    if (path === '/api/projects') return json([project]);
+    if (path === '/api/projects/p') return json({project, objective:{id:'goal'}, turns:[]});
+    if (path === '/api/projects/p/materials' || path === '/api/source-libraries') return json([]);
+    if (path.endsWith('/capabilities')) return json([{name:'chat', enabled:true, tools:['materials'], native_tools:true}]);
+    if (path.endsWith('/library-access')) return json({home:false, library_ids:[], libraries, default_library_ids:[]});
+    if (path === '/api/chat-settings') return json({web_mode:'off', web_search_enabled:false, web_search_configured:false,
+      web_search_available:false, web_fetch_available:false, revision:1});
+    if (path.endsWith('/chat-recipient')) return json({enabled:true, recipient:'本地测试模型', revision:'r1', task_limits:limits, cost_limit_available:false});
+    if (path.endsWith('/chats')) return json({sessions:[{session_id:'s', title:'本周进度'}], before:null});
+    if (path === '/api/projects/p/chats/s/tasks') return json({tasks:[]});
+    if (path === '/api/projects/p/chats/s') return json({messages:[], before:null, modern:true, can_send:true});
+    if (path === '/api/projects/p/chat-library-selection/s') {
+      if (method === 'GET') return json(stored);
+      const body = req.postDataJSON() as typeof stored;
+      putBodies.push(body);
+      if (body.mode === 'selected' && holdSelected) {
+        holdSelected = false;
+        selectedStarted();
+        await selectedGate;
+      }
+      stored = body;
+      return json(stored);
+    }
+    if (path === '/api/projects/p/runs/activity' && method === 'POST') {
+      posts.push(req.postDataJSON());
+      return route.fulfill({status:202, json:{run_id:'run-1'}});
+    }
+    return route.fulfill({status:404});
+  });
+  await page.goto(chat);
+  const inputP = page.getByLabel('消息', {exact:true});
+  await inputP.fill('请直接核对第一段的纸轮记录');
+  const sendP = page.getByRole('button', {name:'发送', exact:true});
+  await expect(sendP).toBeEnabled();
+  const triggerP = page.getByRole('button', {name:'会话资料库', exact:true});
+  const modeP = page.getByLabel('选库方式');
+  await triggerP.click();
+  await modeP.selectOption('selected');
+  await page.getByLabel('合成受限库', {exact:true}).check();
+
+  const q = await context.newPage();
+  q.setDefaultTimeout(7500);
+  await q.goto(chat);
+  const inputQ = q.getByLabel('消息', {exact:true});
+  await inputQ.fill('请直接核对第一段的纸轮记录');
+  const sendQ = q.getByRole('button', {name:'发送', exact:true});
+  const triggerQ = q.getByRole('button', {name:'会话资料库', exact:true});
+  const modeQ = q.getByLabel('选库方式');
+  await expect(sendQ).toBeEnabled();
+  await triggerQ.click();
+  await expect(modeQ).toHaveValue('inherit');
+
+  const first = page.waitForResponse(r => r.url().endsWith('/chat-library-selection/s') && r.request().method() === 'PUT');
+  await page.getByRole('button', {name:'保存会话选库', exact:true}).click();
+  await sawSelected;
+
+  await q.bringToFront();
+  await modeQ.selectOption('none');
+  const second = q.waitForResponse(r => r.url().endsWith('/chat-library-selection/s') && r.request().method() === 'PUT');
+  await q.getByRole('button', {name:'保存会话选库', exact:true}).click();
+  expect((await second).status()).toBe(200);
+  await expect(modeQ).toHaveValue('none');
+  await expect(sendQ).toBeEnabled();
+  expect(stored).toEqual({mode:'none', library_ids:[]});
+
+  await page.bringToFront();
+  releaseSelected();
+  expect((await first).status()).toBe(200);
+  await expect.poll(() => putBodies.length).toBe(3);
+  expect(putBodies[2]).toEqual({mode:'none', library_ids:[]});
+  expect(stored).toEqual({mode:'none', library_ids:[]});
+  await expect(modeQ).toHaveValue('none');
+  await expect(sendQ).toBeEnabled();
+
+  await q.keyboard.press('Escape');
+  const posted = q.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/runs/activity'));
+  await sendQ.click();
+  const sent = await posted;
+  expect(sent.status()).toBe(202);
+  expect(posts).toHaveLength(1);
+  expect(posts[0].prompt).toBe('请直接核对第一段的纸轮记录');
+  expect(posts[0].selection).toEqual({mode:'none', library_ids:[], memory:true, web_requested:false});
+  expect(stored).toEqual({mode:'none', library_ids:[]});
+});
+
+test('R3-02 保存失败后撤回更改，旧请求返回时不得自动补写 selected', async ({page}) => {
+  await scenario(page, []);
+  type Choice = {mode:'inherit'|'selected'|'none'; library_ids:string[]};
+  await page.route('**/library-access', route => route.fulfill({json:{libraries:[{id:'a',name:'合成受限库'}], default_library_ids:[]}}));
+  let stored: Choice = {mode:'none', library_ids:[]};
+  const attempted: Choice[] = [];
+  let abortSelected = true;
+  let started!: () => void, release!: () => void;
+  const sawInherit = new Promise<void>(resolve => { started = resolve; });
+  const inheritGate = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/chat-library-selection/s', async route => {
+    if (route.request().method() === 'GET') return route.fulfill({json:stored});
+    const body = route.request().postDataJSON() as Choice;
+    attempted.push(body);
+    if (body.mode === 'inherit') { started(); await inheritGate; }
+    if (body.mode === 'selected' && abortSelected) { abortSelected = false; return route.abort('failed'); }
+    stored = body;
+    return route.fulfill({json:stored});
+  });
+  await page.goto(chat);
+  const trigger = page.getByRole('button', {name:'会话资料库', exact:true});
+  const mode = page.getByLabel('选库方式');
+  const send = page.getByRole('button', {name:'发送', exact:true});
+  const input = page.getByLabel('消息', {exact:true});
+  await input.fill('请直接核对第一段的纸轮记录');
+  await expect(send).toBeEnabled();
+  await trigger.click();
+  await expect(mode).toHaveValue('none');
+  await mode.selectOption('inherit');
+  await page.getByRole('button', {name:'保存会话选库', exact:true}).click();
+  await sawInherit;
+  await page.keyboard.press('Escape');
+  await page.locator('.workspace-files summary').click();
+  await page.getByRole('button', {name:'展开文件管理', exact:true}).click();
+  await expect(page.locator('.workspace-files-page')).toBeVisible();
+  await page.getByRole('button', {name:'返回对话', exact:true}).click();
+  await trigger.click();
+  await expect(mode).toHaveValue('none');
+  await mode.selectOption('selected');
+  await page.getByLabel('合成受限库', {exact:true}).check();
+  await page.getByRole('button', {name:'保存会话选库', exact:true}).click();
+  await expect(page.getByRole('button', {name:'重新读取选库', exact:true})).toBeVisible();
+  await expect(mode).toHaveValue('selected');
+  await expect(send).toBeDisabled();
+  expect(attempted.map(value => value.mode)).toEqual(['inherit','selected']);
+  await page.getByRole('button', {name:'撤回更改', exact:true}).click();
+  await expect(mode).toHaveValue('none');
+  await expect(send).toBeEnabled();
+  expect(stored).toEqual({mode:'none', library_ids:[]});
+  release();
+  await expect.poll(() => attempted.length).toBeGreaterThanOrEqual(3);
+  expect(attempted.map(value => value.mode)).toEqual(['inherit','selected','none']);
+  expect(stored).toEqual({mode:'none', library_ids:[]});
+  await expect(mode).toHaveValue('none');
+  await expect(send).toBeEnabled();
+  await page.reload();
+  await page.getByRole('button', {name:'会话资料库', exact:true}).click();
+  await expect(page.getByLabel('选库方式')).toHaveValue('none');
+  expect(stored).toEqual({mode:'none', library_ids:[]});
+  expect(attempted.filter(value => value.mode === 'selected')).toHaveLength(1);
+
+  // A fresh explicit save after the failed attempt is still a normal retry.
+  await page.getByLabel('选库方式').selectOption('selected');
+  await page.getByLabel('合成受限库', {exact:true}).check();
+  const retry = page.waitForResponse(r => r.url().endsWith('/chat-library-selection/s') && r.request().method() === 'PUT');
+  await page.getByRole('button', {name:'保存会话选库', exact:true}).click();
+  expect((await retry).status()).toBe(200);
+  await expect(page.getByLabel('选库方式')).toHaveValue('selected');
+  await expect(page.getByRole('button', {name:'发送', exact:true})).toBeEnabled();
+  expect(stored).toEqual({mode:'selected', library_ids:['a']});
+  expect(attempted.filter(value => value.mode === 'selected')).toHaveLength(2);
+});

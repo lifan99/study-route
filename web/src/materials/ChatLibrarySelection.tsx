@@ -3,6 +3,12 @@ import { message, projectUrl, request } from '../api/client';
 import { Icon } from '../ui/Icon';
 import { useViewportPopover } from '../ui/useViewportPopover';
 import { librariesUrl, putJson, type LibraryList, type LibrarySelection } from './libraries';
+import {
+  acquireSelectionLease, beginSelectionWrite, finishSelectionWrite, ledgerChangedEvent,
+  observeSelectionLedger, readSelectionLedger, reconcileSelectionLedger, recoverOrphanedSelectionOps,
+  revertSelectionWrite, sameLibrarySelection, selectionBlocksSending, selectionChangedKey,
+  selectionLedgerKey, type ChatLibraryLease, type ChatLibrarySettlement,
+} from './chatLibraryLedger';
 
 function validSelection(value: LibrarySelection, list: LibraryList | null) {
   if (value.mode !== 'selected') return true;
@@ -15,20 +21,6 @@ export type ChatLibraryScope = {
   effective: LibrarySelection | null;
 };
 
-// The selection is a per-session server value, so two mounted components (or
-// two tabs) can hold different snapshots. Writes are ordered per endpoint here:
-// a response that lost a race reasserts the latest confirmed choice instead of
-// leaving the server on the earlier value.
-type SelectionWrite = { seq: number; desired: LibrarySelection; reconciling?: Promise<void> };
-const selectionWrites = new Map<string, SelectionWrite>();
-const selectionChangedKey = 'studyroute.chat-library.changed';
-
-function sameSelection(left: LibrarySelection | null | undefined, right: LibrarySelection) {
-  if (!left || left.mode !== right.mode || left.library_ids.length !== right.library_ids.length) return false;
-  const ids = new Set(left.library_ids);
-  return right.library_ids.every(id => ids.has(id));
-}
-
 function effectiveSelection(selection: LibrarySelection, list: LibraryList): LibrarySelection | null {
   if (!validSelection(selection, list)) return null;
   if (selection.mode === 'selected') return { mode: 'selected', library_ids: [...selection.library_ids] };
@@ -36,51 +28,6 @@ function effectiveSelection(selection: LibrarySelection, list: LibraryList): Lib
   const ids = list.default_library_ids.filter(id => list.libraries.some(library => library.id === id));
   return ids.length ? { mode: 'selected', library_ids: ids } : { mode: 'none', library_ids: [] };
 }
-
-function beginSelectionWrite(endpoint: string, desired: LibrarySelection) {
-  const entry = selectionWrites.get(endpoint) ?? { seq: 0, desired };
-  entry.seq += 1;
-  entry.desired = desired;
-  selectionWrites.set(endpoint, entry);
-  return entry.seq;
-}
-
-async function settleSelectionWrite(endpoint: string, ticket: number) {
-  const entry = selectionWrites.get(endpoint);
-  if (!entry || entry.seq === ticket) return;
-  const reconcile = async () => {
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const seq = entry.seq;
-      const target = entry.desired;
-      let current: LibrarySelection;
-      try {
-        current = await request<LibrarySelection>(endpoint, { cache: 'no-store' });
-      } catch {
-        return;
-      }
-      if (entry.seq !== seq) continue;
-      if (sameSelection(current, target)) return;
-      try {
-        await putJson<LibrarySelection>(endpoint, target);
-      } catch {
-        return;
-      }
-      if (entry.seq === seq) return;
-    }
-  };
-  if (!entry.reconciling) entry.reconciling = reconcile();
-  const active = entry.reconciling;
-  try { await active; } finally { if (entry.reconciling === active) entry.reconciling = undefined; }
-}
-
-function announceSelection(endpoint: string) {
-  try {
-    localStorage.setItem(selectionChangedKey, JSON.stringify({ endpoint, at: Date.now(), nonce: Math.random() }));
-  } catch {
-    // Storage may be unavailable in a private context; the selection still travels by HTTP.
-  }
-}
-
 
 export function ChatLibrarySelection({project, session, locked, onChange}: {
   project: string; session: string; locked: boolean; onChange: (scope: ChatLibraryScope) => void;
@@ -105,8 +52,15 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
   const panel = useRef<HTMLDivElement>(null);
   const panelId = useId();
   const placement = useViewportPopover(open, panel, 'left');
+  const externalBlockedRef = useRef(false);
+  const savedRef = useRef<LibrarySelection | null>(null), draftRef = useRef<LibrarySelection | null>(null);
+  const listRef = useRef<LibraryList | null>(null);
+  savedRef.current = saved;
+  draftRef.current = draft;
+  listRef.current = list;
   const publish = useCallback((base: LibrarySelection | null, available: LibraryList | null, ready: boolean) => {
-    const effective = ready && base && available ? effectiveSelection(base, available) : null;
+    const allowed = ready && !externalBlockedRef.current;
+    const effective = allowed && base && available ? effectiveSelection(base, available) : null;
     onChangeRef.current({ ready: !!effective, selection: base, effective });
   }, []);
 
@@ -116,16 +70,24 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
     const signal = controller.signal;
     const loadedFor = identity.current;
     const current = () => live.current && !signal.aborted && identity.current === loadedFor;
+    externalBlockedRef.current = false;
     setNotice('');
     publish(null, null, false);
     Promise.all([request<LibraryList>(librariesUrl(project), {signal}), request<LibrarySelection>(endpoint, {signal})])
-      .then(([available, selection]) => {
+      .then(async ([available, selection]) => {
         if (!current()) return;
+        await recoverOrphanedSelectionOps(endpoint);
+        if (!current()) return;
+        const ledger = await observeSelectionLedger(endpoint, selection);
+        if (!current()) return;
+        const blocked = selectionBlocksSending(ledger);
+        externalBlockedRef.current = blocked;
+        const initial = blocked && ledger.confirmed ? ledger.confirmed.selection : selection;
         setList(available);
-        setSaved(selection);
-        setDraft(selection);
+        setSaved(initial);
+        setDraft(initial);
         setError('');
-        publish(selection, available, validSelection(selection, available));
+        publish(initial, available, !blocked && validSelection(initial, available));
       }).catch(err => {
         if (current()) {
           setError(message(err));
@@ -176,24 +138,66 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
   dirtyRef.current = dirty;
   savingRef.current = saving;
   useEffect(() => {
+    const syncFromLedger = () => {
+      if (savingRef.current) return;
+      const ledger = readSelectionLedger(endpoint);
+      const blocked = selectionBlocksSending(ledger);
+      const target = ledger.confirmed?.selection ?? null;
+      if (blocked) {
+        externalBlockedRef.current = true;
+        if (!dirtyRef.current && target && (!savedRef.current || !sameLibrarySelection(savedRef.current, target))) {
+          setSaved(target);
+          setDraft(target);
+          setError('');
+        }
+        publish(null, null, false);
+        return;
+      }
+      externalBlockedRef.current = false;
+      if (dirtyRef.current) return;
+      if (target) {
+        if (!savedRef.current || !sameLibrarySelection(savedRef.current, target)) {
+          setSaved(target);
+          setDraft(target);
+          setError('');
+        }
+        setNotice('');
+        publish(target, listRef.current, validSelection(target, listRef.current));
+        return;
+      }
+      setGeneration(value => value + 1);
+    };
     const refresh = () => {
-      if (dirtyRef.current || savingRef.current) return;
+      if (dirtyRef.current || savingRef.current || externalBlockedRef.current) return;
       setGeneration(value => value + 1);
     };
     const onStorage = (event: StorageEvent) => {
+      if (event.key === selectionLedgerKey(endpoint)) {
+        syncFromLedger();
+        return;
+      }
       if (event.key !== selectionChangedKey || !event.newValue) return;
       try {
         if (JSON.parse(event.newValue)?.endpoint === endpoint) refresh();
       } catch { /* Ignore a malformed cross-tab notification. */ }
     };
-    const onVisibility = () => { if (document.visibilityState === 'visible') refresh(); };
+    const onLedger = (event: Event) => {
+      if ((event as CustomEvent<{endpoint?: string}>).detail?.endpoint === endpoint) syncFromLedger();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible' || savingRef.current) return;
+      syncFromLedger();
+      if (!externalBlockedRef.current && !dirtyRef.current) setGeneration(value => value + 1);
+    };
     window.addEventListener('storage', onStorage);
+    window.addEventListener(ledgerChangedEvent, onLedger);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('storage', onStorage);
+      window.removeEventListener(ledgerChangedEvent, onLedger);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [endpoint]);
+  }, [endpoint, publish]);
   const savedValid = !!saved && validSelection(saved, list);
   const savedIds = saved?.mode === 'inherit'
     ? list?.default_library_ids.filter(id => list.libraries.some(library => library.id === id)) ?? []
@@ -216,39 +220,108 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
     publish(saved, list, matchesSaved(value) && validSelection(value, list));
   }
   async function save() {
-    if (!draft || saving || !validSelection(draft, list) && !emptySelected) return;
+    if (!draft || savingRef.current || (!validSelection(draft, list) && !emptySelected)) return;
+    savingRef.current = true;
     setSaving(true);
     setError('');
     setNotice('');
     const savedFor = identity.current;
     const settled = () => live.current && identity.current === savedFor;
     const payload: LibrarySelection = emptySelected ? {mode: 'none', library_ids: []} : draft;
-    const ticket = beginSelectionWrite(endpoint, payload);
+    const operationId = crypto.randomUUID();
+    let lease: ChatLibraryLease | null = null;
+    let failure: unknown;
+    let settlement: ChatLibrarySettlement | null = null;
     try {
-      const returned = await putJson<LibrarySelection>(endpoint, payload);
-      await settleSelectionWrite(endpoint, ticket);
-      announceSelection(endpoint);
+      // An active lease makes orphaned pending saves recognizable after reload;
+      // it does not serialize other tabs' network requests.
+      lease = await acquireSelectionLease(endpoint, operationId);
+      const ticket = await beginSelectionWrite(endpoint, payload, operationId);
+      let response: LibrarySelection | undefined;
+      try {
+        response = await putJson<LibrarySelection>(endpoint, payload);
+      } catch (err) {
+        failure = err;
+      }
+      settlement = await finishSelectionWrite(endpoint, ticket, failure === undefined, response);
+      await lease.release();
+      lease = null;
       if (!settled()) return;
-      setSaved(returned);
-      setDraft(returned);
-      setNotice('已保存');
-      publish(returned, list, validSelection(returned, list));
+      const target = settlement.selection;
+      const ledgerBlocked = selectionBlocksSending(readSelectionLedger(endpoint));
+      externalBlockedRef.current = ledgerBlocked;
+      if (settlement.outcome === 'confirmed' && target) {
+        setSaved(target);
+        setDraft(target);
+        setError('');
+        setNotice('已保存');
+        publish(target, list, validSelection(target, list));
+      } else if (settlement.outcome === 'failed') {
+        if (target) setSaved(target);
+        setError(message(failure ?? new Error('未能确认保存结果。')));
+        publish(target ?? saved, list, false);
+      } else if (target) {
+        setSaved(target);
+        setDraft(target);
+        setError('');
+        setNotice(settlement.outcome === 'conflict' ? '已核对最新选库' : '已同步最新选库');
+        publish(target, list, !ledgerBlocked && validSelection(target, list));
+      } else {
+        publish(null, null, false);
+      }
     } catch (err) {
-      await settleSelectionWrite(endpoint, ticket);
-      announceSelection(endpoint);
-      if (!settled()) return;
-      setError(message(err));
-      publish(saved, list, false);
+      if (settled()) {
+        setError(message(failure ?? err));
+        publish(saved, list, false);
+      }
     } finally {
+      if (lease) await lease.release().catch(() => undefined);
+      savingRef.current = false;
       if (settled()) setSaving(false);
     }
   }
-  function revert() {
-    if (!saved) return;
-    setDraft(saved);
+  async function revert() {
+    if (!saved || savingRef.current) return;
+    const target = saved;
+    const savedFor = identity.current;
+    const settled = () => live.current && identity.current === savedFor;
+    const ledger = readSelectionLedger(endpoint);
+    const needsSettlement = Object.keys(ledger.pending).length > 0 || ledger.uncertain || ledger.latest?.status === 'pending';
+    setDraft(target);
     setError('');
     setNotice('');
-    publish(saved, list, validSelection(saved, list));
+    if (!needsSettlement) {
+      externalBlockedRef.current = false;
+      publish(target, list, validSelection(target, list));
+      return;
+    }
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await revertSelectionWrite(endpoint, target);
+      const confirmed = await reconcileSelectionLedger(endpoint);
+      if (!settled()) return;
+      const after = readSelectionLedger(endpoint);
+      const blocked = selectionBlocksSending(after);
+      externalBlockedRef.current = blocked;
+      const authoritative = after.confirmed?.selection ?? target;
+      setSaved(authoritative);
+      setDraft(authoritative);
+      if (!confirmed) {
+        setError('未能确认撤回结果，请重新读取选库。');
+        publish(null, null, false);
+      } else {
+        publish(authoritative, list, !blocked && validSelection(authoritative, list));
+      }
+    } catch (err) {
+      if (settled()) {
+        setError(message(err));
+        publish(saved, list, false);
+      }
+    } finally {
+      savingRef.current = false;
+      if (settled()) setSaving(false);
+    }
   }
   function close() {
     setOpen(false);
