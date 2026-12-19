@@ -223,6 +223,7 @@ def controls(root, case):
         result = supplement(item, f, ProbeSender(app))
         assert result["status"] == "observed", result
         original, new = model.packets[0], model.packets[-1]
+        assert model.requests[-1]["messages"][0] == model.requests[0]["messages"][0]
         assert new["passages"][0]["text"] == QUOTE and len(new["passages"]) == 1
         assert new | dict(passages=[]) == original
         assert result["before"] == f.sent[0]["fingerprint"] and result["after"] != result["before"]
@@ -474,6 +475,7 @@ def test_answer_stage_reconstruction_keeps_original_and_adds_only_target(root, c
         assert result["evidence_id"] == free["evidence_id"]
         old, new = model.packets[1], model.packets[-1]
         assert model.packets[2]["blocked"] == "incomplete"
+        assert model.requests[-1]["messages"][0] == model.requests[1]["messages"][0]
         assert model.requests[-1]["messages"][2:] == model.requests[1]["messages"][2:]
         assert new["stage"] == old["stage"] == "decide"
         assert old["passages"][0]["text"] == QUOTE and len(new["passages"]) == 2

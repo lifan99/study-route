@@ -19,7 +19,7 @@ from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.agent.turn_gateway import ModelFailure
 from study_route.agent.vision import Vision
 from study_route.runtime.gateway import Failure
-from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL
+from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL, tool_rounds
 from study_route.tools.searches import chat_tool_catalog
 from study_route.tracing.calls import call_reference
 
@@ -248,11 +248,29 @@ def _rebuild(app, f, db, gateway, editions):
     if not identity or s.get("call_key") != identity or s["call_id"] != _digest(identity):
         raise _Skip("ambiguous_stage")
     specs = []
+    verify = with_search
     for name in s["tools"]:
         tool = gateway.tool_catalog.get(name)
         if tool is None:
             raise _Skip("unsupported_tool")
         specs.append(tool.spec())
+        verify = verify or tool.produces_evidence
+    # Rebuild the budget at dispatch, before adding the diagnostic passage.
+    # Only plan.0 or a single completed search followed by a decision is supported.
+    budget = None
+    if specs:
+        limits = app.journal.manifest.limits
+        reserved = 0
+        if with_search:
+            first = [c for c in f.product["calls"] if c["step"] == "plan.0"]
+            if len(first) != 1 or step != "plan.1":
+                raise _Skip("unsupported_tool_history")
+            reserved = first[0]["max_tokens"]
+        used = int(with_search)
+        budget = (
+            tool_rounds(limits, used, reserved, verify=verify),
+            limits.max_actions - used,
+        )
     prompt = case.user.nodes[0].prompt.strip()
     facts = dict(
         history=[],
@@ -308,6 +326,7 @@ def _rebuild(app, f, db, gateway, editions):
         dict(
             facts=facts,
             tools=tuple(specs),
+            tool_budget=budget,
             pair=pair,
             reasoning_effort=f.submission.get("reasoning_effort"),
         ),
