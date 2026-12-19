@@ -328,10 +328,10 @@ export function LearningPaths({
     onStudy(link, 'study');
   }
   return (
-    <section>
+    <section className="learning-paths">
       <h2>路径与复习</h2>
       {error && <p role="alert">{error}</p>}
-      <fieldset disabled={busy}>
+      <fieldset className="path-tools" disabled={busy}>
         <label>
           当前路径
           <select
@@ -526,66 +526,70 @@ export function LearningPaths({
             </p>
           )}
           {path.modules.map((m, moduleIndex) => (
-            <section key={moduleIndex} className="card">
+            <section key={moduleIndex} className="card path-module">
               <h3>{m.name}</h3>
               {m.objectives.map((g) => {
                 const id = g.objective_id,
                   p = path.progress[id],
                   due = queue?.reviews.find((r) => r.objective_id === id);
                 return (
-                  <div key={id}>
-                    <h4>{title(id)}</h4>
-                    {path.basis?.[id] && <a href={unitViewUrl(editionUrl(projectId,path.basis[id]),path.basis[id].unit,path.basis[id].parser,path.basis[id].passage_id)} target="_blank" rel="noreferrer">查看课程依据</a>}
-                    {g.prerequisites.length > 0 && <p>先修：{g.prerequisites.map(title).join('、')}</p>}
-                    <p>
-                      {kindNames[g.kind]} ·{' '}
-                      {p.assessed_mastered
-                        ? '已通过'
-                        : p.self_reported
-                          ? '学习者自报掌握'
-                          : p.deferred
-                            ? '已暂缓'
-                            : '学习中'}{' '}
-                      · {p.evidence_ids.length} 条判定依据
-                    </p>
-                    {due && <p>复习时间 {due.due_local}</p>}
-                    <button disabled={busy} onClick={() => void run(() => teach(id))}>
-                      看讲解
-                    </button>
-                    {p.last_lesson_id && (
-                      <button
-                        disabled={busy}
-                        onClick={() =>
-                          void run(async () => {
-                            const data = await post<Lesson>(
-                              endpoint + '/lessons/' + p.last_lesson_id + '/reopen',
-                              {},
-                            );
-                            showLesson(id, data);
-                          })
-                        }
-                      >
-                        重开上次讲解
-                      </button>
-                    )}
-                    <button onClick={() => study(id)}>进入作答</button>
-                    {(['self_reported', 'deferred', 'continue'] as const).map((state, i) => (
-                      <button
-                        key={state}
-                        disabled={busy}
-                        onClick={() =>
-                          void run(async () => {
-                            await post(
-                              endpoint + '/paths/' + path.id + '/objectives/' + id + '/preference',
-                              { state },
-                            );
-                            await reload();
-                          })
-                        }
-                      >
-                        {['自报掌握', '暂缓', '继续'][i]}
-                      </button>
-                    ))}
+                  <div className="path-objective" key={id}>
+                    <div className="path-info">
+                      <h4>{title(id)}</h4>
+                      {path.basis?.[id] && <a href={unitViewUrl(editionUrl(projectId,path.basis[id]),path.basis[id].unit,path.basis[id].parser,path.basis[id].passage_id)} target="_blank" rel="noreferrer">查看课程依据</a>}
+                      {g.prerequisites.length > 0 && <p>先修：{g.prerequisites.map(title).join('、')}</p>}
+                      <p>
+                        {kindNames[g.kind]} ·{' '}
+                        {p.assessed_mastered
+                          ? '已通过'
+                          : p.self_reported
+                            ? '学习者自报掌握'
+                            : p.deferred
+                              ? '已暂缓'
+                              : '学习中'}{' '}
+                        · {p.evidence_ids.length} 条判定依据
+                      </p>
+                      {due && <p>复习时间 {due.due_local}</p>}
+                      <div className="path-actions">
+                        <button disabled={busy} onClick={() => void run(() => teach(id))}>
+                          看讲解
+                        </button>
+                        {p.last_lesson_id && (
+                          <button
+                            disabled={busy}
+                            onClick={() =>
+                              void run(async () => {
+                                const data = await post<Lesson>(
+                                  endpoint + '/lessons/' + p.last_lesson_id + '/reopen',
+                                  {},
+                                );
+                                showLesson(id, data);
+                              })
+                            }
+                          >
+                            重开上次讲解
+                          </button>
+                        )}
+                        <button className="quiet" onClick={() => study(id)}>进入作答</button>
+                        {(['self_reported', 'deferred', 'continue'] as const).map((state, i) => (
+                          <button
+                            key={state}
+                            disabled={busy}
+                            onClick={() =>
+                              void run(async () => {
+                                await post(
+                                  endpoint + '/paths/' + path.id + '/objectives/' + id + '/preference',
+                                  { state },
+                                );
+                                await reload();
+                              })
+                            }
+                          >
+                            {['自报掌握', '暂缓', '继续'][i]}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   </div>
                 );
               })}

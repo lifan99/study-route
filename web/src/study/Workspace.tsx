@@ -357,16 +357,13 @@ export function SelectedWorkspace({
     }} />;
   return (
     <div className="guided-page">
-      <header className="project-heading">
-        <h1>{project.title}</h1>
-        <div className="goal">
-          <Icon name="target" />
-          <p>
-            <b>学习目标</b>
-            {selection?.goal || project.goal}
-          </p>
+      {learningView && <header className="learning-heading">
+        {!bound && <h1>引导学习</h1>}
+        <div className="learning-context">
+          <h2>{project.title}</h2>
+          <span><Icon name="target" size={15} /> 学习目标 · {selection?.goal || project.goal}</span>
         </div>
-      </header>
+      </header>}
       {!bound && learningView && <SectionTabs label="引导学习分区" current={here} items={learningNav} />}
       {error && (
         <div className="error" role="alert">

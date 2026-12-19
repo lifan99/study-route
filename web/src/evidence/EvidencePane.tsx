@@ -28,6 +28,7 @@ const actions: Record<string, string> = {
 export function EvidencePane({ snapshot }: { snapshot: Snapshot }) {
   const [expanded, setExpanded] = useState<string | null>(null);
 
+  const selected = snapshot.turns.find(turn => turn.id === expanded);
   const complete = goalComplete(snapshot);
   if (snapshot.stage === 'transfer' && !complete) return <ReviewHistory snapshot={snapshot} />;
   function download() {
@@ -68,70 +69,72 @@ export function EvidencePane({ snapshot }: { snapshot: Snapshot }) {
       {snapshot.turns.length === 0 && (
         <p className="empty">完成一次辅导后，可在这里核对自己的原话、答前提示和判定依据。</p>
       )}
-      <ol className="records">
-        {snapshot.turns.map((t, i) => (
-          <li key={t.id}>
-            <button
-              className="record-toggle"
-              aria-expanded={expanded === t.id}
-              onClick={() => setExpanded(expanded === t.id ? null : t.id)}
-            >
-              <span className="record-summary">
-                <small>
-                  第 {i + 1} 次 · {t.stage === 'transfer' ? '新情境' : '原情境'}
-                </small>
-                <strong>{t.answer}</strong>
-              </span>
-              <span className={'chip ' + (t.status || '')}>
-                {t.state === 'failed'
-                  ? '回复失败'
-                  : t.state === 'running'
-                    ? '处理中'
-                    : statuses[t.status || ''] || '待判读'}
-              </span>
-            </button>
-            {expanded === t.id && (
-              <div className="record-detail">
-                <h3>当时的问题</h3>
-                <p>{t.prompt}</p>
-                <h3>我的原话</h3>
-                <p className="verbatim">{t.answer}</p>
-                {t.state === 'completed' ? (
+      <div className="record-browser">
+        <ol className="records">
+          {snapshot.turns.map((t, i) => (
+            <li key={t.id}>
+              <button
+                className="record-toggle"
+                aria-expanded={expanded === t.id}
+                onClick={() => setExpanded(expanded === t.id ? null : t.id)}
+              >
+                <span className="record-summary">
+                  <small>
+                    第 {i + 1} 次 · {t.stage === 'transfer' ? '新情境' : '原情境'}
+                  </small>
+                  <strong>{t.answer}</strong>
+                </span>
+                <span className={'chip ' + (t.status || '')}>
+                  {t.state === 'failed'
+                    ? '回复失败'
+                    : t.state === 'running'
+                      ? '处理中'
+                      : statuses[t.status || ''] || '待判读'}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ol>
+        {selected && (
+          <div className="record-detail">
+            <h3>当时的问题</h3>
+            <p>{selected.prompt}</p>
+            <h3>我的原话</h3>
+            <p className="verbatim">{selected.answer}</p>
+            {selected.state === 'completed' ? (
+              <>
+                <h3>作答前的关键提示</h3>
+                {selected.key_hint_ids?.length ? help(selected) : <p>本次尝试没有记录到答前关键提示。</p>}
+                {selected.score&&<p>本题结果 · {{correct:'答对',incorrect:'答错',unconfirmed:'待确认'}[selected.score]}</p>}
+                <h3>判定依据</h3>
+                <CoverageNote coverage={selected.coverage} />
+                {selected.evidence_quote && <blockquote>{selected.evidence_quote}</blockquote>}
+                <p>{reasons[selected.reason || ''] || '系统保留本次解释供回看。'}</p>
+                {complete && selected.support?.length > 0 && (
                   <>
-                    <h3>作答前的关键提示</h3>
-                    {t.key_hint_ids?.length ? help(t) : <p>本次尝试没有记录到答前关键提示。</p>}
-                    {t.score&&<p>本题结果 · {{correct:'答对',incorrect:'答错',unconfirmed:'待确认'}[t.score]}</p>}
-                    <h3>判定依据</h3>
-                    <CoverageNote coverage={t.coverage} />
-                    {t.evidence_quote && <blockquote>{t.evidence_quote}</blockquote>}
-                    <p>{reasons[t.reason || ''] || '系统保留本次解释供回看。'}</p>
-                    {complete && t.support?.length > 0 && (
-                      <>
-                        <h3>判读参考材料</h3>
-                        <Sources projectId={snapshot.project.id} sources={t.support} />
-                      </>
-                    )}
-                    <h3>作答后的回复</h3>
-                    <p className="verbatim">{t.text}</p>
-                    <Sources projectId={snapshot.project.id} sources={t.citations || []} />
-                    {t.next_action && (
-                      <p className="next-action">
-                        下一步 · {actions[t.next_action] || t.next_action}
-                      </p>
-                    )}
+                    <h3>判读参考材料</h3>
+                    <Sources projectId={snapshot.project.id} sources={selected.support} />
                   </>
-                ) : (
-                  <p className="model-note">
-                    {t.state === 'failed'
-                      ? '已保留这次作答，助教回复未完成。'
-                      : '这次作答正在处理中。'}
+                )}
+                <h3>作答后的回复</h3>
+                <p className="verbatim">{selected.text}</p>
+                <Sources projectId={snapshot.project.id} sources={selected.citations || []} />
+                {selected.next_action && (
+                  <p className="next-action">
+                    下一步 · {actions[selected.next_action] || selected.next_action}
                   </p>
                 )}
-              </div>
+              </>
+            ) : (
+              <p className="model-note">
+                {selected.state === 'failed'
+                  ? '已保留这次作答，助教回复未完成。'
+                  : '这次作答正在处理中。'}
+              </p>
             )}
-          </li>
-        ))}
-      </ol>
+          </div>
+        )}
+      </div>
     </section>
   );
 }

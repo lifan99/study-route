@@ -28,7 +28,6 @@ export function WorkspaceFiles({project, expanded = false, onExpandedChange}: {
     return <section className="workspace-files-page" aria-label="工作区文件">
       <header className="workspace-files-page-head">
         <div>
-          <p className="eyebrow">当前工作区</p>
           <h1>工作区文件</h1>
         </div>
         {onExpandedChange && <button type="button" className="quiet"
@@ -52,6 +51,10 @@ function FileManager({project, onExpand}: {project:string; onExpand?:()=>void}) 
   const [directory, setDirectory] = useState(root);
   const [filter, setFilter] = useState('');
   const [review, setReview] = useState<Review>();
+  const activeRow = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (review) activeRow.current?.scrollIntoView({block: 'nearest'});
+  }, [review]);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
@@ -241,9 +244,9 @@ function FileManager({project, onExpand}: {project:string; onExpand?:()=>void}) 
         {page.files.map(file => {
           const focused = review?.file.file_id === file.file_id && review.file.version === file.version;
           const href = workspaceFileUrl(base, file.file_id, file.version);
-          return <li key={file.file_id}>
+          return <li ref={focused ? activeRow : undefined} key={file.file_id}>
             <div className="file-line">
-              <strong>{file.path}</strong><small>版本 {file.version}</small>
+              <strong><Icon name="file" size={17} /> {file.path}</strong><small>版本 {file.version}</small>
               <div className="actions">
                 <button type="button" className="quiet" disabled={busy || !page.available}
                   onClick={() => open(file)}>打开</button>

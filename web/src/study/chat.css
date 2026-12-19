@@ -300,9 +300,46 @@
   padding: 0 0 14px;
   border-bottom: 1px solid var(--line);
 }
-.workspace-files-page-head .eyebrow { margin: 0 0 4px; color: var(--muted); font-size: 12px; }
 .workspace-files-page-head h1 { margin: 0; font-size: clamp(22px, 2.4vw, 26px); font-weight: 620; line-height: 1.35; }
-.workspace-files-page .file-manager { max-width: 920px; padding-bottom: 16px; }
+.workspace-files-page { container: file-page / inline-size; width: min(100%, 1210px); margin: auto; font-size: 14px; }
+.workspace-files-page .file-manager { padding-bottom: 16px; }
+.workspace-files-page .file-manager > p:first-child { font-size: 13px; color: var(--muted); }
+.workspace-files-page .file-manager .chat-recipient { border-radius: 12px; padding: 14px 16px; }
+.workspace-files-page .file-controls { border: 1px solid var(--line); padding: 16px; border-radius: 14px; }
+.workspace-files-page .file-controls legend { padding: 0 6px; font-size: 15px; }
+.workspace-files-page .file-manager .file-upload { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+.workspace-files-page .workspace-list { padding: 0 14px; border: 1px solid var(--line); border-radius: 12px; }
+.workspace-files-page .workspace-list:empty { display: none; }
+.workspace-files-page .workspace-list li:first-child { border-top: 0; }
+.workspace-files-page .workspace-list li { scroll-margin-block: 16px; }
+@container file-page (min-width: 850px) {
+  .workspace-files-page .file-manager {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: start;
+    gap: 14px 20px;
+  }
+  .workspace-files-page .file-manager > * { grid-column: 1 / -1; }
+  .workspace-files-page .file-manager > .chat-recipient { grid-column: 1; grid-row: 2; }
+  .workspace-files-page .file-manager > .file-controls { grid-column: 2; grid-row: 2; }
+  .workspace-files-page .file-manager:has(> [role=alert], > [role=status], > [role=note]) > :is(.chat-recipient, .file-controls) {
+    grid-column: 1 / -1;
+    grid-row: auto;
+  }
+  .workspace-files-page .workspace-list li:has(.file-preview) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: start;
+    gap: 20px;
+  }
+  .workspace-files-page .file-preview pre { margin-top: 0; }
+}
+.workspace-files-page .file-line svg { color: var(--accent); margin-right: 6px; }
+.workspace-files-page .file-location { margin-top: 8px; font-size: 16px; }
+@media (max-width: 680px) {
+  .workspace-files-page .file-manager .file-upload { grid-template-columns: minmax(0, 1fr) auto; }
+  .workspace-files-page .file-upload label:first-child { grid-column: 1 / -1; }
+  .workspace-files-page .file-controls { padding: 12px; }
+}
 .chat-feed > .task-pending { margin: 0 0 14px; }
 .chat-feed > .error { margin: 0 0 14px; }
 
@@ -317,6 +354,28 @@
 .task-panel-head h2 { margin: 0; font-size: 18px; font-weight: 620; line-height: 1.4; letter-spacing: -.2px; }
 .task-panel-head .quiet, .task-panel > .quiet { font-size: 12px; }
 .task-panel-expand { margin-top: 10px; }
+.task-panel[data-expanded=true] .task-panel-head h2 { font-size: 21px; }
+.task-panel[data-expanded=true] .task-row {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  margin-top: 12px;
+  font-size: 14px;
+  gap: 12px;
+}
+.task-panel[data-expanded=true] .task-row[data-active=true] { border-color: #a9c2f6; }
+.task-panel[data-expanded=true] .task-row header > strong {
+  background: var(--tint);
+  padding: 3px 8px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+.task-panel[data-expanded=true] .task-row > header h3 { font-size: 16px; }
+.task-panel[data-expanded=true] .task-row > details { border-top: 1px solid var(--line); padding-top: 10px; }
+.task-panel[data-expanded=true] .task-row > details ol { line-height: 1.95; padding-left: 24px; }
+.task-panel[data-expanded=true] .task-row > details li::marker { color: var(--accent); }
+.task-panel[data-expanded=true] .task-usage { padding: 10px; border-radius: 9px; background: var(--rail); }
+.task-panel[data-expanded=true] .task-controls:empty { display: none; }
 .task-empty { margin: 0; padding: 26px 0; color: var(--muted); font-size: 13px; text-align: center; }
 
 /* Composer: 16px text, a 67px minimum writing area, tools and a 38px circular send. */

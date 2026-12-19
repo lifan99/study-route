@@ -1,20 +1,44 @@
-/* Organizer: one shared board, a date-based calendar, and focused memory/source pages. */
-.organizer-desk { display: grid; gap: 14px; min-width: 0; }
-.organizer-heading h2 { margin: 0; font-size: clamp(21px, 2.2vw, 24px); font-weight: 620; line-height: 1.35; }
-.organizer-heading .eyebrow { margin: 0 0 3px; color: var(--muted); font-size: 12px; }
-.organizer-desk > .section-tabs { margin-bottom: 0; }
-.organizer-desk > fieldset { margin: 0; padding: 15px 17px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); display: grid; gap: 10px; min-width: 0; }
-.organizer-desk > fieldset > legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
-.organizer-desk > fieldset label { display: grid; gap: 4px; min-width: 0; font-weight: 550; }
-.organizer-desk > fieldset input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), .organizer-desk > fieldset select, .organizer-desk > fieldset textarea { width: 100%; min-width: 0; min-height: 38px; padding: 7px 9px; border: 1px solid #c8cacd; border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
+/* Show existing work first and keep editing alongside it. */
+.organizer-desk { display: grid; gap: 18px; min-width: 0; }
+.organizer-desk > fieldset { display: grid; gap: 14px; min-width: 0; align-items: end; }
+.organizer-desk > fieldset > legend { font-size: 16px; font-weight: 600; }
+.organizer-desk > fieldset label { display: grid; gap: 5px; min-width: 0; font-weight: 550; }
+.organizer-desk > fieldset :is(select, textarea, input:not([type=checkbox])) { width: 100%; }
+.organizer-add { grid-template-columns: minmax(110px, .7fr) minmax(120px, 1fr) minmax(145px, 1.5fr) minmax(105px, 1fr); }
+.organizer-add .entry-title { grid-column: span 2; }
+.organizer-add .entry-note { grid-column: span 2; }
+.organizer-add textarea { min-height: 36px; }
+.organizer-add .primary { justify-self: end; }
+.organizer-desk > .organizer-sources { padding: 0; border: 0; }
+.organizer-sources > legend { float: left; padding: 0; }
+.organizer-sources .memory-manager { margin: 0; padding: 0; border: 0; }
+.memory-manager > p { background: var(--tint); padding: 12px 14px; border-radius: 8px; color: #405580; font-size: 13px; }
+.organizer-sources :is(.organizer-imports, .organizer-refs) { display: grid; gap: 20px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+.organizer-sources .card { display: grid; gap: 13px; }
+.organizer-sources .actions { margin-top: 0; justify-content: flex-start; }
+.organizer-sources details { border-top: 1px solid var(--line); padding: 13px 0 0; }
+.organizer-sources details p { margin: 10px 0; white-space: pre-wrap; }
+.organizer-sources details button { color: var(--accent); }
+.organizer-sources pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--rail); padding: 12px; border-radius: 8px; font-size: 13px; }
+.organizer-sources summary { color: var(--ink); font-size: 14px; }
+.organizer-sources summary::marker { color: var(--accent); }
+.organizer-sources .memory-create { grid-template-columns: 1fr 1fr; }
+.memory-create h3, .memory-create label { grid-column: 1 / -1; }
+.memory-create label:has(select) { grid-column: 1; }
+.memory-create .actions { align-self: end; }
+.entry-kind { justify-self: start; padding: 2px 7px; border-radius: 6px; font-size: 12px; color: #3c5c9c; background: var(--tint); }
+.organizer-column h3::before { content: ''; width: 7px; height: 7px; margin-right: 8px; background: #a7a7a2; border-radius: 50%; }
+.organizer-column:nth-child(2) h3::before { background: var(--accent); }
+.organizer-column .count { margin-left: auto; }
+.organizer-desk > details { border-top: 1px solid var(--line); padding-top: 14px; color: var(--muted); }
 .organizer-board-wrap { display: grid; gap: 12px; min-width: 0; }
 .organizer-board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; align-items: start; min-width: 0; }
-.organizer-column { min-width: 0; display: grid; gap: 8px; padding: 11px; border: 1px solid var(--line); border-radius: 12px; background: #fbfbfc; }
+.organizer-column { min-width: 0; display: grid; gap: 8px; padding: 11px; border: 1px solid var(--line); border-radius: 12px; background: var(--rail); }
 .organizer-column h3 { margin: 0; display: flex; justify-content: space-between; align-items: center; font-size: 13px; }
 .organizer-column .count { color: var(--muted); font-size: 11px; font-weight: 500; }
-.organizer-entry { display: grid; gap: 5px; padding: 9px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); min-width: 0; }
-.organizer-entry strong { font-size: 13px; overflow-wrap: anywhere; }
-.organizer-entry small { color: var(--muted); font-size: 11px; }
+.organizer-entry { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); min-width: 0; }
+.organizer-entry strong { font-size: 14px; overflow-wrap: anywhere; }
+.organizer-entry small { color: var(--muted); font-size: 12px; }
 .organizer-entry p { margin: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .organizer-entry-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .organizer-entry-actions label { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); }
@@ -26,23 +50,29 @@
 .organizer-calendar-controls p { margin: 0; }
 .organizer-calendar-controls label { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 550; }
 .organizer-calendar-controls input { min-height: 36px; padding: 5px 8px; border: 1px solid #c8cacd; border-radius: 8px; }
-.calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
-.calendar-grid > strong { text-align: center; color: var(--muted); font-size: 12px; padding: 4px 0; }
-.calendar-grid > button { min-height: 62px; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 6px 7px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); color: var(--ink); text-align: left; font: inherit; }
-.calendar-grid > button span { font-size: 13px; font-weight: 600; }
-.calendar-grid > button small { color: var(--muted); font-size: 11px; }
-.calendar-grid > button.selected { border-color: #2563eb; background: #eff6ff; box-shadow: inset 0 0 0 1px #2563eb; }
-.calendar-blank { min-height: 62px; }
+.calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.calendar-grid > strong { text-align: center; color: var(--muted); font-size: 13px; padding: 7px 0; background: var(--rail); }
+.calendar-blank, .calendar-grid > button { background: var(--surface); min-height: 74px; }
+.calendar-grid > button { width: 100%; justify-self: stretch; display: flex; flex-direction: column; align-items: start; gap: 4px; padding: 7px; border: 0; border-radius: 0; color: var(--ink); text-align: left; font: inherit; min-width: 0; }
+.calendar-grid > button:focus-visible { outline-offset: -3px; }
+.calendar-grid > button:hover { background: var(--tint); }
+.calendar-grid button span:first-child { display: grid; place-items: center; width: 23px; height: 23px; font-size: 13px; font-weight: 570; }
+.calendar-grid button small { font-size: 11px; color: #315fce; }
+.calendar-grid .calendar-title { width: 100%; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; padding: 2px 5px; background: var(--tint); color: #234996; font-size: 12px; border-radius: 4px; }
+.calendar-grid > button.selected { background: #f7f9ff; box-shadow: inset 0 0 0 1px var(--accent); }
+.calendar-grid > .selected span:first-child { background: var(--accent); border-radius: 50%; color: #fff; }
 .organizer-day { display: grid; gap: 8px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 .organizer-day h3 { margin: 0; font-size: 14px; }
 .organizer-day > p { margin: 0; }
 @media (max-width: 900px) {
-  .organizer-board { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .organizer-board, .organizer-add { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .organizer-sources :is(.organizer-imports, .organizer-refs) { grid-template-columns: minmax(0, 1fr); gap: 14px; }
 }
 @media (max-width: 560px) {
   .organizer-board { grid-template-columns: minmax(0, 1fr); }
-  .organizer-desk > fieldset { padding: 13px 12px; }
-  .calendar-grid { gap: 3px; }
+  .organizer-sources .memory-create { grid-template-columns: minmax(0, 1fr); }
+  .organizer-add label:has(input[type=date]) { grid-column: 1 / -1; }
+  .calendar-grid .calendar-title { display: none; }
   .calendar-grid > button { min-height: 52px; padding: 4px; }
   .calendar-grid > button small { font-size: 10px; }
   .calendar-blank { min-height: 52px; }

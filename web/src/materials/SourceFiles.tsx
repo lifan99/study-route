@@ -1,6 +1,7 @@
 import {useEffect, useRef, useState} from 'react';
 import {message, post, request} from '../api/client';
 import type {Library} from './libraries';
+import {Icon} from '../ui/Icon';
 import {SourceLink} from './SourceLink';
 
 type DocumentRow = {id:string;name:string;relative_directory:string;version:string;pages:number;format:string;full_text_available:number};
@@ -25,6 +26,10 @@ export function SourceFiles({library,localFolders,reload,revision}:{
   const [busy,setBusy]=useState(false);
   const [pending,setPending]=useState<{info:Impact;file?:DocumentRow}>();
   const removing=useRef(false);
+  const confirmation=useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    if(pending) confirmation.current?.scrollIntoView({block:'nearest'});
+  },[pending]);
   useEffect(()=>{
     const controller=new AbortController();
     const options={signal:controller.signal};
@@ -75,14 +80,14 @@ export function SourceFiles({library,localFolders,reload,revision}:{
       reload();
     } finally { removing.current=false; }
   }
-  return <section className="card source-files">
+  return <section className="source-files">
     <h2>{library.name}</h2>
-    {impact&&<p>共用工作区 · {labels(impact)}</p>}
+    {impact&&<p className="muted small">共用工作区 · {labels(impact)}</p>}
     <p className="small muted">同目录下同名文件的内容有变化时自动替换，共用此库的工作区都会更新。若导入失败，原版本继续可用。</p>
     <fieldset disabled={busy||!impact||!!pending} className="source-controls">
       <div className="actions">
-        <label className="upload-control">上传文件<input type="file" aria-label="上传文件" multiple onChange={e=>upload(e.currentTarget)}/></label>
-        <label className="upload-control">上传文件夹<input type="file" aria-label="上传文件夹" {...directoryPicker} multiple onChange={e=>upload(e.currentTarget)}/></label>
+        <label className="upload-control"><Icon name="upload" size={16}/>上传文件<input type="file" aria-label="上传文件" multiple onChange={e=>upload(e.currentTarget)}/></label>
+        <label className="upload-control"><Icon name="folder" size={16}/>上传文件夹<input type="file" aria-label="上传文件夹" {...directoryPicker} multiple onChange={e=>upload(e.currentTarget)}/></label>
         <button onClick={()=>void run(async()=>{await post(root+'/rebuild',{});setNotice('已重建本库索引');})}>重建索引</button>
       </div>
       {localFolders&&<details><summary>关联本机文件夹</summary>
@@ -105,20 +110,22 @@ export function SourceFiles({library,localFolders,reload,revision}:{
         const name=[file.relative_directory,file.name].filter(Boolean).join('/');
         const edition=root+'/files/'+file.id+'/versions/'+file.version;
         return <div key={file.id} className="source-row">
+          <span className="source-file-icon"><Icon name="file" size={19}/></span>
           <div><SourceLink href={edition+'/units/1/view'} title={name}>{name}</SourceLink>
-            <small>{file.pages} 页 · {file.full_text_available?'可检索':'仅可按页查看'} · 版本 {file.version.slice(0,8)}</small></div>
+            <small>{file.pages} 页 · 版本 {file.version.slice(0,8)}</small></div>
+          <span className="source-file-status">{file.full_text_available?'可检索':'仅可按页查看'}</span>
           <button className="quiet" onClick={()=>confirm(file)}>删除文件</button>
         </div>;
       })}
       {!files.length&&impact&&<p className="muted">库里还没有文件。</p>}
       <button className="quiet source-danger" onClick={()=>confirm()}>删除资料库</button>
     </fieldset>
-    {pending&&<div className="source-confirm" role="alertdialog" aria-label="确认删除">
+    {pending&&<div ref={confirmation} className="source-confirm" role="alertdialog" aria-label="确认删除">
       <strong>永久删除「{pending.file?[pending.file.relative_directory,pending.file.name].filter(Boolean).join('/'):library.name}」？</strong>
       <p>涉及 {pending.info.file_count} 份文件。受影响的工作区有{labels(pending.info)}。</p>
       <p>所有受管版本和索引都会删除，没有回收站。外部原件和其他库的副本会保留。再次同步可能重新导入。</p>
       <div className="actions"><button onClick={()=>setPending(undefined)}>取消</button>
-        <button className="source-danger" onClick={()=>void run(remove)}>确认永久删除</button></div>
+        <button className="quiet source-danger" onClick={()=>void run(remove)}>确认永久删除</button></div>
     </div>}
     {busy&&<p role="status">正在处理…</p>}
     {notice&&<p role="status">{notice}</p>}

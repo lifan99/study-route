@@ -13,7 +13,6 @@ export function Overview({ projects, readOnly = false }: { projects: Project[]; 
     <section className="overview-page" aria-label="全部工作区">
       <header className="overview-heading">
         <div>
-          <span className="eyebrow">工作区</span>
           <h1>全部工作区</h1>
           <p>为不同的学习目标保留各自的工作区、资料和对话。</p>
         </div>

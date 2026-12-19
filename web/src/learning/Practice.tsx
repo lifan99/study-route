@@ -61,7 +61,7 @@ export function Practice({
   }
   const [version, setVersion] = useState(0);
   return (
-    <section aria-label="复习练习">
+    <section aria-label="复习练习" className="practice-desk">
       <header className="path-heading">
         <h2>今日复习</h2>
       </header>

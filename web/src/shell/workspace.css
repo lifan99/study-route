@@ -10,10 +10,8 @@
   font-size: 14px;
   line-height: 1.6;
 }
-.workspace-shell :where(button) {
-  font: inherit;
-  color: inherit;
-}
+:where(.workspace-shell button) { font: inherit; }
+.workspace-shell button.primary:disabled { background: #e7edfc; border-color: #e7edfc; color: #546a95; }
 .workspace-rail {
   position: relative;
   z-index: 2;
@@ -331,7 +329,8 @@
 .workspace-menu-empty { padding: 7px 10px; color: var(--muted); font-size: 12px; }
 .workspace-menu-rule { height: 1px; margin: 4px 6px; background: var(--line); }
 .topbar-actions { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.topbar-page { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.topbar-page { display: inline-flex; gap: 12px; align-items: center; color: var(--muted); font-size: 13px; white-space: nowrap; margin-right: auto; }
+.topbar-page svg { color: #aaa9a4; }
 .topbar-return {
   display: inline-flex;
   align-items: center;
@@ -446,7 +445,7 @@
 }
 
 /* All workspaces: one quiet place to choose a learning path. */
-.overview-page { width: min(100%, 980px); margin: 0 auto; }
+.overview-page { width: min(100%, 1210px); margin: 0 auto; }
 .overview-heading {
   display: flex;
   align-items: flex-end;
@@ -454,14 +453,6 @@
   gap: 18px;
   flex-wrap: wrap;
   margin-bottom: 24px;
-}
-.overview-heading .eyebrow {
-  display: block;
-  margin-bottom: 6px;
-  color: #526797;
-  font-size: 11px;
-  font-weight: 550;
-  letter-spacing: .04em;
 }
 .overview-heading h1 {
   margin: 0;
@@ -520,7 +511,7 @@
   font-size: 13px;
   font-weight: 550;
 }
-.overview-page .activity-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.overview-page .activity-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .overview-page .activity {
   display: flex;
   align-items: center;
@@ -606,9 +597,11 @@
 .settings-project-links { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 0 0 15px; font-size: .9rem; }
 .preferences-form { display: grid; gap: 12px; padding: 2px 0 16px; }
 .preferences-fields { border: 0; margin: 0; padding: 0; display: grid; gap: 12px; min-width: 0; }
-.preferences-fields legend { padding: 0; font-size: 13px; font-weight: 600; }
+@media (min-width: 681px) {
+  .preferences-fields { grid-template-columns: 1fr 1fr; gap: 22px; }
+}
 .preferences-fields label { display: grid; gap: 4px; font-weight: 550; min-width: 0; }
-.preferences-fields select { width: 100%; min-height: 38px; padding: 7px 9px; border: 1px solid #c8cacd; border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
+.preferences-fields select { width: 100%; }
 .preferences-fields button { justify-self: start; }
 
 /* The rail is a native dialog: non-modal in the desktop grid, modal on compact screens. */
@@ -666,4 +659,103 @@ dialog.workspace-rail:not([open]) { display: none; }
   .topbar-actions { gap: 6px; }
   .workspace-top .topbar-task,
   .workspace-top .workspace-files > summary { padding-left: 6px; padding-right: 6px; }
+}
+
+/* Shared inner-page controls. Leave the chat composer, dialogs and custom tiles alone. */
+:where(.guided-page, .settings-page, .library-page, .overview-page) {
+  --panel-inset: clamp(14px, 1.65vw, 21px);
+  min-width: 0;
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+:where(.guided-page, .settings-page, .library-page) :where(h1, h2, h3, h4) {
+  line-height: 1.4;
+  font-weight: 630;
+  letter-spacing: -.015em;
+}
+:where(.guided-page, .settings-page, .library-page) h1 { font-size: 26px; font-weight: 665; }
+:where(.guided-page, .settings-page, .library-page) h2 { font-size: 18px; }
+:where(.guided-page, .settings-page, .library-page) h3 { font-size: 15px; }
+:where(.guided-page, .library-page) .card { padding: var(--panel-inset); border-radius: 14px; }
+:where(.guided-page, .library-page, .settings-page) :where(button:not([class])) {
+  padding: 6px 12px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 530;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid #dedfdf;
+  border-radius: 8px;
+  min-height: 34px;
+}
+:where(.guided-page, .library-page, .settings-page) :where(fieldset, form, section) > button:not([class]) { justify-self: start; }
+:where(.guided-page, .library-page, .settings-page) button:not([class]):enabled:hover {
+  border-color: #b8cbfa;
+  background: var(--tint);
+  color: #1d4ed8;
+}
+:where(.guided-page, .library-page, .settings-page) :is(.quiet, .primary) {
+  justify-self: start;
+  min-height: 35px;
+  padding: 6px 13px;
+  font-size: 13px;
+  font-weight: 560;
+  white-space: normal;
+}
+:where(.guided-page, .library-page, .settings-page) :where(input, select, textarea, button) { max-width: 100%; }
+:where(.guided-page, .library-page, .settings-page) :where(input:not([type=checkbox],[type=radio],[type=file]), select, textarea) {
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 10px;
+  background: var(--surface);
+  border: 1px solid #dadbdc;
+  border-radius: 8px;
+  color: var(--ink);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 400;
+}
+:where(.guided-page, .library-page, .settings-page) :where(textarea) { resize: vertical; min-height: 80px; }
+:where(.guided-page, .library-page, .settings-page) :where(input[type=file]) { font-size: 13px; color: var(--muted); }
+:where(.guided-page, .library-page, .settings-page) input::file-selector-button {
+  background: var(--tint);
+  color: #194fbf;
+  border: 1px solid #dce5fa;
+  border-radius: 8px;
+  margin-right: 10px;
+  padding: 7px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+:where(.guided-page, .library-page, .settings-page) :where(fieldset) {
+  min-width: 0;
+  margin: 0;
+  padding: var(--panel-inset);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+:where(.guided-page, .library-page, .settings-page) :where(legend) { padding: 0 5px; font-weight: 600; }
+:where(.guided-page, .library-page, .settings-page) :is(input[type=checkbox], input[type=radio]) {
+  accent-color: var(--accent);
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 3px 0;
+}
+.guided-page label:has(> :is(input[type=checkbox], input[type=radio])) {
+  display: flex;
+  flex-direction: row;
+  gap: 8px;
+  align-items: flex-start;
+  font-weight: 450;
+  line-height: 1.6;
+}
+:where(.guided-page, .library-page) :where(summary) { cursor: pointer; font-size: 13px; font-weight: 550; }
+:where(.guided-page, .library-page) :where(small, .small) { font-size: 12px; }
+:where(.guided-page, .library-page) :where(a:not([class])) { font-size: 13px; text-decoration: none; }
+:where(.guided-page, .library-page) a:not([class]):hover { text-decoration: underline; }
+@media (max-width: 680px) {
+  :where(.guided-page, .settings-page, .library-page) h1 { font-size: 22px; }
+  :where(.guided-page, .library-page, .settings-page) :is(.quiet, .primary, button:not([class])) { min-height: 38px; }
 }

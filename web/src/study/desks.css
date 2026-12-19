@@ -1,53 +1,117 @@
-/* Reading and notebook panes share the same paper-like width and quiet surfaces. */
-.reading-desk, .notebook-pane { display: grid; gap: 14px; min-width: 0; }
-.reading-heading h2, .notebook-heading h2 { margin: 0; font-size: clamp(21px, 2.2vw, 24px); font-weight: 620; line-height: 1.35; }
-.reading-heading .eyebrow, .notebook-heading .eyebrow { margin: 0 0 3px; color: var(--muted); font-size: 12px; }
-.reading-desk > .section-tabs { margin-bottom: 0; }
-.reading-desk fieldset { margin: 0; padding: 16px 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); display: grid; gap: 10px; min-width: 0; }
-.reading-desk fieldset legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
-.reading-desk fieldset label { display: grid; gap: 4px; min-width: 0; font-weight: 550; }
-.reading-desk fieldset input:not([type="checkbox"]):not([type="radio"]), .reading-desk fieldset select, .reading-desk fieldset textarea { width: 100%; min-width: 0; min-height: 38px; padding: 7px 9px; border: 1px solid #c8cacd; border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
-.reading-desk fieldset textarea { min-height: 88px; resize: vertical; }
+/* Reading and note-taking share a paper column and a narrower tools column. */
+.reading-desk, .activity-desk { display: grid; gap: 18px; min-width: 0; }
+.reading-layout, .notebook-pane {
+  display: grid;
+  grid-template-columns: minmax(0, 1.85fr) minmax(280px, 1fr);
+  align-items: start;
+  gap: 20px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  min-width: 0;
+}
+.reading-paper, .reading-notes, .notebook-doc, .notebook-tools {
+  min-width: 0;
+  display: grid;
+  gap: 14px;
+  padding: var(--panel-inset);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+.reading-paper { background: var(--rail); }
+.reading-paper:only-child { grid-column: 1 / -1; }
+.reading-picker { display: grid; grid-template-columns: minmax(0, 1fr) 118px minmax(0, .7fr); gap: 10px; }
+.reading-picker label:only-child { grid-column: 1 / -1; }
+.reading-desk label, .activity-desk > fieldset label {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 550;
+}
+.reading-desk :is(select, input, textarea), .activity-desk :is(select, textarea) { width: 100%; }
+.reading-paper .verbatim {
+  min-height: 200px;
+  padding: clamp(17px, 2.3vw, 32px);
+  background: var(--surface);
+  font-size: 16px;
+  line-height: 1.9;
+  border-radius: 6px;
+  box-shadow: 0 1px 5px #1717170a;
+}
+.reading-actions, .notebook-block-actions { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.reading-actions button:not([class]) { padding: 5px 8px; color: var(--accent); }
+.reading-notes button { justify-self: end; }
+.reading-notes button + label, .reading-notes p { border-top: 1px solid var(--line); padding-top: 14px; }
 .reading-desk audio { width: 100%; }
-.notebook-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px 18px; flex-wrap: wrap; }
-.notebook-heading > p { margin: 0; }
-.notebook-doc { display: grid; gap: 12px; min-width: 0; }
-.notebook-title, .notebook-block label { display: grid; gap: 4px; font-weight: 550; font-size: 14px; }
-.notebook-doc input:not([type="checkbox"]), .notebook-doc textarea { width: 100%; min-width: 0; min-height: 38px; padding: 8px 10px; border: 1px solid #c8cacd; border-radius: 9px; background: var(--surface); color: var(--ink); font: inherit; }
-.notebook-doc textarea { min-height: 90px; resize: vertical; line-height: 1.7; }
-.notebook-blocks { display: grid; gap: 12px; }
-.notebook-block { display: grid; gap: 7px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
-.notebook-block-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.notebook-block-label { color: var(--muted); font-size: 12px; font-weight: 550; }
-.notebook-source { justify-self: start; font-size: 12px; }
-.notebook-doc > label, .notebook-doc > .notebook-block-actions { margin: 0; }
-@media (max-width: 680px) {
-  .reading-desk fieldset { padding: 14px 13px; }
-  .notebook-heading h2, .reading-heading h2 { font-size: 20px; }
+.notebook-heading { grid-column: 1 / -1; display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 16px; }
+.notebook-blocks, .notebook-block { display: grid; gap: 12px; min-width: 0; }
+.notebook-block, .notebook-block-actions { border-top: 1px solid var(--line); padding-top: 14px; }
+.notebook-doc textarea { min-height: 130px; line-height: 1.75; }
+.notebook-block-label { color: var(--muted); font-size: 13px; }
+.notebook-doc .notebook-source { color: var(--accent); }
+.notebook-tools .primary { justify-self: stretch; }
+@media (max-width: 880px) {
+  .reading-layout, .notebook-pane { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .reading-paper .verbatim { min-height: 115px; }
+}
+@media (max-width: 560px) {
+  .reading-picker { grid-template-columns: 1fr 1fr; }
+  .reading-picker label:first-child { grid-column: 1 / -1; }
 }
 
-/* Activity catalog and the works layout keep the same controls while changing their order. */
-.activity-desk { display: grid; gap: 14px; min-width: 0; }
-.activity-heading h2 { margin: 0; font-size: clamp(21px, 2.2vw, 24px); font-weight: 620; line-height: 1.35; }
-.activity-heading .eyebrow { margin: 0 0 3px; color: var(--muted); font-size: 12px; }
-.activity-desk > .section-tabs { margin-bottom: 0; }
-.activity-desk > fieldset { margin: 0; padding: 15px 17px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); display: grid; gap: 10px; min-width: 0; }
-.activity-desk > fieldset legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
-.activity-desk > fieldset label { display: grid; gap: 4px; min-width: 0; font-weight: 550; }
-.activity-desk > fieldset input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), .activity-desk > fieldset select, .activity-desk > fieldset textarea { width: 100%; min-width: 0; min-height: 38px; padding: 7px 9px; border: 1px solid #c8cacd; border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
-.activity-desk > fieldset textarea { min-height: 76px; }
-.activity-catalog { margin: 0; padding: 0; border: 0; display: grid; gap: 9px; }
-.activity-catalog > legend { padding: 0; font-size: 13px; font-weight: 600; }
-.activity-catalog-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.activity-catalog-grid button { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--ink); text-align: left; font: inherit; }
-.activity-catalog-grid button strong { font-size: 13px; font-weight: 600; }
-.activity-catalog-grid button small { color: var(--muted); font-size: 11px; }
-.activity-catalog-grid button[aria-pressed="true"] { border-color: #2563eb; background: #eff6ff; box-shadow: inset 0 0 0 1px #2563eb; }
-.activity-catalog-grid button:disabled { opacity: .55; }
-.activity-desk.works-mode .activity-saved { order: 1; }
-.activity-desk.works-mode .activity-create { order: 2; }
-.activity-desk.works-mode .activity-create > legend::after { content: ' · 新建'; color: var(--muted); font-weight: 400; }
-@media (max-width: 680px) {
+/* Activity type tiles and saved work share icons and compact status labels. */
+.activity-desk > fieldset {
+  display: grid;
+  gap: 13px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+}
+.activity-desk > fieldset > legend { float: left; font-weight: 630; font-size: 18px; padding: 0; }
+.activity-create + .activity-saved { border-top: 1px solid var(--line); padding-top: 18px; }
+.activity-create > fieldset:not(.activity-catalog) { display: flex; gap: 10px 18px; flex-wrap: wrap; padding: 12px 16px; }
+.activity-create > fieldset:not(.activity-catalog) legend { font-size: 13px; }
+.activity-create > p { font-size: 13px; color: var(--muted); }
+.activity-create > .primary { justify-self: end; }
+.activity-catalog { padding: 0; border: 0; display: grid; gap: 14px; }
+.activity-catalog-grid { display: grid; gap: 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.activity-catalog-grid button, .works-list button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 17px 15px;
+  background: var(--surface);
+  text-align: left;
+  justify-self: stretch;
+  font-weight: 400;
+}
+.activity-catalog-grid button { min-height: 94px; border: 1px solid var(--line); border-radius: 14px; }
+.activity-catalog-grid button:disabled { opacity: 1; color: #74746e; background: #fafafa; }
+.activity-catalog-grid button:disabled .activity-glyph { opacity: .75; }
+.activity-catalog-grid button > svg { color: var(--accent); margin-left: auto; }
+.activity-catalog-grid button[aria-pressed=true] { border-color: #7da2fe; background: #f6f8ff; box-shadow: inset 0 0 0 1px #7da2fe; }
+.activity-catalog-grid strong, .works-list strong { display: block; font-size: 15px; font-weight: 600; }
+.activity-catalog-grid small, .works-list small { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; }
+.activity-glyph { display: grid; place-items: center; width: 48px; height: 48px; flex: none; border-radius: 12px; background: #ecf2ff; color: #315fce; }
+.activity-glyph:is([data-kind=solve], [data-kind=research]) { background: #f2eeff; color: #7754c6; }
+.activity-glyph:is([data-kind=book], [data-kind=audio]) { background: #fff2e5; color: #bb6320; }
+.activity-catalog .activity-picker { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.activity-picker select { width: auto; min-width: 142px; }
+.works-list { list-style: none; padding: 0; border: 1px solid var(--line); border-radius: 14px; }
+.works-list li + li { border-top: 1px solid var(--line); }
+.works-list button { width: 100%; border: 0; border-radius: 13px; }
+.works-list .activity-glyph { width: 38px; height: 38px; }
+.work-status { margin-left: auto; flex: none; font-size: 12px; background: var(--tint); color: #31568c; border-radius: 6px; padding: 2px 6px; }
+.work-open { color: var(--accent); flex: none; }
+@media (max-width: 880px) {
   .activity-catalog-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .activity-desk > fieldset { padding: 13px 12px; }
+}
+@media (max-width: 560px) {
+  .activity-catalog-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .activity-catalog-grid button { min-height: 68px; padding: 10px 12px; }
+  .activity-glyph { width: 38px; height: 38px; }
+  .activity-catalog-grid strong { font-size: 14px; }
+  .works-list button { padding: 12px 9px; gap: 7px; }
 }

@@ -111,49 +111,63 @@ export function OrganizerSources({tab, board, base, act, readOnly = false, busy 
         {board.memories.map(record => <MemoryRow key={record.id + ':' + record.version}
           record={record} base={base} act={act} />)}
       </ul>
-      <h3>添加记忆</h3>
-      <label>来源<input value={memorySource} maxLength={160} placeholder="记忆默认为本人"
-        onChange={e => setMemorySource(e.target.value)} /></label>
-      <label>内容<textarea value={memoryText} maxLength={4000} onChange={e => setMemoryText(e.target.value)} /></label>
-      <MemoryScope scope={memoryScope} change={setMemoryScope} creating />
-      <div className="actions">
-        <button className="primary" disabled={!memoryText.trim()} onClick={() => void act(remember)}>保存为待启用记忆</button>
+      <div className="memory-create card">
+        <h3>添加记忆</h3>
+        <label>来源<input value={memorySource} maxLength={160} placeholder="记忆默认为本人"
+          onChange={e => setMemorySource(e.target.value)} /></label>
+        <label>内容<textarea value={memoryText} maxLength={4000} onChange={e => setMemoryText(e.target.value)} /></label>
+        <MemoryScope scope={memoryScope} change={setMemoryScope} creating />
+        <div className="actions">
+          <button className="primary" disabled={!memoryText.trim()} onClick={() => void act(remember)}>保存为待启用记忆</button>
+        </div>
       </div>
     </section>}
     {tab === 'imports' && <section className="organizer-imports" aria-label="导入对话与续聊">
-      <h3>导入对话</h3>
-      <p className="muted small">先保存一段对话，再选择是否带着本轮记忆继续提问。原文只在展开时显示。</p>
-      <label>来源<input value={importSource} maxLength={160} placeholder="导入对话时必填"
-        onChange={e => setImportSource(e.target.value)} /></label>
-      <label>内容<textarea value={importText} maxLength={4000} onChange={e => setImportText(e.target.value)} /></label>
-      <div className="actions">
-        <button className="primary" disabled={!importText.trim() || !importSource.trim()}
-          onClick={() => void act(importDialog)}>导入对话</button>
+      <div className="card">
+        <h3>导入对话</h3>
+        <p className="muted small">先保存一段对话，再选择是否带着本轮记忆继续提问。原文只在展开时显示。</p>
+        <label>来源<input value={importSource} maxLength={160} placeholder="导入对话时必填"
+          onChange={e => setImportSource(e.target.value)} /></label>
+        <label>内容<textarea value={importText} maxLength={4000} onChange={e => setImportText(e.target.value)} /></label>
+        <div className="actions">
+          <button className="primary" disabled={!importText.trim() || !importSource.trim()}
+            onClick={() => void act(importDialog)}>导入对话</button>
+        </div>
       </div>
-      <label>续聊问题<input value={prompt} onChange={e => setPrompt(e.target.value)} /></label>
-      {!!board.imports.length && <label className="settings-checkbox">
-        <input type="checkbox" checked={memory} onChange={e => setMemory(e.target.checked)} />续聊时允许使用记忆
-      </label>}
-      {board.imports.map(i => <details key={i.id}><summary>{i.source}</summary><p>{i.text}</p>
-        <button disabled={!prompt.trim()} onClick={() => void act(() => continueWith(i.id))}>用这份对话续聊</button>
-      </details>)}
+      <div className="card">
+        <h3>选择对话继续聊</h3>
+        <label>续聊问题<input value={prompt} onChange={e => setPrompt(e.target.value)} /></label>
+        {!!board.imports.length && <label className="settings-checkbox">
+          <input type="checkbox" checked={memory} onChange={e => setMemory(e.target.checked)} />续聊时允许使用记忆
+        </label>}
+        {board.imports.map(i => <details key={i.id}><summary>{i.source}</summary><p>{i.text}</p>
+          <button disabled={!prompt.trim()} onClick={() => void act(() => continueWith(i.id))}>用这份对话续聊</button>
+        </details>)}
+        {!board.imports.length && <p className="muted small">还没有可续聊的对话。</p>}
+      </div>
     </section>}
     {tab === 'refs' && <section className="organizer-refs" aria-label="参考文献">
-      <h3>参考文献</h3>
-      <p className="muted small">只接受来源库名称和不超过 512 KiB 的 CSL-JSON 文件。</p>
-      <label>来源库名称<input value={referenceSource} onChange={e => setReferenceSource(e.target.value)} maxLength={160} /></label>
-      <label>导入 CSL-JSON 文件<input type="file" accept=".json,application/json" disabled={!referenceSource.trim()} onChange={e => {
-        const file = e.target.files?.[0];
-        e.target.value = '';
-        if (file) void act(async () => {
-          if (file.size > 512 * 1024) throw new Error('文件超过 512 KiB');
-          const form = new FormData();
-          form.append('file', file);
-          await request(base + '/references?source=' + encodeURIComponent(referenceSource), {method:'POST', body:form});
-        });
-      }} /></label>
-      {board.references.map(r => <details key={r.id}><summary>{r.item.title}</summary>
-        <p>来源库 {r.source}</p><pre>{r.original_json}</pre></details>)}
+      <div className="card">
+        <h3>导入文献</h3>
+        <p className="muted small">只接受来源库名称和不超过 512 KiB 的 CSL-JSON 文件。</p>
+        <label>来源库名称<input value={referenceSource} onChange={e => setReferenceSource(e.target.value)} maxLength={160} /></label>
+        <label>导入 CSL-JSON 文件<input type="file" accept=".json,application/json" disabled={!referenceSource.trim()} onChange={e => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (file) void act(async () => {
+            if (file.size > 512 * 1024) throw new Error('文件超过 512 KiB');
+            const form = new FormData();
+            form.append('file', file);
+            await request(base + '/references?source=' + encodeURIComponent(referenceSource), {method:'POST', body:form});
+          });
+        }} /></label>
+      </div>
+      <div className="card">
+        <h3>已导入文献</h3>
+        {!board.references.length && <p className="muted small">还没有导入文献。</p>}
+        {board.references.map(r => <details key={r.id}><summary>{r.item.title}</summary>
+          <p>来源库 {r.source}</p><pre>{r.original_json}</pre></details>)}
+      </div>
     </section>}
   </fieldset>;
 }

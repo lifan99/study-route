@@ -403,114 +403,116 @@ export function QuizPractice({
     });
   }
   return (
-    <section aria-label="题库与组卷">
+    <section aria-label="题库与组卷" className="quiz-desk">
       <h2>题库与组卷</h2>
-      <fieldset disabled={busy || !objective}>
-        <legend>导入所选知识点</legend>
-        <label>
-          题表（CSV、TSV、制表文本、XLSX）
-          <input type="file" accept=".csv,.tsv,.txt,.xlsx" onChange={e => void previewFile(e.target.files?.[0])}/>
-        </label>
-        <p>必填列 prompt、question_type。选项、答案和标签分别填在 options、answers、tags 列，多项用 | 分隔。</p>
-        {staged?.goal === objective && <>
-          <ol>{staged.batch.cards.map((card,i) =>
-            <li key={i}>{card.prompt} · {card.question_type}</li>)}</ol>
-          <button onClick={() => void confirmFile(staged.batch)}>确认导入</button>
-        </>}
-        <button onClick={() => void bankAction(async () => {
-          setRecall(await request(bankUrl + '/recall'));
-        })}>查看逐题复习日期</button>
-        {recall?.length === 0 && <p>暂无已评分的作答</p>}
-        {recall?.map(r => {
-          const paper = papers.find(p => p.questions.some(c => c.question_id === r.question_id));
-          const card = paper?.questions.find(c => c.question_id === r.question_id);
-          return paper && card && <button key={r.question_id} onClick={() => selectPaper(paper.id, r.question_id)}>
-            {new Date(r.due * 1000).toLocaleDateString()} · {card.prompt}
-          </button>;
-        })}
-      </fieldset>
-      <form className="card" onSubmit={generate}>
-        <fieldset disabled={busy}>
-          <legend>组卷</legend>
-          <label>
-            知识点
-            <select value={objective} onChange={(e) => {setObjective(e.target.value);setRecall(null);setStaged(null);}}>
-              {objectives.map((o) => (
-                <option key={o.id} value={o.id}>
-                  {o.goal}
-                </option>
-              ))}
-            </select>
-          </label>
-          <fieldset>
-            <legend>出题材料</legend>
-            {materials.map((m) => (
-              <label key={m.id}>
-                <input
-                  type="checkbox"
-                  checked={sources.includes(m.id)}
-                  onChange={(e) =>
-                    setSources(
-                      e.target.checked ? [...sources, m.id] : sources.filter((id) => id !== m.id),
-                    )
-                  }
-                />
-                {m.name}
-              </label>
-            ))}
-          </fieldset>
-          <fieldset>
-            <legend>题型</legend>
-            {kinds.map((k) => (
-              <label key={k}>
-                <input
-                  type="checkbox"
-                  checked={types.includes(k)}
-                  onChange={(e) =>
-                    setTypes(e.target.checked ? [...types, k] : types.filter((kind) => kind !== k))
-                  }
-                />
-                {labels[k]}
-              </label>
-            ))}
-          </fieldset>
-          <label>
-            题量
-            <input
-              type="number"
-              value={count}
-              min={1}
-              max={24}
-              onChange={(e) => setCount(Number(e.target.value))}
-            />
-          </label>
-          <label>
-            难度
-            <select
-              value={difficulty}
-              onChange={(e) => setDifficulty(e.target.value as typeof difficulty)}
-            >
-              <option value="easy">基础</option>
-              <option value="medium">适中</option>
-              <option value="hard">进阶</option>
-            </select>
-          </label>
-          <label>
-            仿题模板
-            <select value={template} onChange={(e) => setTemplate(e.target.value)}>
-              <option value="">普通组卷</option>
+      <div className="quiz-builder">
+        <form className="quiz-options" onSubmit={generate}>
+          <fieldset disabled={busy}>
+            <legend>组卷</legend>
+            <label>
+              知识点
+              <select value={objective} onChange={(e) => {setObjective(e.target.value);setRecall(null);setStaged(null);}}>
+                {objectives.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.goal}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <fieldset>
+              <legend>出题材料</legend>
               {materials.map((m) => (
-                <option key={m.id} value={m.id}>
+                <label key={m.id}>
+                  <input
+                    type="checkbox"
+                    checked={sources.includes(m.id)}
+                    onChange={(e) =>
+                      setSources(
+                        e.target.checked ? [...sources, m.id] : sources.filter((id) => id !== m.id),
+                      )
+                    }
+                  />
                   {m.name}
-                </option>
+                </label>
               ))}
-            </select>
+            </fieldset>
+            <fieldset>
+              <legend>题型</legend>
+              {kinds.map((k) => (
+                <label key={k}>
+                  <input
+                    type="checkbox"
+                    checked={types.includes(k)}
+                    onChange={(e) =>
+                      setTypes(e.target.checked ? [...types, k] : types.filter((kind) => kind !== k))
+                    }
+                  />
+                  {labels[k]}
+                </label>
+              ))}
+            </fieldset>
+            <label className="quiz-size">
+              题量
+              <input
+                type="number"
+                value={count}
+                min={1}
+                max={24}
+                onChange={(e) => setCount(Number(e.target.value))}
+              />
+            </label>
+            <label className="quiz-difficulty">
+              难度
+              <select
+                value={difficulty}
+                onChange={(e) => setDifficulty(e.target.value as typeof difficulty)}
+              >
+                <option value="easy">基础</option>
+                <option value="medium">适中</option>
+                <option value="hard">进阶</option>
+              </select>
+            </label>
+            <label>
+              仿题模板
+              <select value={template} onChange={(e) => setTemplate(e.target.value)}>
+                <option value="">普通组卷</option>
+                {materials.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button className="primary" disabled={!objective || !sources.length || !types.length || count < 1}>
+              {busy ? '正在组卷…' : '生成并保存题组'}
+            </button>
+          </fieldset>
+        </form>
+        <fieldset disabled={busy || !objective}>
+          <legend>导入所选知识点</legend>
+          <label>
+            题表（CSV、TSV、制表文本、XLSX）
+            <input type="file" accept=".csv,.tsv,.txt,.xlsx" onChange={e => void previewFile(e.target.files?.[0])}/>
           </label>
-          <button disabled={!objective || !sources.length || !types.length || count < 1}>
-            {busy ? '正在组卷…' : '生成并保存题组'}
-          </button>
+          <p>必填列 prompt、question_type。选项、答案和标签分别填在 options、answers、tags 列，多项用 | 分隔。</p>
+          {staged?.goal === objective && <>
+            <ol>{staged.batch.cards.map((card,i) =>
+              <li key={i}>{card.prompt} · {card.question_type}</li>)}</ol>
+            <button onClick={() => void confirmFile(staged.batch)}>确认导入</button>
+          </>}
+          <button onClick={() => void bankAction(async () => {
+            setRecall(await request(bankUrl + '/recall'));
+          })}>查看逐题复习日期</button>
+          {recall?.length === 0 && <p>暂无已评分的作答</p>}
+          {recall?.map(r => {
+            const paper = papers.find(p => p.questions.some(c => c.question_id === r.question_id));
+            const card = paper?.questions.find(c => c.question_id === r.question_id);
+            return paper && card && <button key={r.question_id} onClick={() => selectPaper(paper.id, r.question_id)}>
+              {new Date(r.due * 1000).toLocaleDateString()} · {card.prompt}
+            </button>;
+          })}
         </fieldset>
-      </form>
+      </div>
       {error && <p role="alert">{error}</p>}
       <label>
         已保存题组

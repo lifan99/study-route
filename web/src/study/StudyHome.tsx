@@ -152,13 +152,13 @@ export function StudyHome({project, modelStatus, origin, path, handoff}: {projec
     setReceipt(null); setActivity(null); setHome(null); setGeneration(n => n + 1);
   }
   if (receipt) return <section className="guided-page">
-    <header className="learning-heading"><div><p className="eyebrow">学习</p><h1>引导学习</h1></div></header>
+    <header className="learning-heading"><h1>引导学习</h1></header>
     {learningNav}
     <button className="quiet learning-back" onClick={homeAgain}>回学习首页</button>
     <StudyReceipt endpoint={base} id={receipt} />
   </section>;
   if (activity) return <section className="guided-page">
-    <header className="learning-heading"><div><p className="eyebrow">学习</p><h1>引导学习</h1></div></header>
+    <header className="learning-heading"><h1>引导学习</h1></header>
     {learningNav}
     <button className="quiet learning-back" onClick={homeAgain}>回学习首页</button>
     {activity.paper ? <AnswerCard endpoint={base} paper={activity.paper} card={activity.card}
@@ -169,50 +169,62 @@ export function StudyHome({project, modelStatus, origin, path, handoff}: {projec
   </section>;
   return <section className="guided-page">
     <header className="learning-heading">
-      <div><p className="eyebrow">学习</p><h1>引导学习</h1></div>
+      <h1>引导学习</h1>
       {origin?.topic && <p className="learning-origin">来自聊天的主题 · {origin.topic}</p>}
     </header>
     {learningNav}
     {error && <p role="alert">{error} <button onClick={() => setGeneration(n => n + 1)}>刷新</button></p>}
     {!home ? error ? ((path || handoff) && <a href={studyLink(project.id, 'learn', origin)}>返回默认路径重新选择</a>) : <p role="status">正在读取路径…</p> : <>
-      {handoff ? <p>学习路径 · {home.paths[0]?.name}</p> : home.paths.length > 0 ? <label>学习路径<select value={home.path_id || ''} disabled={busy}
-        onChange={e => { window.location.hash = studyLink(project.id, 'learn', origin, {pathId: e.target.value}); }}>
-        {home.paths.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-      </select></label> : <p>这个项目还没有学习路径。</p>}
-      <article className="card learning-home-card"><h2>{home.next?.goal || '暂无待学知识点'}</h2>
-        {!handoff && <p>上次结果 · {home.last ? [home.last.prompt, results[home.last.score || ''], results[home.last.status || '']]
-          .filter(Boolean).join(' · ') : '还没有正式作答'}</p>}
-        {home.last && <details key={home.last.id}>
-          <summary>回看上次作答</summary>
-          <section aria-label="原作答和反馈" className="record-detail">
-            <h3>当时的问题</h3>
-            <p>{home.last.prompt}</p>
-            {Object.entries(home.last.options ?? {}).map(([key, value]) => <p key={key}>{key} · {value}</p>)}
-            <h3>我的原话</h3>
-            <p className="verbatim">{home.last.answer}</p>
-            {home.last.feedback && <>
-              <h3>作答后的回复</h3>
-              <p className="verbatim">{home.last.feedback}</p>
-            </>}
-            {home.last.feedback_protected && <p className="model-note">这条回复可能含关键提示，请在答题页按需查看。</p>}
+      <div className="learning-resume">
+        <article className="card learning-home-card">
+          <h2>{home.next?.goal || '暂无待学知识点'}</h2>
+          {home.next && <p>下一步 · {reasons[home.next.reason] || '查看学习路径'}</p>}
+          {home.next?.card && <p className="learning-prompt">{home.next.card.prompt}</p>}
+          {home.next?.card && materials.length > 0 && <fieldset disabled={busy}><legend>这次学习使用的材料</legend>
+            {materials.map(m => <label key={m.id} className="learning-material-choice"><input type="checkbox" checked={selectedEditions[m.id] === m.version}
+              onChange={e => { const next = {...selectedEditions}; if (e.target.checked) next[m.id] = m.version;
+                else delete next[m.id]; chooseMaterials(next); }} /><span className="learning-material-text"><span>{m.name}</span><span className="learning-material-sep" aria-hidden="true"> · </span><code className="learning-material-version">{m.version}</code></span></label>)}
+          </fieldset>}
+          {unavailable && <p className="model-note">原选材有更新或已不可用。请勾选要使用的版本，或
+            <button type="button" className="inline-button" disabled={busy}
+              onClick={() => chooseMaterials(Object.fromEntries(currentSelection.map(m => [m.id, m.version])))}>
+              清除不可用的原选材
+            </button>
+          </p>}
+          <div className="learning-actions">
+            {home.next?.card && <button className="primary" disabled={busy} onClick={() => void resume()}>{handoff ? home.next.reason === 'new_round' ? '开始这一轮' : '继续原待答题' : '继续上次'}</button>}
+            {handoff ? <a href={studyLink(project.id, 'learn', origin)}>重新选择学习目标</a> : <a href={studyLink(project.id, 'path', origin, {create: true})}>新建学习</a>}
+          </div>
+        </article>
+        <div className="learning-history">
+          <section className="card">
+            {handoff ? <p>学习路径 · {home.paths[0]?.name}</p> : home.paths.length > 0 ? <label>学习路径<select value={home.path_id || ''} disabled={busy}
+              onChange={e => { window.location.hash = studyLink(project.id, 'learn', origin, {pathId: e.target.value}); }}>
+              {home.paths.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select></label> : <p>这个项目还没有学习路径。</p>}
           </section>
-        </details>}
-        {home.next && <p>下一步 · {reasons[home.next.reason] || '查看学习路径'}</p>}
-        {home.next?.card && <p>{home.next.card.prompt}</p>}
-        {home.next?.card && materials.length > 0 && <fieldset disabled={busy}><legend>这次学习使用的材料</legend>
-          {materials.map(m => <label key={m.id} className="learning-material-choice"><input type="checkbox" checked={selectedEditions[m.id] === m.version}
-            onChange={e => { const next = {...selectedEditions}; if (e.target.checked) next[m.id] = m.version;
-              else delete next[m.id]; chooseMaterials(next); }} /><span className="learning-material-text"><span>{m.name}</span><span className="learning-material-sep" aria-hidden="true"> · </span><code className="learning-material-version">{m.version}</code></span></label>)}
-        </fieldset>}
-        {unavailable && <p className="model-note">原选材有更新或已不可用。请勾选要使用的版本，或
-          <button type="button" className="inline-button" disabled={busy}
-            onClick={() => chooseMaterials(Object.fromEntries(currentSelection.map(m => [m.id, m.version])))}>
-            清除不可用的原选材
-          </button>
-        </p>}
-        {home.next?.card && <button className="primary" disabled={busy} onClick={() => void resume()}>{handoff ? home.next.reason === 'new_round' ? '开始这一轮' : '继续原待答题' : '继续上次'}</button>}
-        {handoff ? <a href={studyLink(project.id, 'learn', origin)}>重新选择学习目标</a> : <a href={studyLink(project.id, 'path', origin, {create: true})}>新建学习</a>}
-      </article>
+          {!handoff && <section className="card">
+            <h3>上次结果</h3>
+            <p>{home.last ? [home.last.prompt, results[home.last.score || ''], results[home.last.status || '']]
+              .filter(Boolean).join(' · ') : '还没有正式作答'}</p>
+            {home.last && <details key={home.last.id}>
+              <summary>回看上次作答</summary>
+              <section aria-label="原作答和反馈" className="record-detail">
+                <h3>当时的问题</h3>
+                <p>{home.last.prompt}</p>
+                {Object.entries(home.last.options ?? {}).map(([key, value]) => <p key={key}>{key} · {value}</p>)}
+                <h3>我的原话</h3>
+                <p className="verbatim">{home.last.answer}</p>
+                {home.last.feedback && <>
+                  <h3>作答后的回复</h3>
+                  <p className="verbatim">{home.last.feedback}</p>
+                </>}
+                {home.last.feedback_protected && <p className="model-note">这条回复可能含关键提示，请在答题页按需查看。</p>}
+              </section>
+            </details>}
+          </section>}
+        </div>
+      </div>
     </>}
   </section>;
 }

@@ -293,7 +293,7 @@ export function ReadingDesk({
     ))}
     {!historical && <>
       <button onClick={() => setNote({...note, blocks:[...note.blocks, {text:''}]})}>添加笔记块</button>
-      <button disabled={!note.title.trim()}
+      <button className="primary" disabled={!note.title.trim()}
         onClick={() => void act(async () => savePage(note.id
           ? await jsonPut<Page>(endpoint + '/notes/' + note.id, note)
           : await post<Page>(endpoint + '/notes', note)))}>
@@ -306,105 +306,79 @@ export function ReadingDesk({
   </>;
   return (
     <section className="reading-desk">
-      <header className="reading-heading">
-        <div><p className="eyebrow">阅读与笔记</p><h2>阅读与笔记</h2></div>
-      </header>
+      <h1>阅读与笔记</h1>
       <SectionTabs label="阅读与笔记分区" current={notebook ? notebookHref : readingHref} items={[
         {label:'阅读材料', href:readingHref},
         {label:'笔记本', href:notebookHref},
       ]} />
       {error && <p role="alert">{error}</p>}
       {!notebook && (
-      <fieldset disabled={busy}>
-        <legend>阅读材料</legend>
-        <label>
-          阅读材料
-          <select
-            value={place ? place.material_id + '.' + place.version : ''}
-            onChange={(e) => {
-              const m = materials.find((x) => x.id + '.' + x.version === e.target.value);
-              if (m) void choose({ material_id: m.id, version: m.version, unit: 1 });
-            }}
-          >
-            <option value="">选择材料</option>
-            {materials.map((m) => (
-              <option key={m.id} value={m.id + '.' + m.version}>
-                {m.name}
-              </option>
-            ))}
-            {place &&
-              !materials.some((m) => m.id === place.material_id && m.version === place.version) && (
-                <option value={place.material_id + '.' + place.version}>已保存的历史版本</option>
-              )}
-          </select>
-        </label>
-        {place?.passage_id && (
-          <>
+      <fieldset className="reading-layout" disabled={busy} aria-label="原文与批注">
+        <section className="reading-paper">
+          <div className="reading-picker">
             <label>
-              就此选段提问
-              <input value={question} onChange={(e) => setQuestion(e.target.value)} />
-            </label>
-            <button
-              disabled={!question.trim()}
-              onClick={() => void act(async () => {
-                const signal = view.current;
-                const job = await repeatablePost<{ run_id: string }>(endpoint + '/runs/activity', {
-                  activity: 'chat',
-                  prompt: question,
-                  objective_id: objective,
-                  session_id: session,
-                  material_ids: [place.material_id],
-                  editions: { [place.material_id]: place.version },
-                  source: place,
-                });
-                if (rememberActivity(projectId, { id: job.run_id }, signal))
-                  window.location.hash = projectLink(projectId, 'activities');
-              })}
-            >
-              创建选段问答
-            </button>
-          </>
-        )}
-        {place && (
-          <>
-            <label>
-              页或结构单元
-              <input
-                aria-label="页或结构单元"
-                type="number"
-                key={place.material_id + place.unit}
-                defaultValue={place.unit}
-                min={1}
-                onBlur={(e) => {
-                  const unit = Number(e.target.value);
-                  if (unit >= 1 && unit !== place.unit)
-                    void choose({ ...place, unit, passage_id: undefined });
-                }}
-              />
-            </label>
-            <label>
-              选段
+              阅读材料
               <select
-                value={place.passage_id || ''}
-                onChange={(e) => void choose({ ...place, passage_id: e.target.value })}
+                value={place ? place.material_id + '.' + place.version : ''}
+                onChange={(e) => {
+                  const m = materials.find((x) => x.id + '.' + x.version === e.target.value);
+                  if (m) void choose({ material_id: m.id, version: m.version, unit: 1 });
+                }}
               >
-                {page?.blocks.map((b, i) => (
-                  <option key={b.id} value={b.id}>
-                    {b.locator?.label || '第 ' + (i + 1) + ' 段'}
+                <option value="">选择材料</option>
+                {materials.map((m) => (
+                  <option key={m.id} value={m.id + '.' + m.version}>
+                    {m.name}
                   </option>
                 ))}
+                {place &&
+                  !materials.some((m) => m.id === place.material_id && m.version === place.version) && (
+                    <option value={place.material_id + '.' + place.version}>已保存的历史版本</option>
+                  )}
               </select>
             </label>
-            {shown && (
-              <ShownPassage
-                key={shown.id || shown.block.id}
-                endpoint={endpoint}
-                id={shown.id}
-                text={shown.block.text}
-                delivered={!!shown.id && deliveredShown.current.has(shown.id)}
-                onDelivered={() => { if (shown.id) deliveredShown.current.add(shown.id); }}
-              />
-            )}
+            {place && <>
+              <label>
+                页或结构单元
+                <input
+                  aria-label="页或结构单元"
+                  type="number"
+                  key={place.material_id + place.unit}
+                  defaultValue={place.unit}
+                  min={1}
+                  onBlur={(e) => {
+                    const unit = Number(e.target.value);
+                    if (unit >= 1 && unit !== place.unit)
+                      void choose({ ...place, unit, passage_id: undefined });
+                  }}
+                />
+              </label>
+              <label>
+                选段
+                <select
+                  value={place.passage_id || ''}
+                  onChange={(e) => void choose({ ...place, passage_id: e.target.value })}
+                >
+                  {page?.blocks.map((b, i) => (
+                    <option key={b.id} value={b.id}>
+                      {b.locator?.label || '第 ' + (i + 1) + ' 段'}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </>}
+          </div>
+          {place && shown && (
+            <ShownPassage
+              key={shown.id || shown.block.id}
+              endpoint={endpoint}
+              id={shown.id}
+              text={shown.block.text}
+              delivered={!!shown.id && deliveredShown.current.has(shown.id)}
+              onDelivered={() => { if (shown.id) deliveredShown.current.add(shown.id); }}
+            />
+          )}
+          {place && <div className="reading-actions">
             <a href={original(projectId, place)} target="_blank" rel="noreferrer">
               打开此版原文
             </a>
@@ -430,6 +404,37 @@ export function ReadingDesk({
                 按选段练习
               </button>
             )}
+          </div>}
+        </section>
+        {(place || relocation || annotations.length > 0) && <section className="reading-notes">
+          {place && <>
+            {place.passage_id && (
+              <>
+                <label>
+                  就此选段提问
+                  <input value={question} onChange={(e) => setQuestion(e.target.value)} />
+                </label>
+                <button className="primary"
+                  disabled={!question.trim()}
+                  onClick={() => void act(async () => {
+                    const signal = view.current;
+                    const job = await repeatablePost<{ run_id: string }>(endpoint + '/runs/activity', {
+                      activity: 'chat',
+                      prompt: question,
+                      objective_id: objective,
+                      session_id: session,
+                      material_ids: [place.material_id],
+                      editions: { [place.material_id]: place.version },
+                      source: place,
+                    });
+                    if (rememberActivity(projectId, { id: job.run_id }, signal))
+                      window.location.hash = projectLink(projectId, 'activities');
+                  })}
+                >
+                  创建选段问答
+                </button>
+              </>
+          )}
             <label>
               批注
               <textarea value={margin} onChange={(e) => setMargin(e.target.value)} />
@@ -449,19 +454,19 @@ export function ReadingDesk({
             >
               保存批注
             </button>
-          </>
-        )}
-        {relocation && <p role="status">{relocation}</p>}
-        {annotations.map((a) => (
-          <p key={a.id}>
-            <button onClick={() => void choose(a.source)}>回到批注位置</button> {a.text}
-            <button onClick={()=>void act(async()=>{
-              const result=await post<{source:Pointer;status:'located'|'ambiguous'|'missing'}>(endpoint+'/annotations/'+a.id+'/relocate',{});
-              setAnnotations(annotations.map(item=>item.id===a.id?{...item,source:result.source}:item));
-              setRelocation({located:'已定位到当前版',ambiguous:'多处匹配，保留原版',missing:'未找到引句，保留原版'}[result.status]);
-            })}>核对新版位置</button>
-          </p>
-        ))}
+          </>}
+          {relocation && <p role="status">{relocation}</p>}
+          {annotations.map((a) => (
+            <p key={a.id}>
+              <button onClick={() => void choose(a.source)}>回到批注位置</button> {a.text}
+              <button onClick={()=>void act(async()=>{
+                const result=await post<{source:Pointer;status:'located'|'ambiguous'|'missing'}>(endpoint+'/annotations/'+a.id+'/relocate',{});
+                setAnnotations(annotations.map(item=>item.id===a.id?{...item,source:result.source}:item));
+                setRelocation({located:'已定位到当前版',ambiguous:'多处匹配，保留原版',missing:'未找到引句，保留原版'}[result.status]);
+              })}>核对新版位置</button>
+            </p>
+          ))}
+        </section>}
       </fieldset>
       )}
       {notebook && <NotebookPane page={note} readOnly={historical} onChange={setNote} onOpen={openSource}>

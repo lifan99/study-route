@@ -64,8 +64,7 @@ export function TeachingPreferences({project, readOnly}: {project: string; readO
   return <div className="preferences-form">
     <p className="muted small">此处只影响本工作区。选择教学风格与日历的每周首日，保存后会重新读取。</p>
     {error && <p role="alert">{error}</p>}
-    <fieldset disabled={readOnly || busy} className="preferences-fields">
-      <legend>教学偏好</legend>
+    <fieldset disabled={readOnly || busy} className="preferences-fields" aria-label="教学偏好">
       <label>教学风格
         <select value={draft.style} onChange={e => { setNotice(''); setDraft({...draft, style:e.target.value}); }}>
           {styles.map(([value, label]) => <option key={value} value={value}>{label}</option>)}

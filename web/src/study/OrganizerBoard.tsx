@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import type { Board } from './Organizer';
 
+const entryKinds: Record<string, string> = {task:'任务', favorite:'收藏', log:'学习交接'};
+
 const states = [
   ['todo', '待办'], ['active', '进行中'], ['done', '已完成'], ['archived', '已归档'],
 ] as const;
@@ -16,6 +18,7 @@ export function OrganizerBoard({board, calendar, onState, onOpen, readOnly = fal
       {states.map(([state, label]) => <section className="organizer-column" key={state} aria-label={label}>
         <h3>{label} <span className="count">{board.entries.filter(e => e.state === state).length}</span></h3>
         {board.entries.filter(e => e.state === state).map(e => <article className="organizer-entry" key={e.id}>
+          <span className="entry-kind">{entryKinds[e.kind] || e.kind}</span>
           <strong>{e.title}</strong>
           {e.day && <small>{e.day}</small>}
           {e.note && <p>{e.note}</p>}
@@ -60,12 +63,14 @@ export function OrganizerBoard({board, calendar, onState, onOpen, readOnly = fal
       {Array.from({length: offset}, (_, i) => <span className="calendar-blank" key={'space' + i} />)}
       {Array.from({length: days}, (_, i) => {
         const date = month + '-' + String(i + 1).padStart(2, '0');
-        const count = (byDay.get(date) || []).length;
+        const entries = byDay.get(date) || [];
         return <button type="button" key={date} aria-label={date} aria-pressed={selected === date}
           className={selected === date ? 'selected' : ''} onClick={() => setSelected(date)}>
-          <span>{i + 1}</span>{count > 0 && <small>{count} 项</small>}
+          <span>{i + 1}</span>{entries.length > 0 && <small>{entries.length} 项</small>}
+          {entries.slice(0, 2).map(entry => <span key={entry.id} className="calendar-title">{entry.title}</span>)}
         </button>;
       })}
+      {Array.from({length: (7 - (days + offset) % 7) % 7}, (_, i) => <span className="calendar-blank" key={'end' + i} />)}
     </div>
     <section className="organizer-day" aria-label="所选日期事项">
       {selected ? <>

@@ -13,7 +13,7 @@ import {
   acceptChatReceipt, clearChatSubmission, listChatSubmissions, startChatSubmission, type ChatSubmission,
 } from './chatSubmission';
 import type { StudySelection } from './LearningPaths';
-import { ActivityCatalog, names, type Capability } from './ActivityCatalog';
+import { ActivityCatalog, ActivityGlyph, names, type Capability } from './ActivityCatalog';
 import { SectionTabs } from '../shell/SectionTabs';
 import { sectionLink } from '../learning/navigation';
 
@@ -746,9 +746,7 @@ export function ActivityDesk({
   const worksHref = sectionLink(here, 'works');
   return (
     <section className={worksMode ? 'activity-desk works-mode' : 'activity-desk'}>
-      <header className="activity-heading">
-        <div><p className="eyebrow">学习活动与作品</p><h2>学习活动与作品</h2></div>
-      </header>
+      <h1>学习活动与作品</h1>
       <SectionTabs label="学习活动分区" current={worksMode ? worksHref : activitiesHref} items={[
         {label:'学习活动', href:activitiesHref},
         {label:'我的作品', href:worksHref},
@@ -769,7 +767,7 @@ export function ActivityDesk({
           <p>不再找回不会取消后端可能已经收到的消息，你仍可从已保存活动中查看。</p>
         </>}
       </fieldset>)}
-      <fieldset className="activity-create" disabled={busy}>
+      {!worksMode && <fieldset className="activity-create" disabled={busy}>
         <legend>创建活动</legend>
         <ActivityCatalog items={caps} selected={kind} onSelect={(name) => { setKind(name); setExtra([]); }} />
         <label>
@@ -849,15 +847,27 @@ export function ActivityDesk({
             关联当前题目「{snapshot.question.prompt}」
           </label>
         )}
-        <button
+        <button className="primary"
           disabled={!allowed?.enabled || !prompt.trim()}
           onClick={() => void run(() => start())}
         >
           创建活动
         </button>
-      </fieldset>
+      </fieldset>}
       <fieldset className="activity-saved" disabled={busy}>
         <legend>继续任务或打开作品</legend>
+        {worksMode && !job && jobs.length > 0 && <ul className="works-list">
+          {jobs.map(item => <li key={item.id}>
+            <button type="button" onClick={() => void run(async () => { await open(item.id); })}>
+              <ActivityGlyph kind={item.activity} />
+              <span><strong>{item.prompt}</strong>
+                <small>{names[item.activity] || item.activity}</small>
+              </span>
+              <span className="work-status">{item.workflow_state ? runStates[item.workflow_state] : states[item.state]}</span>
+              <span className="work-open">打开</span>
+            </button>
+          </li>)}
+        </ul>}
         <select
           aria-label="已保存活动"
           value={job?.id || ''}

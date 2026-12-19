@@ -1,6 +1,8 @@
 import type { CSSProperties } from 'react';
 
 const paths = {
+  diagram: 'M9 3h6v5H9z M12 8v4 M5 16v-4h14v4 M2 16h6v5H2z M16 16h6v5h-6z',
+  audio: 'M4 16v-5a8 8 0 0 1 16 0v5 M4 13h4v7H6a2 2 0 0 1-2-2z M20 13h-4v7h2a2 2 0 0 0 2-2z',
   grid: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
   book: 'M3 5.5c3.3-1.5 6.1-1.2 9 .8 2.9-2 5.7-2.3 9-.8V19c-3.3-1.5-6.1-1.2-9 .8-2.9-2-5.7-2.3-9-.8z M12 6.3v13.4',
   stack: 'm12 3 9 5-9 5-9-5z M3 12l9 5 9-5 M3 16l9 5 9-5',

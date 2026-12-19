@@ -179,19 +179,19 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
       {active === 'base' && <>
       <section className="settings-panel" aria-labelledby="settings-connection">
         <h2 id="settings-connection">连接状态</h2>
-        <dl className="settings-list">
+        <dl className="settings-list model-list">
           <div className="settings-row">
-            <dt>教学模型</dt>
+            <dt><Icon name="book" size={18} />教学模型</dt>
             <dd>
               <div className="settings-value" aria-live="polite">
-                <span>{configuration(status?.model_configured)}</span>
+                <span className="model-state">{configuration(status?.model_configured)}</span>
                 {status?.model && <span className="settings-detail">{status.model}</span>}
               </div>
             </dd>
           </div>
           <div className="settings-row">
-            <dt>聊天模型</dt>
-            <dd><div className="settings-value" aria-live="polite">{configuration(status?.chat_model_configured)}</div>
+            <dt><Icon name="chat" size={18} />聊天模型</dt>
+            <dd><div className="settings-value" aria-live="polite"><span className="model-state">{configuration(status?.chat_model_configured)}</span></div>
             </dd>
           </div>
           <div className="settings-row">
@@ -214,7 +214,7 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
             <h2 id="settings-recipient">授权与项目入口</h2>
             <dl className="settings-list">
               <div className="settings-row">
-                <dt>私有内容接收方</dt>
+                <dt><Icon name="shield" size={18} />私有内容接收方</dt>
                 <dd><ChatRecipient project={projectId} key={projectId} writesAllowed={writesAllowed} /></dd>
               </div>
             </dl>
@@ -232,13 +232,9 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
           {status?.shared_demo ? (
             <p>共享样例为只读；联网与独立视觉设置不可用。</p>
           ) : (
-            <dl className="settings-list">
+            <dl className="settings-list network-options">
               <div className="settings-row">
-                <dt>单页看图</dt>
-                <dd><VisionSetting writesAllowed={writesAllowed} /></dd>
-              </div>
-              <div className="settings-row">
-                <dt>网页搜索</dt>
+                <dt><Icon name="web" size={18} />网页搜索</dt>
                 <dd>
                   <WebSearchSetting writesAllowed={writesAllowed} />
                   <p aria-live="polite">
@@ -247,6 +243,10 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
                       : '从项目打开设置，可以查看活动页聊天的网页检索状态。'}
                   </p>
                 </dd>
+              </div>
+              <div className="settings-row">
+                <dt><Icon name="file" size={18} />单页看图</dt>
+                <dd><VisionSetting writesAllowed={writesAllowed} /></dd>
               </div>
             </dl>
           )}

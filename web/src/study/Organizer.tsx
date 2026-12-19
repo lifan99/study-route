@@ -88,7 +88,7 @@ export function Organizer({projectId, readOnly, tab}:{projectId:string; readOnly
     } else if (entry.url) window.open(entry.url, '_blank', 'noopener,noreferrer');
   }
   return <section className="organizer-desk">
-    <header className="organizer-heading"><div><p className="eyebrow">学习组织</p><h2>学习组织</h2></div></header>
+    <h1>学习组织</h1>
     <SectionTabs label="学习组织分区" current={here} items={[
       {label:'学习看板', href:sectionLink(here, '')},
       {label:'日历', href:sectionLink(here, 'calendar')},
@@ -97,23 +97,25 @@ export function Organizer({projectId, readOnly, tab}:{projectId:string; readOnly
       {label:'参考文献', href:sectionLink(here, 'refs')},
     ]} />
     {error && <p role="alert">{error}</p>}
-    {board && orgTab === 'board' && <fieldset disabled={busy || readOnly}>
-      <legend>项目看板与交接</legend>
-      <label>类别<select value={kind} onChange={e=>setKind(e.target.value)}>
-        <option value="task">任务</option><option value="favorite">收藏</option><option value="log">学习交接</option>
-      </select></label>
-      <label>关联对象<select value={product} onChange={e=>setProduct(e.target.value)}>
-        <option value="">当前阅读位置</option>
-        {products.map(item=><option key={item.id} value={item.id}>{item.prompt}</option>)}
-      </select></label>
-      <label>标题<input value={title} maxLength={500} onChange={e=>setTitle(e.target.value)}/></label>
-      <label>备注<textarea value={note} maxLength={2000} onChange={e=>setNote(e.target.value)}/></label>
-      <label>日期<input type="date" value={day} onChange={e=>setDay(e.target.value)}/></label>
-      <button disabled={!title.trim()} onClick={()=>void act(addEntry)}>保存</button>
+    {board && orgTab === 'board' && <>
       <section className="organizer-board-wrap" aria-label="学习看板与日历">
         <OrganizerBoard board={board} calendar={false} onState={(id,state)=>void setState(id,state)} onOpen={openEntry} readOnly={!!readOnly} busy={busy} />
       </section>
-    </fieldset>}
+      <fieldset className="organizer-add" disabled={busy || readOnly}>
+        <legend>项目看板与交接</legend>
+        <label>类别<select value={kind} onChange={e=>setKind(e.target.value)}>
+          <option value="task">任务</option><option value="favorite">收藏</option><option value="log">学习交接</option>
+        </select></label>
+        <label>关联对象<select value={product} onChange={e=>setProduct(e.target.value)}>
+          <option value="">当前阅读位置</option>
+          {products.map(item=><option key={item.id} value={item.id}>{item.prompt}</option>)}
+        </select></label>
+        <label className="entry-title">标题<input value={title} maxLength={500} onChange={e=>setTitle(e.target.value)}/></label>
+        <label className="entry-note">备注<textarea rows={2} value={note} maxLength={2000} onChange={e=>setNote(e.target.value)}/></label>
+        <label>日期<input type="date" value={day} onChange={e=>setDay(e.target.value)}/></label>
+        <button className="primary" disabled={!title.trim()} onClick={()=>void act(addEntry)}>保存</button>
+      </fieldset>
+    </>}
     {board && (orgTab === 'mem' || orgTab === 'imports' || orgTab === 'refs') && <OrganizerSources
       tab={orgTab} board={board} base={base} act={act} readOnly={!!readOnly} busy={busy} continueChat={continueChat} />}
     {board && orgTab === 'calendar' && <section className="organizer-calendar-wrap">

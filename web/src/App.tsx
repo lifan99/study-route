@@ -255,8 +255,8 @@ function TopBar({project, projects, route, origin, title, fileEntry, taskEntry, 
     : undefined;
   return <div className="topbar">
     <WorkspaceSwitch project={project} projects={projects} title={title} readOnly={readOnly} />
+    {showReturn && page && <span className="topbar-page"><Icon name="right" size={14} />{page}</span>}
     {(showReturn || fileEntry || taskEntry) && <div className="topbar-actions">
-      {showReturn && page && <span className="topbar-page">{page}</span>}
       {showReturn && <a className="topbar-return" href={returnHref}>
         <Icon name="back" size={16} /><span>回到对话</span>
       </a>}

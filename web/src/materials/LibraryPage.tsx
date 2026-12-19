@@ -46,11 +46,18 @@ export function LibraryPage({project,localFolders=false,tab=null,readOnly=false}
   }
   return <section className="library-page source-library">
     <header className="library-heading">
-      <div>
-        <p className="eyebrow">资料与出处</p>
-        <h1>资料库</h1>
-        <p className="muted">同一个库可供多个工作区使用。教材更新后，共用它的工作区一起更新。</p>
-      </div>
+      <h1>资料库</h1>
+      {!allow && !readOnly && <form className="source-new" onSubmit={e=>{
+        e.preventDefault();
+        if(!name.trim()||busy)return;
+        void apply(async()=>{
+          const created=await post<Library>('/api/source-libraries',{name:name.trim()});
+          setName('');setActive(created.id);reload();
+        });
+      }}>
+        <label><input aria-label="新建个人资料库" placeholder="新资料库名称" value={name} onChange={e=>setName(e.target.value)} required maxLength={120}/></label>
+        <button className="primary" disabled={busy||!name.trim()}><Icon name="plus" size={16} />创建资料库</button>
+      </form>}
     </header>
     <SectionTabs label="资料库分区" current={allow ? allowHref : personalHref} items={[
       {label:'个人资料库', href:personalHref},
@@ -60,12 +67,13 @@ export function LibraryPage({project,localFolders=false,tab=null,readOnly=false}
     {readOnly && <p role="note" className="source-readonly">共享样例 · 只读。这里只展示资料库范围和已有资料，不能创建、上传、改选库或删除。</p>}
     {allow ? (
       access ? (all.length > 0 ? <fieldset className="card source-access" disabled={busy || readOnly}>
-        <legend>工作区选库</legend>
+        <legend>为当前工作区选择资料库</legend>
         <p className="small muted">{access.home?'默认工作区可以选择全部个人库。':'取消可用会立即撤销本工作区的使用权，其他工作区保留。'} 设为默认后，沿用默认的会话可按需发送文件名、相关片段和单页图像给已配置的模型。</p>
         {all.map(item=>{
           const allowed=access.library_ids.includes(item.id);
           return <div className="source-option" key={item.id}>
-            <strong>{item.name}</strong>
+            <span className="source-library-glyph"><Icon name="book" size={22} /></span>
+            <span className="source-library-meta"><strong>{item.name}</strong><small>{item.file_count} 份资料</small></span>
             <label><input type="checkbox" checked={allowed} disabled={access.home} aria-label={item.name+' 可用'}
               onChange={()=>setAccess({...access,library_ids:change(access.library_ids,item.id),
                 default_library_ids:access.default_library_ids.filter(k=>k!==item.id)})}/>可用</label>
@@ -73,31 +81,19 @@ export function LibraryPage({project,localFolders=false,tab=null,readOnly=false}
               aria-label={item.name+' 默认'} onChange={()=>setAccess({...access,default_library_ids:change(access.default_library_ids,item.id)})}/>默认</label>
           </div>;
         })}
-        {!readOnly && <div className="actions"><button onClick={()=>void apply(async()=>{
+        {!readOnly && <div className="actions"><button className="primary" onClick={()=>void apply(async()=>{
           const saved=await putJson<Access>(endpoint,{library_ids:access.library_ids,default_library_ids:access.default_library_ids});
           setAccess(saved);setNotice('已保存工作区选库');reload();
         })}>保存工作区选库</button>{notice&&<span role="status">{notice}</span>}</div>}
       </fieldset> : <p className="muted">{readOnly ? '共享样例中还没有资料库。' : '还没有个人资料库。请先到「个人资料库」创建或导入。'}</p>)
         : !error && <p role="status">正在读取工作区选库…</p>
     ) : <>
-      {!readOnly && <form className="card source-new" onSubmit={e=>{
-        e.preventDefault();
-        if(!name.trim()||busy)return;
-        void apply(async()=>{
-          const created=await post<Library>('/api/source-libraries',{name:name.trim()});
-          setName('');setActive(created.id);reload();
-        });
-      }}>
-        <label>新建个人资料库<input placeholder="例如，数学教材" value={name} onChange={e=>setName(e.target.value)} required maxLength={120}/></label>
-        <button className="primary" disabled={busy||!name.trim()}>创建资料库</button>
-      </form>}
       {all.length > 0 ? <section className="source-library-index" aria-label="个人资料库">
-        <div className="source-library-index-head"><h2>个人资料库</h2><small>{all.length} 个</small></div>
         <ul className="source-library-list">
           {all.map(item=>{
             const selected=current?.id===item.id;
             const content=<>
-              <span className="source-library-glyph" aria-hidden="true"><Icon name="library" size={18} /></span>
+              <span className="source-library-glyph" aria-hidden="true"><Icon name="book" size={23} /></span>
               <span className="source-library-meta"><strong>{item.name}</strong><small>{item.file_count} 份资料</small></span>
               {selected && <Icon name="check" size={16} />}
             </>;
@@ -113,6 +109,7 @@ export function LibraryPage({project,localFolders=false,tab=null,readOnly=false}
       {!readOnly && current && <SourceFiles key={current.id} library={current} localFolders={localFolders} reload={reload} revision={revision}/>}
       {access && !current && <p className="muted">{readOnly ? '共享样例中还没有资料库。' : '还没有资料库。创建后可以上传单个文件、多份资料或完整文件夹。'}</p>}
       {!access && !error && <p role="status">正在读取个人资料库…</p>}
+      <p className="library-sharing"><Icon name="info" size={15} />同一个库可供多个工作区使用。教材更新后，共用它的工作区一起更新。</p>
     </>}
   </section>;
 }
