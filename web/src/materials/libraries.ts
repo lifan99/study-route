@@ -30,6 +30,8 @@ export async function saveChatSelection(endpoint: string, choice: LibrarySelecti
       method:'PUT', headers:{'Content-Type':'application/json', 'If-Match':tag},
       body:JSON.stringify(choice),
     });
+    // Finish the PUT response before the follow-up GET or a page reload.
+    await response.json();
     // Only invalidate other views. Never publish a response as authoritative state.
     try {
       localStorage.setItem(selectionChanged, JSON.stringify({endpoint, nonce:crypto.randomUUID()}));
