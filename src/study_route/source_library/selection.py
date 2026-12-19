@@ -16,6 +16,18 @@ def _advance(db, pid, sid):
     )
 
 
+def choice_etag(db, pid, sid):
+    """Read both revisions in the same transaction as the choice itself."""
+    revisions = dict(
+        db.execute(
+            """SELECT session_id, revision FROM library_choice_revisions
+           WHERE project_id=? AND session_id IN (?, '')""",
+            (pid, sid),
+        )
+    )
+    return f'"{revisions.get(sid, 0)}-{revisions.get("", 0)}"'
+
+
 def defaults(db, pid):
     return [
         r[0]
@@ -57,12 +69,18 @@ def effective(db, pid, sid):
     return set(ids) & allowed(db, pid)
 
 
-def set_selection(db, pid, sid, mode, ids):
+def set_selection(db, pid, sid, mode, ids, *, confirm_close=False):
     if mode not in ("selected", "none", "inherit") or (mode == "selected") != bool(ids):
         raise ValueError("指定资料库时请选择至少一个库")
     require_libraries(db, pid, ids)
     before = selection(db, pid, sid)
-    if before["mode"] != mode or set(before["library_ids"]) != set(ids):
+    # A confirmed close must also supersede delayed writes based on an earlier
+    # "none". Other no-op updates must not invalidate running task policies.
+    if (
+        before["mode"] != mode
+        or before["library_ids"] != list(dict.fromkeys(ids))
+        or (confirm_close and mode == "none")
+    ):
         _advance(db, pid, sid)
     # Removal is durable even when the very same selection is granted again.
     # Explicit choices revoke removed libraries. Editing workspace defaults alone

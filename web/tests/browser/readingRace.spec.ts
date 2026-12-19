@@ -49,7 +49,7 @@ test('F02 笔记回源不会改动另一工作区的页面，直接开笔记本�
 
   await page.goto('/#/projects/p/library');
   await expect(page.getByRole('combobox', { name: '阅读材料', exact: true })).toHaveValue('m.v1');
-  await expect.poll(() => writes.filter(w => w.method !== 'GET').length).toBeGreaterThanOrEqual(2);
+  expect(writes).toEqual([{ method: 'POST', path: '/api/projects/p/reading/display' }]);
   expect(unitHits).toBe(1);
   await page.getByRole('link', { name: '笔记本', exact: true }).click();
   await page.getByLabel('笔记页').selectOption('n1');
@@ -76,10 +76,9 @@ test('F02 笔记回源不会改动另一工作区的页面，直接开笔记本�
   expect(writes.slice(beforeHidden)).toEqual([]);
   expect(unitHits).toBe(2);
 
-  const beforeRestore = writes.filter(w => w.path === '/api/projects/p/reading' && w.method === 'PUT').length;
   await page.getByRole('link', { name: '阅读材料', exact: true }).click();
   await expect(page.getByRole('combobox', { name: '阅读材料', exact: true })).toHaveValue('m.v1');
-  await expect.poll(() => writes.filter(w => w.path === '/api/projects/p/reading' && w.method === 'PUT').length).toBeGreaterThan(beforeRestore);
+  expect(writes.slice(beforeHidden)).toEqual([{ method: 'POST', path: '/api/projects/p/reading/display' }]);
   expect(unitHits).toBe(3);
   await expect(page.getByText('观测正文：纸轮登记为青六。', { exact: true })).toBeVisible();
 });
@@ -151,7 +150,7 @@ test('F02 阅读位置已保存但回包迟到时，切回阅读页仍恢复材�
   await expect(select).toHaveValue('m2.v1');
   await expect(page.getByLabel('就此选段提问')).toBeVisible();
   await expect(page.getByText('乙材料正文：第二段。', { exact: true })).toBeVisible();
-  await expect.poll(() => writes.filter(w => w.method === 'PUT' && w.path === '/api/projects/p/reading').length).toBe(2);
+  expect(writes.filter(w => w.method === 'PUT' && w.path === '/api/projects/p/reading')).toHaveLength(1);
 });
 
 test('F02 返回阅读页时旧位置补读不能覆盖用户随后选择的材料', async ({ page }) => {
@@ -247,12 +246,13 @@ test('R3-04 初始阅读位置回包迟到不能覆盖用户已保存的新材�
     if (path === '/api/projects/p/materials') return json(materials);
     if (path.endsWith('/chats')) return json({ sessions: [], before: null });
     if (path === '/api/projects/p/reading' && method === 'GET') {
+      const snapshot = { ...saved };
       readingGets++;
       if (holdReading) {
         readingStarted();
         await gate;
       }
-      return json(saved);
+      return json(snapshot);
     }
     if (path === '/api/projects/p/reading' && method === 'PUT') {
       saved = req.postDataJSON();
@@ -278,7 +278,7 @@ test('R3-04 初始阅读位置回包迟到不能覆盖用户已保存的新材�
   const select = page.getByRole('combobox', { name: '阅读材料', exact: true });
   await expect(select).toHaveValue('m1.v1');
   await expect(page.getByText('甲材料正文。', { exact: true })).toBeVisible();
-  await expect.poll(() => puts.length).toBe(1);
+  expect(puts).toHaveLength(0);
   const before = puts.length;
 
   holdReading = true;
@@ -306,4 +306,5 @@ test('R3-04 初始阅读位置回包迟到不能覆盖用户已保存的新材�
   await page.reload();
   await expect(select).toHaveValue('m2.v1');
   await expect(page.getByLabel('就此选段提问')).toBeVisible();
+  expect(puts).toEqual([{ material_id: 'm2', version: 'v1', unit: 1, passage_id: 'passage-m2' }]);
 });

@@ -1,14 +1,11 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { message, projectUrl, request } from '../api/client';
+import { ApiError, message, projectUrl, request } from '../api/client';
 import { Icon } from '../ui/Icon';
 import { useViewportPopover } from '../ui/useViewportPopover';
-import { librariesUrl, putJson, type LibraryList, type LibrarySelection } from './libraries';
 import {
-  acquireSelectionLease, beginSelectionWrite, finishSelectionWrite, ledgerChangedEvent,
-  observeSelectionLedger, readSelectionLedger, reconcileSelectionLedger, recoverOrphanedSelectionOps,
-  revertSelectionWrite, sameLibrarySelection, selectionBlocksSending, selectionChangedKey,
-  selectionLedgerKey, type ChatLibraryLease, type ChatLibrarySettlement,
-} from './chatLibraryLedger';
+  librariesUrl, readChatSelection, saveChatSelection, selectionChanged, selectionPending,
+  type LibraryList, type LibrarySelection,
+} from './libraries';
 
 function validSelection(value: LibrarySelection, list: LibraryList | null) {
   if (value.mode !== 'selected') return true;
@@ -39,67 +36,96 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [generation, setGeneration] = useState(0);
+  const tag = useRef<string | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
-  const live = useRef(true);
-  const identity = useRef('');
-  identity.current = project + '\0' + session + '\0' + endpoint;
+  const reading = useRef<AbortController | null>(null);
+  const writing = useRef(false);
+  const editing = useRef(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const panelId = useId();
   const placement = useViewportPopover(open, panel, 'left');
-  const externalBlockedRef = useRef(false);
-  const savedRef = useRef<LibrarySelection | null>(null), draftRef = useRef<LibrarySelection | null>(null);
-  const listRef = useRef<LibraryList | null>(null);
-  savedRef.current = saved;
-  draftRef.current = draft;
-  listRef.current = list;
-  const publish = useCallback((base: LibrarySelection | null, available: LibraryList | null, ready: boolean) => {
-    const allowed = ready && !externalBlockedRef.current;
-    const effective = allowed && base && available ? effectiveSelection(base, available) : null;
+  const publish = useCallback((base: LibrarySelection | null, available: LibraryList | null) => {
+    const effective = base && available ? effectiveSelection(base, available) : null;
     onChangeRef.current({ ready: !!effective, selection: base, effective });
   }, []);
 
-  useEffect(() => {
-    live.current = true;
+  // Read after saving as well: the server may already be newer than a delayed 200.
+  const refresh = useCallback(async (result?: {written?: string | null; conflict?: LibrarySelection}) => {
+    reading.current?.abort();
     const controller = new AbortController();
-    const signal = controller.signal;
-    const loadedFor = identity.current;
-    const current = () => live.current && !signal.aborted && identity.current === loadedFor;
-    externalBlockedRef.current = false;
+    reading.current = controller;
+    const {signal} = controller;
+    // A visibility/storage event during conflict recovery cannot cancel the
+    // user's request to close and make a wider server choice sendable.
+    editing.current = result?.conflict?.mode === 'none';
+    setSaving(true);
+    setError('');
     setNotice('');
-    publish(null, null, false);
-    Promise.all([request<LibraryList>(librariesUrl(project), {signal}), request<LibrarySelection>(endpoint, {signal})])
-      .then(async ([available, selection]) => {
-        if (!current()) return;
-        await recoverOrphanedSelectionOps(endpoint);
-        if (!current()) return;
-        const ledger = await observeSelectionLedger(endpoint, selection);
-        if (!current()) return;
-        const blocked = selectionBlocksSending(ledger);
-        externalBlockedRef.current = blocked;
-        const initial = blocked && ledger.confirmed ? ledger.confirmed.selection : selection;
-        setList(available);
-        setSaved(initial);
-        setDraft(initial);
-        setError('');
-        publish(initial, available, !blocked && validSelection(initial, available));
-      }).catch(err => {
-        if (current()) {
-          setError(message(err));
-          publish(null, null, false);
-        }
-      });
-    return () => {
-      controller.abort();
-      live.current = false;
-      publish(null, null, false);
+    publish(null, null);
+    try {
+      const [available, {choice, tag: current}] = await Promise.all([
+        request<LibraryList>(librariesUrl(project), {signal, cache:'no-store'}),
+        readChatSelection(endpoint, signal),
+      ]);
+      if (signal.aborted) return;
+      tag.current = current;
+      setList(available);
+      setSaved(choice);
+      // Never silently drop a failed close and allow sending from a wider scope.
+      const retryClose = result?.conflict?.mode === 'none' && choice.mode !== 'none'
+        ? result.conflict : null;
+      editing.current = !!retryClose;
+      setDraft(retryClose ?? choice);
+      if (retryClose) {
+        setError('其他页面已更改选库。请确认是否仍要关闭资料库。');
+      } else {
+        if (result) setNotice(result.written && result.written === current ? '已保存' : '已核对最新选库');
+        publish(choice, available);
+      }
+    } catch (err) {
+      if (signal.aborted) return;
+      tag.current = null;
+      setList(null);
+      setSaved(null);
+      setDraft(null);
+      setError(message(err));
+    } finally {
+      if (!signal.aborted) setSaving(false);
+    }
+  }, [endpoint, project, publish]);
+
+  useEffect(() => {
+    void refresh();
+    const sync = () => {
+      if (!writing.current && !editing.current) void refresh();
     };
-  }, [project, endpoint, generation, publish]);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== selectionChanged || !event.newValue) return;
+      try {
+        if (JSON.parse(event.newValue)?.endpoint === endpoint) sync();
+      } catch { /* Ignore a malformed cross-tab notification. */ }
+    };
+    const onLocal = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === endpoint) sync();
+    };
+    const onVisible = () => { if (document.visibilityState === 'visible') sync(); };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener(selectionChanged, onLocal);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      reading.current?.abort();
+      writing.current = false;
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener(selectionChanged, onLocal);
+      document.removeEventListener('visibilitychange', onVisible);
+      publish(null, null);
+    };
+  }, [endpoint, refresh, publish]);
 
   useEffect(() => {
     const onPopover = (event: Event) => {
@@ -134,70 +160,6 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
       value.library_ids.every(id => saved.library_ids.includes(id));
   }
   const dirty = !!draft && !!saved && !matchesSaved(draft!);
-  const dirtyRef = useRef(false), savingRef = useRef(false);
-  dirtyRef.current = dirty;
-  savingRef.current = saving;
-  useEffect(() => {
-    const syncFromLedger = () => {
-      if (savingRef.current) return;
-      const ledger = readSelectionLedger(endpoint);
-      const blocked = selectionBlocksSending(ledger);
-      const target = ledger.confirmed?.selection ?? null;
-      if (blocked) {
-        externalBlockedRef.current = true;
-        if (!dirtyRef.current && target && (!savedRef.current || !sameLibrarySelection(savedRef.current, target))) {
-          setSaved(target);
-          setDraft(target);
-          setError('');
-        }
-        publish(null, null, false);
-        return;
-      }
-      externalBlockedRef.current = false;
-      if (dirtyRef.current) return;
-      if (target) {
-        if (!savedRef.current || !sameLibrarySelection(savedRef.current, target)) {
-          setSaved(target);
-          setDraft(target);
-          setError('');
-        }
-        setNotice('');
-        publish(target, listRef.current, validSelection(target, listRef.current));
-        return;
-      }
-      setGeneration(value => value + 1);
-    };
-    const refresh = () => {
-      if (dirtyRef.current || savingRef.current || externalBlockedRef.current) return;
-      setGeneration(value => value + 1);
-    };
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === selectionLedgerKey(endpoint)) {
-        syncFromLedger();
-        return;
-      }
-      if (event.key !== selectionChangedKey || !event.newValue) return;
-      try {
-        if (JSON.parse(event.newValue)?.endpoint === endpoint) refresh();
-      } catch { /* Ignore a malformed cross-tab notification. */ }
-    };
-    const onLedger = (event: Event) => {
-      if ((event as CustomEvent<{endpoint?: string}>).detail?.endpoint === endpoint) syncFromLedger();
-    };
-    const onVisibility = () => {
-      if (document.visibilityState !== 'visible' || savingRef.current) return;
-      syncFromLedger();
-      if (!externalBlockedRef.current && !dirtyRef.current) setGeneration(value => value + 1);
-    };
-    window.addEventListener('storage', onStorage);
-    window.addEventListener(ledgerChangedEvent, onLedger);
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      window.removeEventListener('storage', onStorage);
-      window.removeEventListener(ledgerChangedEvent, onLedger);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [endpoint, publish]);
   const savedValid = !!saved && validSelection(saved, list);
   const savedIds = saved?.mode === 'inherit'
     ? list?.default_library_ids.filter(id => list.libraries.some(library => library.id === id)) ?? []
@@ -214,114 +176,46 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
 
   function edit(value: LibrarySelection) {
     if (locked || saving) return;
+    editing.current = true;
     setDraft(value);
     setError('');
     setNotice('');
-    publish(saved, list, matchesSaved(value) && validSelection(value, list));
+    publish(null, null);
+    if (matchesSaved(value)) void refresh();
   }
-  async function save() {
-    if (!draft || savingRef.current || (!validSelection(draft, list) && !emptySelected)) return;
-    savingRef.current = true;
+
+  async function commit(payload: LibrarySelection) {
+    const signal = reading.current?.signal;
+    if (locked || saving || writing.current || !signal || signal.aborted) return;
+    writing.current = true;
     setSaving(true);
     setError('');
     setNotice('');
-    const savedFor = identity.current;
-    const settled = () => live.current && identity.current === savedFor;
-    const payload: LibrarySelection = emptySelected ? {mode: 'none', library_ids: []} : draft;
-    const operationId = crypto.randomUUID();
-    let lease: ChatLibraryLease | null = null;
-    let failure: unknown;
-    let settlement: ChatLibrarySettlement | null = null;
+    publish(null, null);
     try {
-      // An active lease makes orphaned pending saves recognizable after reload;
-      // it does not serialize other tabs' network requests.
-      lease = await acquireSelectionLease(endpoint, operationId);
-      const ticket = await beginSelectionWrite(endpoint, payload, operationId);
-      let response: LibrarySelection | undefined;
-      try {
-        response = await putJson<LibrarySelection>(endpoint, payload);
-      } catch (err) {
-        failure = err;
-      }
-      settlement = await finishSelectionWrite(endpoint, ticket, failure === undefined, response);
-      await lease.release();
-      lease = null;
-      if (!settled()) return;
-      const target = settlement.selection;
-      const ledgerBlocked = selectionBlocksSending(readSelectionLedger(endpoint));
-      externalBlockedRef.current = ledgerBlocked;
-      if (settlement.outcome === 'confirmed' && target) {
-        setSaved(target);
-        setDraft(target);
-        setError('');
-        setNotice('已保存');
-        publish(target, list, validSelection(target, list));
-      } else if (settlement.outcome === 'failed') {
-        if (target) setSaved(target);
-        setError(message(failure ?? new Error('未能确认保存结果。')));
-        publish(target ?? saved, list, false);
-      } else if (target) {
-        setSaved(target);
-        setDraft(target);
-        setError('');
-        setNotice(settlement.outcome === 'conflict' ? '已核对最新选库' : '已同步最新选库');
-        publish(target, list, !ledgerBlocked && validSelection(target, list));
-      } else {
-        publish(null, null, false);
-      }
+      const written = await saveChatSelection(endpoint, payload, tag.current);
+      if (!signal.aborted) void refresh({written});
     } catch (err) {
-      if (settled()) {
-        setError(message(failure ?? err));
-        publish(saved, list, false);
-      }
-    } finally {
-      if (lease) await lease.release().catch(() => undefined);
-      savingRef.current = false;
-      if (settled()) setSaving(false);
-    }
-  }
-  async function revert() {
-    if (!saved || savingRef.current) return;
-    const target = saved;
-    const savedFor = identity.current;
-    const settled = () => live.current && identity.current === savedFor;
-    const ledger = readSelectionLedger(endpoint);
-    const needsSettlement = Object.keys(ledger.pending).length > 0 || ledger.uncertain || ledger.latest?.status === 'pending';
-    setDraft(target);
-    setError('');
-    setNotice('');
-    if (!needsSettlement) {
-      externalBlockedRef.current = false;
-      publish(target, list, validSelection(target, list));
-      return;
-    }
-    savingRef.current = true;
-    setSaving(true);
-    try {
-      await revertSelectionWrite(endpoint, target);
-      const confirmed = await reconcileSelectionLedger(endpoint);
-      if (!settled()) return;
-      const after = readSelectionLedger(endpoint);
-      const blocked = selectionBlocksSending(after);
-      externalBlockedRef.current = blocked;
-      const authoritative = after.confirmed?.selection ?? target;
-      setSaved(authoritative);
-      setDraft(authoritative);
-      if (!confirmed) {
-        setError('未能确认撤回结果，请重新读取选库。');
-        publish(null, null, false);
+      if (signal.aborted) return;
+      if (err instanceof ApiError && err.status === 412) {
+        void refresh({conflict:payload});
       } else {
-        publish(authoritative, list, !blocked && validSelection(authoritative, list));
-      }
-    } catch (err) {
-      if (settled()) {
         setError(message(err));
-        publish(saved, list, false);
+        setSaving(false);
       }
     } finally {
-      savingRef.current = false;
-      if (settled()) setSaving(false);
+      writing.current = false;
     }
+  }
+  function save() {
+    if (!draft || !canSave) return;
+    void commit(emptySelected ? {mode:'none', library_ids:[]} : draft);
+  }
+  function revert() {
+    // An unsaved edit is purely local. Only a failed save with an older
+    // in-flight grant from this same document needs to reaffirm a prior close.
+    if (error && saved?.mode === 'none' && selectionPending(endpoint)) void commit(saved);
+    else void refresh();
   }
   function close() {
     setOpen(false);
@@ -350,7 +244,7 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
           onClick={close}><Icon name="close" size={16} /></button>
       </div>
       {error && <p className="error" role="alert">{error} <button type="button"
-        onClick={() => setGeneration(value => value + 1)}>重新读取选库</button></p>}
+        disabled={saving} onClick={() => void refresh()}>重新读取选库</button></p>}
       {list && draft ? <>
         <label className="chat-library-mode">选库方式
           <select value={draft.mode} disabled={locked || saving} onChange={event => edit({
@@ -391,7 +285,7 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
         {notice && <p className="chat-library-saved" role="status">{notice}</p>}
         {dirty && <div className="chat-library-actions">
           <button type="button" className="quiet" disabled={locked || saving} onClick={revert}>撤回更改</button>
-          <button type="button" className="primary" disabled={locked || saving || !canSave} onClick={() => void save()}>保存会话选库</button>
+          <button type="button" className="primary" disabled={locked || saving || !canSave} onClick={save}>保存会话选库</button>
         </div>}
       </> : !error && <p role="status">正在读取会话选库…</p>}
       {saved && list && !savedValid && !dirty && <p className="chat-library-warning">

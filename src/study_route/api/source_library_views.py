@@ -6,7 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -217,17 +217,34 @@ def source_library_routes(open_db, root: Path, max_bytes: int) -> APIRouter:
             selection.set_defaults(db, project_id, body.default_library_ids)
         return access(project_id)
 
+    def choice_response(db, project_id, sid, response):
+        result = selection.selection(db, project_id, sid)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["ETag"] = selection.choice_etag(db, project_id, sid)
+        return result
+
     @router.get(choice)
-    def get_selection(project_id: str, sid: Identifier):
-        with closing(open_db()) as db:
-            return selection.selection(db, project_id, sid)
+    def get_selection(project_id: str, sid: Identifier, response: Response):
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
+            return choice_response(db, project_id, sid, response)
 
     @router.put(choice)
-    def set_choice(project_id: str, sid: Identifier, body: Choice):
+    def set_choice(
+        project_id: str,
+        sid: Identifier,
+        body: Choice,
+        response: Response,
+        if_match: Annotated[str | None, Header(alias="If-Match")] = None,
+    ):
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            selection.set_selection(db, project_id, sid, body.mode, body.library_ids)
-            return selection.selection(db, project_id, sid)
+            if if_match is not None and if_match != selection.choice_etag(db, project_id, sid):
+                raise HTTPException(412, "选库已变更，请核对最新选择。")
+            selection.set_selection(
+                db, project_id, sid, body.mode, body.library_ids, confirm_close=if_match is not None
+            )
+            return choice_response(db, project_id, sid, response)
 
     @router.get(item + "/folders")
     def bindings(lid: str):

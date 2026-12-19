@@ -18,7 +18,7 @@ test('空会话在服务端保存选库，切换时晚到的回复不能串到�
       const id = path.split('/').at(-1)!;
       if (route.request().method() === 'PUT') choices.set(id, route.request().postDataJSON());
       if (id === 'old' && delayOld) await new Promise<void>(resolve => releases.push(resolve));
-      return json(choices.get(id) || {mode:'inherit', library_ids:[]});
+      return route.fulfill({headers:{etag:'"0"'}, json:choices.get(id) || {mode:'inherit', library_ids:[]}});
     }
     return route.fulfill({status:404});
   });
@@ -191,7 +191,7 @@ test('首次进入默认工作区，取消最后一个库后记为不用', async
     if (path.includes('/chats/')) return json({messages:[],before:null,modern:true,can_send:true});
     if (path.includes('/chat-library-selection/')) {
       if (req.method()==='PUT') mode = req.postDataJSON().mode;
-      return json({mode,library_ids:mode==='selected'?['a']:[]});
+      return route.fulfill({headers:{etag:'"0"'}, json:{mode,library_ids:mode==='selected'?['a']:[]}});
     }
     return json([]);
   });

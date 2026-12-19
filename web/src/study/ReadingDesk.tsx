@@ -90,7 +90,7 @@ export function ReadingDesk({
     [instruction, setInstruction] = useState('');
   const [error, setError] = useState(''),
     [busy, setBusy] = useState(false);
-  const [deferredPlace, setDeferredPlace] = useState<Pointer | null>(null);
+  const [deferredPlace, setDeferredPlace] = useState<{ pointer: Pointer; persist: boolean } | null>(null);
   const [pendingSource, setPendingSource] = useState<Pointer | null>(null);
   const tabRef = useRef(tab);
   tabRef.current = tab;
@@ -112,17 +112,18 @@ export function ReadingDesk({
     }
   }
   const open = useCallback(
-    async (p: Pointer) => {
+    async (p: Pointer, persist = true) => {
       const signal = view.current;
       const ticket = ++openTicket.current;
       let selected = p;
+      let needsSave = persist;
       const current = () => !signal.aborted && ticket === openTicket.current && tabRef.current !== 'notebook';
       const interrupted = () => !signal.aborted && ticket === openTicket.current && tabRef.current === 'notebook';
       // A PUT may already be stored server-side while its response is still in
       // flight. Remember the pointer so returning to this tab can load exactly
       // that selection again; a newer open or a pending notebook source wins.
       const keepForReturn = () => {
-        if (interrupted() && !pendingSourceRef.current) setDeferredPlace(selected);
+        if (interrupted() && !pendingSourceRef.current) setDeferredPlace({pointer: selected, persist: needsSave});
       };
       try {
         const edition = editionUrl(projectId, p);
@@ -149,7 +150,12 @@ export function ReadingDesk({
             })
           : null;
         if (!current()) { keepForReturn(); return false; }
-        await jsonPut(endpoint + '/reading', selected, signal);
+        // Displaying an existing position still needs a fresh display receipt.
+        // Only a user action can move the persisted position.
+        if (needsSave) {
+          await jsonPut(endpoint + '/reading', selected, signal);
+          needsSave = false;
+        }
         if (!current()) { keepForReturn(); return false; }
         setPlace(selected);
         setPage(result);
@@ -184,8 +190,8 @@ export function ReadingDesk({
         setNotes(n);
         setAnnotations(a);
         if (!p || !stillOwnsRecovery()) return;
-        if (tabRef.current === 'notebook') setDeferredPlace(p);
-        else await open(p);
+        if (tabRef.current === 'notebook') setDeferredPlace({pointer: p, persist: false});
+        else await open(p, false);
       })
       .catch((e) => {
         if (stillOwnsRecovery()) setError(message(e));
@@ -203,7 +209,7 @@ export function ReadingDesk({
   useEffect(() => {
     if (tab === 'notebook' || !deferredPlace || pendingSource) return;
     let live = true;
-    void open(deferredPlace).then(opened => {
+    void open(deferredPlace.pointer, deferredPlace.persist).then(opened => {
       if (live && opened) { setDeferredPlace(null); setPendingSource(null); }
     }).catch(e => {
       if (live && !view.current.aborted) setError(message(e));

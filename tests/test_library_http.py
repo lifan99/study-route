@@ -64,3 +64,44 @@ def test_real_upload_selection_and_exact_edition_view(tmp_path):
         )
         assert c.get(base + "/materials" + suffix).status_code == 404
         assert c.get(access).json()["default_library_ids"] == []
+
+
+def test_stale_chat_selection_never_reopens_a_closed_library(tmp_path):
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as c:
+        pid = c.post("/api/projects", json={"title": "revision", "goal": "learn"}).json()["id"]
+        lid = c.post("/api/source-libraries", json={"name": "science"}).json()["id"]
+        base = f"/api/projects/{pid}"
+        access = base + "/library-access"
+        assign = {"library_ids": [lid], "default_library_ids": []}
+        c.put(access, json=assign).raise_for_status()
+        url = base + "/chat-library-selection/s"
+        other = base + "/chat-library-selection/other"
+        off = {"mode": "none", "library_ids": []}
+        on = {"mode": "selected", "library_ids": [lid]}
+        initial = c.get(url).raise_for_status()
+        assert initial.json() == {"mode": "inherit", "library_ids": []}
+        stale = {"If-Match": initial.headers["etag"]}
+        other_tag = c.get(other).headers["etag"]
+        closed = c.put(url, json=off, headers=stale).raise_for_status()
+        assert closed.json() == off
+        assert closed.headers["etag"] == c.get(url).headers["etag"]
+        assert c.put(url, json=on, headers=stale).status_code == 412
+        assert c.get(url).json() == off
+        assert c.get(other).headers["etag"] == other_tag
+
+        # Reaffirming a close cancels an older pending grant, even though the
+        # value did not change. A fresh, deliberate grant is still possible.
+        old = {"If-Match": closed.headers["etag"]}
+        again = c.put(url, json=off, headers=old).raise_for_status()
+        assert c.put(url, json=on, headers=old).status_code == 412
+        current = {"If-Match": again.headers["etag"]}
+        assert c.put(url, json=on, headers=current).raise_for_status().json() == on
+        c.put(url, json=off).raise_for_status()
+        assert c.put(url, json=on, headers=current).status_code == 412
+        assert c.get(url).json() == off
+
+        # Inheriting a different workspace default also needs a fresh decision.
+        tag = c.get(url).headers["etag"]
+        c.put(access, json={**assign, "default_library_ids": [lid]}).raise_for_status()
+        assert c.put(url, json=initial.json(), headers={"If-Match": tag}).status_code == 412
+        assert c.get(url).json() == off

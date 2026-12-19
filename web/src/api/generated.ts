@@ -9243,7 +9243,9 @@ export interface operations {
     set_choice_api_projects__project_id__chat_library_selection__sid__put: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
             path: {
                 project_id: string;
                 sid: string;

@@ -833,7 +833,7 @@ test('T03 选择未保存不发送', async ({page}) => {
   let mode = 'selected';
   await page.route('**/chat-library-selection/s', route => {
     if (route.request().method() === 'PUT') mode = route.request().postDataJSON().mode;
-    return route.fulfill({json:{mode,library_ids:mode === 'selected' ? ['a'] : []}});
+    return route.fulfill({headers:{etag:'"0"'}, json:{mode,library_ids:mode === 'selected' ? ['a'] : []}});
   });
   await page.goto(chat);
   await page.getByLabel('消息',{exact:true}).fill('解释导数');
@@ -868,11 +868,11 @@ test('F01 过期选库保存不能放行未保存的选择或读取旧范围', a
       stored = route.request().postDataJSON() as Choice;
       started();
       await held;
-      await route.fulfill({json: stored});
+      await route.fulfill({headers:{etag:'"0"'}, json: stored});
       responded = true;
       return;
     }
-    return route.fulfill({json: stored});
+    return route.fulfill({headers:{etag:'"0"'}, json: stored});
   });
   await page.goto(chat);
   const input = page.getByLabel('消息', {exact:true});
@@ -993,7 +993,7 @@ async function repairLibraryFixture(page: Page, initialCount = 10) {
       selection = route.request().postDataJSON() as LibraryChoice;
       puts.push(selection);
     }
-    return route.fulfill({json:selection});
+    return route.fulfill({headers:{etag:'"0"'}, json:selection});
   });
   return {api, setCount:(value:number) => {count=value;}, selection:() => selection, puts};
 }
@@ -1674,6 +1674,132 @@ test('F10 普通聊天完成后的回答在一个活跃轮询周期内展示，�
 });
 
 
+// Model the API's conditional write at commit time, independent of reply order.
+function selectionRevision() {
+  let version = 0;
+  const tag = () => JSON.stringify(String(version));
+  return {
+    reply: (route: Route, value: unknown) => route.fulfill({headers:{etag:tag()}, json:value}),
+    accept(route: Route) {
+      if (route.request().headers()['if-match'] !== tag()) return false;
+      version++;
+      return true;
+    },
+  };
+}
+
+test('R4 保存的成功回包晚于另一页关闭，发送前采用服务器最新选择', async ({page}) => {
+  await scenario(page, []);
+  await page.route('**/library-access', route => route.fulfill({json:{
+    libraries:[{id:'a', name:'合成受限库'}], default_library_ids:[],
+  }}));
+  const off = {mode:'none', library_ids:[]};
+  let writes = 0;
+  await page.route('**/chat-library-selection/s', route => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({headers:{etag:writes ? '"2"' : '"0"'}, json:off});
+    }
+    writes++;
+    expect(req.headers()['if-match']).toBe('"0"');
+    // Another tab has closed the library at revision 2 before revision 1's reply.
+    return route.fulfill({headers:{etag:'"1"'}, json:req.postDataJSON()});
+  });
+  await page.goto(chat);
+  await page.getByLabel('消息', {exact:true}).fill('普通聊天');
+  await page.getByRole('button', {name:'会话资料库'}).click();
+  const mode = page.getByLabel('选库方式');
+  await mode.selectOption('selected');
+  await page.getByLabel('合成受限库', {exact:true}).check();
+  await page.getByRole('button', {name:'保存会话选库'}).click();
+  await expect(page.locator('.chat-library-saved')).toHaveText('已核对最新选库');
+  await expect(mode).toHaveValue('none');
+  await expect(page.getByRole('button', {name:'发送', exact:true})).toBeEnabled();
+  expect(writes).toBe(1);
+});
+
+test('R4 关闭选库遇到冲突时不放行发送，用户可按新版本确认关闭', async ({page}) => {
+  const api = await scenario(page, []);
+  await page.route('**/library-access', route => route.fulfill({json:{
+    libraries:[{id:'a', name:'合成受限库'}], default_library_ids:[],
+  }}));
+  const tags: string[] = [];
+  await page.route('**/chat-library-selection/s', route => {
+    const req = route.request();
+    if (req.method() === 'PUT') {
+      tags.push(req.headers()['if-match']);
+      expect(req.postDataJSON()).toEqual({mode:'none', library_ids:[]});
+      if (tags.length === 1) return route.fulfill({status:412});
+    }
+    const json = [
+      {mode:'inherit', library_ids:[]}, {mode:'selected', library_ids:['a']}, {mode:'none', library_ids:[]},
+    ][tags.length];
+    return route.fulfill({headers:{etag:JSON.stringify(String(tags.length))}, json});
+  });
+  await page.goto(chat);
+  const input = page.getByLabel('消息', {exact:true});
+  await input.fill('不要使用资料库');
+  const send = page.getByRole('button', {name:'发送', exact:true});
+  const save = page.getByRole('button', {name:'保存会话选库'});
+  await page.getByRole('button', {name:'会话资料库'}).click();
+  const mode = page.getByLabel('选库方式');
+  await mode.selectOption('none');
+  await save.click();
+  await expect(page.locator('.chat-library-panel [role=alert]')).toContainText('确认是否仍要关闭');
+  await expect(mode).toHaveValue('none');
+  await expect(send).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await input.press('Enter');
+  expect(api.posts).toEqual([]);
+  expect(tags).toEqual(['"0"']);
+  await page.getByRole('button', {name:'会话资料库'}).click();
+  await save.click();
+  await expect(send).toBeEnabled();
+  await expect(mode).toHaveValue('none');
+  expect(tags).toEqual(['"0"','"1"']);
+});
+
+test('R4 撤回本页未保存的草稿只重读，不覆盖另一页已提交但尚未收到回包的关闭', async ({page}) => {
+  const other = await page.context().newPage();
+  const revision = selectionRevision();
+  let stored = {mode:'selected', library_ids:['a']};
+  let release!: () => void, committed!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const closed = new Promise<void>(resolve => { committed = resolve; });
+  const writes: string[] = [];
+  for (const tab of [page, other]) {
+    await scenario(tab, []);
+    await tab.route('**/library-access', route => route.fulfill({json:{
+      libraries:[{id:'a',name:'合成受限库'}], default_library_ids:[],
+    }}));
+    await tab.route('**/chat-library-selection/s', async route => {
+      if (route.request().method() === 'GET') return revision.reply(route, stored);
+      const body = route.request().postDataJSON();
+      writes.push(body.mode);
+      if (!revision.accept(route)) return route.fulfill({status:412});
+      stored = body;
+      if (tab === other) { committed(); await gate; }
+      return revision.reply(route, stored);
+    });
+    await tab.goto(chat);
+    await tab.getByLabel('消息', {exact:true}).fill('核对使用范围');
+    await tab.getByRole('button', {name:'会话资料库'}).click();
+    await expect(tab.getByLabel('选库方式')).toHaveValue('selected');
+  }
+  await page.getByLabel('选库方式').selectOption('inherit');
+  await other.getByLabel('选库方式').selectOption('none');
+  try {
+    await other.getByRole('button', {name:'保存会话选库'}).click();
+    await closed;
+    await page.getByRole('button', {name:'撤回更改'}).click();
+    await expect(page.getByLabel('选库方式')).toHaveValue('none');
+    await expect(page.getByRole('button', {name:'发送', exact:true})).toBeEnabled();
+    expect(writes).toEqual(['none']);
+  } finally { release(); }
+  await expect(other.locator('.chat-library-saved')).toContainText('已保存');
+  expect(stored).toEqual({mode:'none', library_ids:[]});
+  expect(writes).toEqual(['none']);
+});
 test('F01 迟到的旧选库提交不能覆盖后来保存的不用资料库，发送固定本轮范围', async ({page}) => {
   const api = await scenario(page, []);
   type Choice = {mode:'inherit'|'selected'|'none'; library_ids:string[]};
@@ -1686,15 +1812,16 @@ test('F01 迟到的旧选库提交不能覆盖后来保存的不用资料库，�
   const held = new Promise<void>(resolve => { release = resolve; });
   let started!: () => void;
   const began = new Promise<void>(resolve => { started = resolve; });
+  const revision = selectionRevision();
   await page.route('**/chat-library-selection/s', async route => {
-    if (route.request().method() !== 'PUT') return route.fulfill({json:stored});
+    if (route.request().method() !== 'PUT') return revision.reply(route, stored);
     const payload = route.request().postDataJSON() as Choice;
     puts.push(payload);
-    // The first old save is held before reaching the server, then commits after
-    // the newer "none" save. That order reproduces the stale server scope.
+    // Compare only after the request arrives. A stale grant must never commit.
     if (puts.length === 1) { started(); await held; }
+    if (!revision.accept(route)) return route.fulfill({status:412});
     stored = payload;
-    return route.fulfill({json:stored});
+    return revision.reply(route, stored);
   });
   await page.goto(chat);
   const input = page.getByLabel('消息', {exact:true});
@@ -1720,8 +1847,10 @@ test('F01 迟到的旧选库提交不能覆盖后来保存的不用资料库，�
   await page.getByRole('button', {name:'保存会话选库', exact:true}).click();
   await expect(send).toBeEnabled();
   expect(stored).toEqual({mode:'none', library_ids:[]});
+  const superseded = page.waitForResponse(r => r.url().endsWith('/chat-library-selection/s') && r.request().method() === 'PUT');
   release();
-  await expect.poll(() => puts.length).toBe(3);
+  expect((await superseded).status()).toBe(412);
+  expect(puts).toHaveLength(2);
   await expect.poll(() => stored.mode).toBe('none');
   await page.waitForTimeout(250);
   await expect(trigger).toContainText('不用');
@@ -1772,6 +1901,7 @@ test('R3-01 两标签页乱序保存后较晚确认的关闭仍生效，发送�
   const project = {id:'p', title:'数据结构', goal:'复习本周进度'};
   const libraries = [{id:'a', name:'合成受限库'}];
   let stored: {mode:'inherit'|'selected'|'none'; library_ids:string[]} = {mode:'inherit', library_ids:[]};
+  const revision = selectionRevision();
   const putBodies: typeof stored[] = [];
   const posts: Record<string, unknown>[] = [];
   let holdSelected = true, selectedStarted!: () => void, releaseSelected!: () => void;
@@ -1793,7 +1923,7 @@ test('R3-01 两标签页乱序保存后较晚确认的关闭仍生效，发送�
     if (path === '/api/projects/p/chats/s/tasks') return json({tasks:[]});
     if (path === '/api/projects/p/chats/s') return json({messages:[], before:null, modern:true, can_send:true});
     if (path === '/api/projects/p/chat-library-selection/s') {
-      if (method === 'GET') return json(stored);
+      if (method === 'GET') return revision.reply(route, stored);
       const body = req.postDataJSON() as typeof stored;
       putBodies.push(body);
       if (body.mode === 'selected' && holdSelected) {
@@ -1801,8 +1931,9 @@ test('R3-01 两标签页乱序保存后较晚确认的关闭仍生效，发送�
         selectedStarted();
         await selectedGate;
       }
+      if (!revision.accept(route)) return route.fulfill({status:412});
       stored = body;
-      return json(stored);
+      return revision.reply(route, stored);
     }
     if (path === '/api/projects/p/runs/activity' && method === 'POST') {
       posts.push(req.postDataJSON());
@@ -1848,9 +1979,9 @@ test('R3-01 两标签页乱序保存后较晚确认的关闭仍生效，发送�
 
   await page.bringToFront();
   releaseSelected();
-  expect((await first).status()).toBe(200);
-  await expect.poll(() => putBodies.length).toBe(3);
-  expect(putBodies[2]).toEqual({mode:'none', library_ids:[]});
+  expect((await first).status()).toBe(412);
+  await expect(modeP).toHaveValue('none');
+  expect(putBodies.map(choice => choice.mode)).toEqual(['selected','none']);
   expect(stored).toEqual({mode:'none', library_ids:[]});
   await expect(modeQ).toHaveValue('none');
   await expect(sendQ).toBeEnabled();
@@ -1876,14 +2007,16 @@ test('R3-02 保存失败后撤回更改，旧请求返回时不得自动补写 s
   let started!: () => void, release!: () => void;
   const sawInherit = new Promise<void>(resolve => { started = resolve; });
   const inheritGate = new Promise<void>(resolve => { release = resolve; });
+  const revision = selectionRevision();
   await page.route('**/chat-library-selection/s', async route => {
-    if (route.request().method() === 'GET') return route.fulfill({json:stored});
+    if (route.request().method() === 'GET') return revision.reply(route, stored);
     const body = route.request().postDataJSON() as Choice;
     attempted.push(body);
     if (body.mode === 'inherit') { started(); await inheritGate; }
     if (body.mode === 'selected' && abortSelected) { abortSelected = false; return route.abort('failed'); }
+    if (!revision.accept(route)) return route.fulfill({status:412});
     stored = body;
-    return route.fulfill({json:stored});
+    return revision.reply(route, stored);
   });
   await page.goto(chat);
   const trigger = page.getByRole('button', {name:'会话资料库', exact:true});
@@ -1915,8 +2048,9 @@ test('R3-02 保存失败后撤回更改，旧请求返回时不得自动补写 s
   await expect(mode).toHaveValue('none');
   await expect(send).toBeEnabled();
   expect(stored).toEqual({mode:'none', library_ids:[]});
+  const superseded = page.waitForResponse(r => r.url().endsWith('/chat-library-selection/s') && r.request().method() === 'PUT');
   release();
-  await expect.poll(() => attempted.length).toBeGreaterThanOrEqual(3);
+  expect((await superseded).status()).toBe(412);
   expect(attempted.map(value => value.mode)).toEqual(['inherit','selected','none']);
   expect(stored).toEqual({mode:'none', library_ids:[]});
   await expect(mode).toHaveValue('none');
