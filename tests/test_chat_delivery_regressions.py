@@ -299,3 +299,59 @@ def test_cross_document_omission_requires_each_full_named_source(tmp_path, varia
         assert ("没有列出 R15" in out["text"]) == (variant in ("complete", "explicit", "mixed"))
         assert "需要加签" not in out["text"]
         assert page.get("reason") == (None if variant in ("complete", "explicit") else "partial")
+
+
+@pytest.mark.parametrize(
+    "joiner,copy,second,target",
+    [
+        ("，并新建", False, False, "其他.md"),
+        ("。并新建", True, False, "其他.md"),
+        ("，再新建", True, False, "其他.md"),
+        ("，并新建", True, True, "其他.md"),
+        ("，并新建", True, False, "晨读-2.md"),
+    ],
+)
+def test_every_requested_file_needs_its_own_receipt(tmp_path, joiner, copy, second, target):
+    pid, _, _ = setup(tmp_path, None)
+    original = seed(tmp_path, pid, "晨读.md", "原文") if copy else None
+    prompt = f"新建《晨读.md》，内容就写“背诵第二段”{joiner}《{target}》，也写“背诵第二段”。"
+    # The model claims both files even when only the first write was submitted.
+    review = dict(revision=1, items=[dict(quote=prompt, status="done")], missing=[])
+    claim = "两份文件都已保存。"
+    paths = ["晨读.md", target] if second else ["晨读.md"]
+    script = NativeScript(
+        [
+            *[
+                call(f"save-{i}", "write_file", operation="create", path=path, content="背诵第二段")
+                for i, path in enumerate(paths)
+            ],
+            answer(dict(text=claim, citations=[], partial=False, review=review)),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("save-both", prompt))
+        for i, path in enumerate(paths):
+            card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+            assert card["preview"]["target"] == path
+            action = "save_as" if copy and i == 0 else "approve"
+            client.post(
+                run + "/tool-response", json=choice(card, action) | {"command_id": f"file-{i}"}
+            ).raise_for_status()
+        result = observed(client, run, "completed")
+        receipts = result["chat_runtime"]["effects"]
+        expected = ["晨读-2.md" if copy else "晨读.md", *paths[1:]]
+        assert [r["target"] for r in receipts] == expected
+        assert len({r["file_id"] for r in receipts}) == len(expected)
+        for receipt in receipts:
+            assert receipt["version"] == 1
+            assert (
+                client.get(item(pid, receipt["file_id"], 1)).raise_for_status().text == "背诵第二段"
+            )
+        if original:
+            assert client.get(item(pid, original)).raise_for_status().text == "原文"
+        assert result.get("reason") == (None if second else "partial")
+        text = output(client, run)["text"]
+        assert (claim in text) is second
+        if not second and target != "晨读-2.md":
+            assert "已核实保存 1 份文件" in text and "另有 1 份尚未确认保存" in text
+        assert len(script.requests) == len(paths) + 1

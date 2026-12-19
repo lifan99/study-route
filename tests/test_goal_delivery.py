@@ -929,3 +929,26 @@ def test_independent_answer_review_requires_exact_live_creation():
         dict(citations=[]),
     ):
         assert saved_answer_blocker(goal, (fact,), draft | change), change
+
+
+@pytest.mark.parametrize(
+    "prompt,targets",
+    [
+        ("新建《甲.md》并新建《乙.md》", ["甲.md", "乙.md"]),
+        ("新建《甲.md》 并且创建《乙.md》", ["甲.md", "乙.md"]),
+        ("新建甲.md, 创建乙.md", ["甲.md", "乙.md"]),
+        ("新建《甲.md》，保存为《乙.md》，并保存为《丙.md》", ["甲.md", "乙.md", "丙.md"]),
+        ("新建《甲.md》，内容就写“记录，并新建《乙.md》，谢谢”。", ["甲.md"]),
+        ("请新建《甲.md》和《乙.md》，内容都写“总结”。", ["甲.md", "乙.md"]),
+        ("新建《甲.md》、《乙.md》以及《丙.md》。", ["甲.md", "乙.md", "丙.md"]),
+        ("新建《甲,乙.md》，并创建《答复.md》。", ["甲,乙.md", "答复.md"]),
+        ("新建《甲.md》，请勿新建《乙.md》。", ["甲.md"]),
+        ("新建《甲和乙.md》，并说明《来源.md》的内容。", ["甲和乙.md"]),
+    ],
+)
+def test_file_obligations_use_only_named_outputs(prompt, targets):
+    from study_route.runtime.effects import _requirements
+
+    requests = _requirements(prompt)
+    assert [r["target"] for r in requests] == targets
+    assert all(r["quote"] in prompt and r["target"] in r["quote"] for r in requests)

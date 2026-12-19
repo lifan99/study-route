@@ -100,10 +100,11 @@ _COMPARISON = re.compile(
     r"(?:，(?:看看|分析|说明)[^，。；]{1,200})?[，。](?:附上出处，)?"
     r"(?=把(?:结果|结论|对比结果))"
 )
+_FILE_VERB = r"保存为|新建|创建|写入|追加到|追加至"
 _FILE = re.compile(
     r"(?:请)?(?:帮我)?(?:把(?:结果|结论|对比结果|内容|这段话))?"
     r"(?:(?P<generic>整理为文件，保存在这里|(?:整理|保存|写)成文件|保存为文件|保存在这里)"
-    r"|(?P<verb>保存为|新建|创建|写入|追加到|追加至)\s*(?P<name>[^，。；]+))"
+    rf"|(?P<verb>{_FILE_VERB})\s*(?P<name>[^，。；]+))"
 )
 _DELETE = re.compile(
     r"(?:请)?(?:帮我)?(?:删除|删掉)\s*(?P<kind>个人记忆|工作区记忆|记忆|文件(?!夹))?\s*(?P<name>[^，。；]+)"
@@ -203,28 +204,49 @@ def _requirement(text):
     return None
 
 
+# Split only delivery instructions. Quoted bodies and file names may themselves
+# contain separators or commands. Neither a list nor a clause grants a write.
+_JOIN = r"(?:并且|并|然后|再|同时|另外|接着)"
+_NEXT_FILE = re.compile(rf"\s*(?:{_JOIN}\s*)?(?:请)?(?:帮我)?(?:{_FILE_VERB})")
+_BOUNDARY = re.compile(
+    r'《[^《》]*》|“[^”]*”|"[^"]*"|「[^」]*」|\u2018[^\u2019]*\u2019'
+    rf"|(?P<split>[，。；,;\n]|、(?!\s*《)|(?<=》)(?=\s*{_JOIN}))"
+)
+_NAME_LIST = re.compile(r"《[^《》]+》(?:\s*(?:和|与|以及|、)\s*《[^《》]+》)+")
+
+
+def _clauses(text):
+    # Preserve a whole comparison or generic save whose own grammar uses commas.
+    whole = _requirement(text)
+    start = 0
+    for part in _BOUNDARY.finditer(text):
+        if part.lastgroup == "split" and (not whole or _NEXT_FILE.match(text, part.end())):
+            yield text[start : part.start()].strip()
+            start = part.end()
+    yield text[start:].strip()
+
+
 def _requirements(prompt: str) -> list[dict]:
     """Delivery only. Never pass a clause, or its inferred target, to propose()."""
-    text = prompt.rstrip("。！! ")
-    clauses = [text] if _requirement(text) else re.split(r"[，。；、,;\n]", text)
     result = []
-    for clause in clauses:
-        quote = clause.strip()
-        command = re.sub(r"^(?:请)?(?:先|然后|再|只需)?", "", quote)
+    for quote in _clauses(prompt.rstrip("。！! ")):
+        command = re.sub(rf"^(?:请)?(?:先|只需|{_JOIN})?\s*", "", quote)
         keep = re.match(r"^(?:只)?保留", command)
         if keep:
             command = command[keep.end() :]
-        if requirement := _requirement(command):
-            area, operation, target = requirement
-            # Keep the actual save clause for delivery checks. Its boundaries
-            # already come from the file grammar, including commas in names.
-            if area == "file" and (intro := _COMPARISON.match(command)):
-                quote = command[intro.end() :]
-            result.append(
-                dict(
-                    quote=quote, area=area, operation=operation, target=target, retained=bool(keep)
-                )
-            )
+        if not (requirement := _requirement(command)):
+            continue
+        area, operation, target = requirement
+        if area == "file" and (intro := _COMPARISON.match(command)):
+            quote = command[intro.end() :]
+        item = dict(quote=quote, area=area, operation=operation, target=target, retained=bool(keep))
+        if area == "file" and target and _NAME_LIST.fullmatch(target):
+            # Keep each span verbatim for declarations and missing-work review.
+            for i, name in enumerate(re.finditer(r"《([^《》]+)》", target)):
+                span = name[0] if i else quote.removesuffix(target) + name[0]
+                result.append(item | dict(quote=span, target=name[1]))
+        else:
+            result.append(item)
     return result
 
 

@@ -34,9 +34,9 @@ def _writer(request):
     return "write_file" if request["area"] == "file" else "write_memory"
 
 
-def _limited():
+def _limited(text="目标尚未全部核实。已生效的操作请查看回执。"):
     return Outcome(
-        reply=dict(kind="general", text="目标尚未全部核实。已生效的操作请查看回执。", citations=[]),
+        reply=dict(kind="general", text=text, citations=[]),
         completion_reason="partial",
     )
 
@@ -253,6 +253,31 @@ class _Run:
                 closed.update(self.repairs.stalled(self, tool, targets, window))
         return tuple(q for q in missing if q not in closed)
 
+    def _effect_gap(self, window):
+        goal = window.snapshot
+        if completion.applied_file(goal, window.facts):
+            return _review_gap(window)
+        if self.repairs.unread or not goal.get("original_allowed") or goal.get("declined") != {}:
+            return self.limited()
+        # A refused draft never reached staging. Missing evidence alone does not
+        # prove a failed write, and must not erase a previous successful save.
+        if (
+            not goal["effects"]
+            and ("write_file", "invalid_draft") in self.tool_corrections.values()
+        ):
+            return _limited("草稿的引用或内容未通过核对，文件未保存。")
+        requests = goal["required_effects"]
+        if len(requests) > 1 and all(
+            r["area"] == "file" and r["operation"] == "create" for r in requests
+        ):
+            pending = completion.pending_effects(goal, window.facts)
+            if pending and len(pending) < len(requests):
+                saved = len(requests) - len(pending)
+                return _limited(
+                    f"已核实保存 {saved} 份文件，另有 {len(pending)} 份尚未确认保存。请查看保存回执。"
+                )
+        return self.limited()
+
     def _assess(self, window, draft):
         goal = window.snapshot | dict(
             answer=draft.get("text", ""),
@@ -431,9 +456,7 @@ class _Run:
                 ):
                     return result
             if decision.reason == "effect_unproven":
-                if completion.applied_file(window.snapshot, window.facts):
-                    return _review_gap(window)
-                return self.limited()
+                return self._effect_gap(window)
             # Keep independently verifiable partial claims, never a stale
             # revision or an unproven effect. The ordinary source check still runs.
             cited_partial = (
