@@ -1938,3 +1938,93 @@ test('R3-02 保存失败后撤回更改，旧请求返回时不得自动补写 s
   expect(stored).toEqual({mode:'selected', library_ids:['a']});
   expect(attempted.filter(value => value.mode === 'selected')).toHaveLength(2);
 });
+
+test('R3-03 发送等待设置期间的新草稿不被首条提交清空，刷新后仍保留', async ({page}) => {
+  const api = await scenario(page, []);
+  api.history = [];
+  let releaseSettings!: () => void, settingsSeen!: () => void;
+  const settingsGate = new Promise<void>(resolve => { releaseSettings = resolve; });
+  const sawSettings = new Promise<void>(resolve => { settingsSeen = resolve; });
+  let holdNextSettings = false, settingsRequests = 0;
+  await page.route('**/api/chat-settings', async route => {
+    if (!holdNextSettings) return route.fulfill({status:404, json:{detail:'未配置'}});
+    settingsRequests += 1;
+    settingsSeen();
+    await settingsGate;
+    return route.fulfill({json:{web_mode:'off', web_search_enabled:false, web_search_configured:false,
+      web_search_available:false, web_fetch_available:false, revision:1}});
+  });
+  await page.route('**/runs/activity', async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    api.posts.push(route.request().postDataJSON());
+    return route.fulfill({status:202, json:{run_id:'r1'}});
+  });
+  await page.goto(chat);
+  const input = page.getByLabel('消息', {exact:true});
+  const send = page.getByRole('button', {name:'发送', exact:true});
+  await input.fill('第一条消息');
+  await expect(send).toBeEnabled();
+  holdNextSettings = true;
+  await send.click();
+  await sawSettings;
+  await expect(send).toBeDisabled();
+  await expect(input).toBeEditable();
+  await expect(input).toHaveValue('第一条消息');
+  await input.fill('下一条草稿先不发送');
+  await expect(input).toHaveValue('下一条草稿先不发送');
+  await input.press('Enter');
+  await expect.poll(() => api.posts.length).toBe(0);
+  await expect(send).toBeDisabled();
+  releaseSettings();
+  await expect.poll(() => api.posts.length).toBe(1);
+  expect(api.posts[0].prompt).toBe('第一条消息');
+  expect(settingsRequests).toBe(1);
+  await expect(input).toHaveValue('下一条草稿先不发送');
+  await expect(send).toBeEnabled();
+  await page.waitForTimeout(200);
+  expect(api.posts).toHaveLength(1);
+  await page.reload();
+  await expect(page.getByLabel('消息', {exact:true})).toHaveValue('下一条草稿先不发送');
+  expect(api.posts).toHaveLength(1);
+});
+
+test('R3-03 首条提交失败不会覆盖等待期间输入的新草稿，首条保留为待核对草稿', async ({page}) => {
+  const api = await scenario(page, []);
+  api.history = [];
+  let releaseSettings!: () => void, settingsSeen!: () => void;
+  const settingsGate = new Promise<void>(resolve => { releaseSettings = resolve; });
+  const sawSettings = new Promise<void>(resolve => { settingsSeen = resolve; });
+  let holdNextSettings = false;
+  await page.route('**/api/chat-settings', async route => {
+    if (!holdNextSettings) return route.fulfill({status:404, json:{detail:'未配置'}});
+    settingsSeen();
+    await settingsGate;
+    return route.fulfill({json:{web_mode:'off', web_search_enabled:false, web_search_configured:false,
+      web_search_available:false, web_fetch_available:false, revision:1}});
+  });
+  await page.route('**/runs/activity', async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    api.posts.push(route.request().postDataJSON());
+    return route.fulfill({status:409, json:{detail:'任务状态已改变'}});
+  });
+  await page.goto(chat);
+  const input = page.getByLabel('消息', {exact:true});
+  const send = page.getByRole('button', {name:'发送', exact:true});
+  await input.fill('第一条消息');
+  await expect(send).toBeEnabled();
+  holdNextSettings = true;
+  await send.click();
+  await sawSettings;
+  await input.fill('失败后的新草稿');
+  await expect(input).toHaveValue('失败后的新草稿');
+  releaseSettings();
+  await expect.poll(() => api.posts.length).toBe(1);
+  expect(api.posts[0].prompt).toBe('第一条消息');
+  await expect(input).toHaveValue('失败后的新草稿');
+  const savedDraft = page.locator('.task-pending').filter({hasText:'待核对的草稿'});
+  await expect(savedDraft).toBeVisible();
+  await expect(savedDraft.locator('.verbatim')).toHaveText('第一条消息');
+  await page.reload();
+  await expect(page.getByLabel('消息', {exact:true})).toHaveValue('失败后的新草稿');
+  await expect(page.locator('.task-pending').filter({hasText:'待核对的草稿'})).toBeVisible();
+});

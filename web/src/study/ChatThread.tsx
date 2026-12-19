@@ -95,6 +95,8 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   const sending = useRef<string | undefined>(undefined);
 
   const preparing = useRef(false);
+  const [preparingUi, setPreparingUi] = useState(false);
+  const draftVersion = useRef(0);
   const [generation, setGeneration] = useState(0);
   const refreshes = useRef(new Map<string, symbol>());
   const scope = useRef(0);
@@ -142,6 +144,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   const queue = useTaskQueue(project,session,!!readOnly,reload);
   const refreshQueue = queue.refresh;
   useEffect(() => drafts.subscribe(() => {
+    draftVersion.current += 1;
     setComposer(drafts.load());
     setPending(readPending());
     reload();
@@ -307,6 +310,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   function updateDraft(fields:Partial<ChatDraft>) {
     // Bind what the user actually saw, including the last known recipient
     // during an outage. Verification is still required at dispatch.
+    draftVersion.current += 1;
     const revision = draft.recipientRevision ?? (recipient?.task_limits ? recipient.revision : undefined);
     setComposer(drafts.replace({...draft,recipientRevision:revision,...fields}));
   }
@@ -340,6 +344,9 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     event.preventDefault();
     if (sending.current || preparing.current || !canSend || !prompt.trim() || duplicate) return;
     preparing.current = true;
+    setPreparingUi(true);
+    const submittedDraft = draft;
+    const submittedVersion = draftVersion.current;
     try {
       scrollOnUpdate.current = true;
       const effort = supportedReasoning(options, choice);
@@ -359,11 +366,19 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
         ...(effort === 'auto' ? {} : {reasoning_effort: effort})};
       try {
         const sent = startChatSubmission(sessionStorage, project, body);
-        setComposer(drafts.replace({prompt:''}));
+        // Only clear the exact draft version that was submitted. New text typed
+        // while the settings request awaited stays in the composer and storage.
+        const unchanged = draftVersion.current === submittedVersion
+          && JSON.stringify(drafts.load().current) === JSON.stringify(submittedDraft);
+        if (unchanged) {
+          draftVersion.current += 1;
+          setComposer(drafts.replace({prompt:''}));
+        }
         await dispatch(sent);
       } catch (e) { setError(message(e)); }
     } finally {
       preparing.current = false;
+      setPreparingUi(false);
     }
   }
   async function dispatch(sent: ChatSubmission) {
@@ -490,7 +505,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     </div>}
     {!readOnly && history && <div className="chat-dock">
       <ChatComposer prompt={prompt} onPrompt={text => updateDraft({prompt:text, memory})} onSend={send}
-        disabled={!canSend || busy || duplicate} active={active}
+        disabled={!canSend || busy || duplicate || preparingUi} active={active}
         placeholder={welcome ? '让我查资料、讲概念，或整理一份笔记…' : '继续提问…'}
         notice={notice}
         tools={<>
