@@ -406,6 +406,7 @@ export function SelectedWorkspace({
             />
           ) : view === 'library' ? (
             <ReadingDesk
+              readOnly={modelStatus.shared_demo}
               projectId={project.id}
               materials={materials}
               snapshot={snapshot}

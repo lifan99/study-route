@@ -329,14 +329,14 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   // The server resolves library membership and checks the prior turn against the current scope.
   const serverScope = history?.modern && selected.length === 0;
   const linked = !serverScope && previous?.can_link && sameEditions && (history?.modern || previous.engine === 1);
-  async function webForPinnedScope() {
+  async function webForPinnedScope(signal: AbortSignal) {
     // Without a selection the server derives web availability from chat settings.
     // A pinned TaskSelection carries web_requested explicitly, so mirror that
     // auto-grant: public mode allows web even with library text; summary mode
     // remains available only to non-library (non-mixed) ordinary chat.
     try {
       const settings = await request<{web_mode:'off'|'summary'|'public'; web_search_available?:boolean; web_fetch_available?:boolean}>(
-        '/api/chat-settings', {cache:'no-store'});
+        '/api/chat-settings', {cache:'no-store', signal});
       const available = settings.web_mode !== 'off' && (settings.web_search_available === true || settings.web_fetch_available === true);
       if (!available) return false;
       return settings.web_mode === 'public'
@@ -350,6 +350,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     if (sending.current || preparing.current || !canSend || !prompt.trim() || duplicate) return;
     preparing.current = true;
     setPreparingUi(true);
+    const signal = view.current;
     const submittedDraft = draft;
     const submittedVersion = draftVersion.current;
     try {
@@ -360,7 +361,13 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       // old snapshot or a concurrent tab can never silently widen what is read.
       const pinnedLibrary = !linked && selected.length === 0 && recipient?.enabled && recipient.task_limits
         && libraryScope.effective;
-      const webRequested = pinnedLibrary ? await webForPinnedScope() : false;
+      const webRequested = pinnedLibrary ? await webForPinnedScope(signal) : false;
+      // A new view owns this draft now. Nothing has been posted or assigned a
+      // request id yet. A retry in that view must be the only submission.
+      if (signal.aborted) {
+        if (draftVersion.current !== submittedVersion) drafts.keepUnsent(submittedDraft);
+        return;
+      }
       const pinned = pinnedLibrary && libraryScope.effective
         ? {selection: {...libraryScope.effective, memory, web_requested:webRequested}}
         : {};

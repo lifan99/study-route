@@ -1,0 +1,147 @@
+import { expect, test, type Page } from '@playwright/test';
+
+function barrier() {
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  return {ready, release};
+}
+
+const settings = (id: string) => '#/settings?' + new URLSearchParams({return:'#/projects/' + id + '/chat'});
+const tab = (page: Page, name: string) => page.locator('.section-tabs').getByRole('link', {name, exact:true});
+const saved = {id:'n', title:'已保存的笔记', revision:1, blocks:[{text:'旧内容'}]};
+
+async function fixture(page: Page, demo = false) {
+  const projects = [{id:'a',title:'甲区',goal:'阅读'}, {id:'b',title:'乙区',goal:'复习'}];
+  const writes:string[] = [];
+  await page.route('/api/**', route => {
+    const req = route.request(), path = new URL(req.url()).pathname;
+    const json = (value:unknown) => route.fulfill({json:value});
+    if (req.method() !== 'GET') {
+      writes.push(path);
+      return route.fulfill({status:403, json:{detail:'不允许写入'}});
+    }
+    if (path === '/api/status') return json({model_configured:true,chat_model_configured:false,shared_demo:demo});
+    if (path === '/api/projects') return json(projects);
+    const project = projects.find(p => path === '/api/projects/' + p.id);
+    if (project) return json({project,objective:{id:'goal',goal:project.goal},study_state:'awaiting_answer',
+      stage:'initial',prompt:project.goal,turns:[],in_reply_to:null});
+    if (path.endsWith('/chats')) return json({sessions:path.includes('/a/')
+      ? [{session_id:'only-a',title:'甲的对话'}] : [], before:null});
+    if (path.endsWith('/organizer')) return json({entries:[],references:[],imports:[],memories:[],
+      settings:{style:'standard',week_start:1}});
+    if (demo && path.endsWith('/notes')) return json([{...saved, blocks:[{text:'旧内容',
+      source:{material_id:'m',version:'v1',unit:1,passage_id:'p'}}]}]);
+    if (demo && path.endsWith('/materials')) return json([{id:'m',name:'样例.txt',version:'v1'}]);
+    if (demo && path.endsWith('/materials/m/versions/v1/units/1'))
+      return json({id:'unit',blocks:[{id:'p',text:'可查看的样例原文'}]});
+    if (path.endsWith('/notes')) return json([saved]);
+    if (path.endsWith('/reading')) return route.fulfill({body:'null',contentType:'application/json'});
+    if (/\/(materials|annotations|extensions|activities|capabilities)$/.test(path)) return json([]);
+    return route.fulfill({status:404,json:{detail:'未配置'}});
+  });
+  return writes;
+}
+
+test('发布回归：切换设置的工作区时，加载、失败和重试都不借用旧会话', async ({page}) => {
+  await fixture(page);
+  await page.goto('/'+settings('a'));
+  await expect(page.getByText('甲的对话')).toBeVisible();
+  const seen = barrier(), hold = barrier();
+  let fail = true;
+  await page.route('**/projects/b/chats', async route => {
+    if (!fail) return route.fulfill({json:{sessions:[{session_id:'only-b',title:'乙的对话'}],before:null}});
+    seen.release();
+    await hold.ready;
+    return route.fulfill({status:503,json:{detail:'暂时不可用'}});
+  });
+  await page.evaluate(hash => { window.location.hash = hash; },settings('b'));
+  await seen.ready;
+  try {
+    await expect(page.locator('.side-recent-item')).toHaveCount(0);
+  } finally { hold.release(); }
+  const retry = page.getByRole('button',{name:'重新读取最近对话'});
+  await expect(retry).toBeVisible();
+  await expect(page.getByText('甲的对话')).toHaveCount(0);
+  fail = false;
+  await retry.click();
+  await expect(page.locator('.side-recent-item')).toHaveAttribute('href','#/projects/b/chat?session=only-b');
+});
+
+test('发布回归：笔记保存期间保护编辑区和版本选择，失败保留内容', async ({page}) => {
+  await fixture(page);
+  const hold = barrier(), seen = barrier();
+  await page.route('**/projects/a/notes',async route => {
+    if (route.request().method() === 'GET') return route.fallback();
+    seen.release();
+    await hold.ready;
+    return route.fulfill({status:201,json:{...route.request().postDataJSON(),id:'new',revision:1}});
+  });
+  await page.goto('/#/projects/a/library?tab=notebook');
+  const title = page.locator('.notebook-title input'), body = page.locator('.notebook-blocks textarea');
+  const save = page.getByRole('button',{name:'保存笔记',exact:true});
+  await title.fill('第一版');
+  await body.fill('保存这一段');
+  await save.click();
+  await seen.ready;
+  try {
+    await expect(body).not.toBeEditable();
+    await expect(title).not.toBeEditable();
+    await expect(page.getByRole('combobox',{name:/^笔记页/})).toBeDisabled();
+    await expect(save).toBeDisabled();
+  } finally { hold.release(); }
+  await expect(page.getByRole('combobox',{name:/^笔记页/})).toHaveValue('new');
+  await body.fill('失败后也保留');
+  await save.click();
+  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(body).toHaveValue('失败后也保留');
+  await expect(save).toBeEnabled();
+});
+
+test('发布回归：共享样例可查看笔记，不能编辑或提交', async ({page}) => {
+  const writes = await fixture(page,true);
+  await page.goto('/#/projects/a/library?tab=notebook');
+  await page.getByRole('combobox',{name:/^笔记页/}).selectOption('n');
+  const text = page.locator('.notebook-blocks textarea');
+  await expect(text).toHaveValue('旧内容');
+  await expect(text).not.toBeEditable();
+  await expect(page.locator('.notebook-title input')).not.toBeEditable();
+  await expect(page.getByRole('button',{name:/保存笔记|添加笔记块|移除这块|从此版笔记生成课程/})).toHaveCount(0);
+  await expect(page.getByRole('combobox',{name:/^修订版本/})).toBeEnabled();
+  await page.getByRole('button',{name:/笔记来源/}).click();
+  await expect(page.getByText('可查看的样例原文')).toBeVisible();
+  await expect(page.getByRole('button',{name:/保存批注|创建选段问答/})).toHaveCount(0);
+  expect(writes).toEqual([]);
+});
+
+test('发布回归：跨日历、看板与记忆分区保留导入内容，不跨工作区', async ({page}) => {
+  const writes = await fixture(page);
+  await page.goto('/#/projects/a/organizer?tab=imports');
+  const source = page.getByPlaceholder('导入对话时必填'), text = page.locator('.organizer-imports textarea');
+  await source.fill('课程讨论');
+  await text.fill('继续学习'.repeat(50));
+  for (const name of ['日历','学习看板','记忆']) {
+    await tab(page,name).click();
+    await tab(page,'导入对话').click();
+    await expect(text).toHaveValue('继续学习'.repeat(50));
+    await expect(source).toHaveValue('课程讨论');
+  }
+  await page.evaluate(() => { window.location.hash = '#/projects/b/organizer?tab=imports'; });
+  await expect(text).toHaveValue('');
+  expect(writes).toEqual([]);
+});
+
+test('发布回归：分区往返保留未保存的教学偏好，切换工作区时清空',async ({page}) => {
+  const writes = await fixture(page);
+  await page.goto('/'+settings('a')+'&tab=habit');
+  const week = page.getByLabel('日历周首日'), style = page.getByLabel('教学风格');
+  await week.selectOption('7');
+  await style.selectOption('questions');
+  await tab(page,'连接与授权').click();
+  await tab(page,'教学偏好').click();
+  await expect(week).toHaveValue('7');
+  await expect(style).toHaveValue('questions');
+  await page.evaluate(hash => { window.location.hash = hash; },settings('b')+'&tab=habit');
+  await expect(week).toHaveValue('1');
+  await expect(style).toHaveValue('standard');
+  expect(writes).toEqual([]);
+});

@@ -14,7 +14,7 @@ export type ChatSessions = {
   loading: boolean;
   error: string;
   more(): Promise<void>;
-  create(tab?: string | null): Promise<void>;
+  create(tab?: string | null, options?: {replace?: boolean}): Promise<void>;
   refresh(): void;
 };
 
@@ -93,7 +93,7 @@ export function useChatSessions(project: string, readOnly: boolean): ChatSession
     }
   }, [endpoint, project, state.before]);
 
-  const create = useCallback(async (tab?: string | null) => {
+  const create = useCallback(async (tab?: string | null, options?: {replace?: boolean}) => {
     const signal = scope.current?.signal;
     if (!signal || signal.aborted || readOnly || creating.current) return;
     creating.current = true;
@@ -114,7 +114,9 @@ export function useChatSessions(project: string, readOnly: boolean): ChatSession
           ? old.sessions
           : [{session_id: result.session_id, legacy_id: null, title: '新对话'}, ...old.sessions],
       }));
-      window.location.hash = chatLink(project, result.session_id, undefined, tab);
+      const href = chatLink(project, result.session_id, undefined, tab);
+      if (options?.replace) window.location.replace(href);
+      else window.location.hash = href;
     } catch (err) {
       if (!signal.aborted && alive.current) {
         setState(old => ({...old, error: message(err)}));

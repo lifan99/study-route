@@ -120,7 +120,7 @@ export function Organizer({projectId, readOnly, tab}:{projectId:string; readOnly
         </fieldset>
       </details>
     </>}
-    {board && (orgTab === 'mem' || orgTab === 'imports' || orgTab === 'refs') && <OrganizerSources
+    {board && <OrganizerSources
       tab={orgTab} board={board} base={base} act={act} readOnly={!!readOnly} busy={busy} continueChat={continueChat} />}
     {board && orgTab === 'calendar' && <section className="organizer-calendar-wrap">
       <OrganizerBoard board={board} calendar onState={(id,state)=>void setState(id,state)} onOpen={openEntry} readOnly={!!readOnly} busy={busy} />

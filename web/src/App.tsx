@@ -280,7 +280,8 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
   const settingsHref = settingsLink(route);
   const sessions = useChatSessions(project.id, !!readOnly);
   const creator = useNewChat(sessions, !!readOnly);
-  useEffect(() => { creator.clearNewChatError(); }, [route.view, route.session, creator.clearNewChatError]);
+  const {clearNewChatError} = creator;
+  useEffect(() => { clearNewChatError(); }, [route.view, route.session, clearNewChatError]);
   const chatTab = route.view === 'chat' ? route.tab : null;
   function changeChatTab(value: 'jobs' | 'workfiles' | null) {
     if (route.view !== 'chat' || !session) return;
@@ -356,7 +357,9 @@ export function App() {
     : route.view === 'settings' ? '设置'
     : project?.title ?? 'StudyRoute';
 
+  const loadTicket = useRef(0);
   const load = useCallback(async () => {
+    const ticket = ++loadTicket.current;
     setError('');
     setListFailed(false);
     setStatusFailed(false);
@@ -368,12 +371,13 @@ export function App() {
       request<ModelStatus>('/api/status'),
       needsDefault ? request<{project_id: string}>('/api/workspace-default') : Promise.resolve(null),
     ]);
+    if (ticket !== loadTicket.current) return;
     if (list.status === 'fulfilled') {
       setProjects(list.value);
       setProjectsLoaded(true);
       if (needsDefault && !window.location.hash) {
         if (home.status === 'fulfilled' && home.value && list.value.some(p => p.id === home.value?.project_id)) {
-          window.location.hash = projectLink(home.value.project_id);
+          window.location.replace(projectLink(home.value.project_id));
         } else if (home.status === 'rejected') {
           setDefaultError(message(home.reason));
         } else if (home.status === 'fulfilled') {
@@ -392,7 +396,10 @@ export function App() {
     }
     if (list.status === 'fulfilled' && config.status === 'fulfilled') setReady(true);
   }, []);
-  useEffect(() => { void load(); }, [load]);
+  const root = route.view === 'default';
+  useEffect(() => {
+    if (!loadTicket.current || root) void load();
+  }, [load, root]);
 
   const rail = <NavigationRail project={contextProject} projects={projects} route={route}
     origin={'id' in route ? route.origin : undefined} status={status} statusFailed={statusFailed}
@@ -419,7 +426,7 @@ export function App() {
       projectListFailed={!!returnTo && !projectsLoaded && listFailed} tab={route.tab}
       onRetryStatus={() => void load()} statusError={statusFailed ? error : undefined} />;
     const settingsRail = settingsProject
-      ? <SettingsRail project={settingsProject} projects={projects} route={route} status={status}
+      ? <SettingsRail key={settingsProject.id} project={settingsProject} projects={projects} route={route} status={status}
           statusFailed={statusFailed} settingsHref={settingsHref} />
       : rail;
     return <WorkspaceShell rail={settingsRail} top={top}><main className="main">

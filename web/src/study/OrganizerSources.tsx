@@ -72,7 +72,7 @@ function MemoryRow({record, base, act}: {
 }
 
 export function OrganizerSources({tab, board, base, act, readOnly = false, busy = false, continueChat}: {
-  tab: 'mem' | 'imports' | 'refs'; board: Board; base: string; act: Act;
+  tab: 'board' | 'calendar' | 'mem' | 'imports' | 'refs'; board: Board; base: string; act: Act;
   readOnly?: boolean; busy?: boolean;
   continueChat: (id: string, prompt: string, memory: boolean) => Promise<void>;
 }) {
@@ -84,6 +84,8 @@ export function OrganizerSources({tab, board, base, act, readOnly = false, busy 
   const [prompt, setPrompt] = useState('');
   const [memory, setMemory] = useState(true);
   const [referenceSource, setReferenceSource] = useState('');
+  // Keep unsaved imports in this workspace only, without storing their text on disk.
+  if (tab === 'board' || tab === 'calendar') return null;
   async function remember() {
     const body = {
       source: memoryScope === 'personal' ? '本人' : memorySource.trim() || '本人',

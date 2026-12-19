@@ -141,6 +141,12 @@ export function chatDrafts(storage:Storage, project:string, session:string) {
   function occupied(draft:ChatDraft) {
     return !!(draft.prompt || draft.limits || draft.memory !== undefined || draft.editions);
   }
+  function keepUnsent(draft: ChatDraft) {
+    const state = load();
+    if (JSON.stringify(state.current) === JSON.stringify(draft)) return;
+    save({...state, saved:[...state.saved, draft]});
+    window.dispatchEvent(new Event(key));
+  }
   function restore(sent:ChatSubmission) {
     const state = load();
     const body = sent.body;
@@ -166,5 +172,5 @@ export function chatDrafts(storage:Storage, project:string, session:string) {
     window.addEventListener(key,update);
     return () => window.removeEventListener(key,update);
   }
-  return {load,replace,restore,edit,discard,subscribe,notify:() => window.dispatchEvent(new Event(key))};
+  return {load,replace,restore,keepUnsent,edit,discard,subscribe,notify:() => window.dispatchEvent(new Event(key))};
 }

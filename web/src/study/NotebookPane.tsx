@@ -14,11 +14,11 @@ export type Page = {
   blocks: { text: string; source?: Pointer | null }[];
 };
 
-export function NotebookPane({page, onChange, onOpen, children, readOnly = false}: {
+export function NotebookPane({page, onChange, onOpen, children, busy, readOnly = false}: {
   page: Page; onChange: (value: Page) => void; onOpen: (p: Pointer) => void;
-  children: ReactNode; readOnly?: boolean;
+  children: ReactNode; busy: boolean; readOnly?: boolean;
 }) {
-  return <section className="notebook-pane" aria-label="笔记本">
+  return <fieldset className="notebook-pane" aria-label="笔记本" disabled={busy}>
     <p className="notebook-heading muted small">每个笔记块都能关联原文。生成课程时使用已保存的版本。</p>
     <div className="notebook-doc">
       <label className="notebook-title">标题
@@ -41,5 +41,5 @@ export function NotebookPane({page, onChange, onOpen, children, readOnly = false
       <h3>笔记页与版本</h3>
       {children}
     </section>
-  </section>;
+  </fieldset>;
 }

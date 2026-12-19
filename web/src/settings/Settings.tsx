@@ -264,15 +264,14 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
         </section>
       )}
 
-      {active === 'habit' && (
-        <section className="settings-panel" aria-labelledby="settings-habit">
-          <h2 id="settings-habit">教学偏好</h2>
-          {!permissionsKnown
-            ? <p>实例状态确认前，教学偏好暂不可修改。</p>
-            : projectId ? <TeachingPreferences project={projectId} readOnly={!!status?.shared_demo} />
-              : <p>从工作区打开设置，可以调整教学风格和每周首日。</p>}
-        </section>
-      )}
+      <section hidden={active !== 'habit'} className="settings-panel" aria-labelledby="settings-habit">
+        <h2 id="settings-habit">教学偏好</h2>
+        {!permissionsKnown
+          ? <p>实例状态确认前，教学偏好暂不可修改。</p>
+          : projectId ? <TeachingPreferences key={projectId} project={projectId} active={active === 'habit'}
+              readOnly={!!status?.shared_demo} />
+            : <p>从工作区打开设置，可以调整教学风格和每周首日。</p>}
+      </section>
     </div>
   );
 }

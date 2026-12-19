@@ -65,12 +65,14 @@ export function ReadingDesk({
   materials,
   snapshot,
   selection,
+  readOnly = false,
   tab,
 }: {
   projectId: string;
   materials: Material[];
   snapshot: Snapshot;
   selection: StudySelection | null;
+  readOnly?: boolean;
   tab?: string | null;
 }) {
   const endpoint = projectUrl(projectId),
@@ -116,7 +118,7 @@ export function ReadingDesk({
       const signal = view.current;
       const ticket = ++openTicket.current;
       let selected = p;
-      let needsSave = persist;
+      let needsSave = persist && !readOnly;
       const current = () => !signal.aborted && ticket === openTicket.current && tabRef.current !== 'notebook';
       const interrupted = () => !signal.aborted && ticket === openTicket.current && tabRef.current === 'notebook';
       // A PUT may already be stored server-side while its response is still in
@@ -136,7 +138,7 @@ export function ReadingDesk({
         const block = p.passage_id ? result.blocks.find((b) => b.id === p.passage_id) : result.blocks[0];
         if (p.passage_id && !block) throw new Error('原选段已失效。');
         selected = block ? { ...p, passage_id: block.id } : p;
-        const display = block
+        const display = block && !readOnly
           ? await request<{ id: string | null }>(endpoint + '/reading/display', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -167,7 +169,7 @@ export function ReadingDesk({
         throw err;
       }
     },
-    [endpoint, objective, projectId, session, view],
+    [endpoint, objective, projectId, readOnly, session, view],
   );
   useEffect(() => {
     let live = true;
@@ -205,7 +207,7 @@ export function ReadingDesk({
     setNotes((old) => [saved, ...old.filter((n) => n.id !== saved.id)]);
   }
   const latest = notes.find((n) => n.id === note.id);
-  const historical = !!note.id && !!latest && latest.revision !== note.revision;
+  const canEditNote = !readOnly && !(note.id && latest && latest.revision !== note.revision);
   useEffect(() => {
     if (tab === 'notebook' || !deferredPlace || pendingSource) return;
     let live = true;
@@ -244,7 +246,7 @@ export function ReadingDesk({
     window.location.hash = target;
   };
   const notebookActions = <>
-    {note.id && <button onClick={()=>void act(async()=>{
+    {!readOnly && note.id && <button onClick={()=>void act(async()=>{
       const p=await post<{id:string}>(endpoint+'/courses',{name:note.title,note_id:note.id,note_revision:note.revision});
       await post(endpoint+'/paths/'+p.id+'/activate',{});
       setRelocation('笔记课程已加入学习路径');
@@ -253,7 +255,7 @@ export function ReadingDesk({
       笔记页
       <select value={note.id || ''}
         onChange={(e) => setNote(notes.find((n) => n.id === e.target.value) || blank())}>
-        <option value="">新建笔记页</option>
+        <option value="">{readOnly ? '选择笔记页' : '新建笔记页'}</option>
         {notes.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
       </select>
     </label>
@@ -273,15 +275,15 @@ export function ReadingDesk({
     {note.blocks.map((b, i) => (
       <div className="notebook-block-actions" key={i}>
         <span className="notebook-block-label">第 {i + 1} 块</span>
-        {!historical && place && (
+        {canEditNote && place && (
           <button onClick={() => setNote({...note, blocks:note.blocks.map((x, j) => i === j ? {...x, source:place} : x)})}>
             关联当前选段
           </button>
         )}
-        {!historical && (
+        {canEditNote && (
           <button onClick={() => setNote({...note, blocks:note.blocks.filter((_, j) => j !== i)})}>移除这块</button>
         )}
-        {!historical && note.id && instruction.trim() && (
+        {canEditNote && note.id && instruction.trim() && (
           <button disabled={JSON.stringify(note) !== JSON.stringify(latest)}
             onClick={() => void act(async () => savePage(await post<Page>(endpoint + '/notes/' + note.id + '/rewrite', {
               revision: note.revision, block: i, instruction,
@@ -291,7 +293,7 @@ export function ReadingDesk({
         )}
       </div>
     ))}
-    {!historical && <>
+    {canEditNote && <>
       <button onClick={() => setNote({...note, blocks:[...note.blocks, {text:''}]})}>添加笔记块</button>
       <button className="primary" disabled={!note.title.trim()}
         onClick={() => void act(async () => savePage(note.id
@@ -384,10 +386,10 @@ export function ReadingDesk({
             </a>
             <a href={editionUrl(projectId,place)+'/annotations.md'} download>导出 Markdown 批注</a>
             {materials.find(m=>m.id===place.material_id)?.format==='pdf' && <a href={editionUrl(projectId,place)+'/annotations.pdf'} download>导出 PDF 批注</a>}
-            {shown && extensions.some(e=>e.id==='note') && <button onClick={()=>void act(async()=>{
+            {!readOnly && shown && extensions.some(e=>e.id==='note') && <button onClick={()=>void act(async()=>{
               savePage(await post<Page>(endpoint+'/reading/extensions/note',{source:place,text:shown.block.text.slice(0,80)}));
             })}>摘录选段到笔记</button>}
-            {extensions.some(e=>e.id==='quiz') && shown?.block.evidence_use === 'eligible' && (
+            {!readOnly && extensions.some(e=>e.id==='quiz') && shown?.block.evidence_use === 'eligible' && (
               <button
                 onClick={() =>
                   void act(() =>
@@ -407,7 +409,7 @@ export function ReadingDesk({
           </div>}
         </section>
         {(place || relocation || annotations.length > 0) && <section className="reading-notes">
-          {place && <>
+          {!readOnly && place && <>
             {place.passage_id && (
               <>
                 <label>
@@ -459,17 +461,17 @@ export function ReadingDesk({
           {annotations.map((a) => (
             <p key={a.id}>
               <button onClick={() => void choose(a.source)}>回到批注位置</button> {a.text}
-              <button onClick={()=>void act(async()=>{
+              {!readOnly && <button onClick={()=>void act(async()=>{
                 const result=await post<{source:Pointer;status:'located'|'ambiguous'|'missing'}>(endpoint+'/annotations/'+a.id+'/relocate',{});
                 setAnnotations(annotations.map(item=>item.id===a.id?{...item,source:result.source}:item));
                 setRelocation({located:'已定位到当前版',ambiguous:'多处匹配，保留原版',missing:'未找到引句，保留原版'}[result.status]);
-              })}>核对新版位置</button>
+              })}>核对新版位置</button>}
             </p>
           ))}
         </section>}
       </fieldset>
       )}
-      {notebook && <NotebookPane page={note} readOnly={historical} onChange={setNote} onOpen={openSource}>
+      {notebook && <NotebookPane page={note} busy={busy} readOnly={!canEditNote} onChange={setNote} onOpen={openSource}>
         {notebookActions}
       </NotebookPane>}
     </section>

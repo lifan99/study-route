@@ -2215,3 +2215,110 @@ test('早期答复仍在上一页时保留查看任务的入口，缺口不能�
   await expect(page.getByText('问答已完成')).toHaveCount(0);
   expect(api.commands).toEqual([]);
 });
+
+async function holdChatSubmission(page: Page) {
+  const api = await scenario(page, []);
+  api.history = [];
+  let release!: () => void, notify!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const held = new Promise<void>(resolve => { notify = resolve; });
+  let delay = false;
+  await page.route('**/api/chat-settings', async route => {
+    if (delay) {
+      delay = false;
+      notify();
+      await gate;
+    }
+    return route.fulfill({status:404, json:{detail:'未配置'}});
+  });
+  await page.route('**/runs/activity', route => {
+    api.posts.push(route.request().postDataJSON());
+    return route.fulfill({status:202, json:{run_id:'only'}});
+  });
+  await page.goto(chat);
+  await composer(page).fill('仅提交一次');
+  const send = button(page,'发送');
+  await expect(send).toBeEnabled();
+  delay = true;
+  await send.click();
+  await held;
+  return {api, release, send};
+}
+
+test('发布回归：切走再返回时，迟到的发送准备不能再次提交同一草稿', async ({page}) => {
+  const {api, release, send} = await holdChatSubmission(page);
+  const settings = page.getByRole('link',{name:'设置',exact:true});
+  try {
+    await settings.click();
+    await expect(page.locator('#chat-composer')).toHaveCount(0);
+    await page.goBack();
+    await expect(composer(page)).toHaveValue('仅提交一次');
+    await send.click();
+    await expect.poll(() => api.posts.length).toBe(1);
+    await composer(page).fill('继续写新草稿');
+  } finally {
+    release();
+  }
+  await page.waitForLoadState('networkidle');
+  expect(api.posts.map(p => p.prompt)).toEqual(['仅提交一次']);
+  await expect(composer(page)).toHaveValue('继续写新草稿');
+});
+
+test('发布回归：重复进入当前工作区会恢复已有会话，根地址不会留在加载页', async ({page}) => {
+  await scenario(page, []);
+  const created:string[] = [];
+  await page.route('**/api/workspace-default', route => route.fulfill({json:{project_id:'p'}}));
+  await page.route('**/projects/p/chats', route => {
+    if (route.request().method() === 'POST') created.push('unexpected');
+    return route.fallback();
+  });
+  await page.goto('/');
+  await expect(composer(page)).toBeVisible();
+  await page.locator('.workspace-switch').click();
+  await page.locator('.workspace-menu [aria-current=page]').click();
+  await expect(composer(page)).toBeVisible();
+  await expect(page).toHaveURL(/chat\?session=s$/);
+  await page.evaluate(() => { window.location.hash = ''; });
+  await expect(page).toHaveURL(/chat\?session=s$/);
+  await expect(composer(page)).toBeVisible();
+  expect(created).toEqual([]);
+});
+
+test('发布回归：空工作区自动建聊后，后退和前进不重复创建', async ({page}) => {
+  await scenario(page, []);
+  let creates = 0;
+  await page.route('**/projects/p/chats', route => {
+    if (route.request().method() === 'POST') {
+      creates++;
+      return route.fulfill({status:201, json:{session_id:'s'}});
+    }
+    return route.fulfill({json:{sessions:creates ? [{session_id:'s',title:'本周进度'}] : [],before:null}});
+  });
+  await page.goto('/#/');
+  await page.locator('.side-nav a[href="#/projects/p/chat"]').click();
+  await expect(composer(page)).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(/\/#\/$/);
+  await page.goForward();
+  await expect(composer(page)).toBeVisible();
+  expect(creates).toBe(1);
+});
+
+test('发布回归：提交准备期间继续写再切走，两份草稿都能找回且不自动发送', async ({page}) => {
+  const {api, release} = await holdChatSubmission(page);
+  try {
+    await composer(page).fill('另一份新草稿');
+    await page.getByRole('link',{name:'设置',exact:true}).click();
+    await expect(page.locator('#chat-composer')).toHaveCount(0);
+    await page.goBack();
+  } finally { release(); }
+  await expect(composer(page)).toHaveValue('另一份新草稿');
+  const pending = page.locator('aside.task-pending');
+  await expect(pending).toContainText('仅提交一次');
+  await page.reload();
+  await expect(composer(page)).toHaveValue('另一份新草稿');
+  await pending.getByRole('button',{name:'编辑这条草稿'}).click();
+  await expect(composer(page)).toHaveValue('仅提交一次');
+  await expect(pending).toContainText('另一份新草稿');
+  expect(api.posts).toHaveLength(0);
+});

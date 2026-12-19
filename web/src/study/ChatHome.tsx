@@ -27,7 +27,11 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
   // ChatHome, not the rail, owns the one automatic "new conversation" action.
   // The address is remembered so a failed or late response cannot create twice.
   useEffect(() => {
-    if (session || sessionsLoading || sessionsError) return;
+    if (session) {
+      addressed.current = '';
+      return;
+    }
+    if (sessionsLoading || sessionsError) return;
     const address = window.location.hash;
     if (addressed.current === address) return;
     const first = list.find(item => item.session_id || item.legacy_id);
@@ -47,7 +51,7 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
       return;
     }
     addressed.current = address;
-    void create(tab).catch(() => undefined);
+    void create(tab, {replace:true}).catch(() => undefined);
   }, [before, create, list, project.id, readOnly, session, sessionsError, sessionsLoading, tab]);
 
   function retry() {

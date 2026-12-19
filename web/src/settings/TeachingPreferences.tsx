@@ -8,7 +8,7 @@ function jsonPut(body: unknown) {
   return {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
 }
 
-export function TeachingPreferences({project, readOnly}: {project: string; readOnly: boolean}) {
+export function TeachingPreferences({project, readOnly, active}: {project: string; readOnly: boolean; active: boolean}) {
   const base = projectUrl(project) + '/organizer';
   const [saved, setSaved] = useState<Preferences | null>(null);
   const [draft, setDraft] = useState<Preferences | null>(null);
@@ -17,6 +17,7 @@ export function TeachingPreferences({project, readOnly}: {project: string; readO
   const [notice, setNotice] = useState('');
 
   useEffect(() => {
+    if (!active || saved) return;
     let live = true;
     request<{settings: Preferences}>(base).then(board => {
       if (!live) return;
@@ -24,7 +25,7 @@ export function TeachingPreferences({project, readOnly}: {project: string; readO
       setDraft(board.settings);
     }).catch(e => { if (live) setError(message(e)); });
     return () => { live = false; };
-  }, [base]);
+  }, [active, base, saved]);
 
   async function save() {
     if (!saved || !draft || busy || readOnly) return;
@@ -56,6 +57,7 @@ export function TeachingPreferences({project, readOnly}: {project: string; readO
     }
   }
 
+  if (!active) return null;
   if (!saved || !draft) return <div className="preferences-form">
     {error && <p role="alert">{error}</p>}
     {!error && <p role="status">正在读取教学偏好…</p>}
