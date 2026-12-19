@@ -91,6 +91,8 @@ def plan(packet):
         link = source["hits" if len(previous) == 3 else "links"][0]["id"]
         return call(f"fetch-{len(previous)}", "web_fetch", link_id=link)
     if previous[-1]["tool"] != "write_file":
+        if not any(t["name"] == "write_file" for t in packet["tools"]):
+            return dict(text="未能保存文件。", citations=[], partial=True)
         return call(
             "write",
             "write_file",

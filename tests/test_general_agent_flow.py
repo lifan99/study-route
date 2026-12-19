@@ -18,10 +18,13 @@ from e2e.general_tools_fixture import (
     seed,
 )
 from test_activity_runs import observed, submit
+from test_agent_loop import call, output
 from test_chat_clarifications import clarify, request
 from test_chat_read_tools import Directory, definition, request_tool
 from test_chat_tool_planning import ModelScript, answer_plan
 from test_chat_web_sources import spec
+from test_group_execution import charges, rows
+from test_group_execution import plan as stored_plan
 from test_library_revocation import search, setup_library
 from test_mixed_evidence import history
 from test_public_search import PROMPT, mode
@@ -341,13 +344,51 @@ def test_file_claims_are_checked_before_commit_and_within_budget(tmp_path, body,
     ) as c:
         select(c, base(pid), lid)
         run = submit(c, base(pid), spec("claim", PROMPT, tools=["materials"]))
-        state = observed(c, run, "completed" if valid else "failed")
+        state = observed(c, run, "completed")
         if valid:
             receipt = state["chat_runtime"]["effects"][0]
             saved = c.get(item(pid, receipt["file_id"])).raise_for_status().text
             assert body in saved and "[1] 《database.pdf》" in saved and "[2] FastAPI" in saved
             assert script.stages == ["decide"] * 7 + ["verify"]
         else:
-            assert state["reason"] == "model_output_invalid"
+            assert state["reason"] == "partial"
+            assert "未保存" in output(c, run)["text"]
+            assert not state["chat_runtime"].get("effects")
             assert not c.get(endpoint(pid)).json()["files"]
-            assert script.stages == ["decide"] * 6
+            assert not rows(tmp_path, "SELECT effect_id FROM runtime_effects")
+            assert not rows(tmp_path, "SELECT effect_id FROM workspace_file_commits")
+            # Six decisions had tools. The answer-only request cannot retry the
+            # refused write or consume a correction allowance.
+            (blocked,) = stored_plan(tmp_path, 5)["items"]
+            assert blocked["tool"] == "write_file" and blocked["blocked"] == "invalid_draft"
+            assert [bool(r.get("tools")) for r in script.requests] == [True] * 6 + [False]
+            assert not script.packets[-1].get("tool_feedback")
+            assert not charges(tmp_path)
+
+
+def test_new_write_in_answer_only_turn_is_rejected(tmp_path):
+    from e2e.general_tools_fixture import plan
+
+    pid, lid, _ = seed(tmp_path)
+    script = fixed_model()
+
+    def choose(packet):
+        if not packet["tools"]:
+            return call("unexpected", "write_file", operation="create", path=NAME, content="重试")
+        proposal = plan(packet)
+        fn = proposal["message"]["tool_calls"][0]["function"]
+        if fn["name"] == "write_file":
+            fn["arguments"] = json.dumps(json.loads(fn["arguments"]) | {"content": "错误来源[9]。"})
+        return proposal
+
+    script.respond = choose
+    with chat_client(
+        tmp_path, base(pid), script=script, web=lambda q: [SUMMARY], chat_web_transport=pages()
+    ) as c:
+        select(c, base(pid), lid)
+        run = submit(c, base(pid), spec("retry", PROMPT, tools=["materials"]))
+        assert observed(c, run, "failed")["reason"] == "model_output_invalid"
+        assert not script.requests[-1].get("tools")
+        assert not charges(tmp_path)
+        assert not rows(tmp_path, "SELECT effect_id FROM runtime_effects")
+        assert not c.get(endpoint(pid)).json()["files"]

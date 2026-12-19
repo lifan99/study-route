@@ -19,10 +19,13 @@ from study_route.db import connect
 ORIGINAL = "晨读.md"
 COPY = "晨读-2.md"
 BODY = "背诵第二段"
+LITERAL = "新建《晨读.md》，内容就写“背诵第二段”。"
+# Asking for the actual name requires a follow-up after the user's decision.
+REPORT_NAME = LITERAL + "保存后告诉我实际的文件名。"
 
 
-def start(c, pid, decision="save_as"):
-    run = submit(c, base(pid), spec("duplicate", "新建《晨读.md》，内容就写“背诵第二段”。"))
+def start(c, pid, decision="save_as", *, prompt=REPORT_NAME):
+    run = submit(c, base(pid), spec("duplicate", prompt))
     card = observed(c, run, "waiting")["chat_runtime"]["pending"]
     assert card["preview"]["save_as"] == COPY
     c.post(run + "/tool-response", json=choice(card, decision)).raise_for_status()
@@ -33,6 +36,29 @@ def report(packet):
     (receipt,) = packet["tool_results"]
     assert receipt["status"] == "applied"
     return {"text": f"已另存为{receipt['data']['target']}。", "citations": []}
+
+
+def test_literal_save_as_finishes_with_local_proof_and_no_follow_up(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, ORIGINAL, "原文")
+    script = plans(write(path=ORIGINAL, content=BODY))
+    with routine(tmp_path, pid, script) as c:
+        run = start(c, pid, prompt=LITERAL)
+        result = observed(c, run, "completed")
+        assert not result.get("reason")
+        (receipt,) = result["chat_runtime"]["effects"]
+        assert receipt["can_open"] and receipt["file_id"] != fid
+        assert (receipt["target"], receipt["version"], receipt["operation"]) == (COPY, 1, "create")
+        assert "另存" in history(c, base(pid))["text"]
+        assert c.get(item(pid, fid)).raise_for_status().text == "原文"
+        assert c.get(item(pid, receipt["file_id"], 1)).raise_for_status().text == BODY
+        assert script.stages == ["decide"]
+        with closing(connect(tmp_path)) as db:
+            assert db.execute("SELECT count(*) FROM workspace_file_commits").fetchone()[0] == 1
+        set_access(c, pid, False)
+        hidden = observed(c, run, "completed")["chat_runtime"]
+        assert COPY not in str(hidden)
+        assert not any(r.get("can_open") for r in hidden.get("effects", []))
 
 
 @pytest.mark.parametrize("target", [ORIGINAL, COPY])
@@ -82,7 +108,7 @@ def test_new_request_after_save_as_keeps_frozen_listing_and_requires_approval(tm
         write(path="其他.md", content=BODY),
     )
     with routine(tmp_path, pid, script) as c:
-        run = start(c, pid)
+        run = start(c, pid, prompt=LITERAL + "再列出原文件，并新建《其他.md》。")
         card = observed(c, run, "waiting")["chat_runtime"]["pending"]
         assert card["preview"]["target"] == "其他.md"
         assert [f["path"] for f in script.packets[-1]["tool_results"][-1]["data"]["files"]] == [
@@ -125,7 +151,7 @@ def test_rejected_save_has_no_success_to_reuse(tmp_path):
     seed(tmp_path, pid, ORIGINAL, "原文")
     script = plans(write(path=ORIGINAL, content=BODY), write(path=ORIGINAL, content=BODY))
     with routine(tmp_path, pid, script) as c:
-        status = observed(c, start(c, pid, "reject"), "completed")
+        status = observed(c, start(c, pid, "reject", prompt=LITERAL), "completed")
         assert not status["chat_runtime"].get("effects")
         from test_tool_effects import write_statuses
 
