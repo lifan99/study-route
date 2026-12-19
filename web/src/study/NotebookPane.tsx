@@ -19,10 +19,7 @@ export function NotebookPane({page, onChange, onOpen, children, readOnly = false
   children: ReactNode; readOnly?: boolean;
 }) {
   return <section className="notebook-pane" aria-label="笔记本">
-    <header className="notebook-heading">
-      <h2>笔记本</h2>
-      <p className="muted small">每个笔记块都能关联原文。生成课程时使用已保存的版本。</p>
-    </header>
+    <p className="notebook-heading muted small">每个笔记块都能关联原文。生成课程时使用已保存的版本。</p>
     <div className="notebook-doc">
       <label className="notebook-title">标题
         <input value={page.title} readOnly={readOnly}

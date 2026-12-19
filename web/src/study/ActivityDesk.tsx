@@ -3,6 +3,7 @@ import { ApiError, message, post, projectUrl, request } from '../api/client';
 import type { components } from '../api/generated';
 import type { ActivityDraft, Citation, Material, Snapshot } from '../api/client';
 import { DeliveryMark, Sources } from './Feedback';
+import { Icon } from '../ui/Icon';
 import { ChatRetrieval, type RetrievalTrace } from './ChatRetrieval';
 import { ChatFileSources, ChatWebSources, type ChatFileSource, type ChatWebSource } from './ChatWebSources';
 import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningChoice } from './ChatReasoningChoice';
@@ -814,8 +815,8 @@ export function ActivityDesk({
               {t === 'web' ? '允许网页检索' : '允许论文检索'}
             </label>
           ))}
-        <label>
-          本次临时附件
+        <label className="upload-control activity-attachment">
+          <Icon name="upload" size={16} />本次临时附件
           <input
             type="file"
             onChange={(e) => {
@@ -868,7 +869,8 @@ export function ActivityDesk({
             </button>
           </li>)}
         </ul>}
-        <select
+        {worksMode && !job && !jobs.length && <p className="muted">还没有作品。可以在「学习活动」中创建。</p>}
+        {(!worksMode || job) && <select
           aria-label="已保存活动"
           value={job?.id || ''}
           onChange={(e) => void run(async () => { await open(e.target.value); })}
@@ -881,7 +883,7 @@ export function ActivityDesk({
               {names[j.activity]} · {j.prompt} · {j.workflow_state ? runStates[j.workflow_state] : states[j.state]}
             </option>
           ))}
-        </select>
+        </select>}
         {job && (
           <>
             <RunStatus page={progress} events={events} error={progressError}

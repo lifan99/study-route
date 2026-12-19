@@ -33,7 +33,7 @@ export function WorkspaceFiles({project, expanded = false, onExpandedChange}: {
         {onExpandedChange && <button type="button" className="quiet"
           onClick={() => onExpandedChange(false)}><Icon name="back" size={16} /><span>返回对话</span></button>}
       </header>
-      <FileManager key={project} project={project} />
+      <FileManager key={project} project={project} expanded />
     </section>;
   }
   return <details className="workspace-files" onToggle={event => setOpen(event.currentTarget.open)}>
@@ -43,7 +43,9 @@ export function WorkspaceFiles({project, expanded = false, onExpandedChange}: {
   </details>;
 }
 
-function FileManager({project, onExpand}: {project:string; onExpand?:()=>void}) {
+const fileScope = '放入这里的文件可由当前工作区的 Agent 按需读取。必要的文件名和片段会交给当前聊天模型。这里的文件与资料库原件和临时附件分开保存。';
+
+function FileManager({project, onExpand, expanded = false}: {project:string; onExpand?:()=>void; expanded?:boolean}) {
   const base = projectUrl(project);
   const endpoint = base + '/workspace-files';
   const view = useActivityView();
@@ -193,38 +195,45 @@ function FileManager({project, onExpand}: {project:string; onExpand?:()=>void}) 
     });
   }
 
+  const uploadForm = <>
+    <form onSubmit={upload} className="file-upload">
+      <label>本地文件<span className="upload-control">
+        <Icon name="upload" size={16} /><span>{selected || '选择文本文件'}</span>
+        <input aria-label="选择文本文件" type="file" ref={chooser} accept=".txt,.md,.csv,.json"
+          disabled={page?.available === false} onChange={e => {
+            const file = e.target.files?.[0];
+            setSelected(file?.name || '');
+            setPath(file ? (directory.folder ? directory.folder + '/' : '') + file.name : '');
+          }} /></span></label>
+      <label>保存路径<input value={path} disabled={!selected}
+        onChange={e => setPath(e.target.value)} placeholder="例如 课堂/笔记.md" /></label>
+      <button type="submit" className="primary" disabled={!selected || !path.trim() || !page?.available}>上传</button>
+    </form>
+    <small>仅新建，不覆盖同名文件。支持 UTF-8 编码的 TXT、Markdown、CSV、JSON，每份不超过 1 MiB。</small>
+  </>;
+  const allowSummary = expanded && page?.enabled && page.available && !page.notice && !error;
   return <section className="file-manager" aria-label="管理工作区文件" aria-busy={busy}>
     {onExpand && <div className="workspace-files-expand-row">
       <button type="button" className="quiet workspace-files-expand" onClick={onExpand}>
         展开文件管理 <Icon name="arrow" size={14} />
       </button>
     </div>}
-    <p>放入这里的文件可由当前工作区的 Agent 按需读取。必要的文件名和片段会交给当前聊天模型。这里的文件与资料库原件和临时附件分开保存。</p>
-    <ChatRecipient project={project} />
+    {!allowSummary && <p>{fileScope}</p>}
+    <ChatRecipient project={project} fileScope={allowSummary ? fileScope : undefined} />
     {notice && <p role="status">{notice}</p>}
     {error && <p className="error" role="alert">{error} {!page && <button type="button" className="quiet"
       disabled={busy} onClick={() => navigate({folder:directory.folder, cursors:[]})}>刷新目录</button>}</p>}
     {!page && !error && <p role="status">正在读取文件目录…</p>}
     {page?.notice && <p role="note">{page.notice}</p>}
     <fieldset className="file-controls" disabled={!page || busy}>
-      <legend>访问与上传</legend>
+      <legend className={expanded ? "chat-visually-hidden" : undefined}>访问与上传</legend>
       {page && <label className="settings-checkbox"><input type="checkbox" disabled={!page.available && !page.enabled}
         checked={page.enabled} onChange={e => toggle(e.target.checked)} />允许 Agent 使用本区文件</label>}
       {page && !page.enabled && <p>已停用 Agent 文件访问。你仍可手动管理本区文件。</p>}
-      <form onSubmit={upload} className="file-upload">
-        <label>本地文件<span className="upload-control">
-          <Icon name="upload" size={16} /><span>{selected || '选择文本文件'}</span>
-          <input aria-label="选择文本文件" type="file" ref={chooser} accept=".txt,.md,.csv,.json"
-            disabled={page?.available === false} onChange={e => {
-              const file = e.target.files?.[0];
-              setSelected(file?.name || '');
-              setPath(file ? (directory.folder ? directory.folder + '/' : '') + file.name : '');
-            }} /></span></label>
-        <label>保存路径<input value={path} disabled={!selected}
-          onChange={e => setPath(e.target.value)} placeholder="例如 课堂/笔记.md" /></label>
-        <button type="submit" className="primary" disabled={!selected || !path.trim() || !page?.available}>上传</button>
-      </form>
-      <small>仅新建，不覆盖同名文件。支持 UTF-8 编码的 TXT、Markdown、CSV、JSON，每份不超过 1 MiB。</small>
+      {expanded ? <details className="file-add">
+        <summary>上传文件</summary>
+        {uploadForm}
+      </details> : uploadForm}
     </fieldset>
     <form className="file-filter" onSubmit={e => {
       e.preventDefault();

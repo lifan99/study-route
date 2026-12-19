@@ -571,23 +571,28 @@ export function LearningPaths({
                           </button>
                         )}
                         <button className="quiet" onClick={() => study(id)}>进入作答</button>
-                        {(['self_reported', 'deferred', 'continue'] as const).map((state, i) => (
-                          <button
-                            key={state}
-                            disabled={busy}
-                            onClick={() =>
-                              void run(async () => {
-                                await post(
-                                  endpoint + '/paths/' + path.id + '/objectives/' + id + '/preference',
-                                  { state },
-                                );
-                                await reload();
-                              })
-                            }
-                          >
-                            {['自报掌握', '暂缓', '继续'][i]}
-                          </button>
-                        ))}
+                        <details className="path-preferences">
+                          <summary>更多</summary>
+                          <div>
+                            {(['self_reported', 'deferred', 'continue'] as const).map((state, i) => (
+                              <button
+                                key={state}
+                                disabled={busy}
+                                onClick={() =>
+                                  void run(async () => {
+                                    await post(
+                                      endpoint + '/paths/' + path.id + '/objectives/' + id + '/preference',
+                                      { state },
+                                    );
+                                    await reload();
+                                  })
+                                }
+                              >
+                                {['自报掌握', '暂缓', '继续'][i]}
+                              </button>
+                            ))}
+                          </div>
+                        </details>
                       </div>
                     </div>
                   </div>

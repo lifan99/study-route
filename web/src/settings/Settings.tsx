@@ -19,7 +19,9 @@ type ProjectContext = {
 
 type Recipient = components['schemas']['RecipientStatus'];
 
-export function ChatRecipient({project, writesAllowed = true}: {project:string; writesAllowed?: boolean}) {
+export function ChatRecipient({project, writesAllowed = true, fileScope}: {
+  project:string; writesAllowed?: boolean; fileScope?:string;
+}) {
   const endpoint = projectUrl(project) + '/chat-recipient';
   const [status, setStatus] = useState<Recipient>();
   const [notice, setNotice] = useState('');
@@ -62,13 +64,22 @@ export function ChatRecipient({project, writesAllowed = true}: {project:string; 
     }
   }
 
-  return <div className="chat-recipient">
+  const compact = fileScope && status?.enabled && status.recipient && !notice && writesAllowed;
+  const explanation = status && <div className="recipient-scope">
+    {fileScope && <p>{fileScope}</p>}
+    {status.task_limits && <p>默认任务额度为模型调用 {status.task_limits.max_model_calls} 次、本地搜索 {status.task_limits.max_searches} 次、
+      外部调用 {status.task_limits.max_external} 次、工具行动 {status.task_limits.max_actions} 次。调整额度只影响指定任务。
+      {!status.cost_limit_available && '当前接收方没有可确认的计费上界。'}</p>}
+    <p>授权后，本区聊天可按需向该模型发送已授权的资料、工作区文件和记忆，以及历史消息、附件或导入内容。各来源的限制仍然有效。搜索服务、目标网站和独立视觉模型不在此授权范围内。</p>
+  </div>;
+  return <div className="chat-recipient" data-compact={compact || undefined}>
+    {!status && fileScope && <p>{fileScope}</p>}
     {status ? <>
       <p><strong>聊天模型</strong> · {status.recipient || '尚无可核对的接收方'}</p>
-      {status.task_limits && <p>默认任务额度为模型调用 {status.task_limits.max_model_calls} 次、本地搜索 {status.task_limits.max_searches} 次、
-        外部调用 {status.task_limits.max_external} 次、工具行动 {status.task_limits.max_actions} 次。调整额度只影响指定任务。
-        {!status.cost_limit_available && '当前接收方没有可确认的计费上界。'}</p>}
-      <p>授权后，本区聊天可按需向该模型发送已授权的资料、工作区文件和记忆，以及历史消息、附件或导入内容。各来源的限制仍然有效。搜索服务、目标网站和独立视觉模型不在此授权范围内。</p>
+      {compact ? <details className="recipient-details">
+        <summary>文件名及必要片段可发给该模型 · 查看授权范围与额度</summary>
+        {explanation}
+      </details> : explanation}
       {!writesAllowed && <p className="model-note">实例状态尚未确认，暂不能新增或扩大授权；如已授权，可先停止发送。</p>}
       <div className="actions">
         <span role="status">{status.enabled ? '允许发送私有内容' : '未授权发送私有内容'}</span>

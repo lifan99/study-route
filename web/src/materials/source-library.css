@@ -31,6 +31,8 @@
 .source-row > div { flex: 1; min-width: 0; }
 .source-row a { color: var(--ink); text-decoration: none; font-weight: 570; font-size: 14px; }
 .source-row a:hover { color: var(--accent); }
+.source-row .name-toggle { font-size: 13px; padding: 1px 5px; color: var(--accent); }
+.source-row a { overflow-wrap: anywhere; }
 .source-row small { display: block; color: var(--muted); font-size: 12px; }
 .source-file-icon { display: grid; place-items: center; width: 32px; height: 38px; border-radius: 7px; color: #345fc1; background: var(--tint); }
 .source-file-status { color: #244fa9; background: var(--tint); padding: 2px 7px; font-size: 12px; border-radius: 5px; }
@@ -102,9 +104,10 @@ button.source-library-tile:hover { border-color:#cbdaf9; background:var(--tint);
   .source-new { flex: 1 1 230px; }
   .source-files .upload-control { padding: 7px; gap: 4px; }
   .source-files .actions { gap: 6px; }
-  .source-row { gap: 6px; }
-  .source-row .quiet { font-size: 12px; padding: 3px; }
-  .source-file-status { padding: 2px 4px; }
+  .source-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 10px; align-items: start; }
+  .source-row > div { grid-column: 2 / -1; }
+  .source-row .quiet { font-size: 13px; padding: 4px 6px; }
+  .source-row .source-file-status { grid-column: 2; justify-self: start; align-self: center; padding: 2px 6px; }
   .source-library { gap:.9rem; }
   .source-library-tile { padding:9px 10px; }
 }

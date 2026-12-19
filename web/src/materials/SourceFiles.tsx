@@ -12,6 +12,20 @@ const states={skipped:'内容相同，已跳过',created:'已新增',replaced:'�
 const labels=(info:Impact)=>info.workspaces.map(w=>w.title).join('、')||'无';
 const directoryPicker={webkitdirectory:''};
 
+function FileName({name, href}:{name:string; href:string}) {
+  const [expanded, setExpanded] = useState(false);
+  const chars = Array.from(name);
+  const long = chars.length > 42;
+  const short = chars.slice(0, 24).join('') + '…' + chars.slice(-12).join('');
+  return <>
+    <SourceLink href={href} title={name}>{long && !expanded
+      ? <><span aria-hidden="true">{short}</span><span className="chat-visually-hidden">{name}</span></> : name}
+    </SourceLink>
+    {long && <button type="button" className="inline-button name-toggle" aria-expanded={expanded}
+      onClick={()=>setExpanded(!expanded)}>{expanded ? '收起名称' : '完整名称'}</button>}
+  </>;
+}
+
 export function SourceFiles({library,localFolders,reload,revision}:{
   library:Library;localFolders:boolean;reload:()=>void;revision:number;
 }){
@@ -111,7 +125,7 @@ export function SourceFiles({library,localFolders,reload,revision}:{
         const edition=root+'/files/'+file.id+'/versions/'+file.version;
         return <div key={file.id} className="source-row">
           <span className="source-file-icon"><Icon name="file" size={19}/></span>
-          <div><SourceLink href={edition+'/units/1/view'} title={name}>{name}</SourceLink>
+          <div><FileName href={edition+'/units/1/view'} name={name} />
             <small>{file.pages} 页 · 版本 {file.version.slice(0,8)}</small></div>
           <span className="source-file-status">{file.full_text_available?'可检索':'仅可按页查看'}</span>
           <button className="quiet" onClick={()=>confirm(file)}>删除文件</button>

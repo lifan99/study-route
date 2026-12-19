@@ -181,9 +181,18 @@ export function StudyHome({project, modelStatus, origin, path, handoff}: {projec
           {home.next && <p>下一步 · {reasons[home.next.reason] || '查看学习路径'}</p>}
           {home.next?.card && <p className="learning-prompt">{home.next.card.prompt}</p>}
           {home.next?.card && materials.length > 0 && <fieldset disabled={busy}><legend>这次学习使用的材料</legend>
-            {materials.map(m => <label key={m.id} className="learning-material-choice"><input type="checkbox" checked={selectedEditions[m.id] === m.version}
-              onChange={e => { const next = {...selectedEditions}; if (e.target.checked) next[m.id] = m.version;
-                else delete next[m.id]; chooseMaterials(next); }} /><span className="learning-material-text"><span>{m.name}</span><span className="learning-material-sep" aria-hidden="true"> · </span><code className="learning-material-version">{m.version}</code></span></label>)}
+            {materials.map(m => <div key={m.id} className="learning-material">
+              <label className="learning-material-choice">
+                <input type="checkbox" checked={selectedEditions[m.id] === m.version}
+                  onChange={e => { const next = {...selectedEditions}; if (e.target.checked) next[m.id] = m.version;
+                    else delete next[m.id]; chooseMaterials(next); }} />
+                <span className="learning-material-text">{m.name}</span>
+              </label>
+              <details key={m.version}>
+                <summary>版本 {m.version.slice(0, 8)}{m.version.length > 8 && '…'}</summary>
+                <code className="learning-material-version">{m.version}</code>
+              </details>
+            </div>)}
           </fieldset>}
           {unavailable && <p className="model-note">原选材有更新或已不可用。请勾选要使用的版本，或
             <button type="button" className="inline-button" disabled={busy}

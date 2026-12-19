@@ -305,26 +305,28 @@
 .workspace-files-page .file-manager { padding-bottom: 16px; }
 .workspace-files-page .file-manager > p:first-child { font-size: 13px; color: var(--muted); }
 .workspace-files-page .file-manager .chat-recipient { border-radius: 12px; padding: 14px 16px; }
-.workspace-files-page .file-controls { border: 1px solid var(--line); padding: 16px; border-radius: 14px; }
-.workspace-files-page .file-controls legend { padding: 0 6px; font-size: 15px; }
+.workspace-files-page .file-controls { padding: 4px 0; align-items: center; gap: 8px 18px; }
+.workspace-files-page :is(.file-add, .recipient-details) summary { cursor: pointer; color: var(--accent); font-weight: 600; line-height: 1.6; padding-block: 5px; }
+.workspace-files-page .file-add[open] { grid-column: 1 / -1; }
+.workspace-files-page .file-add form { margin-block: 12px 8px; }
+.workspace-files-page .file-add small { display: block; }
+
+.workspace-files-page .recipient-details summary { font-size: 13px; font-weight: 500; }
+.workspace-files-page .chat-recipient > p:first-child { overflow-wrap: anywhere; }
+@container file-page (min-width: 315px) {
+  .workspace-files-page .file-controls { grid-template-columns: minmax(0, 1fr) auto; }
+  .workspace-files-page .file-controls p { grid-column: 1 / -1; }
+  .workspace-files-page .file-add:not([open]) { grid-area: 1 / 2; }
+}
 .workspace-files-page .file-manager .file-upload { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
 .workspace-files-page .workspace-list { padding: 0 14px; border: 1px solid var(--line); border-radius: 12px; }
 .workspace-files-page .workspace-list:empty { display: none; }
 .workspace-files-page .workspace-list li:first-child { border-top: 0; }
 .workspace-files-page .workspace-list li { scroll-margin-block: 16px; }
 @container file-page (min-width: 850px) {
-  .workspace-files-page .file-manager {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    align-items: start;
-    gap: 14px 20px;
-  }
-  .workspace-files-page .file-manager > * { grid-column: 1 / -1; }
-  .workspace-files-page .file-manager > .chat-recipient { grid-column: 1; grid-row: 2; }
-  .workspace-files-page .file-manager > .file-controls { grid-column: 2; grid-row: 2; }
-  .workspace-files-page .file-manager:has(> [role=alert], > [role=status], > [role=note]) > :is(.chat-recipient, .file-controls) {
-    grid-column: 1 / -1;
-    grid-row: auto;
-  }
+  .workspace-files-page .chat-recipient[data-compact] { grid-template-columns: minmax(0, 1fr) auto; column-gap: 24px; }
+  .workspace-files-page .chat-recipient[data-compact] .actions { grid-area: 1 / 2 / span 2; align-self: start; }
+  .workspace-files-page .file-manager { row-gap: 16px; }
   .workspace-files-page .workspace-list li:has(.file-preview) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -338,7 +340,7 @@
 @media (max-width: 680px) {
   .workspace-files-page .file-manager .file-upload { grid-template-columns: minmax(0, 1fr) auto; }
   .workspace-files-page .file-upload label:first-child { grid-column: 1 / -1; }
-  .workspace-files-page .file-controls { padding: 12px; }
+  .workspace-files-page .file-manager .chat-recipient { padding: 12px; }
 }
 .chat-feed > .task-pending { margin: 0 0 14px; }
 .chat-feed > .error { margin: 0 0 14px; }
@@ -353,7 +355,32 @@
 }
 .task-panel-head h2 { margin: 0; font-size: 18px; font-weight: 620; line-height: 1.4; letter-spacing: -.2px; }
 .task-panel-head .quiet, .task-panel > .quiet { font-size: 12px; }
-.task-panel-expand { margin-top: 10px; }
+.task-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; color: var(--muted); font-size: 13px; }
+.task-summary > span { display: inline-flex; align-items: center; gap: 7px; }
+.task-summary > span::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #648bea; }
+.task-row + .task-summary { margin-top: 8px; }
+.task-summary .task-panel-expand { padding: 4px 6px; border: 0; color: var(--accent); background: transparent; font-size: 13px; }
+.task-summary .task-panel-expand:hover { background: var(--tint); }
+.task-panel .task-row[data-question=true] { background: var(--tint); border: 1px solid #cedcff; border-radius: 14px; gap: 12px; }
+.task-row[data-question=true] > header h3 { font-size: 13px; font-weight: 450; color: #555d6a; }
+.task-row[data-question=true] .tool-card { border: 0; background: transparent; padding: 0; }
+.task-row[data-question=true] .tool-card > legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); padding: 0; }
+.task-row[data-question=true] .tool-card fieldset { margin-top: 0; }
+.task-row[data-question=true] .tool-card fieldset legend { font-size: 16px; margin-bottom: 6px; }
+.task-row[data-question=true] .tool-card label { font-size: 13px; }
+.task-row[data-question=true] .tool-card textarea { background: white; min-height: 68px; font-size: 15px; }
+.task-row[data-question=true] .tool-card > .primary { display: block; margin-left: auto; min-height: 36px; }
+.chat-dock[data-answering=true] .chat-composer { padding-block: 9px; box-shadow: none; border-radius: 16px; }
+.chat-dock[data-answering=true] #chat-composer:placeholder-shown:not(:focus) { min-height: 35px; height: 35px; font-size: 14px; padding-block: 3px; }
+.chat-supplements { color: #595f69; font-size: 13px; margin-bottom: 14px; }
+.chat-supplements summary { width: fit-content; cursor: pointer; }
+.chat-supplements > div { margin: 6px 0; padding-left: 12px; border-left: 2px solid #d5def4; white-space: pre-wrap; }
+.chat-feed .chat-message .sources { display: grid; gap: 8px; padding: 0; margin: 12px 0; }
+.chat-feed .sources > li { background: #f7f8fb; padding: 11px 14px; border-radius: 10px; min-width: 0; }
+.chat-feed .sources > li > small { color: #56617a; font-size: 12px; }
+.chat-feed .sources > li > a { text-decoration: none; }
+.chat-feed .sources > li > a:hover { text-decoration: underline; }
+.chat-feed .sources blockquote { margin: 4px 0; border: 0; padding: 0; color: #414755; }
 .task-panel[data-expanded=true] .task-panel-head h2 { font-size: 21px; }
 .task-panel[data-expanded=true] .task-row {
   background: var(--surface);

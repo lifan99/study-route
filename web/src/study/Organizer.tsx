@@ -101,20 +101,24 @@ export function Organizer({projectId, readOnly, tab}:{projectId:string; readOnly
       <section className="organizer-board-wrap" aria-label="学习看板与日历">
         <OrganizerBoard board={board} calendar={false} onState={(id,state)=>void setState(id,state)} onOpen={openEntry} readOnly={!!readOnly} busy={busy} />
       </section>
-      <fieldset className="organizer-add" disabled={busy || readOnly}>
-        <legend>项目看板与交接</legend>
-        <label>类别<select value={kind} onChange={e=>setKind(e.target.value)}>
-          <option value="task">任务</option><option value="favorite">收藏</option><option value="log">学习交接</option>
-        </select></label>
-        <label>关联对象<select value={product} onChange={e=>setProduct(e.target.value)}>
-          <option value="">当前阅读位置</option>
-          {products.map(item=><option key={item.id} value={item.id}>{item.prompt}</option>)}
-        </select></label>
-        <label className="entry-title">标题<input value={title} maxLength={500} onChange={e=>setTitle(e.target.value)}/></label>
-        <label className="entry-note">备注<textarea rows={2} value={note} maxLength={2000} onChange={e=>setNote(e.target.value)}/></label>
-        <label>日期<input type="date" value={day} onChange={e=>setDay(e.target.value)}/></label>
-        <button className="primary" disabled={!title.trim()} onClick={()=>void act(addEntry)}>保存</button>
-      </fieldset>
+      <details className="organizer-create"
+        open={!board.entries.length || !!(title || note || day || product) || kind !== 'task'}>
+        <summary>新增看板事项</summary>
+        <fieldset className="organizer-add" disabled={busy || readOnly}>
+          <legend>项目看板与交接</legend>
+          <label>类别<select value={kind} onChange={e=>setKind(e.target.value)}>
+            <option value="task">任务</option><option value="favorite">收藏</option><option value="log">学习交接</option>
+          </select></label>
+          <label>关联对象<select value={product} onChange={e=>setProduct(e.target.value)}>
+            <option value="">当前阅读位置</option>
+            {products.map(item=><option key={item.id} value={item.id}>{item.prompt}</option>)}
+          </select></label>
+          <label className="entry-title">标题<input value={title} maxLength={500} onChange={e=>setTitle(e.target.value)}/></label>
+          <label className="entry-note">备注<textarea rows={2} value={note} maxLength={2000} onChange={e=>setNote(e.target.value)}/></label>
+          <label>日期<input type="date" value={day} onChange={e=>setDay(e.target.value)}/></label>
+          <button className="primary" disabled={!title.trim()} onClick={()=>void act(addEntry)}>保存</button>
+        </fieldset>
+      </details>
     </>}
     {board && (orgTab === 'mem' || orgTab === 'imports' || orgTab === 'refs') && <OrganizerSources
       tab={orgTab} board={board} base={base} act={act} readOnly={!!readOnly} busy={busy} continueChat={continueChat} />}

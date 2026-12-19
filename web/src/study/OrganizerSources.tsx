@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { request } from '../api/client';
+import { Icon } from '../ui/Icon';
 import { repeatablePost } from './activitySession';
 import type { Act, Board, Memory, MemoryChange } from './Organizer';
 
@@ -103,24 +104,26 @@ export function OrganizerSources({tab, board, base, act, readOnly = false, busy 
     setMemory(true);
   }
   return <fieldset className="organizer-sources" disabled={!!readOnly || !!busy}>
-    <legend>{tab === 'mem' ? '记忆' : tab === 'imports' ? '导入对话与续聊' : '参考文献'}</legend>
+    <legend>{tab === 'mem' ? '个人与工作区记忆' : tab === 'imports' ? '导入对话与续聊' : '参考文献'}</legend>
     {tab === 'mem' && <section className="memory-manager" aria-label="记忆管理">
-      <h3>个人与工作区记忆</h3>
       <p>勾选后，聊天模型可按需使用这条记忆。个人记忆在此实例的所有工作区共享，本工作区的记忆仅在这里生效。</p>
       <ul className="workspace-list">
         {board.memories.map(record => <MemoryRow key={record.id + ':' + record.version}
           record={record} base={base} act={act} />)}
       </ul>
-      <div className="memory-create card">
-        <h3>添加记忆</h3>
-        <label>来源<input value={memorySource} maxLength={160} placeholder="记忆默认为本人"
-          onChange={e => setMemorySource(e.target.value)} /></label>
-        <label>内容<textarea value={memoryText} maxLength={4000} onChange={e => setMemoryText(e.target.value)} /></label>
-        <MemoryScope scope={memoryScope} change={setMemoryScope} creating />
-        <div className="actions">
-          <button className="primary" disabled={!memoryText.trim()} onClick={() => void act(remember)}>保存为待启用记忆</button>
+      <details className="organizer-create"
+        open={!board.memories.length || !!(memorySource || memoryText) || memoryScope !== 'workspace'}>
+        <summary>添加记忆</summary>
+        <div className="memory-create card">
+          <label>来源<input value={memorySource} maxLength={160} placeholder="记忆默认为本人"
+            onChange={e => setMemorySource(e.target.value)} /></label>
+          <label>内容<textarea value={memoryText} maxLength={4000} onChange={e => setMemoryText(e.target.value)} /></label>
+          <MemoryScope scope={memoryScope} change={setMemoryScope} creating />
+          <div className="actions">
+            <button className="primary" disabled={!memoryText.trim()} onClick={() => void act(remember)}>保存为待启用记忆</button>
+          </div>
         </div>
-      </div>
+      </details>
     </section>}
     {tab === 'imports' && <section className="organizer-imports" aria-label="导入对话与续聊">
       <div className="card">
@@ -151,22 +154,27 @@ export function OrganizerSources({tab, board, base, act, readOnly = false, busy 
         <h3>导入文献</h3>
         <p className="muted small">只接受来源库名称和不超过 512 KiB 的 CSL-JSON 文件。</p>
         <label>来源库名称<input value={referenceSource} onChange={e => setReferenceSource(e.target.value)} maxLength={160} /></label>
-        <label>导入 CSL-JSON 文件<input type="file" accept=".json,application/json" disabled={!referenceSource.trim()} onChange={e => {
-          const file = e.target.files?.[0];
-          e.target.value = '';
-          if (file) void act(async () => {
-            if (file.size > 512 * 1024) throw new Error('文件超过 512 KiB');
-            const form = new FormData();
-            form.append('file', file);
-            await request(base + '/references?source=' + encodeURIComponent(referenceSource), {method:'POST', body:form});
-          });
-        }} /></label>
+        <label className="upload-control">
+          <Icon name="upload" size={16} />导入 CSL-JSON 文件
+          <input type="file" accept=".json,application/json" disabled={!referenceSource.trim()} onChange={e => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (file) void act(async () => {
+              if (file.size > 512 * 1024) throw new Error('文件超过 512 KiB');
+              const form = new FormData();
+              form.append('file', file);
+              await request(base + '/references?source=' + encodeURIComponent(referenceSource), {method:'POST', body:form});
+            });
+          }}/>
+        </label>
       </div>
       <div className="card">
         <h3>已导入文献</h3>
         {!board.references.length && <p className="muted small">还没有导入文献。</p>}
-        {board.references.map(r => <details key={r.id}><summary>{r.item.title}</summary>
-          <p>来源库 {r.source}</p><pre>{r.original_json}</pre></details>)}
+        {board.references.map(r => <details key={r.id}>
+          <summary><span>{r.item.title}</span><small>来源库 {r.source}</small></summary>
+          <pre>{r.original_json}</pre>
+        </details>)}
       </div>
     </section>}
   </fieldset>;

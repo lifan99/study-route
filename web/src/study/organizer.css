@@ -1,9 +1,9 @@
 /* Show existing work first and keep editing alongside it. */
 .organizer-desk { display: grid; gap: 18px; min-width: 0; }
-.organizer-desk > fieldset { display: grid; gap: 14px; min-width: 0; align-items: end; }
-.organizer-desk > fieldset > legend { font-size: 16px; font-weight: 600; }
-.organizer-desk > fieldset label { display: grid; gap: 5px; min-width: 0; font-weight: 550; }
-.organizer-desk > fieldset :is(select, textarea, input:not([type=checkbox])) { width: 100%; }
+.organizer-desk :is(.organizer-add, .organizer-sources) { display: grid; gap: 14px; min-width: 0; align-items: end; }
+.organizer-desk :is(.organizer-add, .organizer-sources) > legend { font-size: 16px; font-weight: 600; }
+.organizer-desk :is(.organizer-add, .organizer-sources) label { display: grid; gap: 5px; min-width: 0; font-weight: 550; }
+.organizer-desk :is(.organizer-add, .organizer-sources) :is(select, textarea, input:not([type=checkbox])) { width: 100%; }
 .organizer-add { grid-template-columns: minmax(110px, .7fr) minmax(120px, 1fr) minmax(145px, 1.5fr) minmax(105px, 1fr); }
 .organizer-add .entry-title { grid-column: span 2; }
 .organizer-add .entry-note { grid-column: span 2; }
@@ -15,6 +15,7 @@
 .memory-manager > p { background: var(--tint); padding: 12px 14px; border-radius: 8px; color: #405580; font-size: 13px; }
 .organizer-sources :is(.organizer-imports, .organizer-refs) { display: grid; gap: 20px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 .organizer-sources .card { display: grid; gap: 13px; }
+.organizer-desk .organizer-sources .organizer-refs label.upload-control { display: flex; font-size: 14px; }
 .organizer-sources .actions { margin-top: 0; justify-content: flex-start; }
 .organizer-sources details { border-top: 1px solid var(--line); padding: 13px 0 0; }
 .organizer-sources details p { margin: 10px 0; white-space: pre-wrap; }
@@ -23,7 +24,11 @@
 .organizer-sources summary { color: var(--ink); font-size: 14px; }
 .organizer-sources summary::marker { color: var(--accent); }
 .organizer-sources .memory-create { grid-template-columns: 1fr 1fr; }
-.memory-create h3, .memory-create label { grid-column: 1 / -1; }
+.organizer-desk .organizer-create > summary { width: fit-content; font-size: 14px; font-weight: 600; color: var(--accent); cursor: pointer; padding-block: 5px; }
+.organizer-desk .organizer-create[open] > summary { margin-bottom: 12px; }
+.organizer-refs summary { overflow-wrap: anywhere; cursor: pointer; font-weight: 600; }
+.organizer-refs summary small { display: block; color: var(--muted); font-weight: 400; font-size: 13px; margin: 3px 0 0 16px; }
+.memory-create label { grid-column: 1 / -1; }
 .memory-create label:has(select) { grid-column: 1; }
 .memory-create .actions { align-self: end; }
 .entry-kind { justify-self: start; padding: 2px 7px; border-radius: 6px; font-size: 12px; color: #3c5c9c; background: var(--tint); }

@@ -1562,16 +1562,37 @@ test('F05 340px 顶栏入口与 390px 引导学习长版本都不越界', async 
   await page.goto('/#/projects/p/learn');
   const label = page.locator('.learning-home-card fieldset label').filter({hasText:'规程.txt'});
   await expect(label).toBeVisible();
-  await expect(label).toContainText(longVersion);
-  const box = await label.evaluate(el => {
-    const main = document.querySelector('.workspace-main > .main') as HTMLElement;
-    const rect = el.getBoundingClientRect(), parent = main.getBoundingClientRect();
-    return {right:rect.right, parentRight:parent.right, sw:main.scrollWidth, cw:main.clientWidth,
-      docSw:document.documentElement.scrollWidth, inner:innerWidth};
-  });
-  expect(box.right).toBeLessThanOrEqual(box.parentRight + 0.5);
-  expect(box.sw).toBeLessThanOrEqual(box.cw + 1);
-  expect(box.docSw).toBeLessThanOrEqual(box.inner);
+  const row = page.locator('.learning-material').filter({hasText:'规程.txt'});
+  const check = label.getByRole('checkbox');
+  const initiallyChecked = await check.isChecked();
+  const edition = row.locator('code');
+  const toggle = row.locator('summary');
+  await expect(toggle).toHaveText('版本 ffffffff…');
+  await expect(edition).toBeHidden();
+  await toggle.press('Enter');
+  await expect(edition).toBeVisible();
+  await expect(edition).toHaveText(longVersion);
+  for (const item of [label, edition]) {
+    const box = await item.evaluate(el => {
+      const main = document.querySelector('.workspace-main > .main') as HTMLElement;
+      const rect = el.getBoundingClientRect(), parent = main.getBoundingClientRect();
+      return {right:rect.right, parentRight:parent.right, sw:main.scrollWidth, cw:main.clientWidth,
+        docSw:document.documentElement.scrollWidth, inner:innerWidth};
+    });
+    expect(box.right).toBeLessThanOrEqual(box.parentRight + 0.5);
+    expect(box.sw).toBeLessThanOrEqual(box.cw + 1);
+    expect(box.docSw).toBeLessThanOrEqual(box.inner);
+  }
+  expect(await edition.evaluate(el => {
+    const bounds = el.getBoundingClientRect();
+    const text = document.createRange();
+    text.selectNodeContents(el);
+    return Array.from(text.getClientRects()).every(line =>
+      line.left >= bounds.left - 1 && line.right <= bounds.right + 1 && line.bottom <= bounds.bottom + 1);
+  })).toBe(true);
+  await toggle.press('Enter');
+  await expect(edition).toBeHidden();
+  expect(await check.isChecked()).toBe(initiallyChecked);
   expect(api.posts).toEqual([]);
 });
 
@@ -2161,4 +2182,36 @@ test('R3-03 首条提交失败不会覆盖等待期间输入的新草稿，首�
   await page.reload();
   await expect(page.getByLabel('消息', {exact:true})).toHaveValue('失败后的新草稿');
   await expect(page.locator('.task-pending').filter({hasText:'待核对的草稿'})).toBeVisible();
+});
+
+test('完成的查证问答只在对应答复可见时收起，完整任务仍可打开', async ({page}) => {
+  const api = await scenario(page,[{...proposal, state:'completed', active:false, allowed:['explain'], pending:null,
+    plan:[{text:'核对材料', status:'completed'}], results:[{kind:'answer',turn_id:'first',can_open:true}]}]);
+  api.history = [{...saved('first'),task_id:'a'}];
+  await page.goto(chat);
+  await expect(page.getByText('答复 first')).toBeVisible();
+  await expect(page.getByText('问答已完成')).toBeVisible();
+  await expect(page.getByRole('heading',{name:proposal.goal || ''})).toHaveCount(0);
+  await button(page,'查看完整任务').click();
+  await expect(page.getByRole('heading',{name:proposal.goal || ''})).toBeVisible();
+  await expect(page.getByText('已有成果')).toBeVisible();
+  await button(page,'收起任务详情').click();
+  await expect(page.getByText('问答已完成')).toBeVisible();
+  expect(api.commands).toEqual([]);
+});
+
+test('早期答复仍在上一页时保留查看任务的入口，缺口不能被完成摘要遮住', async ({page}) => {
+  const api = await scenario(page,[{...proposal, state:'completed', active:false, allowed:['explain'], pending:null,
+    results:[{kind:'answer',turn_id:'first',can_open:true}]}]);
+  await page.goto(chat);
+  await expect(page.getByText('消息 m29')).toBeVisible();
+  await expect(page.getByText('已有成果')).toBeVisible();
+  await expect(page.getByText('问答已完成')).toHaveCount(0);
+  api.history = [{...saved('first'),task_id:'a'}];
+  api.tasks[0] = {...api.tasks[0], plan:[], progress:[], missing:['缺少第二份证据']};
+  await page.reload();
+  await expect(page.getByText('答复 first')).toBeVisible();
+  await expect(page.getByText('缺少第二份证据')).toBeVisible();
+  await expect(page.getByText('问答已完成')).toHaveCount(0);
+  expect(api.commands).toEqual([]);
 });

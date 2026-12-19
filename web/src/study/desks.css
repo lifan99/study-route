@@ -45,7 +45,7 @@
 .reading-notes button { justify-self: end; }
 .reading-notes button + label, .reading-notes p { border-top: 1px solid var(--line); padding-top: 14px; }
 .reading-desk audio { width: 100%; }
-.notebook-heading { grid-column: 1 / -1; display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 16px; }
+.notebook-heading { grid-column: 1 / -1; }
 .notebook-blocks, .notebook-block { display: grid; gap: 12px; min-width: 0; }
 .notebook-block, .notebook-block-actions { border-top: 1px solid var(--line); padding-top: 14px; }
 .notebook-doc textarea { min-height: 130px; line-height: 1.75; }
@@ -75,9 +75,9 @@
 .activity-create > fieldset:not(.activity-catalog) legend { font-size: 13px; }
 .activity-create > p { font-size: 13px; color: var(--muted); }
 .activity-create > .primary { justify-self: end; }
-.activity-catalog { padding: 0; border: 0; display: grid; gap: 14px; }
-.activity-catalog-grid { display: grid; gap: 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.activity-catalog-grid button, .works-list button {
+.activity-create > .activity-attachment { display: flex; justify-self: start; padding: 8px 12px; font-size: 14px; }
+.activity-catalog { padding: 0; border: 0; display: grid; gap: 8px; }
+.works-list button {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -87,31 +87,26 @@
   justify-self: stretch;
   font-weight: 400;
 }
-.activity-catalog-grid button { min-height: 94px; border: 1px solid var(--line); border-radius: 14px; }
-.activity-catalog-grid button:disabled { opacity: 1; color: #74746e; background: #fafafa; }
-.activity-catalog-grid button:disabled .activity-glyph { opacity: .75; }
-.activity-catalog-grid button > svg { color: var(--accent); margin-left: auto; }
-.activity-catalog-grid button[aria-pressed=true] { border-color: #7da2fe; background: #f6f8ff; box-shadow: inset 0 0 0 1px #7da2fe; }
-.activity-catalog-grid strong, .works-list strong { display: block; font-size: 15px; font-weight: 600; }
-.activity-catalog-grid small, .works-list small { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; }
+.works-list strong { display: block; font-size: 15px; font-weight: 600; }
+.activity-catalog small, .works-list small { display: block; color: var(--muted); font-size: 13px; margin-top: 3px; font-weight: 400; }
 .activity-glyph { display: grid; place-items: center; width: 48px; height: 48px; flex: none; border-radius: 12px; background: #ecf2ff; color: #315fce; }
 .activity-glyph:is([data-kind=solve], [data-kind=research]) { background: #f2eeff; color: #7754c6; }
 .activity-glyph:is([data-kind=book], [data-kind=audio]) { background: #fff2e5; color: #bb6320; }
-.activity-catalog .activity-picker { display: flex; align-items: center; gap: 10px; font-size: 13px; }
-.activity-picker select { width: auto; min-width: 142px; }
+.activity-picker { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.activity-picker label { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 2px; flex: 1; }
+.activity-picker select { max-width: 320px; width: 100%; font-weight: 600; }
+.activity-unavailable { font-size: 13px; color: var(--muted); }
+.activity-unavailable summary { cursor: pointer; padding-block: 4px; }
+.activity-unavailable ul { padding: 0; margin: 8px 0; display: flex; flex-wrap: wrap; gap: 12px 24px; }
+.activity-unavailable li { display: flex; align-items: center; gap: 10px; }
+.activity-unavailable .activity-glyph { width: 36px; height: 36px; }
 .works-list { list-style: none; padding: 0; border: 1px solid var(--line); border-radius: 14px; }
 .works-list li + li { border-top: 1px solid var(--line); }
 .works-list button { width: 100%; border: 0; border-radius: 13px; }
 .works-list .activity-glyph { width: 38px; height: 38px; }
 .work-status { margin-left: auto; flex: none; font-size: 12px; background: var(--tint); color: #31568c; border-radius: 6px; padding: 2px 6px; }
 .work-open { color: var(--accent); flex: none; }
-@media (max-width: 880px) {
-  .activity-catalog-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
 @media (max-width: 560px) {
-  .activity-catalog-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; }
-  .activity-catalog-grid button { min-height: 68px; padding: 10px 12px; }
   .activity-glyph { width: 38px; height: 38px; }
-  .activity-catalog-grid strong { font-size: 14px; }
   .works-list button { padding: 12px 9px; gap: 7px; }
 }

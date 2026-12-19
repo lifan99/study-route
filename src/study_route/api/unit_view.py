@@ -116,12 +116,24 @@ def render_unit(
         body = '<img src="image" alt="原页图像" style="max-width:100%" />' + body
     html = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} · 材料位置</title>
-<style>body{{max-width:54rem;margin:auto;padding:1.5rem;font:1rem/1.65 system-ui,sans-serif;color:#1a2836}}
-nav{{display:flex;gap:1.25rem;flex-wrap:wrap}}h1{{font-size:1.45rem;overflow-wrap:anywhere}}h2{{font-size:1.05rem}}
-section,aside{{margin-top:1rem;padding:.8rem;border:1px solid #ccc;border-radius:.4rem}}
-[aria-current]{{border:2px solid #316453;background:#f2f8f3}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}
-.scroll{{overflow:auto}}table{{border-collapse:collapse}}th,td{{text-align:left;padding:.35rem .6rem;border:1px solid #aaa}}</style>
-<main><h1>{title}</h1><nav>{" ".join(nav)}</nav>{body}</main></html>"""
+<style>
+*{{box-sizing:border-box}}
+body{{max-width:54rem;margin:auto;padding:clamp(1rem,4vw,1.75rem);font:15px/1.8 system-ui,"Microsoft YaHei",sans-serif;color:#353431}}
+header,nav{{display:flex;align-items:center;gap:.65rem 1rem;flex-wrap:wrap}}
+header{{justify-content:space-between;border-bottom:1px solid #e7e7e4;padding-bottom:.85rem}}
+nav{{font-size:14px;color:#656b78}}
+a{{color:#2458c9;text-decoration:none}}
+a:hover{{text-decoration:underline}}
+:focus-visible{{outline:2px solid #2563eb;outline-offset:3px}}
+h1{{font-size:1.2rem;margin:0;overflow-wrap:anywhere}}
+h2{{font-size:.875rem;font-weight:600;color:#616874;margin:0 0 .5rem}}
+p{{margin:.4rem 0;overflow-wrap:anywhere}}
+section,aside{{margin:1rem 0;padding:1rem;border:1px solid #e7e7e4;border-radius:12px;scroll-margin-top:1rem}}
+[aria-current]{{border-color:#eedca3;background:#fffae9;box-shadow:inset 3px 0 #eebd4a}}
+pre{{white-space:pre-wrap;overflow-wrap:anywhere;font-size:inherit}}
+.scroll{{overflow:auto}}table{{border-collapse:collapse}}th,td{{text-align:left;padding:.4rem .65rem;border:1px solid #d7dae1}}
+</style>
+<main><header><h1 data-unit-name>{title}</h1><nav>{" ".join(nav)}</nav></header>{body}</main></html>"""
     return HTMLResponse(
         html,
         headers={

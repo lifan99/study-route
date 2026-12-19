@@ -315,6 +315,11 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     setComposer(drafts.replace({...draft,recipientRevision:revision,...fields}));
   }
   const active = queue.items.some(t => t.active || t.position !== null || !!t.pause_reason);
+  const answering = !queue.error && queue.items.some(t =>
+    t.active && t.state === 'waiting_input' && t.pending?.kind === 'answer' &&
+    !t.pause_reason && !t.scope_diff.length && t.allowed.includes('tool-response'));
+  const visibleAnswers = new Set(history?.messages.filter(m =>
+    m.state === 'completed' && !!m.text && !m.notice && !m.reason).map(m => m.id));
   const settled = new Set(queue.items.filter(t => ['completed','failed','partial','canceled'].includes(t.state))
     .map(t => t.current_turn_id));
   const duplicate = pending.some(sent => sent.body.prompt === prompt.trim());
@@ -439,7 +444,9 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
         <a href={settingsLink({href: chatLink(project, session, anchor || undefined)}, '')}>前往设置</a></p>}
       {previousUnlinked && <p className="chat-composer-note">{history?.modern && previous?.can_link
         ? '选材已变，续聊只沿用当前授权范围内的历史。' : '上一轮的上下文无法安全续接，请在新消息中重述必要约定。'}</p>}
-      {active && <p className="chat-composer-note">新任务会在本会话排队。要修改当前任务，请使用上方的补充或修改按钮。</p>}
+      {active && (!answering || !!prompt) && <p className="chat-composer-note">
+        {answering ? '这条新消息将排队。请在上方补充当前回答。' : '新任务会在本会话排队。要修改当前任务，请使用上方的补充或修改按钮。'}
+      </p>}
     </> : null;
 
   if (!readOnly && tab === 'workfiles') {
@@ -468,7 +475,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
           {error || historyError || capsError || docsError} <button onClick={() => {setError(''); reload();}}>刷新历史</button></p>}
         {queue.error && <p role="alert" className="error">任务状态待核对。{queue.error}
           <button onClick={() => void queue.refresh()}>刷新任务</button></p>}
-        {!readOnly && <TaskPanel items={queue.items} unverified={!!queue.error} project={project} session={session}
+        {!readOnly && <TaskPanel items={queue.items} visibleAnswers={visibleAnswers} unverified={!!queue.error} project={project} session={session}
           onCommand={queue.send} recipient={queue.recipientVerified ? recipient : undefined} refresh={queue.refresh} pending={queue.pending} forget={queue.forget}
           expanded={tasksExpanded} onExpandedChange={value => onTabChange?.(value ? 'jobs' : null)} />}
         {history?.before && <button onClick={() => void earlier()}>更早的消息</button>}
@@ -503,10 +510,10 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     {readOnly && history && <div className="chat-dock">
       <p className="chat-readonly-note">共享样例为只读，当前不能发送消息或保存更改。</p>
     </div>}
-    {!readOnly && history && <div className="chat-dock">
+    {!readOnly && history && <div className="chat-dock" data-answering={answering}>
       <ChatComposer prompt={prompt} onPrompt={text => updateDraft({prompt:text, memory})} onSend={send}
         disabled={!canSend || busy || duplicate || preparingUi} active={active}
-        placeholder={welcome ? '让我查资料、讲概念，或整理一份笔记…' : '继续提问…'}
+        placeholder={welcome ? '让我查资料、讲概念，或整理一份笔记…' : answering ? '另发消息，加入队列…' : '继续提问…'}
         notice={notice}
         tools={<>
           <ChatLibrarySelection project={project} session={session} locked={busy} onChange={setLibraryScope} />

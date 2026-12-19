@@ -40,25 +40,27 @@ export function ActivityCatalog({items, selected, onSelect}: {
   items: Capability[]; selected: string; onSelect: (name: string) => void;
 }) {
   const catalog = [...items].sort((a, b) => rank(a.name) - rank(b.name));
+  const current = catalog.find(item => item.name === selected);
+  const unavailable = catalog.filter(item => !item.enabled);
   return <fieldset className="activity-catalog">
-    <div className="activity-catalog-grid" role="group" aria-label="活动入口">
-      {catalog.map(item => <button key={item.name} type="button" aria-pressed={selected === item.name}
-        disabled={!item.enabled} onClick={() => onSelect(item.name)}>
-        <ActivityGlyph kind={item.name} />
-        <span><strong>{names[item.name] || item.name}</strong>
-          <small>{item.enabled ? activityInfo(item.name)?.[1] || '可用' : '未启用'}</small>
-        </span>
-        {selected === item.name && <Icon name="check" size={16} />}
-      </button>)}
+    <div className="activity-picker">
+      <ActivityGlyph kind={selected} />
+      <label>
+        <select aria-label="活动" value={selected} onChange={event => onSelect(event.target.value)}>
+          {!current && <option value={selected} disabled>选择活动</option>}
+          {catalog.map(item => <option key={item.name} value={item.name} disabled={!item.enabled}>
+            {names[item.name] || item.name}{item.enabled ? '' : '（未启用）'}
+          </option>)}
+        </select>
+        {current?.enabled && <small>{activityInfo(selected)?.[1]}</small>}
+      </label>
     </div>
-    <label className="activity-picker">
-      当前活动
-      <select aria-label="活动" value={selected}
-        onChange={event => onSelect(event.target.value)}>
-        {catalog.map(item => <option key={item.name} value={item.name} disabled={!item.enabled}>
-          {names[item.name] || item.name}{item.enabled ? '' : '（未启用）'}
-        </option>)}
-      </select>
-    </label>
+    {!!unavailable.length && <details className="activity-unavailable">
+      <summary>未启用的活动 · {unavailable.length}</summary>
+      <ul>{unavailable.map(item => <li key={item.name}>
+        <ActivityGlyph kind={item.name} />
+        <span>{names[item.name] || item.name}<small>{activityInfo(item.name)?.[1]}</small></span>
+      </li>)}</ul>
+    </details>}
   </fieldset>;
 }

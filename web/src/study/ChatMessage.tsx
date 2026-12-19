@@ -94,9 +94,13 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
   return <article className="card chat-message" id={'chat-message-' + item.id} tabIndex={-1}>
     {isOrigin && <small>从学习返回的位置</small>}
     <h3 className="verbatim">{item.prompt}</h3>
-    {(synced || !item.chat_runtime) && item.clarifications.map((c, i) => <div key={i}>
-      {c.question && <p>{c.question}</p>}<p>我的补充 · {c.answer}</p>
-    </div>)}
+    {(synced || !item.chat_runtime) && item.clarifications.length > 0 &&
+      <details className="chat-supplements" open={!item.text}>
+        <summary>本轮补充 · {item.clarifications.length} 次</summary>
+        {item.clarifications.map((c, i) => <div key={i}>
+          {c.question && <p>{c.question}</p>}<p>我的补充 · {c.answer}</p>
+        </div>)}
+      </details>}
     {item.notice && <p>{item.notice}</p>}
     {item.text && (item.reason === 'unverified_evidence'
       ? <aside aria-label="核验提示"><p>{item.text}</p></aside>

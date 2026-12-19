@@ -122,9 +122,9 @@ export function WebSearchSetting({writesAllowed = true}: {writesAllowed?: boolea
           )}
           {state.mode === 'public' && !state.saved.web_fetch_available && <p>当前无法阅读网页正文。</p>}
           <div id="web-search-detail">
-            {state.saved.web_fetch_available && <p>允许阅读后，可在同一轮查阅所选资料和公开网页。搜索服务会收到公开搜索词，目标网站会收到访问请求。不会将教材、文件、记忆或聊天记录作为搜索词或链接参数发送。</p>}
-            <p>仅搜索摘要时，搜索服务会收到从本条消息选出的简短搜索词，不会收到所选资料或聊天记录。请不要在要联网的消息里写入密码、密钥等敏感信息。</p>
-            <p>普通聊天沿用此设置，活动页聊天还需逐轮勾选。关闭后，尚未发出的搜索不会开始，也不会继续访问网页。未发布的联网结果不再用于回答或写入文件。已发出的请求无法撤回，已保存的引用不变。</p>
+            {state.saved.web_fetch_available && <p><strong>网页正文</strong>允许阅读后，可在同一轮查阅所选资料和公开网页。搜索服务会收到公开搜索词，目标网站会收到访问请求。不会将教材、文件、记忆或聊天记录作为搜索词或链接参数发送。</p>}
+            <p><strong>搜索摘要</strong>仅搜索摘要时，搜索服务会收到从本条消息选出的简短搜索词，不会收到所选资料或聊天记录。请不要在要联网的消息里写入密码、密钥等敏感信息。</p>
+            <p><strong>适用范围与关闭方式</strong>普通聊天沿用此设置，活动页聊天还需逐轮勾选。关闭后，尚未发出的搜索不会开始，也不会继续访问网页。未发布的联网结果不再用于回答或写入文件。已发出的请求无法撤回，已保存的引用不变。</p>
           </div>
           <button className="primary" disabled={saving || state.draft === state.mode || !canDraft(state.draft)}>
             {saving ? '保存中…' : '保存'}

@@ -351,6 +351,8 @@ test('F07 记忆与导入对话的草稿彼此隔离，切换不写入', async (
   await expect(imports.getByRole('button', {name:'导入对话', exact:true})).toBeEnabled();
   await page.getByRole('link', {name:'记忆', exact:true}).click();
   const memory = page.locator('.memory-manager');
+  await expect(memory.getByLabel('来源', {exact:true})).toBeHidden();
+  await memory.getByText('添加记忆', {exact:true}).press('Enter');
   await expect(memory.getByLabel('来源', {exact:true})).toHaveValue('');
   await expect(memory.getByRole('textbox', {name:'内容', exact:true})).toHaveValue('');
   await expect(memory.getByRole('button', {name:'保存为待启用记忆', exact:true})).toBeDisabled();
@@ -408,6 +410,7 @@ test('手工记录默认仅本区，选择个人范围后来源不能带出项�
   const api = await fixture(page);
   await page.goto(organizer);
   await page.getByRole('link', {name:'记忆', exact:true}).click();
+  await page.getByText('添加记忆', {exact:true}).click();
   const owner = page.getByLabel('新增记忆范围');
   await expect(owner).toHaveValue('workspace');
   await page.getByLabel('来源', {exact:true}).fill('课程里的私有对话');
@@ -617,4 +620,28 @@ test('T03 聊天联网徽标只读并链接到实例设置', async ({page}) => {
   await expect(page).toHaveURL(/#\/settings\?return=.*&tab=net$/);
   await expect(page.getByRole('heading', {name:'设置', exact:true})).toBeVisible();
   expect(api.writes).toEqual([]);
+});
+
+test('已授权的工作区文件页把文件和撤权放在首屏，完整说明与上传可用键盘展开', async ({page}) => {
+  await page.setViewportSize({width:390, height:844});
+  const api = await fixture(page);
+  api.recipient.enabled = true;
+  await page.goto(chat + '&tab=workfiles');
+  const manager = page.getByRole('region',{name:'管理工作区文件'});
+  const revoke = button(page,'停止发送私有内容');
+  const scope = manager.getByText(/授权后，本区聊天/);
+  await expect(manager.getByText(/old.example/)).toBeInViewport();
+  await expect(revoke).toBeInViewport();
+  await expect(manager.getByText(fileOne.path)).toBeInViewport({ratio:1});
+  await expect(scope).toBeHidden();
+  await manager.getByText(/查看授权范围与额度/).press('Enter');
+  await expect(scope).toBeVisible();
+  await expect(manager.getByText(/这里的文件与资料库原件/)).toBeVisible();
+  await manager.getByText('上传文件',{exact:true}).press('Enter');
+  await expect(manager.getByLabel('保存路径')).toBeVisible();
+  expect(api.writes).toEqual([]);
+  await revoke.click();
+  await expect(button(page,'确认接收方并允许发送')).toBeVisible();
+  await expect(scope).toBeVisible();
+  expect(api.writes.map(w=>w.body)).toEqual([{enabled:false, revision:'old'}]);
 });

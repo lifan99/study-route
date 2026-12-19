@@ -337,6 +337,8 @@ small {
   border-color: var(--accent);
   background: var(--tint);
 }
+.upload-control:has(input:disabled) { color: var(--muted); border-color: var(--line); background: var(--rail); cursor: default; }
+.upload-control input:disabled { cursor: default; }
 .upload-control:focus-within {
   outline: 3px solid #4580ec;
   outline-offset: 3px;
@@ -957,6 +959,11 @@ fieldset select, fieldset textarea, fieldset input, audio { max-width: 100%; }
 .network-options .settings-checkbox { padding: 6px 0; }
 .settings-page #web-search-detail { padding: 14px; gap: 10px; background: var(--rail); border-radius: 10px; }
 .settings-page .settings-web-search p { font-size: 13px; }
+.settings-page #web-search-detail strong { display: block; margin-bottom: 3px; color: var(--ink); }
+.chat-recipient .recipient-scope { display: grid; gap: 8px; }
+.settings-page .chat-recipient .recipient-scope { max-width: 52em; color: var(--muted); font-size: 13px; }
+.settings-page .chat-recipient > p:first-child { overflow-wrap: anywhere; }
+.formats-note span { display: inline-block; }
 .settings-page .settings-project-links { border-top: 1px solid var(--line); padding: 14px 0 0; }
 .settings-page .settings-project-links a { text-decoration: none; }
 .settings-page .settings-project-links a:hover { text-decoration: underline; }

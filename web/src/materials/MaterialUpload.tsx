@@ -84,7 +84,7 @@ export function MaterialUpload({project, policy, locked, uploaded, onExisting}: 
           if (file) void act(() => { setConflict(null); return upload(file, file.name); });
         }} />
     </label>
-    {!!extensions.length && <p className="muted small formats-note">支持 {extensions.join('、')}</p>}
+    {!!extensions.length && <p className="muted small formats-note">支持 {extensions.map((ext, i) => <span key={ext}>{ext}{i + 1 < extensions.length && '、'}</span>)}</p>}
     {policy.error && <p role="alert">{policy.error} <button type="button" onClick={policy.retry}>重新获取格式</button></p>}
     {conflict && <fieldset disabled={busy || locked} className="upload-conflict">
       <legend>同名文件内容不同</legend>

@@ -106,7 +106,9 @@ test('后台问答完成后先隐藏帮助，登记打开成功后才显示', as
   await page.goto('/#/projects/p/activities');
   await page.getByRole('link', { name: '我的作品', exact: true }).click();
   await expect(page).toHaveURL(/tab=works/);
-  await page.getByLabel('已保存活动').selectOption('chat1');
+  await expect(page.getByLabel('已保存活动')).toHaveCount(0);
+  await page.getByRole('button', {name:/帮我读地层.*打开/}).click();
+  await expect(page.getByLabel('已保存活动')).toHaveValue('chat1');
   await expect(page.getByRole('status').filter({ hasText: '已排队' })).toBeVisible();
   ready = true;
   const open = page.getByRole('button', { name: '打开资料问答内容' });
