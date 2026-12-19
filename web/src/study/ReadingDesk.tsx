@@ -30,16 +30,25 @@ function ShownPassage({
   endpoint,
   id,
   text,
+  delivered = false,
+  onDelivered,
 }: {
   endpoint: string;
   id: string | null;
   text: string;
+  delivered?: boolean;
+  onDelivered?: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const deliveredRef = useRef(onDelivered);
+  deliveredRef.current = onDelivered;
   const receipt = useCallback(async () => {
-    if (id) await post(endpoint + '/lessons/' + id + '/display', { delivery: 'delivered' });
+    if (id) {
+      await post(endpoint + '/lessons/' + id + '/display', { delivery: 'delivered' });
+      deliveredRef.current?.();
+    }
   }, [endpoint, id]);
-  const status = useVisibleReceipt(ref, !!id, receipt);
+  const status = useVisibleReceipt(ref, !!id && !delivered, receipt);
   return (
     <div ref={ref}>
       <p className="verbatim">
@@ -88,6 +97,8 @@ export function ReadingDesk({
   const pendingSourceRef = useRef<Pointer | null>(null);
   pendingSourceRef.current = pendingSource;
   const openTicket = useRef(0);
+  const interaction = useRef(0);
+  const deliveredShown = useRef(new Set<string>());
   async function act(fn: () => Promise<unknown>) {
     if (busy) return;
     setBusy(true);
@@ -154,6 +165,13 @@ export function ReadingDesk({
   );
   useEffect(() => {
     let live = true;
+    // This GET started before any selection can run. A user choice made while
+    // it is in flight advances interaction/openTicket and owns the page; the
+    // late auto-restore must not start a newer open() and write its old place.
+    const launchedInteraction = interaction.current;
+    const launchedTicket = openTicket.current;
+    const stillOwnsRecovery = () =>
+      live && interaction.current === launchedInteraction && openTicket.current === launchedTicket;
     Promise.all([
       request<Pointer | null>(endpoint + '/reading'),
       request<Page[]>(endpoint + '/notes'),
@@ -161,18 +179,16 @@ export function ReadingDesk({
       request<{id:string;path:string}[]>(endpoint+'/reading/extensions'),
     ])
       .then(async ([p, n, a, available]) => {
-        if (live) {
-          setExtensions(available);
-          setNotes(n);
-          setAnnotations(a);
-          if (p) {
-            if (tabRef.current === 'notebook') setDeferredPlace(p);
-            else await open(p);
-          }
-        }
+        if (!live) return;
+        setExtensions(available);
+        setNotes(n);
+        setAnnotations(a);
+        if (!p || !stillOwnsRecovery()) return;
+        if (tabRef.current === 'notebook') setDeferredPlace(p);
+        else await open(p);
       })
       .catch((e) => {
-        if (live) setError(message(e));
+        if (stillOwnsRecovery()) setError(message(e));
       });
     return () => {
       live = false;
@@ -209,11 +225,13 @@ export function ReadingDesk({
   const readingHref = sectionLink(here, '');
   const notebookHref = sectionLink(here, 'notebook');
   function choose(pointer: Pointer) {
+    interaction.current += 1;
     setDeferredPlace(null);
     setPendingSource(null);
     return act(() => open(pointer));
   }
   const openSource = (source: Pointer) => {
+    interaction.current += 1;
     const target = sectionLink(window.location.hash, '');
     setDeferredPlace(null);
     setPendingSource(source);
@@ -377,6 +395,8 @@ export function ReadingDesk({
                 endpoint={endpoint}
                 id={shown.id}
                 text={shown.block.text}
+                delivered={!!shown.id && deliveredShown.current.has(shown.id)}
+                onDelivered={() => { if (shown.id) deliveredShown.current.add(shown.id); }}
               />
             )}
             <a href={original(projectId, place)} target="_blank" rel="noreferrer">
