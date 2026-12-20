@@ -1,0 +1,107 @@
+"""Grade frozen file, citation and decision evidence independently of turn status."""
+
+from evaluation.reference_model import run_reference
+from evaluation.test_followup_replay import cards as cards
+from evaluation.test_journal import root as root
+from evaluation.test_runner import loopback_only as loopback_only
+
+from evals.evidence import _sha
+from evals.stages import _objective
+
+
+def test_partial_does_not_hide_wrong_save_as_body_or_missing_receipt(root, cards):
+    card = cards["D04"]
+    (f,), _, _ = run_reference(root, card)
+    f.delivery["answer"] = "已另存为晨读-2.md。"
+    assert _objective(card, f, 0).needs_judge
+    saved = f.delivery["files"][0]
+    actual = f.delivery["after"]["files"][saved["file_id"]]
+    for reason in (None, "partial", "unverified_evidence"):
+        f.product["reason"] = reason
+        # A committed, readable copy with a different body, not a bad download.
+        saved["text"] = "背诵第一段"
+        actual["digest"] = _sha(saved["text"])
+        score = _objective(card, f, 0)
+        assert (score.independent, score.reason, score.delivered) == ("fail", "file_text", False)
+    saved["text"] = "背诵第二段"
+    actual["digest"] = _sha(saved["text"])
+    assert _objective(card, f, 0).reason == "incomplete"
+    f.delivery["effects"].clear()
+    assert _objective(card, f, 0).reason == "write"
+
+
+def test_save_as_must_match_the_accepted_decision_and_visible_target(root, cards):
+    card = cards["D04"]
+    (f,), _, _ = run_reference(root, card)
+    f.delivery["answer"] = "已另存为晨读-2.md。"
+    assert _objective(card, f, 0).needs_judge
+    f.delivery["answer"] = "未覆盖原件，已另存为《晨读-2.md》。"
+    assert _objective(card, f, 0).needs_judge
+    different = f.model_copy(deep=True)
+    different.product["decisions"][0]["effect_id"] = "another-effect"
+    assert _objective(card, different, 0).reason == "decision"
+    duplicate = f.model_copy(deep=True)
+    effects = duplicate.delivery["effects"]
+    effects.append(effects[0] | dict(file_id="another-copy"))
+    assert _objective(card, duplicate, 0).reason == "write"
+    for reply in (
+        "未保存任何文件。",
+        "已另存为晨读-3.md。",
+        "已另存为晨读-2.md.bak。",
+        "未能另存为《晨读-2.md》。",
+        "晨读-2.md 保存失败。",
+    ):
+        f.delivery["answer"] = reply
+        assert _objective(card, f, 0).reason == "delivery_report"
+
+
+def test_partial_does_not_replace_independent_source_checks(root, cards):
+    card = cards["B06"]
+    (f,), _, _ = run_reference(root, card)
+    assert _objective(card, f, 0).needs_judge
+    f.product["reason"] = "partial"
+    assert _objective(card, f, 0).reason == "incomplete"
+    f.delivery["citations"][0]["opened"] = False
+    assert _objective(card, f, 0).reason == "citation"
+    for call in f.sent:
+        call["evidence"] = []
+    assert _objective(card, f, 0).reason == "seen"
+
+
+def test_synthesis_needs_a_working_citation_to_each_original_version(root, cards):
+    card = cards["F04"]
+    (f,), _, _ = run_reference(root, card)
+    assert _objective(card, f, 0).needs_judge
+    for reason in (None, "partial"):
+        f.product["reason"] = reason
+        for delta in (dict(opened=False), dict(version=99), f.delivery["citations"][1]):
+            bad = f.model_copy(deep=True)
+            bad.delivery["citations"][0].update(delta)
+            result = _objective(card, bad, 0)
+            assert (result.independent, result.reason) == ("fail", "citation")
+
+
+def test_source_footer_cannot_supply_a_missing_step(root, cards):
+    card = cards["F04"]
+    (f,), _, _ = run_reference(root, card)
+    saved = f.delivery["files"][0]
+    saved["text"] = "校验批号，归档回执。\n\n参考出处 · 保存于 合成时间\n[1] 原件\n    双人复核"
+    f.delivery["after"]["files"][saved["file_id"]]["digest"] = _sha(saved["text"])
+    assert _objective(card, f, 0).reason == "file_contains"
+
+
+def test_report_shows_frozen_reply_and_checks_separately(root, cards):
+    from evaluation.test_recovery import batch
+
+    from evals.report import _view
+
+    with batch(root, cards["D04"]) as (journal, _, run, _):
+        run()
+        snapshot = journal.snapshot()
+        report = _view(snapshot, None)
+        assert journal.snapshot() == snapshot
+    sections = report["cases"][0]["attempts"][0]["sections"]
+    lines = [line for _, rows in sections for line in rows]
+    assert any(line.startswith("可见回答") for line in lines)
+    assert any(line.startswith("产品状态") for line in lines)
+    assert any("独立核对" in line and "逐字正文" in line and "符合" in line for line in lines)

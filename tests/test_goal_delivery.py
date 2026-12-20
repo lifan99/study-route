@@ -286,6 +286,8 @@ def test_plan_revision_and_native_declaration_are_distinct(tmp_path):
     with pytest.raises(ToolInputInvalid):
         call(host, "declare_goal", items=[APPEND | {"quote": "删除全部"}])
     with pytest.raises(ToolInputInvalid):
+        call(host, "declare_goal", items=[APPEND | {"check": "保存指定内容"}])
+    with pytest.raises(ToolInputInvalid):
         call(host, "update_plan", steps=["保存 private.md"])
     call(host, "declare_goal", items=[APPEND, PLAN])
     details = [
@@ -706,6 +708,7 @@ def test_rereading_same_file_from_zero_can_supersede_an_incomplete_preview():
     "case",
     [
         "unchanged",
+        "false_save",
         "changed",
         "other_obligation",
         "other_target",
@@ -753,7 +756,7 @@ def test_rejected_card_closes_only_its_unchanged_operation(tmp_path, case, monke
             return publish(self, db, projection, row, result)
 
         monkeypatch.setattr(gateway.Execution, "publish", invalidate)
-    message = "已取消保存，原件未变。"
+    message = "文件已保存。" if case == "false_save" else "已取消保存，原件未变。"
     script = NativeScript(
         [
             call("proposal", "write_file", path="笔记.md", operation="create", content="不应写入"),
@@ -787,9 +790,11 @@ def test_rejected_card_closes_only_its_unchanged_operation(tmp_path, case, monke
         reason = db.execute(
             "SELECT reason FROM runtime_turns WHERE id=?", (run.rsplit("/", 1)[1],)
         ).fetchone()[0]
-    assert (text == message, reason) == (
-        (True, None) if case == "unchanged" else (False, "partial")
-    )
+    if case in ("unchanged", "false_save"):
+        assert reason is None
+        assert text == "按你的选择取消了保存，原件未变。"
+    else:
+        assert (text == message, reason) == (False, "partial")
     packet = facts(script.requests[-1])
     (decision,) = packet["verified"]
     assert decision == {"kind": "effect", "status": "rejected", "data": {}, "complete": False}
@@ -934,6 +939,8 @@ def test_independent_answer_review_requires_exact_live_creation():
 @pytest.mark.parametrize(
     "prompt,targets",
     [
+        ("请在笔记.md 末尾只加一行“复习”，别重复前面的内容，最后保留换行。", ["笔记.md"]),
+        ("向《笔记.md》追加一行“并新建《乙.md》”。", ["笔记.md"]),
         ("新建《甲.md》并新建《乙.md》", ["甲.md", "乙.md"]),
         ("新建《甲.md》和《乙.md》，然后帮我再新建《丙.md》。", ["甲.md", "乙.md", "丙.md"]),
         ("新建《甲.md》和《乙.md》然后再把结果保存为《丙.md》。", ["甲.md", "乙.md", "丙.md"]),
@@ -942,6 +949,8 @@ def test_independent_answer_review_requires_exact_live_creation():
         ("新建《甲.md》和《乙.md》，包含`例子，然后再新建《丙.md》，谢谢`", ["甲.md", "乙.md"]),
         ("新建《甲.md》 并且创建《乙.md》", ["甲.md", "乙.md"]),
         ("新建甲.md, 创建乙.md", ["甲.md", "乙.md"]),
+        ("新建甲.md、再新建乙.md，内容写“示例”。", ["甲.md", "乙.md"]),
+        ("新建《甲、乙.md》，内容写“示例”。", ["甲、乙.md"]),
         ("新建《甲.md》，保存为《乙.md》，并保存为《丙.md》", ["甲.md", "乙.md", "丙.md"]),
         ("新建《甲.md》，内容就写“记录，并新建《乙.md》，谢谢”。", ["甲.md"]),
         ("请新建《甲.md》和《乙.md》，内容都写“总结”。", ["甲.md", "乙.md"]),

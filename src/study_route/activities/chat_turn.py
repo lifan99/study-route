@@ -14,13 +14,17 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from study_route.agent import vision as page_vision
 from study_route.agent.completion import (
+    Delivery,
     Review,
     _file_complete,
     applied_file,
     created_file,
-    literal_edit,
+    declined_delivery,
     receipt_text,
+    reviewed_answer,
     saved_answer_blocker,
+    single_edit,
+    verify_edit,
 )
 from study_route.agent.native import unique_fields
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
@@ -56,6 +60,7 @@ from . import chat_context, chat_evidence, chat_web, tool_scope, tool_steps
 from .chat_support import (
     SupportReview,
     answer_claims,
+    check_missing_field,
     claims_absence,
     claims_file_content,
     conflicts_with_scope,
@@ -493,6 +498,13 @@ class ChatGateway(TurnGateway):
         return super().result(reply, passages)
 
 
+def delivery_outcome(delivery: Delivery) -> Outcome:
+    return Outcome(
+        reply=dict(kind="general", text=delivery.text, citations=[]),
+        completion_reason=delivery.reason,
+    )
+
+
 def _gap(text: str = _MISSING) -> Outcome:
     return Outcome(
         reply={"kind": "limitation", "text": text, "citations": []},
@@ -845,32 +857,36 @@ def _reviewed_sources(execution, packet, sources, page) -> dict[int, dict]:
                 db, editions, first, packet["current"], comparison=len(groups) > 1
             ):
                 continue
-            if _edition_covered(db, owner, first, page, shown):
-                covered.update((s["citation_index"], s) for s in group)
+            if contents := _reviewed_passages(db, owner, first, page, shown):
+                covered.update((s["citation_index"], s | {"contents": contents}) for s in group)
     return covered
 
 
-def _edition_covered(db, owner, source, page, shown):
+def _reviewed_passages(db, owner, source, page, shown) -> dict[str, str]:
+    """Keep the exact verified texts in memory for counterevidence checks."""
+    contents = {}
     mid, version, parser = source["material_id"], source["version"], source["parser_version"]
     if not parser:
-        return False
+        return {}
     try:
         info = library.edition_info(db, owner, mid, version, parser=parser)
         pages = range(1, info["pages"] + 1) if page is None else (page,)
         if not pages or len(pages) > len(shown) or info.get("historical"):
-            return False
+            return {}
         issues = library.page_issues(db, owner, mid, version, parser=parser)
         if any(issue.get("page") in (None, page) or page is None for issue in issues):
-            return False
+            return {}
         for number in pages:
             blocks = library.unit_contents(db, owner, mid, version, number, parser=parser)
             if any(b["evidence_use"] != "eligible" for b in blocks):
-                return False
-            if not covers_scope({b["id"]: b["text"] for b in blocks}, shown):
-                return False
+                return {}
+            expected = {b["id"]: b["text"] for b in blocks}
+            if not covers_scope(expected, shown):
+                return {}
+            contents.update(expected)
     except (FileNotFoundError, KeyError, ValueError):
-        return False
-    return True
+        return {}
+    return contents
 
 
 def _finish(
@@ -883,6 +899,8 @@ def _finish(
     draft: dict,
     goal: dict,
     parent: str,
+    receipt: Delivery | None = None,
+    unread: bool = False,
 ) -> Outcome:
     def source_gap(reason: str):
         execution.record_issue(parent, "source", reason)
@@ -995,7 +1013,9 @@ def _finish(
             raise
         return source_gap("invalid")
     citations = checked.citations
-    claims = answer_claims(text, legacy=answer_policy == "legacy")
+    claims = answer_claims(
+        text, legacy=answer_policy == "legacy", join_items=answer_policy == "review_lists"
+    )
     if not 1 <= len(claims) <= 32:
         execution.record_issue(parent, "answer_shape", "claim_count")
         return _gap(_UNSUPPORTED)
@@ -1060,12 +1080,14 @@ def _finish(
             )
         )
     }
+    field_answered = False
+    all_cited = len({n for refs in supported.values() for n in refs}) == len(citations)
     if scoped:
         page = requested_page(goal["current"])
         indices = {i for claim in scoped for i in supported[claim]}
         sources = [s for s in checked.sources if s["citation_index"] in indices]
         covered = _reviewed_sources(execution, reviewed, sources, page)
-        for i in scoped:
+        for i in sorted(scoped):
             refs = [covered[n] for n in supported[i] if n in covered]
             if (
                 len(refs) != len(supported[i])
@@ -1073,6 +1095,32 @@ def _finish(
                 or conflicts_with_scope(claims[i], refs, page)
             ):
                 del supported[i]
+                continue
+            if len({ref["material_id"] for ref in refs}) != 1:
+                continue
+            evidence = check_missing_field(
+                claims[i], reviewed["current"], refs[0]["contents"], [ref["quote"] for ref in refs]
+            )
+            if evidence.text is None:
+                del supported[i]
+                continue
+            if ref := evidence.citation:
+                # Publication will revalidate the original identity and quote.
+                # Adopt only evidence already in the writer's authorized window.
+                if not chat_evidence.in_window(packet, [ref]) or (
+                    len(citations) == 5 and ref not in citations
+                ):
+                    del supported[i]
+                    continue
+                if ref not in citations:
+                    levels[len(citations)] = "material"
+                    citations.append(ref)
+                # A wholly replaced claim has no use for the original citation.
+                prior = [] if evidence.text == ref["quote"] else supported[i]
+                supported[i] = [*prior, citations.index(ref)]
+                claims[i] = evidence.text
+                text = "\n".join(claims)
+            field_answered |= evidence.answered
     if not supported:
         verdict = "unsupported" if review.answers_question else "off_topic"
         execution.record_issue(review_step, "verdict", verdict, used_repair)
@@ -1081,7 +1129,6 @@ def _finish(
     if material_required and not any(levels[n] == "material" for n in used):
         execution.record_issue(review_step, "verdict", "unsupported", used_repair)
         return _gap(_UNSUPPORTED)
-    is_partial = draft["partial"] or web_gap
     used_kinds = {levels[n] for n in used}
     limitation = _PARTIAL
     if web_gap:
@@ -1094,30 +1141,46 @@ def _finish(
     # additional claims on provenance or scope grounds. Neither can erase a gap.
     removed = [check for check in review.checks if check.claim not in supported]
     material_count = len({s["material_id"] for s in checked.sources if s["citation_index"] in used})
-    if review.partial or (
+    file_count = len(
+        {(citations[i]["file_id"], citations[i]["version"]) for i in used if levels[i] == "file"}
+    )
+    review_gap = review.partial or bool(
         removed
         and (
             len(used) != len(citations)
             or any(
-                not optional_comment(claims[check.claim], check, material_count=material_count)
+                not optional_comment(
+                    claims[check.claim], check, material_count=material_count, file_count=file_count
+                )
                 for check in removed
             )
         )
-    ):
+    )
+    if review_gap:
         execution.record_issue(review_step, "verdict", "partial", used_repair)
-        is_partial = True
     if removed:
         text = "\n".join(claim for i, claim in enumerate(claims) if i in supported)
+    delivery = reviewed_answer(
+        goal,
+        draft,
+        ("当前无法看图，以下仅根据可读文字作答。\n" if text_only else "") + text,
+        absence_verified=field_answered
+        and not removed
+        and all_cited
+        and used_kinds == {"material"},
+        review_gap=review_gap or web_gap,
+        limitation=limitation,
+        receipt=receipt,
+        unread=_UNREAD if unread else None,
+    )
     return Outcome(
         reply={
-            "text": ("当前无法看图，以下仅根据可读文字作答。\n" if text_only else "")
-            + text
-            + ("\n" + limitation if is_partial else ""),
+            "text": delivery.text,
             "citations": [citation for i, citation in enumerate(citations) if i in used],
             "indices": sorted(used),
             "material_required": material_required,
         },
-        completion_reason="partial" if is_partial else None,
+        completion_reason=delivery.reason,
     )
 
 
@@ -1175,13 +1238,16 @@ class NativeWindow:
         )
 
 
-def _content_only(draft, target):
+def _content_only(draft, target, *, declined=False):
     """Remove only literal acknowledgements of the host-verified operation."""
-    if not target or draft.get("kind") != "answer":
+    if not (target or declined) or draft.get("kind") != "answer":
         return draft
     text = draft["text"]
     # Other filenames, qualifiers and additional claims still require verification.
-    for phrase in ("文件已保存", "已保存", f"已保存为《{target}》", f"已保存《{target}》"):
+    phrases = ["文件已保存", "已保存"]
+    if target:
+        phrases.extend((f"已保存为《{target}》", f"已保存《{target}》"))
+    for phrase in phrases:
         for mark in ("。", "，", "\n"):
             if text.startswith(phrase + mark):
                 body = text[len(phrase) + 1 :].strip()
@@ -1750,19 +1816,11 @@ class NativeHost:
         return replace(window, packet=packet, permitted_feedback=(), feedback_keys=frozenset())
 
     def literal_delivery(self, window, results):
-        """Resolve a single literal edit locally, even if the new version is out of scope."""
+        """Read back the exact version locally, without extending model access."""
         goal = window.snapshot
-        if (
-            window.verify
-            or goal.get("items")
-            or "directory" in goal
-            or not goal.get("original_allowed")
-            or goal["current"] != goal["original"]
-        ):
+        if window.packet["source_required"] or not (single := single_edit(goal, window.facts)):
             return None
-        effect = applied_file(goal, window.facts)
-        if not effect or effect["operation"] not in ("create", "append"):
-            return None
+        expected, effect = single
         entry = next(
             (r for r in results if r.fact.refs == ("effect:" + effect["effect_id"],)), None
         )
@@ -1776,12 +1834,9 @@ class NativeHost:
         ):
             return None
         args = entry.bound.arguments
-        if args["citations"] or args["operation"] != effect["operation"]:
+        if args["path"] != expected.path:
             return None
-        if args["operation"] == "append" and args["path"] != effect["target"]:
-            return None
-        expected = literal_edit(goal["current"], args["operation"], args["path"])
-        if expected is None:
+        if expected.operation == "append" and expected.path != effect["target"]:
             return None
         ex = self.execution
         with closing(ex.open_db()) as db:
@@ -1793,22 +1848,7 @@ class NativeHost:
                 _, text = file_store.download(db, ex.pid, proof["file_id"], proof["version"])
             except FileNotFoundError:
                 raise Failure("scope_changed") from None
-        if not expected.matches(args["content"], text):
-            return Outcome(
-                reply=dict(
-                    kind="general",
-                    text="文件已保存，但写入结果未满足指定的内容或格式要求。",
-                    citations=[],
-                ),
-                completion_reason="partial",
-            )
-        if effect["operation"] == "append":
-            message = "已在文件末尾按要求追加一行，内容已核对。"
-        elif effect["target"] != args["path"]:
-            message = "已按你的选择另存为新文件，内容已核对。"
-        else:
-            message = "文件已保存，内容已核对。"
-        return Outcome(reply=dict(kind="general", text=message, citations=[]))
+        return delivery_outcome(verify_edit(expected, proof["path"], args["content"], text))
 
     def _published_file(self, db, goal, effect):
         ex = self.execution
@@ -1946,6 +1986,12 @@ class NativeHost:
 
     def finish(self, window, draft, step, *, unread=False):
         saved = window.saved_target
+        refusal = declined_delivery(window.snapshot, window.facts)
+        # Declining a save settles the write, not an independent cited answer.
+        if refusal and not draft.get("citations"):
+            return replace(
+                delivery_outcome(refusal), answer_step=step, declined=window.snapshot["declined"]
+            )
         try:
             outcome = _finish(
                 self.execution,
@@ -1953,25 +1999,15 @@ class NativeHost:
                 output_cap=self.frozen["stage_output_cap"],
                 reasoning_effort=self.frozen.get("reasoning_effort"),
                 answer_policy=self.frozen["answer_policy"],
-                draft=_content_only(draft, saved),
+                draft=_content_only(draft, saved, declined=bool(refusal)),
                 parent=step,
                 goal=window.snapshot,
+                receipt=Delivery("文件已保存。") if saved else refusal,
+                unread=unread,
             )
-            if saved and outcome.reply:
-                # Attach a fact from the ledger after reviewing the answer. A partial
-                # or rejected summary keeps its original completion reason.
-                if outcome.reply.get("citations"):
-                    text = "文件已保存。\n" + outcome.reply["text"]
-                else:
-                    text = SAVED_UNVERIFIED
-                outcome = replace(outcome, reply=outcome.reply | {"text": text})
-            if unread and outcome.reply and outcome.reply.get("citations"):
-                # Retain only claims that passed the ordinary independent review.
-                outcome = replace(
-                    outcome,
-                    reply=outcome.reply | {"text": outcome.reply["text"] + "\n" + _UNREAD},
-                    completion_reason="partial",
-                )
+            if saved and outcome.reply and not outcome.reply.get("citations"):
+                # A failed review can still report the independently verified write.
+                outcome = replace(outcome, reply=outcome.reply | {"text": SAVED_UNVERIFIED})
             # Recheck declined originals inside the final publication transaction.
             return replace(
                 outcome, answer_step=step, declined=window.snapshot.get("declined") or None

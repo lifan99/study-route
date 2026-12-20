@@ -13,7 +13,7 @@ from test_chat_web_sources import spec
 from test_library_revocation import setup_library
 from test_materials import pdf_bytes
 from test_tool_effects import choice
-from test_workspace_files import base, item, seed
+from test_workspace_files import base, endpoint, item, seed
 
 from study_route.db import connect
 from study_route.materials import editions
@@ -29,6 +29,8 @@ from study_route.materials import editions
         "extra",
         "extra_lf",
         "plain",
+        "at_end",
+        "wrong_end",
         "separate",
         "joined",
         "no_lf",
@@ -52,7 +54,10 @@ def test_saved_change_survives_uncertain_model_review(tmp_path, mode):
         prompt += "再解释一下原因。"
     if mode == "plain":
         prompt = '向笔记.md追加一行"第二条"。'
+    if mode in ("at_end", "wrong_end"):
+        prompt = "向《笔记.md》末尾追加一行“第二条”。"
     content = {
+        "wrong_end": "第三条\n",
         "wrong": "第三条\n",
         "save_as": "第二条",
         "plain": "第二条",
@@ -91,7 +96,7 @@ def test_saved_change_survives_uncertain_model_review(tmp_path, mode):
         saved = client.get(item(pid, receipt["file_id"], receipt["version"])).raise_for_status()
         assert saved.text == ("" if copy else original) + content
         text = output(client, run)["text"]
-        if mode in ("save_as", "append", "plain", "separate"):
+        if mode in ("save_as", "append", "plain", "at_end", "separate"):
             assert ("另存" if copy else "追加") in text, text
             assert "未核实" not in text and not page.get("reason")
             assert len(script.requests) == len(first) + 1
@@ -359,7 +364,14 @@ def test_every_requested_file_needs_its_own_receipt(tmp_path, joiner, copy, seco
 
 @pytest.mark.parametrize(
     "prefix,count,collision",
-    [("然后再", 2, False), ("接着再请帮我", 2, False), ("然后再", 3, False), ("然后再", 3, True)],
+    [
+        ("然后再", 0, False),
+        ("然后再", 2, False),
+        ("接着再请帮我", 2, False),
+        ("然后再", 3, False),
+        ("然后再", 3, True),
+        ("然后再", 3, "reject"),
+    ],
 )
 def test_chained_file_requests_need_all_three_receipts(tmp_path, prefix, count, collision):
     pid, _, _ = setup(tmp_path, None)
@@ -383,18 +395,29 @@ def test_chained_file_requests_need_all_three_receipts(tmp_path, prefix, count, 
         for i, path in enumerate(paths):
             card = observed(client, run, "waiting")["chat_runtime"]["pending"]
             assert card["preview"]["target"] == path
+            decision = "reject" if collision == "reject" and i == 2 else "approve"
             client.post(
-                run + "/tool-response", json=choice(card, "approve") | {"command_id": f"ok-{i}"}
+                run + "/tool-response", json=choice(card, decision) | {"command_id": f"ok-{i}"}
             ).raise_for_status()
         result = observed(client, run, "completed")
-        receipts = result["chat_runtime"]["effects"]
-        assert [r["target"] for r in receipts] == paths
+        receipts = result["chat_runtime"].get("effects", [])
+        rejected = collision == "reject"
+        assert [r["target"] for r in receipts] == (paths[:2] if rejected else paths)
+        files = client.get(endpoint(pid)).raise_for_status().json()["files"]
+        assert sorted(f["path"] for f in files) == sorted(paths)
         for receipt in receipts:
             version = 2 if collision and receipt["target"] == "丙.md" else 1
             assert receipt["version"] == version
             assert client.get(item(pid, receipt["file_id"], version)).text == receipt["target"]
-        assert result.get("reason") == (None if count == 3 else "partial")
+        complete = count == 3 and not rejected
+        assert result.get("reason") == (None if complete else "partial")
         text = output(client, run)["text"]
-        assert (claim in text) is (count == 3)
+        assert (claim in text) is complete
+        if rejected:
+            last = next(f for f in files if f["path"] == "丙.md")
+            assert client.get(item(pid, last["file_id"], 1)).raise_for_status().text == "旧正文"
+            assert "已核实保存 2 份文件" in text and "取消" in text
+        if count == 0:
+            assert "没有保存" in text or "未保存" in text, text
         if count == 2:
             assert "已核实保存 2 份文件" in text and "另有 1 份尚未确认保存" in text

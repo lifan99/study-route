@@ -249,11 +249,18 @@ def _omission(answer, symbol):
 
 def observe(assertion: Assertion, facts: Facts) -> bool | None:
     """Only deterministic local checks. Leave unrecognized or unavailable evidence unknown."""
+    if assertion.kind in ("reply", "contains", "excludes", "omission") and partial_delivery(
+        facts.product
+    ):
+        return False
+    return observe_content(assertion, facts)
+
+
+def observe_content(assertion: Assertion, facts: Facts) -> bool | None:
+    """Evaluate the visible text or file, even if the turn reported a gap."""
     kind, value = assertion.kind, assertion.expected
     delivery = facts.delivery
     answer = delivery.get("answer")
-    if kind in ("reply", "contains", "excludes", "omission") and partial_delivery(facts.product):
-        return False
     if kind == "omission" and isinstance(value, str):
         return (
             _omission(answer, value)

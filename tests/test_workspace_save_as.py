@@ -4,7 +4,9 @@ from contextlib import closing
 
 import pytest
 from chat_activity_client import continue_after_restart
+from native_chat import NativeScript
 from test_activity_runs import observed, submit
+from test_agent_loop import answer, call
 from test_chat_read_tools import request_tool
 from test_chat_tool_planning import ModelScript, setup
 from test_chat_web_sources import spec
@@ -36,6 +38,63 @@ def report(packet):
     (receipt,) = packet["tool_results"]
     assert receipt["status"] == "applied"
     return {"text": f"已另存为{receipt['data']['target']}。", "citations": []}
+
+
+@pytest.mark.parametrize(
+    "proposal,decision,label",
+    [(op, choice, "create") for op in ("create", "overwrite") for choice in ("approve", "save_as")]
+    + [
+        ("create", "save_as", "answer"),
+        ("overwrite", "save_as", "overwrite"),
+        ("create", "save_as", "read"),
+    ],
+)
+@pytest.mark.parametrize("body", ["背诵第一段", BODY], ids=["wrong", "correct"])
+def test_declared_literal_collision_checks_approved_file(tmp_path, proposal, decision, body, label):
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, ORIGINAL, "原文")
+    copy = decision == "save_as"
+    target, version, operation = (COPY, 1, "create") if copy else (ORIGINAL, 2, "overwrite")
+    # Keep the same positive self-review even when the proposed body is wrong.
+    claim = f"已另存为《{COPY}》。" if copy else "文件已保存。"
+    review = dict(revision=1, items=[dict(quote=LITERAL, status="done")], missing=[])
+    item_goal = (
+        dict(quote=LITERAL, kind="answer", check="核对正文")
+        if label == "answer"
+        else dict(quote=LITERAL, kind="effect", check="create" if label == "read" else label)
+    )
+    script = NativeScript(
+        [
+            call("goal", "declare_goal", items=[item_goal]),
+            *([call("read", "read_file", file_id=fid, version=1)] if label == "read" else []),
+            call("save", "write_file", operation=proposal, path=ORIGINAL, content=body),
+            answer(dict(text=claim, partial=False, citations=[], review=review)),
+        ]
+    )
+    with routine(tmp_path, pid, script) as c:
+        run = start(c, pid, decision, prompt=LITERAL)
+        result = observed(c, run, "completed")
+        (receipt,) = result["chat_runtime"]["effects"]
+        assert receipt["can_open"] and (receipt["file_id"] != fid) is copy
+        assert (receipt["target"], receipt["version"], receipt["operation"]) == (
+            target,
+            version,
+            operation,
+        )
+        assert c.get(item(pid, receipt["file_id"], version)).raise_for_status().text == body
+        files = c.get(endpoint(pid)).raise_for_status().json()["files"]
+        assert len(files) == (2 if copy else 1)
+        if copy:
+            assert c.get(item(pid, fid, 1)).raise_for_status().text == "原文"
+        reply = history(c, base(pid))["text"]
+        if body == BODY:
+            assert not result.get("reason"), reply
+            assert "未核实" not in reply
+            assert ("另存" in reply and COPY in reply) if copy else "已保存" in reply
+        else:
+            assert result.get("reason") == "partial", reply
+            assert "已保存" in reply or "已另存" in reply
+            assert any(word in reply for word in ("不符", "未满足", "不一致")), reply
 
 
 def test_literal_save_as_finishes_with_local_proof_and_no_follow_up(tmp_path):

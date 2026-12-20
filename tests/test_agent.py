@@ -415,11 +415,93 @@ def test_no_selected_passages_spends_no_tokens_and_failed_second_call_retains_fi
     assert error.value.usage == {"prompt_tokens": 13, "completion_tokens": 4, "total_tokens": 17}
 
 
+@pytest.mark.parametrize("subgoal", [{}, {"supported_goal": "转弯时"}])
+def test_missing_relationship_clarifies_on_the_study_submission_route(tmp_path, subgoal):
+    from pathlib import Path
+
+    from test_app import api
+
+    observation = "行车记录中，汽车在两个时刻的仪表盘读数都是每小时三十千米。"
+
+    def hint(request):
+        data = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        assert {p["name"] for p in data["passages"]} == {"仪表盘观察.pdf"}
+        ref = {"passage_id": data["passages"][0]["id"], "quote": observation}
+        result = output(
+            sufficiency="unknown", help_kind="key_hint", support=[ref], citations=[ref], **subgoal
+        )
+        return httpx.Response(200, json=envelope(result))
+
+    tutor = model(hint, coverage={"status": "partial", "missing_basis": "速度是否变化"})
+    with api(tmp_path, tutor) as client:
+        goal = "用自己的话解释转弯时速度是否变化"
+        project = client.post("/api/projects", json={"title": "汽车转弯", "goal": goal})
+        path = "/api/projects/" + project.raise_for_status().json()["id"]
+        for name in ("速度与方向.pdf", "仪表盘观察.pdf"):
+            sample = Path(__file__).resolve().parents[1] / "examples" / "materials" / name
+            saved = client.post(
+                path + "/materials", files={"file": (name, sample.read_bytes(), "application/pdf")}
+            ).raise_for_status()
+        body = {
+            "submission_id": "missing-relation",
+            "answer": "汽车转弯时表针没动，我认为速度没变。我还不明白，请给我一个教材里的提示。",
+            "material_ids": [saved.json()["id"]],
+            "in_reply_to": None,
+        }
+        turn = client.post(path + "/turns", json=body).raise_for_status().json()
+        assert turn["state"] == "completed", turn.get("error")
+        for result in (turn, client.get(path).json()["turns"][-1]):
+            assert result["status"] == "unconfirmed"
+            assert result["help_kind"] == "clarification"
+            assert not result["citations"] and not result["support"]
+            assert "材料缺少" in result["text"] and "依据" in result["text"]
+            assert observation not in result["text"]
+
+
+@pytest.mark.parametrize(
+    "supported_goal,quote",
+    [
+        ("", "展览改为周六开幕"),
+        ("展览人数", "展览改为周六开幕"),
+        ("延期的原因", "展览改为周六开幕"),
+        ("说明开幕日期并解释延期的原因", "展览改为周六开幕"),
+        ("说明开幕日期", "现场有三张桌子"),
+    ],
+)
+def test_partial_hint_requires_a_distinct_grounded_subgoal(supported_goal, quote):
+    ref = {"passage_id": "p1", "quote": "展览改为周六开幕"}
+    result = output(
+        help_kind="key_hint",
+        supported_goal=supported_goal,
+        support=[ref],
+        citations=[{"passage_id": "p1", "quote": quote}],
+    )
+    tutor = model(
+        lambda _: httpx.Response(200, json=envelope(result)),
+        coverage={"status": "partial", "missing_basis": "延期的原因"},
+    )
+    reply = tutor.reply(
+        **arguments(
+            goal="说明开幕日期并解释延期的原因",
+            answer="展览延期了吗？",
+            passages=[PAGE | {"text": "展览改为周六开幕，现场有三张桌子。"}],
+        )
+    )
+    assert reply.sufficiency == "unknown" and not reply.transfer_prompt
+    assert reply.help_kind == "clarification" and not reply.citations and not reply.support
+    assert "材料缺少" in reply.text and "延期的原因" in reply.text
+
+
 @pytest.mark.parametrize("status", ["partial", "supported"])
 def test_partial_evidence_still_allows_a_grounded_hint_without_confirming_the_goal(status):
     gap = "加速度的大小"
     goal = "解释速度方向的变化，并说明加速度的大小"
-    result = output(help_kind="key_hint", citations=[QUOTE], text="模型擅自补全的另一半答案。")
+    result = output(
+        help_kind="key_hint",
+        supported_goal="解释速度方向的变化",
+        citations=[QUOTE],
+        text="模型擅自补全的另一半答案。",
+    )
     tutor = model(
         lambda _: httpx.Response(200, json=envelope(result)),
         coverage={"status": status, "missing_basis": gap},

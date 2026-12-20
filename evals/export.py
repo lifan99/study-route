@@ -9,6 +9,7 @@ from typing import NamedTuple
 from .capabilities import TOOLS as TOOLS
 from .capabilities import matching_action, selected
 from .cases import Key, Obj, _dump
+from .checks import stage_checks
 from .evidence import Facts
 from .grading import identity_conflict, review_scope
 from .observations import proposals
@@ -210,6 +211,46 @@ def _timeline(turn, minimal):
         yield f"确认回执　{choice} · {cmd.get('status') or '未知'} · {anchor} · 与工具步骤的顺序未知"
 
 
+_CHECKS = {
+    "reply": "答复可见性",
+    "decision": "用户选择",
+    "unchanged": "原件未变",
+    "write": "写入回执",
+    "file_text": "逐字正文",
+    "file_contains": "正文要点",
+    "file_read": "读取原件",
+    "file_attribution": "文件出处",
+    "delivery_report": "另存位置说明",
+    "citation": "引用",
+    "seen": "必要依据",
+    "files_changed": "文件变化",
+    "memories_changed": "记忆变化",
+}
+
+
+def _verification(item, stage, turn):
+    """Project local checks only inside the same visibility gate as the answer."""
+    if item.revision != "v2" or item.scene.entry != "chat":
+        return
+    state = {
+        "completed": "回合结束",
+        "failed": "失败",
+        "partial": "部分完成",
+        "waiting": "等待操作",
+        "canceled": "已取消",
+    }.get(turn.product.get("state"), "未确认")
+    reason = {"partial": "部分完成", "unverified_evidence": "证据未核实"}.get(
+        turn.product.get("reason")
+    )
+    yield "产品状态　" + (f"{state} · {reason}" if reason else state)
+    status = {True: "符合", False: "不符", None: "证据不足"}
+    checks = stage_checks(item, stage, turn)
+    if checks:
+        yield "独立核对　" + " · ".join(
+            f"{_CHECKS.get(k, k)} {status[result]}" for k, result in checks
+        )
+
+
 def _delivery(turn):
     for c in turn.delivery.get("citations", []):
         verified = c.get("opened", c.get("verified"))
@@ -369,6 +410,7 @@ def project_attempt(snapshot, key, item, events, profile: Profile, *, grant=None
             "判据　" + " ".join(stages[t.node_id].required),
             *_timeline(t, grant is not None),
             *_delivery(t),
+            *_verification(item, stages[t.node_id], t),
             "可见回答　" + _short(t.delivery.get("answer"), 480),
             "证据编号　" + t.run_id,
         ]

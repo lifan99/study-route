@@ -21,6 +21,7 @@ from study_route.agent.model import (
 )
 from study_route.agent.prompt import (
     INSTRUCTIONS,
+    PARTIAL_INSTRUCTIONS,
     READING_INSTRUCTIONS,
     TABLE_INSTRUCTIONS,
     coverage_messages,
@@ -103,6 +104,25 @@ class _Suggestion(BaseModel):
     transfer_prompt: str = Field(max_length=1000)
 
 
+class _PartialSuggestion(_Suggestion):
+    # An omitted field from a provider that ignores the schema grants no hint.
+    supported_goal: str = Field(default_factory=str, max_length=1500)
+
+
+def _partial_goals(goal: str, question: str, missing: str) -> tuple[str, ...]:
+    # 只允许选完整的并列分句。移除缺项后剩下的背景词不能单独成为学习目标。
+    if not missing or (missing not in goal and missing not in question):
+        return ()
+    options = []
+    for task in (goal, question):
+        remaining = task.split(missing)
+        for clause in re.split(r"[,，。；;！？!?\n]|并且?|以及|\b(?:and|then)\b", task, flags=re.I):
+            target = clause.strip()
+            if target and target not in missing and any(target in part for part in remaining):
+                options.append(target)
+    return tuple(dict.fromkeys(options))
+
+
 def _answer_excerpts(answer: str) -> dict[str, str]:
     sentences = re.split(r"(?<=[。！？!?；;])", answer, maxsplit=11)
     return {
@@ -179,9 +199,13 @@ def _context(
     }
 
 
-def _material_gap(focus: str, usage: dict, evidence: str) -> TutorReply:
+def _material_gap(
+    focus: str, usage: dict, evidence: str, coverage: CoverageLevel = "missing"
+) -> TutorReply:
     message = f"本轮材料缺少可核对「{focus}」的依据。可以补充相关材料，或调整本轮目标。"
-    return TutorReply("unknown", evidence, message, "clarification", [], "", usage)
+    return TutorReply(
+        "unknown", evidence, message, "clarification", [], "", usage, coverage=coverage
+    )
 
 
 def _reading_context(issues: list[dict], passages: list[dict]) -> dict:
@@ -235,10 +259,12 @@ def _checked_reply(
     focus: str,
     readable_basis: bool = False,
     staged: bool = False,
+    partial_goals: tuple[str, ...] = (),
 ) -> TutorReply:
     contract_reason = INVALID_SUGGESTION if staged else "model_unavailable"
     try:
-        suggestion = _Suggestion.model_validate_json(content)
+        suggestion_type = _PartialSuggestion if coverage == "partial" else _Suggestion
+        suggestion = suggestion_type.model_validate_json(content)
     except ValidationError as exc:
         if any(issue["loc"] == ("answer_excerpt_id",) for issue in exc.errors(include_input=False)):
             raise ModelUnavailable(
@@ -263,6 +289,12 @@ def _checked_reply(
     support = [original_ref(ref) for ref in suggestion.support]
     checked_citations = [original_ref(ref) for ref in suggestion.citations]
 
+    if isinstance(suggestion, _PartialSuggestion):
+        # 原文可查只证明引句真实。展示时还必须能指到缺项之外、由该引句核对的子目标。
+        if suggestion.supported_goal.strip() not in partial_goals or any(
+            ref not in support for ref in checked_citations
+        ):
+            return _material_gap(focus, usage, evidence, coverage)
     if not suggestion.support:
         return _material_gap(focus, usage, evidence)
     sufficiency = suggestion.sufficiency
@@ -511,14 +543,22 @@ class OpenAICompatibleModel:
                 instructions += "\n" + TABLE_INSTRUCTIONS
             if reading_issues:
                 instructions += "\n" + READING_INSTRUCTIONS
-            schema = _Suggestion.model_json_schema()
+            partial_goals = ()
+            if status == "partial":
+                partial_goals = _partial_goals(goal, data["question"], missing)
+                instructions += "\n" + PARTIAL_INSTRUCTIONS
+                schema = _PartialSuggestion.model_json_schema()
+                schema["required"].append("supported_goal")
+                schema["properties"]["supported_goal"]["enum"] = ["", *partial_goals]
+            else:
+                schema = _Suggestion.model_json_schema()
             schema["properties"]["answer_excerpt_id"]["enum"] = ["", *data["answer"]]
             content = ask(
                 "teaching_suggestion",
                 schema,
                 [
                     {"role": "system", "content": instructions},
-                    *examples(),
+                    *([] if status == "partial" else examples()),
                     {"role": "user", "content": context},
                 ],
                 policy.suggestion_tokens,
@@ -535,6 +575,7 @@ class OpenAICompatibleModel:
                 focus,
                 readable_basis,
                 staged=stage_transport is not None,
+                partial_goals=partial_goals,
             )
         except ModelUnavailable as error:
             for key, count in error.usage.items():

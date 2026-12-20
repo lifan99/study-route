@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import decision_items, interactions, ledger, store
 from .contracts import Conflict, EffectPreview, ToolResponse
+from .file_requests import literal_edit
 
 
 class ToolScope(Protocol):
@@ -234,6 +235,18 @@ def _clauses(text):
 
 def _requirements(prompt: str) -> list[dict]:
     """Delivery only. Never pass a clause, or its inferred target, to propose()."""
+    # The same exact instruction drives the local content check. Never use
+    # this delivery parser to authorize an operation or bypass a preview.
+    if edit := literal_edit(prompt):
+        return [
+            dict(
+                quote=prompt.strip().rstrip("。！! "),
+                area="file",
+                operation=edit.operation,
+                target=edit.path,
+                retained=False,
+            )
+        ]
     result = []
     for quote in _clauses(prompt.rstrip("。！! ")):
         command = quote[_COMMAND.match(quote).end() :]

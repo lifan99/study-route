@@ -107,6 +107,9 @@ def _normalize_goal(args, context):
     quotes = {item.quote for item in args.items}
     if len(quotes) != len(args.items) or any(q not in context.prompt for q in quotes):
         raise ToolInputInvalid("请核对目标原话")
+    operations = {"create", "append", "overwrite", "delete"}
+    if any(i.kind == "effect" and i.check not in operations for i in args.items):
+        raise ToolInputInvalid("操作目标请填写 create、append、overwrite 或 delete")
     return args.model_dump()
 
 

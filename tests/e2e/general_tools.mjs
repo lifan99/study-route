@@ -230,6 +230,7 @@ try {
   await button(conflict.task,'取消保存').click();
   assert.equal((await wait(conflict,'completed')).effects?.length ?? 0, 0);
   await expect(conflict.article).toContainText(comparison,{timeout:14000});
+  await expect(conflict.article).toContainText('取消了保存，原件未变');
   await expect(conflict.article).not.toContainText('文件已保存。');
   assert.equal(await download(first), text);
   assert.deepEqual((await get('/fixture')).stages, stages.concat(stages.slice(1)));

@@ -257,25 +257,14 @@ class _Run:
         goal = window.snapshot
         if completion.applied_file(goal, window.facts):
             return _review_gap(window)
-        if self.repairs.unread or not goal.get("original_allowed") or goal.get("declined") != {}:
-            return self.limited()
-        # A refused draft never reached staging. Missing evidence alone does not
-        # prove a failed write, and must not erase a previous successful save.
-        if (
-            not goal["effects"]
-            and ("write_file", "invalid_draft") in self.tool_corrections.values()
-        ):
-            return _limited("草稿的引用或内容未通过核对，文件未保存。")
-        requests = goal["required_effects"]
-        if len(requests) > 1 and all(
-            r["area"] == "file" and r["operation"] == "create" for r in requests
-        ):
-            pending = completion.pending_effects(goal, window.facts)
-            if pending and len(pending) < len(requests):
-                saved = len(requests) - len(pending)
-                return _limited(
-                    f"已核实保存 {saved} 份文件，另有 {len(pending)} 份尚未确认保存。请查看保存回执。"
-                )
+        if not self.repairs.unread:
+            delivery = completion.file_gap(
+                goal,
+                window.facts,
+                invalid_draft=("write_file", "invalid_draft") in self.tool_corrections.values(),
+            )
+            if delivery:
+                return chat_turn.delivery_outcome(delivery)
         return self.limited()
 
     def _assess(self, window, draft):
@@ -431,7 +420,10 @@ class _Run:
                 decision.state == "complete"
                 and window.snapshot["effects"]
                 and (
-                    chat_turn.incomplete_copy(window, self.results)
+                    # The only successful exit for a literal edit is the
+                    # verified published version. A model cannot waive that check.
+                    completion.single_edit(window.snapshot, window.facts) is not None
+                    or chat_turn.incomplete_copy(window, self.results)
                     or (
                         completion_repair
                         and not any(
@@ -852,8 +844,9 @@ class _Run:
         # A newly published version is outside the original read/write grant.
         # Once the one named, evidence-backed creation is proven, the model can
         # still read and answer without proposing to overwrite the new file.
-        saved = window.saved_target
-        delivered = saved and saved in window.snapshot["required_effects"][0]["quote"]
+        # saved_target already requires a unique, live match to the approved
+        # request, even when the user chose a different name for the copy.
+        delivered = window.saved_target
         return tuple(
             t
             for t in self.catalog.describe(window.host.view)

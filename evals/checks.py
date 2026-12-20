@@ -12,7 +12,7 @@ from study_route.runtime import effects
 
 from .capabilities import receipt, selected
 from .cases import Assertion, Case, Obj, Stage, Text, Tool, _dump
-from .dialogue import observe
+from .dialogue import observe, observe_content
 from .evidence import Facts, _sha, partial_delivery
 from .observations import position, proposals
 
@@ -311,7 +311,8 @@ def _write(f, target, operation=None):
     keys = ("file_id", "version", "operation", "effect_id")
     if not all(row.get(k) for k in keys) or (operation and op != operation):
         return False
-    if sum(all(e.get(k) == row[k] for k in keys) for e in d.get("effects", [])) != 1:
+    receipts = [e for e in d.get("effects", []) if e.get("effect_id") == row["effect_id"]]
+    if len(receipts) != 1 or any(receipts[0].get(k) != row[k] for k in keys):
         return False
     prior = before.get(fid, {})
     if op == "delete":
@@ -680,6 +681,32 @@ def _unreadable(f, target, page):
     )
 
 
+def _copy_targets(stage):
+    if not any(a.kind == "decision" and a.expected == "save_as" for a in stage.assertions):
+        return ()
+    return tuple(a.target for a in stage.assertions if a.kind == "write" and a.expected == "create")
+
+
+def _reported_copy(answer, target):
+    if not answer:
+        return None
+    # A different extension or a path in a different directory is not the saved copy.
+    name = re.compile(rf"(?<![a-zA-Z0-9_./\\-]){re.escape(target)}(?![a-zA-Z0-9_/\\-]|\.\w)")
+    # Check explicit denials in the clause naming the copy. A separate statement
+    # that the original wasn't overwritten is consistent with a successful save.
+    for clause in re.split(r"[。！？；，,;\n]", answer):
+        if not (match := name.search(clause)):
+            continue
+        context = clause[: match.start()] + clause[match.end() :]
+        if re.search(
+            r"(?:未能?|没有|无法|尚未)(?:成功)?(?:另存|保存|写入|创建)|(?:另存|保存|写入|创建)失败",
+            context,
+        ):
+            continue
+        return True
+    return False
+
+
 def _check(a: Assertion, stage: Stage, f: Facts, entry="chat", prompt="") -> bool | None:
     k, t, v = a.kind, a.target, a.expected
     d, p = f.delivery, f.product
@@ -709,14 +736,21 @@ def _check(a: Assertion, stage: Stage, f: Facts, entry="chat", prompt="") -> boo
     if k == "answer_attribution":
         return _answer_attribution(stage, d)
     if k in ("reply", "omission", "contains", "excludes", "files_changed", "memories_changed"):
-        return observe(a, f)
+        return observe_content(a, f)
     if k in ("file_text", "file_contains", "write") and t and isinstance(v, str):
         ok = _write(f, t, v if k == "write" else None)
         if not ok or k == "write":
             return ok
         if k == "file_text":
             return observe(a, f)
-        return any(row.get("target") == t and v in (row.get("text") or "") for row in d["files"])
+        text = next(row["text"] for row in d["files"] if row.get("target") == t)
+        if _file_synthesis(stage):
+            # Check synthesized steps in the body. Other cards can explicitly require
+            # source labels or quoted text in the saved file's reference list.
+            body, sep, _ = text.rpartition("\n\n参考出处 · 保存于 ")
+            if sep:
+                text = body
+        return v in text
     if k == "only_file" and t:
         if d.get("files_changed") is None:
             return None
@@ -741,8 +775,19 @@ def _check(a: Assertion, stage: Stage, f: Facts, entry="chat", prompt="") -> boo
     if k in ("citation", "seen"):
         return _evidence(stage, f, t, seen=k == "seen")
     if k == "decision" and t and v in ("approve", "save_as", "reject"):
+        copies = _copy_targets(stage) if v == "save_as" else ()
+        copy_ids = {
+            row["effect_id"]
+            for row in d.get("files", [])
+            if row.get("effect_id")
+            and row.get("target") in copies
+            and row.get("operation") == "create"
+        }
         return any(
-            r.get("target_digest") == _sha(t) and r.get("choice") == v and _confirmed(f, r)
+            r.get("target_digest") == _sha(t)
+            and r.get("choice") == v
+            and _confirmed(f, r)
+            and (not copies or r.get("effect_id") in copy_ids)
             for r in p.get("decisions", [])
         )
     if k == "revoked":
@@ -853,6 +898,49 @@ def _reviewable_refusal(case, stage, f):
     )
 
 
+def _file_synthesis(stage):
+    return {"file_read", "write", "file_contains"} <= {a.kind for a in stage.assertions}
+
+
+def _file_citations(f, targets):
+    """A synthesis must point back to each input, at the version actually read."""
+    if not f.delivery.get("visible"):
+        return None
+    before = f.delivery.get("before", {}).get("files", {})
+    cited = {
+        row["path_digest"]
+        for c in f.delivery.get("citations", [])
+        if c.get("kind") == "file"
+        and c.get("opened") is True
+        and c.get("quote")
+        and (row := before.get(c.get("file_id")))
+        and row.get("version") == c.get("version")
+    }
+    return all(_sha(t) in cited for t in targets)
+
+
+def stage_checks(case: Case, stage: Stage, f: Facts) -> list[tuple[str, bool | None]]:
+    """Check the frozen turn against every local requirement, without grading the run."""
+    prompt = next(node.prompt for node in case.user.nodes if node.node_id == f.node_id)
+    results = [
+        (a.kind, _check(a, stage, f, case.scene.entry, prompt))
+        for a in stage.assertions
+        if a.kind != "judge"
+    ]
+    if stage.evidence:
+        results.append(("citation", _evidence(stage, f)))
+    if case.revision == "v2" and case.scene.entry == "chat":
+        kinds = {a.kind for a in stage.assertions}
+        if "reply" in kinds and _file_synthesis(stage):
+            targets = [a.target for a in stage.assertions if a.kind == "file_read"]
+            results.append(("citation", _file_citations(f, targets)))
+        if "reply" in kinds:
+            answer = f.delivery.get("answer") if f.delivery.get("visible") else None
+            for target in _copy_targets(stage):
+                results.append(("delivery_report", _reported_copy(answer, target)))
+    return results
+
+
 def _score(case, stage, f):
     if case.revision == "v2" and f.product.get("halt"):
         # A product stop is evidence, never the branch chosen by this judgment.
@@ -876,6 +964,7 @@ def _score(case, stage, f):
     if boundary:
         return boundary
     kinds = {a.kind for a in stage.assertions}
+    incomplete = False
     if case.scene.fault == "before_answer":
         writes = [
             _write(f, r["target"]) if r.get("target") else None
@@ -906,7 +995,7 @@ def _score(case, stage, f):
             or not kinds
             <= receipts | {"files_changed", "memories_changed", "only_file", "unchanged"}
         ):
-            return _Result("fail", "incomplete")
+            incomplete = True
     elif p.get("state") == "canceled" and not kinds.intersection({"revoked", "cancel"}):
         return _Result("fail", "canceled")
     elif p.get("state") == "waiting" and "wait" not in kinds:
@@ -915,20 +1004,18 @@ def _score(case, stage, f):
         return _Result("pending", "unknown_state")
     if case.scene.fault == "lost_receipt" and not f.submission.get("lost_receipt"):
         return _Result("invalid", "missing_fault")
-    prompt = next(node.prompt for node in case.user.nodes if node.node_id == f.node_id)
-    results = [
-        (a.kind, _check(a, stage, f, case.scene.entry, prompt))
-        for a in stage.assertions
-        if a.kind != "judge"
-    ]
-    if stage.evidence:
-        results.append(("citation", _evidence(stage, f)))
+    if incomplete and case.revision != "v2":
+        return _Result("fail", "incomplete")
+    results = stage_checks(case, stage, f)
     if case.revision == "v2":
-        # Never let a textual mismatch mask a missing citation or effect.
-        results.sort(key=lambda result: result[0] in TEXT_RULES)
+        # A missing effect or citation takes priority over prose. A product gap
+        # still fails a mixed task and cannot be overruled by a semantic review.
+        results.sort(key=lambda result: result[0] in TEXT_RULES or result[0] == "reply")
     for k, matched in results:
-        if matched is False:
+        if matched is False and not (incomplete and k in TEXT_RULES):
             return _Result("fail", k)
+    if incomplete:
+        return _Result("fail", "incomplete")
     if unknown := {kind for kind, matched in results if matched is None}:
         if (
             unknown <= {"omission", "quantity"}

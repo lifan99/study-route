@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from study_route.runtime.file_requests import LiteralEdit, literal_edit
 from study_route.tools.catalog import ToolFact
 
 Quote = Annotated[str, Field(min_length=1, max_length=2000)]
@@ -282,56 +283,121 @@ def saved_answer_blocker(goal: dict, facts: tuple[ToolFact, ...], draft: dict) -
     return None
 
 
-@dataclass(frozen=True)
-class LiteralEdit:
-    line: str
-    append: bool
-    unique: bool = False
-    final_newline: bool = False
-
-    def matches(self, delta: str, published: str) -> bool:
-        if not self.append:
-            return published == delta == self.line
-        if not delta or not published.endswith(delta):
-            return False
-        original = published[: -len(delta)]
-        # Append may need a separator before the requested line.
-        expected = self.line if not original or original.endswith("\n") else "\n" + self.line
-        if delta != expected + "\n" and (self.final_newline or delta != expected):
-            return False
-        return not self.unique or self.line not in original.splitlines()
-
-
-def literal_edit(prompt: str, operation: str, path: str) -> LiteralEdit | None:
-    """Exact user-supplied text for a single edit. Never infer it from a model proposal."""
-    name = re.escape(path)
-    target = rf"(?:《{name}》|{name})"
-    content = r'(?:“([^“”\r\n]+)”|"([^"\r\n]+)")'
-    if operation == "create":
-        instruction = (
-            rf"(?:新建|创建|保存为)\s*{target}\s*[，,]\s*"
-            rf"(?:文件)?(?:内容|正文)(?:就|只)?(?:写|为|是|放)\s*{content}"
-        )
-    elif operation == "append":
-        instruction = (
-            rf"(?:在\s*{target}\s*(?:的)?(?:末尾|结尾)|向\s*{target}\s*)"
-            rf"(?:只)?(?:追加|添加|加|新增)一行\s*{content}"
-            r"(?P<unique>[，,]\s*(?:不要|别|不)重复(?:前面|已有|原有)(?:的)?内容)?"
-            r"(?P<final_newline>[，,]\s*(?:最后|末尾|结尾)?保留换行(?:符)?)?"
-        )
-    else:
+def single_edit(goal: dict, facts: tuple[ToolFact, ...]) -> tuple[LiteralEdit, dict] | None:
+    """A full literal instruction can account for exactly one matching write."""
+    if (
+        "directory" in goal
+        or not goal.get("original_allowed")
+        or goal["current"] != goal["original"]
+        or len(goal.get("required_effects", ())) != 1
+    ):
         return None
-    match = re.fullmatch(rf"(?:请)?(?:帮我)?{instruction}[。！!]?", prompt.strip())
-    if match and (line := match[1] or match[2]).strip():
-        if operation == "create":
-            return LiteralEdit(line, append=False)
-        return LiteralEdit(
-            line,
-            append=True,
-            unique=bool(match["unique"]),
-            final_newline=bool(match["final_newline"]),
+    edit = literal_edit(goal["current"])
+    if edit is None:
+        return None
+    effect = applied_file(goal, facts)
+    # The full user instruction and the approved operation take precedence
+    # over a model's label (including "answer" or the pre-collision operation).
+    (request,) = goal["required_effects"]
+    if not effect or request["area"] != "file" or request["operation"] != edit.operation:
+        return None
+    return edit, effect
+
+
+@dataclass(frozen=True)
+class Delivery:
+    text: str
+    reason: Literal["partial"] | None = None
+
+
+def verify_edit(edit: LiteralEdit, target: str, delta: str, published: str) -> Delivery:
+    """Use the committed target for the reply, and the user's text as ground truth."""
+    copy = target != edit.path
+    if not edit.matches(delta, published):
+        location = f"副本已保存为《{target}》" if copy else "文件已保存"
+        return Delivery(f"{location}，但写入结果未满足指定的内容或格式要求。", "partial")
+    if edit.operation == "append":
+        return Delivery("已在文件末尾按要求追加一行，内容已核对。")
+    if copy:
+        return Delivery(f"已按你的选择另存为《{target}》，内容已核对。")
+    return Delivery("文件已保存，内容已核对。")
+
+
+def file_gap(goal, facts, *, invalid_draft: bool) -> Delivery | None:
+    """Report reconciled writes only. Unknown and refused operations are not failures."""
+    if not goal.get("original_allowed") or goal.get("declined") != {}:
+        return None
+    if not goal["effects"] and invalid_draft:
+        return Delivery("草稿的引用或内容未通过核对，文件未保存。", "partial")
+    requests = goal["required_effects"]
+    if not requests or any(r["area"] != "file" or r["operation"] != "create" for r in requests):
+        return None
+    pending = pending_effects(goal, facts)
+    if not pending:
+        return None
+    saved = len(requests) - len(pending)
+    if saved:
+        return Delivery(
+            f"已核实保存 {saved} 份文件，另有 {len(pending)} 份尚未确认保存。请查看保存回执。",
+            "partial",
         )
+    if not goal["effects"]:
+        return Delivery("本次没有保存文件。", "partial")
     return None
+
+
+def declined_delivery(goal, facts) -> Delivery | None:
+    """A verified refusal closes the proposal, but cannot count as a saved file."""
+    if not goal.get("declined") or not _available(goal):
+        return None
+    requests = goal["required_effects"]
+    if not requests or pending_effects(goal, facts) != ():
+        return None
+    if any(r["area"] != "file" or r["operation"] == "delete" for r in requests):
+        return Delivery("未执行你拒绝的操作。", "partial")
+    saved = len(goal["effects"])
+    canceled = len(goal["declined"])
+    if (
+        saved + canceled != len(requests)
+        or "directory" in goal
+        or any(item["kind"] != "effect" for item in goal.get("items", ()))
+    ):
+        return Delivery("未执行你拒绝的操作，其余要求尚未全部核实。", "partial")
+    if saved:
+        return Delivery(
+            f"已核实保存 {saved} 份文件，另有 {canceled} 份已按你的选择取消保存。", "partial"
+        )
+    return Delivery("按你的选择取消了保存，原件未变。")
+
+
+def reviewed_answer(
+    goal: dict,
+    draft: dict,
+    text: str,
+    *,
+    absence_verified: bool,
+    review_gap: bool,
+    limitation: str,
+    receipt: Delivery | None,
+    unread: str | None,
+) -> Delivery:
+    """Resolve a cited answer once. An omission can settle only the question it answers."""
+    resolved = (
+        absence_verified
+        and not goal.get("items")
+        and not goal.get("required_effects")
+        and not goal.get("effects")
+        and not (draft.get("review") or {}).get("missing")
+    )
+    gap = review_gap or (draft["partial"] and not resolved)
+    parts = [receipt.text] if receipt else []
+    parts.append(text)
+    if gap:
+        parts.append(limitation)
+    if unread:
+        parts.append(unread)
+    incomplete = gap or unread or (receipt and receipt.reason)
+    return Delivery("\n".join(parts), "partial" if incomplete else None)
 
 
 def receipt_text(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:

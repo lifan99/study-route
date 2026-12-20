@@ -368,7 +368,8 @@ def freeze(
         prefs["style"] = "standard"
     ctx = dict(
         stage_output_cap=CHAT_STAGE_OUTPUT_TOKENS,
-        answer_policy="review",
+        # The saved policy fixes claim indices for resumed citation reviews.
+        answer_policy="review_lists",
         reasoning_effort=req.reasoning_effort,
         source_required=required,
         editions=editions,

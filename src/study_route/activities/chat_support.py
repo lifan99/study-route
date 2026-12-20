@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Literal
 
 from markdown_it import MarkdownIt
@@ -48,13 +49,38 @@ _CLOSERS = r"[”’」』）》〉】〕］｝)\]]*"
 _SENTENCE_END = re.compile(rf"[。！？!?]{_CLOSERS}|\.{_CLOSERS}(?=\s|$)|\n+")
 
 
-def answer_claims(text: str, *, legacy: bool = False) -> list[str]:
-    """Keep a closing quote with its sentence without joining the following claim."""
+# Only join a short, line-initial or sentence-initial marker with its item.
+# For an inline heading, a second item distinguishes "Steps: 1." from "Cost: 1.".
+_LIST_ITEM = re.compile(
+    r"(?:^|[。！？!?]|\.(?=\s)|(?P<heading>(?<!\d)[:：]))[ \t]*"
+    r"(?P<number>[1-9][0-9]{0,2})\.(?=[ \t]+\S)",
+    re.MULTILINE,
+)
+
+
+def _item_boundaries(text: str) -> set[int]:
+    items = list(_LIST_ITEM.finditer(text))
+    return {
+        item.end()
+        for i, item in enumerate(items)
+        if not item["heading"]
+        or (
+            i + 1 < len(items)
+            and not items[i + 1]["heading"]
+            and int(items[i + 1]["number"]) == int(item["number"]) + 1
+        )
+    }
+
+
+def answer_claims(text: str, *, legacy: bool = False, join_items: bool = False) -> list[str]:
+    """Keep the frozen numbering of older reviews when a turn resumes."""
     if legacy:
-        # An already-saved V2 review indexes the original boundaries.
         return [part.strip() for part in _LEGACY_BOUNDARY.split(text) if part.strip()]
+    markers = _item_boundaries(text) if join_items else set()
     start, claims = 0, []
     for boundary in _SENTENCE_END.finditer(text):
+        if boundary.end() in markers:
+            continue
         if claim := text[start : boundary.end()].strip():
             claims.append(claim)
         start = boundary.end()
@@ -106,8 +132,9 @@ def covers_scope(expected: dict[str, str], shown: dict[str, str]) -> bool:
 # proposition (e.g. a prohibition stated directly in the quoted sentence).
 _ABSENCE = re.compile(
     r"(?:未曾?|没有|没|不曾|并无|无)(?:明确|具体|详细|直接)?"
-    r"(?:写|提(?![交供前取升醒])|列出|列明|载明|说明|注明|标明|记载|记录|涉及|给出|披露|出现|明确)"
-    r"|没(?:有)?找到|找不到|只字未提"
+    r"(?:写|提(?![交供前取升醒])|列(?:出|明)?|载明|说明|注明|标明|记载|记录|涉及|给出|披露|出现|明确)"
+    r"|没(?:有)?找到|找不到|只字未提|一栏空缺"
+    r"|(?:没有|未见|缺少)(?=[\u4e00-\u9fff]{0,10}(?:编号|代码|单号|号码|车次|班次|航班))"
     r"|(?:未见|没有|未提供|缺少|并无|无)[^。！？\n]{0,32}(?:信息|记载|描述|记录|说明|内容)"
     r"|\b(?:not|never|doesn't|isn't|no)\s+(?:explicitly\s+)?"
     r"(?:mention\w*|stat(?:e|ed)|list(?:ed)?|specif(?:y|ied)|record(?:ed)?)\b"
@@ -209,6 +236,117 @@ def claims_absence(
         and claim in answer_claims(original.replace("\n", " "))
         for quote, original in sources
     )
+
+
+@dataclass(frozen=True)
+class FieldEvidence:
+    """A missing field, a verbatim correction, or a conflict we cannot resolve."""
+
+    text: str | None
+    citation: dict | None = None
+    answered: bool = False
+
+
+# Only simple identifiers can be substituted verbatim. Other assertions retain
+# their ordinary source review, including any reported gap.
+_IDENTIFIER = re.compile(r"[\u4e00-\u9fff]{0,10}?(?:编号|代码|单号|号码|车次|班次|航班号?)")
+_DIRECTION = r"(?:返程|回程|返途|返回)"
+_TRAIN = r"(?:的)?(?:火车|列车)?(?:车次|班次)"
+_VALUE = r"\s*(?:为|是|[:：])?\s*(?P<value>[A-Za-z]{0,5}\d{1,12})"
+
+
+def _answers_request(request: re.Match, prior: str, quotes: list[str]) -> bool:
+    """Only resolve a draft gap for a single field or one verified pair."""
+    question = request.string
+    after = question[request.end() :].strip(" ，,。！？!?")
+    if after and not re.fullmatch(
+        r"(?:请)?(?:给出|提供|附上|引用|标明|标注)(?:你找到的|对应的)?(?:依据|出处|来源|原文)",
+        after,
+    ):
+        return False
+    before = question[: request.start()]
+    if re.search(r"[，,；;。！？?!\n]|原因|解释|为何|还有|并且", before):
+        return False
+    parts = re.split(r"以及|[和与及、]", before)
+    if len(parts) == 1:
+        return True
+    if len(parts) != 2 or parts[1].strip():
+        return False
+    # Match the entire sibling field and its answer to an adopted quote.
+    # An arrival time is not a departure time, even in the same document.
+    sibling = re.split(r"告诉我|说明|告知|列出|核对|的", parts[0])[-1].strip()
+    return len(sibling) >= 2 and sibling in prior and any(prior in quote for quote in quotes)
+
+
+def check_missing_field(
+    claim: str, current: str, passages: dict[str, str], quotes: list[str]
+) -> FieldEvidence:
+    """Check only the complete, pinned passages in this review, never another hit."""
+    # Never carry over a negation from a different clause or interpret an
+    # unqualified number as a value for the requested field.
+    clauses = [
+        (m, omission)
+        for m in re.finditer(r"[^，,；;]+", claim)
+        if (omission := _ABSENCE.search(m[0]) or _POSSIBLE_OMISSION.search(m[0]))
+    ]
+    if not clauses:
+        return FieldEvidence(claim)
+    if len(clauses) != 1:
+        return FieldEvidence(None)
+    ((part, missing),) = clauses
+    clause = part[0].rstrip(" 。.")
+    sibling = (claim[: part.start()] + claim[part.end() :]).strip(" ，,；;。.")
+    label = re.sub(r"^(?:及|到|明|出|了|有|关于)+", "", clause[missing.end() :].strip())
+    if not label:
+        label = clause[: missing.start()].strip()
+    label = label.removesuffix("信息")
+    if not _IDENTIFIER.fullmatch(label):
+        return FieldEvidence(claim)
+
+    field = re.escape(label)
+    candidate = field
+    statement = field + _VALUE
+    if re.fullmatch(_DIRECTION + _TRAIN, label):
+        field = _DIRECTION + _TRAIN
+        # An unresolved qualifier, cancellation or competing value makes a
+        # direct answer unsafe. An unrelated outbound number does not.
+        candidate = _DIRECTION + r"[^。；\n]{0,24}(?:车次|班次|列车|乘|坐|[A-Za-z]?\d)"
+        statement = (
+            _DIRECTION
+            + r"(?:"
+            + _TRAIN
+            + r"|(?:搭)?乘(?:坐)?|坐)"
+            + _VALUE
+            + r"(?:\s*次(?:列车)?)?"
+        )
+
+    requested = re.search(field, current)
+    answered = bool(requested and _answers_request(requested, sibling, quotes))
+    values = {}
+    withdrawn = []
+    for pid, paragraph in passages.items():
+        for sentence in re.findall(r"[^。！？!?；;\n]+[。！？!?；;]?", paragraph):
+            if not re.search(candidate, sentence):
+                if re.search(r"取消|停运|停开|改为|作废|失效|撤销|停用|不再", sentence):
+                    withdrawn.append(sentence)
+                continue
+            quote = sentence.strip()
+            match = re.fullmatch(statement + r"[。；;.]?", quote)
+            if not match or not requested:
+                return FieldEvidence(None)
+            values.setdefault(match["value"], dict(passage_id=pid, quote=quote))
+    if not values:
+        return FieldEvidence(claim, answered=answered)
+    if len(values) != 1:
+        return FieldEvidence(None)
+    ((value, citation),) = values.items()
+    if any(re.search(rf"(?<![A-Za-z0-9]){value}(?![A-Za-z0-9])", line) for line in withdrawn):
+        return FieldEvidence(None)
+    quote = citation["quote"]
+    if part.end() < len(claim):
+        quote = quote.rstrip("。；;.")
+    text = claim[: part.start()] + quote + claim[part.end() :]
+    return FieldEvidence(text, citation, answered=answered)
 
 
 _SCOPE_ID = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?:[0-9a-f]{32})?(?![0-9a-f])")
@@ -340,7 +478,15 @@ _LISTED_MATERIALS = re.compile(
 )
 
 
-def optional_comment(claim: str, check: ClaimCheck, *, material_count: int) -> bool:
+_FILE_OUTLINE = re.compile(
+    r"^(?:这|上述|以下)?([一二两三四五1-5])\s*份"
+    r"(?=[^。！？!?；;，,]{0,28}(?:如下|顺序|流程|步骤|要点|概述|汇总|说明|摘要)[:：]$)"
+)
+
+
+def optional_comment(
+    claim: str, check: ClaimCheck, *, material_count: int, file_count: int = 0
+) -> bool:
     """A discarded aside must carry neither evidence nor a material assertion."""
     # A count of the listed documents is independently checkable. Strip only
     # that count and the interrogative, leaving all other quantities intact.
@@ -349,6 +495,11 @@ def optional_comment(claim: str, check: ClaimCheck, *, material_count: int) -> b
         if _CARDINALS.get(count, count) != str(material_count):
             return False
         claim = claim[listed.end(1) :].replace("哪一份", "哪份")
+    elif check.claim == 0 and not material_count and (heading := _FILE_OUTLINE.match(claim)):
+        count = heading[1].replace("两", "二")
+        if _CARDINALS.get(count, count) != str(file_count):
+            return False
+        claim = claim[heading.end(1) :]
     return (
         check.verdict == "unrelated"
         and not check.sources
