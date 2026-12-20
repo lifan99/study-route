@@ -17,6 +17,7 @@ from study_route.runtime.gateway import Failure
 from study_route.tools.catalog import PublicSources
 
 from . import chat_settings, research
+from .chat_support import claims_absence
 
 STEP = "external.1"
 _MORE_THAN_PUBLIC = re.compile(
@@ -487,6 +488,108 @@ def observations(packet):
                 yield data
         else:
             yield from data.get("hits", ())
+
+
+def _whole_snapshot(source, packet) -> bool:
+    """A genuine quote may come from only a prefix of the original receipt."""
+    if not packet or source.get("truncated"):
+        return False
+    hits = [hit for hit in observations(packet) if hit["id"] == source["web_id"]]
+    return (
+        len(hits) == 1
+        and hits[0].get("kind", "summary") == source["kind"]
+        and not hits[0].get("truncated")
+        and hashlib.sha256(hits[0]["text"].encode()).hexdigest() == source["version"]
+    )
+
+
+def whole_page(source, packet, reviewed) -> bool:
+    return (
+        source["kind"] == "page"
+        and _whole_snapshot(source, packet)
+        and _whole_snapshot(source, reviewed)
+    )
+
+
+def complete_page_outline(source, packet, reviewed, claim: str) -> bool:
+    """Only a whole-page quote can exhaust the remainder of that particular page."""
+    return (
+        whole_page(source, packet, reviewed)
+        and hashlib.sha256(source["quote"].encode()).hexdigest() == source["version"]
+        and bool(
+            re.search(
+                r"其余|其他|其它|别的|更多|另外|\b(?:other|additional|further)\b", claim, re.I
+            )
+        )
+        and not re.search(r"网站|全网|所有|其他页|[，,；;]|\d", claim)
+    )
+
+
+_PENDING_FIELD = re.compile(
+    r"(?P<field>[\w ]{2,40}?)(?:将|待|有待|尚待|尚未|暂未|仍未|另行)"
+    r"(?:另行|稍后|正式|后续)?(?:通知|公布|发布|公示|确定|揭晓)"
+)
+
+
+def _pending_notice(prompt, source, prior):
+    """An explicit publication status is positive evidence, not silence in a page."""
+    topics = [bound.arguments["query"] for bound in prior if bound.tool == "search_web_summaries"]
+    if len(topics) != 1:
+        return False
+    (topic,) = topics
+    if topic not in prompt or not _output_only(prompt.partition(topic)[2]):
+        return False
+    quote = source["quote"]
+    # Keep the entire statement including any date qualifier. A later update
+    # or a second question prevents this narrow, deterministic resolution.
+    notice = _PENDING_FIELD.fullmatch(re.split(r"[，,。；;]", quote.rstrip("。."))[-1].strip())
+    if not notice or not topic.endswith(notice["field"]) or re.search(r"和|与|及|、", topic):
+        return False
+    subject = topic.removesuffix(notice["field"]).rstrip(" 的")
+    return (
+        (not subject or subject in source["title"] or subject in quote)
+        and quote.count(notice["field"]) == 1
+        and hashlib.sha256(quote.encode()).hexdigest() == source["version"]
+    )
+
+
+def summary_result(source, packet, reviewed, prior, review) -> tuple[str, str | None] | None:
+    """Report only a verified announcement or a failure bound to this exact search hit."""
+    if not (_whole_snapshot(source, packet) and _whole_snapshot(source, reviewed)):
+        return None
+    failed = any(
+        bound.tool == "web_fetch"
+        and bound.plan_arguments.get("origin") == source["web_id"]
+        and any(
+            item["slot"] == bound.slot and item["status"] == "unavailable"
+            for item in packet["tool_results"]
+        )
+        for bound in prior
+    )
+    quote = source["quote"]
+    if contains_model_link(quote):
+        return None
+    summary = f"搜索摘要写道「{quote}」"
+    if all(
+        check.verdict == "supported" and check.sources == [0] for check in review.checks
+    ) and _pending_notice(packet["prompt"], source, prior):
+        prefix = "未能读取网页正文。" if failed else "本次只核对了搜索摘要。"
+        return prefix + summary, None
+    if failed:
+        # A failed fetch cannot contribute a number or time absent from the quote.
+        figures = re.compile(r"\d+(?:[.:：/-]\d+)*")
+        prose = re.sub(r"\[[\d，,、 ]+\]", "", " ".join(reviewed["claims"]))
+        # A review cannot turn a failed fetch into evidence of silence on the page.
+        if (
+            not review.answers_question
+            or any(
+                check.requires_full_scope or claims_absence(reviewed["claims"][check.claim])
+                for check in review.checks
+            )
+            or set(figures.findall(prose)) - set(figures.findall(quote))
+        ):
+            return f"未能读取网页正文，无法核实所问信息。{summary}", "missing_evidence"
+    return None
 
 
 def _binding(hit):

@@ -9,7 +9,13 @@ from study_route.runtime import corrections, decision_items
 from study_route.runtime.contracts import StepInput
 from study_route.runtime.gateway import Execution, Failure, Outcome
 from study_route.runtime.tool_budget import NATIVE_TOOL_PROTOCOL, stage_cap, tool_rounds
-from study_route.tools import BoundTool, ToolInputInvalid, ToolRejected, interaction_tools
+from study_route.tools import (
+    BoundTool,
+    ToolInputInvalid,
+    ToolRejected,
+    interaction_tools,
+    memory_tools,
+)
 from study_route.tools.catalog import ToolFact
 
 from . import completion, group_execution
@@ -265,6 +271,16 @@ class _Run:
             )
             if delivery:
                 return chat_turn.delivery_outcome(delivery)
+            # An explicit refusal settles just this proposed change. Do not
+            # infer cancellation from a failed tool or an earlier revision.
+            if goal.get("original_allowed") and not goal["effects"]:
+                for result in self.results:
+                    if (
+                        result.revision == goal["revision"]
+                        and result.fact in window.facts
+                        and memory_tools.rejected_change(result.bound, result.fact)
+                    ):
+                        return _limited("已按你的选择取消这次记忆更改，未保存。")
         return self.limited()
 
     def _assess(self, window, draft):

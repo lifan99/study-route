@@ -9,6 +9,7 @@ from study_route.materials import library, turn_evidence
 from study_route.materials.quotes import original_quote
 from study_route.runtime import effects, ledger
 from study_route.runtime.contracts import Conflict, Submission
+from study_route.runtime.file_requests import FieldReplacement, literal_edit
 from study_route.runtime.gateway import Failure
 from study_route.source_library import scope, selection
 from study_route.turns import questions, store
@@ -159,6 +160,7 @@ def _history(
     grant = getattr(editions, "pin", None)
     required = ctx["source_required"]
     first = parent["id"] if parent else None
+    local_edit = parent is not None and isinstance(literal_edit(spec.prompt), FieldReplacement)
     budget = 6000
     while parent and len(history) < 4:
         private_history = private_history or _private_binding(parent)
@@ -200,7 +202,12 @@ def _history(
             # A stored answer may include a model-written option label. The
             # questions and labels predate the safe, post-write final answer.
             clarifications = []
-        same_sources = _same_sources(spec, saved, parent, editions)
+        # A self-contained field edit can use the user's context and a fresh
+        # file read. Inheriting prior assistant prose would bind the next
+        # answer to the very version the approved overwrite retires.
+        same_sources = _same_sources(spec, saved, parent, editions) and not (
+            local_edit and not required
+        )
         if route and effects.replaces_prior_output(db, parent["id"], spec.prompt):
             # Its former receipt will cease to be current when this operation
             # succeeds. Keep user context without inheriting the model's claim.
@@ -369,7 +376,7 @@ def freeze(
     ctx = dict(
         stage_output_cap=CHAT_STAGE_OUTPUT_TOKENS,
         # The saved policy fixes claim indices for resumed citation reviews.
-        answer_policy="review_lists",
+        answer_policy="review_citations",
         reasoning_effort=req.reasoning_effort,
         source_required=required,
         editions=editions,

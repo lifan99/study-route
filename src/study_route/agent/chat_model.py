@@ -44,8 +44,12 @@ _VERIFY = (
     "只看保留的 supported 句子，逐项核对用户实际要求。若仍有任何一项漏答或未核实，"
     "在顶层填 partial 为 true，答全则填 false。删除与任务无关的附加说明不算漏答。"
     "用户要求的建议、理由或比较也是任务的一部分，不能当成无关说明跳过。"
+    "请同时给出 answer_basis，列出合在一起足以完整回答用户所有实质要求的最少一组 supported 句子编号，从零开始。"
+    "核对时只看这些句子及所引原文，关键条件、限制或反证不能省略。若不能独立答全，填空数组并标 partial。"
+    "只列入不依赖其余句子也能成立的结论。用户要求对照两份文字时，只核对所问的项目，"
+    "对照依据可来自用户直接提供的被检查文本，教材一侧仍须有原文引句。不要把额外背景当成所问的漏项。"
     "不要自行增加要求。例如只问开放时间并要求出处，原句支持该时间且已附对应引文就答全了。"
-    '此时返回 {"answers_question":true,"partial":false,"checks":[{"claim":0,"verdict":"supported","sources":[0]}]}。'
+    '此时返回 {"answers_question":true,"partial":false,"answer_basis":[0],"checks":[{"claim":0,"verdict":"supported","sources":[0]}]}。'
     "若还问费用却只回答了时间，同一句仍是 supported，但 partial 必须为 true。"
     "用户问指定资料或某页是否记载某事时，核对该范围所有原文后，确未记载也能作答。"
     "这类断言逐句标 requires_full_scope 为 true，sources 给出定位到该范围的真实引句编号。"

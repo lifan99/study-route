@@ -8,6 +8,7 @@ import pytest
 from chat_activity_client import continue_after_restart
 from fastapi.testclient import TestClient
 from test_activity_runs import observed, submit
+from test_agent_loop import output
 from test_chat_read_tools import request_tool
 from test_chat_tool_planning import counting_gateway, setup
 from test_chat_web_sources import spec
@@ -241,6 +242,171 @@ def test_direct_preference_or_proposal(tmp_path, prompt, text, command, expected
         assert c.delete(link, params={"version": 1, "effect_id": "b" * 32}).status_code == 409
         c.delete(link, params={"version": 1, "effect_id": receipt["effect_id"]}).raise_for_status()
         assert chat(c, a, "create", prompt) == run and not entries(c, a)
+
+
+@pytest.mark.parametrize(
+    "prompt,span,body",
+    [
+        ("请记住以后所有工作区都用中文回答。", "以后所有工作区都用中文回答。", "用中文回答"),
+        ("请记住以后所有工作区都用中文回答。", "请记住以后所有工作区都用中文回答。", "用中文回答"),
+        ("记住今后每个项目都使用英文回复！", "使用英文回复！", "使用英文回复"),
+        ("请记住今后各个项目都用英文交流。", "各个项目都用英文交流。", "用英文交流"),
+        ("麻烦记住，今后每个项目都用英文回答。", "用英文回答", "用英文回答"),
+        ("请帮我记住, 以后所有工作区都用英语交流。", "以后所有工作区都用英语交流。", "用英语交流"),
+        ("麻烦帮我记住今后各个项目都使用汉语解释。", "今后各个项目都使用汉语解释", "使用汉语解释"),
+    ],
+)
+def test_preference_with_sentence_ending_binds_the_same_user_words(tmp_path, prompt, span, body):
+    pid, _, other = setup(tmp_path, None)
+
+    def done(_):
+        return dict(
+            text="已保存个人偏好。",
+            citations=[],
+            review=dict(items=[dict(quote=prompt, status="done")], missing=[]),
+        )
+
+    with routine(tmp_path, pid, plans(proposal(span), answer=done)) as client:
+        run = chat(client, pid, "preference", prompt)
+        page = observed(client, run, "completed")
+        assert not page.get("reason")
+        (receipt,) = page["chat_runtime"]["effects"]
+        (pref,) = entries(client, other)
+        assert (pref["id"], pref["scope"], pref["text"]) == (receipt["memory_id"], "personal", body)
+
+
+@pytest.mark.parametrize(
+    "reply,status", [("没有写入记忆。", "missing"), ("偏好已经永久保存。", "done")]
+)
+def test_rejected_preference_reports_the_decision_even_if_model_disagrees(tmp_path, reply, status):
+    pid, _, other = setup(tmp_path, None)
+    prompt = "请记住以后所有工作区都用中文回答。"
+
+    def answer(_):
+        return dict(
+            text=reply,
+            citations=[],
+            review=dict(
+                items=[dict(quote=prompt, status=status)],
+                missing=["未写入偏好"] if status == "missing" else [],
+            ),
+        )
+
+    # A fragment that drops part of the requested preference still needs approval.
+    script = plans(proposal("用中文", scope="personal"), answer=answer)
+    with routine(tmp_path, pid, script) as client:
+        run = chat(client, pid, "incomplete", prompt)
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["content"] == "用中文"
+        assert card["preview"]["area"] == "personal_memory"
+        assert not entries(client, pid)
+        client.post(run + "/tool-response", json=choice(card, "reject")).raise_for_status()
+        page = observed(client, run, "completed")
+        assert page["reason"] == "partial" and not page["chat_runtime"].get("effects")
+        assert not entries(client, pid) and not entries(client, other)
+        text = output(client, run)["text"]
+        assert "记忆" in text and "取消" in text and "未保存" in text
+        assert "已经永久保存" not in text and "查看回执" not in text
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_personal_preference_conflict_respects_the_second_decision(tmp_path, decision):
+    pid, _, other = setup(tmp_path, None)
+    prompt = "请记住以后每个工作区都使用英文回复。"
+
+    def done(_):
+        return dict(
+            text="已保存个人偏好。",
+            citations=[],
+            review=dict(items=[dict(quote=prompt, status="done")], missing=[]),
+        )
+
+    script = plans(proposal("每个工作区都使用英文回复。"), answer=done)
+    with routine(tmp_path, pid, script) as client:
+        before = create(client, pid, "用中文回答", "personal")
+        run = chat(client, pid, "language", prompt)
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["operation"] == "overwrite"
+        assert card["preview"]["content"] == "使用英文回复"
+        assert entries(client, other) == [before]
+        client.post(run + "/tool-response", json=choice(card, decision)).raise_for_status()
+        page = observed(client, run, "completed")
+        text = output(client, run)["text"]
+        if decision == "reject":
+            assert entries(client, other) == [before]
+            assert "取消" in text and "未保存" in text and "已保存" not in text
+            assert not page["chat_runtime"].get("effects")
+        else:
+            (receipt,) = page["chat_runtime"]["effects"]
+            (after,) = entries(client, other)
+            assert after["id"] == before["id"] == receipt["memory_id"]
+            assert after["version"] == receipt["version"] == 2
+            assert after["text"] == "使用英文回复"
+            assert not page.get("reason") and "已保存" in text and "取消" not in text
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "老师说，今后每个项目都用英文回答。",
+        "请解释“麻烦记住，今后每个项目都用英文回答”。",
+        "麻烦记住，今后每个项目都用英文回答，再列出文件。",
+        "麻烦记住，今后每个项目都用英文回答并列出文件。",
+        "麻烦记住，今后每个项目都用英文回答吗？",
+        "麻烦记住，老师说今后每个项目都用英文回答。",
+    ],
+)
+def test_a_quoted_or_compound_preference_never_authorizes_direct_writes(tmp_path, prompt):
+    pid, _, other = setup(tmp_path, None)
+    script = plans(proposal("用英文回答", scope="personal"))
+    with routine(tmp_path, pid, script) as client:
+        run = chat(client, pid, "ambiguous", prompt)
+        pending = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert pending["preview"]["kind"] == "preview"
+        assert not entries(client, pid) and not entries(client, other)
+
+
+@pytest.mark.parametrize(
+    "area,body",
+    [("", "我喜欢先看例子并列出文件"), ("每个项目都", "请默认使用简体中文并新建《提纲.md》")],
+)
+def test_polite_request_never_auto_saves_an_open_ended_body(tmp_path, area, body):
+    pid, _, other = setup(tmp_path, None)
+    prompt = f"麻烦记住，今后{area}{body}。"
+    with routine(tmp_path, pid, plans(proposal(body))) as client:
+        run = chat(client, pid, "combined", prompt)
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["content"] == body
+        assert not entries(client, pid) and not entries(client, other)
+
+
+def test_explicit_workspace_scope_beats_a_personal_proposal(tmp_path):
+    pid, _, other = setup(tmp_path, None)
+    prompt = "请记住今后在这个项目都使用英文回答。"
+    script = plans(proposal("在这个项目都使用英文回答。", scope="personal"))
+    with routine(tmp_path, pid, script) as client:
+        receipt = get_effect(client, chat(client, pid, "local", prompt))
+        (record,) = entries(client, pid)
+        assert not entries(client, other)
+        assert receipt["area"] == "workspace_memory"
+        assert (record["id"], record["scope"], record["text"]) == (
+            receipt["memory_id"],
+            "workspace",
+            "使用英文回答",
+        )
+
+
+def test_memory_rejection_requires_a_discarded_user_decision():
+    from study_route.tools import BoundTool, memory_tools
+    from study_route.tools.catalog import ToolFact
+
+    bound = BoundTool("write_memory", "1.0.0", "write", "write.1", {}, {"$discarded": "binding"})
+    rejected = ToolFact("effect", "rejected", (), {}, False)
+    assert memory_tools.rejected_change(bound, rejected)
+    assert not memory_tools.rejected_change(replace(bound, tool="write_file"), rejected)
+    assert not memory_tools.rejected_change(replace(bound, plan_arguments={}), rejected)
+    for status in ("waiting", "denied", "invalid", "applied"):
+        assert not memory_tools.rejected_change(bound, replace(rejected, status=status))
 
 
 def test_duplicate_and_changed_preference_require_distinct_receipts(tmp_path):
@@ -559,6 +725,7 @@ def test_ownerless_legacy_record_is_not_a_shared_preference(tmp_path):
 @pytest.mark.parametrize(
     ("prompt", "text"),
     [
+        ("麻烦记住，今后每个项目都用英文回答，只限本次。", "用英文回答"),
         ("记住只在今天用中文回答", "只在今天用中文回答"),
         ("记住只在今天用中文回答", "用中文回答"),
         ("记住接下来三天用中文回答", "用中文回答"),

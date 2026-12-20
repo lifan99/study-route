@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from study_route.runtime.file_requests import LiteralEdit, literal_edit
+from study_route.runtime.file_requests import FieldReplacement, LiteralEdit, literal_edit
 from study_route.tools.catalog import ToolFact
 
 Quote = Annotated[str, Field(min_length=1, max_length=2000)]
@@ -283,7 +283,7 @@ def saved_answer_blocker(goal: dict, facts: tuple[ToolFact, ...], draft: dict) -
     return None
 
 
-def _literal_request(goal: dict) -> LiteralEdit | None:
+def _literal_request(goal: dict) -> LiteralEdit | FieldReplacement | None:
     """Only a single, unchanged user instruction can close without a model reply."""
     if (
         "directory" in goal
@@ -299,7 +299,9 @@ def _literal_request(goal: dict) -> LiteralEdit | None:
     return edit
 
 
-def single_edit(goal: dict, facts: tuple[ToolFact, ...]) -> tuple[LiteralEdit, dict] | None:
+def single_edit(
+    goal: dict, facts: tuple[ToolFact, ...]
+) -> tuple[LiteralEdit | FieldReplacement, dict] | None:
     """A full literal instruction can account for exactly one matching write."""
     # The full user instruction and the approved operation take precedence
     # over a model's label (including "answer" or the pre-collision operation).
@@ -314,10 +316,24 @@ class Delivery:
     reason: Literal["partial"] | None = None
 
 
-def verify_edit(edit: LiteralEdit, target: str, delta: str, published: str) -> Delivery:
+def verify_edit(
+    edit: LiteralEdit | FieldReplacement,
+    target: str,
+    delta: str,
+    published: str,
+    *,
+    previous_digest: str | None = None,
+) -> Delivery:
     """Use the committed target for the reply, and the user's text as ground truth."""
-    copy = target != edit.path
-    if not edit.matches(delta, published):
+    copy = edit.path is not None and target != edit.path
+    if isinstance(edit, FieldReplacement):
+        matches = edit.matches(published, previous_digest) if previous_digest else None
+        if matches is None:
+            return Delivery("文件已保存，原件或修改目标尚未核实。", "partial")
+        matches = matches and not copy and published == delta
+    else:
+        matches = edit.matches(delta, published)
+    if not matches:
         location = f"副本已保存为《{target}》" if copy else "文件已保存"
         return Delivery(f"{location}，但写入结果未满足指定的内容或格式要求。", "partial")
     if edit.operation == "append":

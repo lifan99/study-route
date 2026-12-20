@@ -30,6 +30,35 @@ class SupportReview(BaseModel):
     answers_question: bool
     partial: bool = False
     checks: list[ClaimCheck] = Field(max_length=32)
+    answer_basis: list[int] = Field(default_factory=list, max_length=32)
+
+    def retained_answer(self, supported: dict[int, list[int]]) -> bool:
+        """A positive review covers only its explicit, still-publishable answer."""
+        basis = set(self.answer_basis)
+        if not (
+            self.answers_question
+            and "partial" in self.model_fields_set
+            and not self.partial
+            and basis
+            and len(basis) == len(self.answer_basis)
+            and basis <= supported.keys()
+        ):
+            return False
+        evidence = {ref for i in basis for ref in supported[i]}
+        for check in self.checks:
+            if check.claim in supported:
+                continue
+            # The reviewer calls unknown claims relevant but unproven. A
+            # supported claim lost here failed a separate host check. The
+            # reviewer's own completeness judgment cannot undo either veto.
+            if check.requires_full_scope or check.verdict in {"supported", "unknown"}:
+                return False
+            if check.verdict == "contradicted":
+                if not check.sources or not set(check.sources) <= evidence:
+                    return False
+            elif check.sources:
+                return False
+        return True
 
     def covers(self, claim_count: int, source_count: int) -> bool:
         """Check coverage and references separately from the reviewer’s judgment."""
@@ -47,6 +76,8 @@ class SupportReview(BaseModel):
 _LEGACY_BOUNDARY = re.compile(r"(?<=[。！？!?])|(?<=\.)\s+|\n+")
 _CLOSERS = r"[”’」』）》〉】〕］｝)\]]*"
 _SENTENCE_END = re.compile(rf"[。！？!?]{_CLOSERS}|\.{_CLOSERS}(?=\s|$)|\n+")
+_POSTFIX = re.compile(rf"([。！？!?.]{_CLOSERS})[ \t]*((?:\[[0-9][0-9,，、 ]*\])+)")
+_CITED_END = re.compile(rf"{_POSTFIX.pattern}|{_SENTENCE_END.pattern}")
 
 
 # Only join a short, line-initial or sentence-initial marker with its item.
@@ -72,13 +103,16 @@ def _item_boundaries(text: str) -> set[int]:
     }
 
 
-def answer_claims(text: str, *, legacy: bool = False, join_items: bool = False) -> list[str]:
+def answer_claims(
+    text: str, *, legacy: bool = False, join_items: bool = False, join_citations: bool = False
+) -> list[str]:
     """Keep the frozen numbering of older reviews when a turn resumes."""
     if legacy:
         return [part.strip() for part in _LEGACY_BOUNDARY.split(text) if part.strip()]
     markers = _item_boundaries(text) if join_items else set()
     start, claims = 0, []
-    for boundary in _SENTENCE_END.finditer(text):
+    boundaries = _CITED_END if join_citations else _SENTENCE_END
+    for boundary in boundaries.finditer(text):
         if boundary.end() in markers:
             continue
         if claim := text[start : boundary.end()].strip():
@@ -87,6 +121,16 @@ def answer_claims(text: str, *, legacy: bool = False, join_items: bool = False) 
     if tail := text[start:].strip():
         claims.append(tail)
     return claims
+
+
+def postfix_supported(claim: str, refs: list[int]) -> bool:
+    """Displayed footnotes are one-based and must belong to this sentence's review."""
+    allowed = {str(index + 1) for index in refs}
+    return all(
+        number in allowed
+        for marker in _POSTFIX.finditer(claim)
+        for number in re.findall(r"[0-9]+", marker[2])
+    )
 
 
 def supported_claims(
@@ -446,9 +490,9 @@ def conflicts_with_scope(text: str, sources: list[dict], page: int | None = None
     ids = set(_SCOPE_ID.findall(text))
     # Chinese can put a verb directly before a filename. Anchor the entire phrase
     # so a title ending in another file's name cannot identify that shorter file.
-    boundary = r"(?<![\w./\\-])(?:(?:请|请帮我|帮我)?(?:核对|核实|检查|查看|查阅|阅读|根据|关于|看|读|问|在))?"
-    allowed = {s[k] for s in sources for k in ("material_id", "version")}
-    names = sorted({s["name"] for s in sources}, key=len, reverse=True)
+    boundary = r"(?<![\w./\\-])(?:(?:请|请帮我|帮我)?(?:核对|核查|核实|检查|查看|查阅|阅读|根据|关于|看|读|问|在))?"
+    allowed = {s[k] for s in sources for k in ("material_id", "file_id", "version") if k in s}
+    names = sorted({s.get("path") or s["name"] for s in sources}, key=len, reverse=True)
     title = "(?:" + "|".join(map(re.escape, names)) + ")"
     rest = re.sub(rf"{boundary}{title}(?:\s*[和与及、]\s*{title})*", "", text)
     if page and _PAGE_NUMBER.search(text):
@@ -456,6 +500,49 @@ def conflicts_with_scope(text: str, sources: list[dict], page: int | None = None
         if not locator or int(locator[1] or locator[2]) != page:
             return True
     return bool(ids - allowed or _DOCUMENT_SUFFIX.search(rest) or (page and _WHOLE.search(text)))
+
+
+_SYMBOL = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*")
+
+
+def supports_file_omission(claim: str, sources: list[dict]) -> bool:
+    """The cited definition must add information to a shared, already quoted expression."""
+    files = [s for s in sources if "file_id" in s]
+    materials = [s for s in sources if "material_id" in s]
+    if len({s["file_id"] for s in files}) != 1 or len({s["material_id"] for s in materials}) != 1:
+        return False
+    path = files[0]["path"]
+    # A scope flag by itself says nothing about which side is missing the fact.
+    subject, named, statement = claim.partition(path)
+    if not named or subject.strip("《“` ") or conflicts_with_scope(claim, files):
+        return False
+    statement = statement.lstrip("》”` 中里")
+    if not (_ABSENCE.match(statement) or statement.startswith(("缺少", "遗漏", "漏掉"))):
+        return False
+    body = files[0]["body"]
+    reference = "\n".join(s["quote"] for s in materials)
+    file_quotes = "\n".join(s["quote"] for s in files)
+    # Search tokens fold case and split identifiers. Neither is safe for a symbol.
+    symbols = set(_SYMBOL.findall(statement))
+    if len(symbols) != 1:
+        return False
+    (symbol,) = symbols
+    contexts = [
+        line.strip() for line in re.split(r"[。；，,;\n]", body) if symbol in _SYMBOL.findall(line)
+    ]
+    # An occurrence outside the shared expression could be a paraphrased definition.
+    if not contexts or any(line not in reference or line not in file_quotes for line in contexts):
+        return False
+    for clause in re.split(r"[。；，,;\n]", reference):
+        definition = re.fullmatch(r"\s*(\w+?)\s*(?:是|为|表示|指|即|[:：])\s*(.+)", clause)
+        if not definition or definition[1] != symbol:
+            continue
+        meaning = definition[2].strip()
+        if not meaning or meaning in body or claims_absence(clause):
+            continue
+        if meaning in claim or re.search(r"定义|解释|含义|意义|释义|说明", claim):
+            return True
+    return False
 
 
 def matches_evidence(claim: str, levels: set[str]) -> bool:
@@ -484,7 +571,6 @@ def matches_evidence(claim: str, levels: set[str]) -> bool:
 # Keep year-like numbers and long identifiers subject to evidence checks.
 _ORDERED_ITEM = re.compile(r"^ {0,3}[0-9]{1,3}[.)][ \t]+(?=\S)", re.MULTILINE)
 _MARKER = re.compile(r"\[([0-9][0-9,，、 ]*)\]")
-_POSTFIX = re.compile(rf"([。！？!?.]{_CLOSERS})[ \t]*((?:\[[0-9][0-9,，、 ]*\])+)")
 _NEGATION = re.compile(
     r"不要|不得|不应|不宜|不建议|不可以|不能|不可|禁止|避免|无需|切勿|严禁"
     r"|\b(?:not|never|avoid|forbidden|prohibited|mustn't|shouldn't|don't)\b",
@@ -517,15 +603,13 @@ def _quantities(text):
 _ASSERTION = re.compile(r"必须|应当|规定|要求|务必|强制|一律|仅限|原文|显示|指出|已经|改为")
 
 
+_DOCUMENT_COUNT = re.compile(r"^(?:这|上述|以下)?\s*([一二两三四五1-5])\s*份\s*")
 _LISTED_MATERIALS = re.compile(
-    r"^(?:这|上述)?([一二两三四五1-5])\s*份(?:文档|材料|资料)?(?:都|均|已|分别)?"
+    r"(?:文档|材料|资料)?(?:(?:都|均|分别)?已?|已分别)"
     r"(?:列出|标注|列明|标明)(?:了)?(?:出处|来源)?(?=[，,。；;：:]|$)"
 )
-
-
 _FILE_OUTLINE = re.compile(
-    r"^(?:这|上述|以下)?([一二两三四五1-5])\s*份"
-    r"(?=[^。！？!?；;，,]{0,28}(?:如下|顺序|流程|步骤|要点|概述|汇总|说明|摘要)[:：]$)"
+    r"[^。！？!?；;，,]{0,28}(?:如下|顺序|流程|步骤|要点|概述|汇总|说明|摘要)[:：]"
 )
 
 
@@ -533,18 +617,23 @@ def optional_comment(
     claim: str, check: ClaimCheck, *, material_count: int, file_count: int = 0
 ) -> bool:
     """A discarded aside must carry neither evidence nor a material assertion."""
-    # A count of the listed documents is independently checkable. Strip only
-    # that count and the interrogative, leaving all other quantities intact.
-    if listed := _LISTED_MATERIALS.match(claim):
-        count = listed[1].replace("两", "二")
-        if _CARDINALS.get(count, count) != str(material_count):
+    if counted := _DOCUMENT_COUNT.match(claim):
+        # Only a single kind of cited document can justify an unqualified count.
+        count = counted[1].replace("两", "二")
+        if material_count and file_count:
             return False
-        claim = claim[listed.end(1) :].replace("哪一份", "哪份")
-    elif check.claim == 0 and not material_count and (heading := _FILE_OUTLINE.match(claim)):
-        count = heading[1].replace("两", "二")
-        if _CARDINALS.get(count, count) != str(file_count):
+        if _CARDINALS.get(count, count) != str(material_count or file_count):
             return False
-        claim = claim[heading.end(1) :]
+        claim = claim[counted.end() :]
+        if material_count:
+            if not (listed := _LISTED_MATERIALS.match(claim)):
+                return False
+            # An interrogative determiner is not a second quantity.
+            claim = re.sub(r"哪一(?=[份个项种])", "哪", claim[listed.end() :])
+        elif check.claim != 0 or not _FILE_OUTLINE.fullmatch(claim):
+            return False
+        if "已" in claim:
+            return False
     return (
         check.verdict == "unrelated"
         and not check.sources

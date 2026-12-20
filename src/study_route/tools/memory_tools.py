@@ -45,11 +45,14 @@ def _normalize(args, context):
     if args.text and args.text not in context.prompt:
         raise ToolRejected("tool_not_visible")
     data = args.model_dump(exclude_none=True, exclude={"text"})
-    if args.text:
-        start = context.prompt.index(args.text)
-        data["span"] = [start, start + len(args.text)]
     if args.operation == "create":
         data["scope"] = effects.preference_scope(context.prompt)
+        data["span"] = list(
+            effects.preference_span(context.prompt, args.text, data["scope"] + "_memory")
+        )
+    elif args.text:
+        start = context.prompt.index(args.text)
+        data["span"] = [start, start + len(args.text)]
     return data
 
 
@@ -79,13 +82,34 @@ def _after_commit(open_db, gateway, pid, receipt):
         pass
 
 
+def rejected_change(bound, fact: ToolFact) -> bool:
+    """Only the discarded, settled proposal records a user rejection."""
+    return (
+        bound.tool == "write_memory"
+        and bound.receipt_only
+        and fact.kind == "effect"
+        and fact.status == "rejected"
+        and not fact.complete
+        and not fact.data
+    )
+
+
 def _write_fact(bound, result):
     receipt = result.receipt or {}
     args = bound.arguments
+    # A create proposal can become an overwrite only after the runtime
+    # resolves a conflict and commits the user's confirmed replacement.
+    replaced = (
+        args.get("operation") == "create"
+        and receipt.get("operation") == "overwrite"
+        and type(receipt.get("version")) is int
+        and receipt["version"] > 1
+        and receipt.get("duplicate") is False
+    )
     matches = (
         not bound.receipt_only
         and receipt.get("area") == args["scope"] + "_memory"
-        and receipt.get("operation") == args["operation"]
+        and (receipt.get("operation") == args["operation"] or replaced)
         and bool(receipt.get("memory_id"))
         and (not args["memory_id"] or args["memory_id"] == receipt["memory_id"])
     )

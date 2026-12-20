@@ -10,8 +10,9 @@ from difflib import unified_diff
 from pathlib import Path
 from uuid import uuid4
 
-from study_route.runtime import effects
+from study_route.runtime import effects, task_commands
 from study_route.runtime.contracts import Conflict
+from study_route.runtime.file_requests import FieldReplacement, literal_edit
 from study_route.runtime.gateway import Failure
 from study_route.tools.draft import InvalidDraft
 
@@ -167,6 +168,31 @@ def _footer(sources):
     return "\n".join(lines) + "\n"
 
 
+def _sole_file(db, pid, fid):
+    return not db.execute(
+        "SELECT 1 FROM workspace_files WHERE project_id=? AND file_id<>? LIMIT 1", (pid, fid)
+    ).fetchone()
+
+
+def _exact_self_edit(db, scope, prior, body, sources):
+    """Keep evidence for an exact edit without adding a footer to the source itself."""
+    if not prior or any(
+        (ref.get("file_id"), ref.get("version")) != (prior["file_id"], prior["version"])
+        for ref in sources
+    ):
+        return False
+    task = task_commands.current(db, scope.tid)
+    edit = literal_edit(task["goal"]) if task else None
+    if not isinstance(edit, FieldReplacement):
+        return False
+    if edit.path is None:
+        if not _sole_file(db, scope.pid, prior["file_id"]):
+            return False
+    elif edit.path != prior["path"]:
+        return False
+    return edit.matches(body, prior["digest"]) is True
+
+
 def draft(db, scope, arguments):
     """Compute complete bytes, including an existing prefix, before asking for a decision."""
     from study_route.activities import chat_support, chat_web
@@ -190,7 +216,9 @@ def draft(db, scope, arguments):
     if sources:
         if Path(path).suffix.lower() not in {".md", ".txt"}:
             raise Failure("model_output_invalid")
-        body += _footer(sources)
+        # Keep the original evidence for approval and commit-time validation.
+        if op != "overwrite" or not _exact_self_edit(db, scope, prior, body, sources):
+            body += _footer(sources)
     if op == "append":
         body = before + body
     try:
@@ -422,6 +450,23 @@ def check_published(db, proof):
                 raise Failure("scope_changed")
     except OSError:
         raise Failure("scope_changed") from None
+
+
+def previous_digest(db, proof, *, sole_target: bool) -> str | None:
+    """Identify the exact predecessor of a verified overwrite without reopening it."""
+    pid, fid = proof["project_id"], proof["file_id"]
+    version = proof["version"] - 1
+    if proof["operation"] != "overwrite" or proof["previous"] != f"{fid}:{version}":
+        return None
+    if sole_target and not _sole_file(db, pid, fid):
+        return None
+    rows = db.execute(
+        """SELECT digest FROM workspace_file_intents
+           WHERE project_id=? AND file_id=? AND path=? AND version=?
+           AND state='applied' AND operation<>'delete'""",
+        (pid, fid, proof["path"], version),
+    ).fetchmany(2)
+    return rows[0][0] if len(rows) == 1 else None
 
 
 def _cleanup(db, effect_id=None):

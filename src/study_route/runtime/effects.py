@@ -93,8 +93,12 @@ _TEMPORARY = re.compile(
 _LOCAL = r"(?:只|仅)?在?(?:这个|当前|该|本|这)(?:项目|工作区)(?:中|里)?"
 _GLOBAL = r"在?(?:所有|每个|全部|各个|各)(?:项目|工作区)(?:中|里)?"
 _PREFERENCE = re.compile(
-    rf"(?:请)?(?P<remember>记住)?(?P<future>(?:以后|今后)都?)?"
-    rf"(?:(?P<personal>{_GLOBAL})都|(?P<local>{_LOCAL})都?)?(?P<body>[^，。；]+)"
+    # A polite preamble or a pause can introduce a complete preference.
+    # Only the original direct command may bind arbitrary workspace text.
+    r"(?:(?:请)?(?P<remember>记住)(?![ \t，,])"
+    r"|(?:请|麻烦)?(?:帮我)?(?P<request>记住)[ \t]*(?:[，,][ \t]*)?|请?)"
+    r"(?P<future>(?:以后|今后)都?)?"
+    rf"(?:(?P<personal>{_GLOBAL})都|(?P<local>{_LOCAL})都?)?(?P<body>[^，,。；;\r\n]+)"
 )
 _COMPARISON = re.compile(
     r"(?:请)?(?:帮我)?(?:对照|比较|对比)[^，。；]{1,200}"
@@ -139,14 +143,16 @@ def _preference(text: str, area: str, content: str) -> bool:
     # General timing alone cannot grant cross-workspace access.
     if (area == "personal_memory") != bool(match["personal"]):
         return False
-    if match["personal"]:
-        # A fact about all projects is not an instruction to use it in every project.
-        return bool(
-            re.fullmatch(
-                r"(?:请)?(?:用|使用)(?:中文|汉语|英文|英语|简体中文|繁体中文)来?(?:回答|回复|解释|交流)"
-                r"|(?:请|今后|以后)(?:默认|优先)使用.+",
-                match["body"],
-            )
+    if match["personal"] or match["request"]:
+        # A polite introduction can bind a complete language preference.
+        # An open-ended body could also contain a second task. Keep preview.
+        if re.fullmatch(
+            r"(?:请)?(?:用|使用)(?:中文|汉语|英文|英语|简体中文|繁体中文)来?(?:回答|回复|解释|交流)",
+            match["body"],
+        ):
+            return True
+        return not match["request"] and bool(
+            re.fullmatch(r"(?:请|今后|以后)(?:默认|优先)使用.+", match["body"])
         )
     if match["remember"]:
         return True
@@ -159,6 +165,27 @@ def _preference(text: str, area: str, content: str) -> bool:
             match["body"],
         )
     )
+
+
+def preference_span(prompt: str, content: str, area: str) -> tuple[int, int]:
+    """Keep a complete preference in the user's words, without the command or punctuation."""
+    text = prompt.rstrip("。！! ")
+    match = _PREFERENCE.fullmatch(text)
+    if (
+        match
+        and not _INDIRECT.search(prompt)
+        and not _TEMPORARY.search(prompt)
+        and _preference(text, area, match["body"])
+    ):
+        # A proposal may begin at any complete instruction component, but
+        # must include the entire body in the user's own words.
+        quote = content.rstrip("。！! ")
+        if quote == text or any(
+            quote == text[match.start(key) :] for key, value in match.groupdict().items() if value
+        ):
+            return match.span("body")
+    start = prompt.index(content)
+    return start, start + len(content)
 
 
 def _name(raw: str) -> str:
