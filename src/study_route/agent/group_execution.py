@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from study_route.activities import chat_web, task_inputs
 from study_route.runtime import corrections, decision_items, effects
+from study_route.runtime.file_requests import literal_create_arguments
 from study_route.runtime.gateway import Failure, Outcome
 from study_route.tools import ToolInputInvalid, ToolRejected, interaction_tools
 from study_route.tools.draft import InvalidDraft
@@ -250,8 +251,12 @@ def _binding(run, call, item, state, host, after_read, window):
         if key in run.repairs.exhausted:
             return refused("correction_exhausted")
     context = host.bind_context()
+    arguments = call.arguments
+    # Only fresh proposals can change. Restored bindings retain the approved bytes.
+    if call.name == "write_file" and not window.packet["source_required"]:
+        arguments = literal_create_arguments(context.prompt, arguments)
     try:
-        bound = run.catalog.bind(definition, call.arguments, context)
+        bound = run.catalog.bind(definition, arguments, context)
     except ToolInputInvalid as exc:
         page_target = run.host.rejected_page(call, state)
         return refused(

@@ -15,8 +15,10 @@ from test_materials import pdf_bytes
 from test_tool_effects import choice
 from test_workspace_files import base, endpoint, item, seed
 
+from study_route.agent.completion import verify_edit
 from study_route.db import connect
 from study_route.materials import editions
+from study_route.runtime.file_requests import literal_edit
 
 
 @pytest.mark.parametrize(
@@ -28,6 +30,10 @@ from study_route.materials import editions
         "duplicate",
         "extra",
         "extra_lf",
+        "overwrite_lf",
+        "two_lf",
+        "space_lf",
+        "wrong_lf",
         "plain",
         "at_end",
         "wrong_end",
@@ -37,7 +43,7 @@ from study_route.materials import editions
     ],
 )
 def test_saved_change_survives_uncertain_model_review(tmp_path, mode):
-    copy = mode in ("save_as", "extra_lf")
+    copy = mode in ("save_as", "extra_lf", "overwrite_lf", "two_lf", "space_lf", "wrong_lf")
     pid, _, _ = setup(tmp_path, None)
     url = base(pid)
     name = "笔记.md"
@@ -60,6 +66,9 @@ def test_saved_change_survives_uncertain_model_review(tmp_path, mode):
         "wrong_end": "第三条\n",
         "wrong": "第三条\n",
         "save_as": "第二条",
+        "two_lf": "第二条\n\n",
+        "space_lf": "第二条 \n",
+        "wrong_lf": "第三条\n",
         "plain": "第二条",
         "no_lf": "第二条",
         "separate": "\n第二条\n",
@@ -67,7 +76,7 @@ def test_saved_change_survives_uncertain_model_review(tmp_path, mode):
     change = call(
         "save",
         "write_file",
-        operation="create" if copy else "append",
+        operation="overwrite" if mode == "overwrite_lf" else "create" if copy else "append",
         path=name,
         content=content,
     )
@@ -84,6 +93,9 @@ def test_saved_change_survives_uncertain_model_review(tmp_path, mode):
     with chat_client(tmp_path, url, script=script) as client:
         run = submit(client, url, spec("confirm", prompt))
         pending = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        expected = "第二条" if mode in ("extra_lf", "overwrite_lf") else content
+        if copy:
+            assert pending["preview"]["content"] == expected
         client.post(
             run + "/tool-response", json=choice(pending, "save_as" if copy else "approve")
         ).raise_for_status()
@@ -94,10 +106,12 @@ def test_saved_change_survives_uncertain_model_review(tmp_path, mode):
             assert receipt["file_id"] != fid
             assert client.get(item(pid, fid, 1)).text == original
         saved = client.get(item(pid, receipt["file_id"], receipt["version"])).raise_for_status()
-        assert saved.text == ("" if copy else original) + content
+        assert saved.text == ("" if copy else original) + expected
         text = output(client, run)["text"]
-        if mode in ("save_as", "append", "plain", "at_end", "separate"):
+        if mode in ("save_as", "extra_lf", "overwrite_lf", "append", "plain", "at_end", "separate"):
             assert ("另存" if copy else "追加") in text, text
+            if copy:
+                assert "笔记-2.md" in text
             assert "未核实" not in text and not page.get("reason")
             assert len(script.requests) == len(first) + 1
         else:
@@ -106,6 +120,13 @@ def test_saved_change_survives_uncertain_model_review(tmp_path, mode):
             assert ("尚未核实" if mode == "extra" else "未满足") in text, text
             if mode == "extra":
                 assert original.strip() not in str(script.requests[len(first) + 1 :])
+
+
+def test_already_approved_literal_with_extra_lf_still_fails_verification():
+    edit = literal_edit("新建《笔记.md》，内容就写“第二条”。")
+    result = verify_edit(edit, "笔记-2.md", "第二条\n", "第二条\n")
+    assert result.reason == "partial"
+    assert "已保存" in result.text and "未满足" in result.text
 
 
 @pytest.mark.parametrize(

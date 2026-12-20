@@ -217,6 +217,10 @@ _LIVE = (
     "通知里只找到集合时间：冬令营集合时间为 08:15，地点在北门，并注明去程大巴编号为 A4。"
     "通知中没有给出返程车次信息，因此无法提供返程车次，建议另行查看返程安排通知。"
 )
+_MORE = (
+    "通知写明冬令营集合时间为 08:15，集合地点为北门；另注明去程大巴编号为 A4，这不属于返程车次。"
+    "检索到的通知内容没有注明返程车次。建议另行确认。"
+)
 _REPEAT = (
     "根据已找到的通知内容，冬令营集合时间为 08:15，集合地点为北门，去程大巴编号为 A4。"
     "通知中没有出现返程车次的信息，因此无法据此告知返程车次，建议向组织方另行确认。"
@@ -228,6 +232,19 @@ _REPEAT = (
     [
         pytest.param(_LIVE, "", _PROMPT, None, id="separate-sentences"),
         pytest.param(_REPEAT, "", _PROMPT, None, id="qualified-label"),
+        pytest.param(_MORE, "", _PROMPT, None, id="additional-opinion"),
+        pytest.param(_MORE, "返程车次是 G931。", _PROMPT, None, id="additional-correction"),
+        pytest.param(_MORE, "", _PROMPT + "还要联系组织方。", "partial", id="requested-followup"),
+        pytest.param(
+            _MORE.replace("建议另行确认", "已确认返程为 A4"),
+            "",
+            _PROMPT,
+            "partial",
+            id="contradicted",
+        ),
+        pytest.param(
+            _LIVE, "", "请根据通知列出冬令营的集合时间及回程车次，附上原文。", None, id="rephrased"
+        ),
         pytest.param(_REPEAT, "返程车次是 G931。", _PROMPT, None, id="return-listed"),
         pytest.param(_LIVE, "返程车次是 G931。G931 已取消。", _PROMPT, "partial", id="cancelled"),
         pytest.param(_LIVE, "", _PROMPT.replace("时间和", "时间、费用和"), "partial", id="third"),
@@ -257,12 +274,11 @@ def test_scoped_pair_requires_two_independent_facts(tmp_path, text, tail, questi
         return dict(text=text, citations=[dict(passage_id=hit["id"], quote=_HEAD)], partial=True)
 
     def verify(packet):
-        assert len(packet["claims"]) == 2
-        return dict(
-            answers_question=True,
-            partial=True,
-            checks=[dict(claim=i, verdict="supported", sources=[0]) for i in (0, 1)],
-        )
+        checks = [dict(claim=i, verdict="supported", sources=[0]) for i in (0, 1)]
+        if len(packet["claims"]) == 3:
+            verdict = "unrelated" if "建议" in packet["claims"][-1] else "contradicted"
+            checks.append(dict(claim=2, verdict=verdict, sources=[]))
+        return dict(answers_question=True, partial=True, checks=checks)
 
     script = ModelScript(plan, answer=draft, verify=verify)
     mid = doc["id"]
@@ -285,6 +301,7 @@ def test_scoped_pair_requires_two_independent_facts(tmp_path, text, tail, questi
             if "取消" in tail:
                 assert "G931" not in result["text"] and "没有给出" not in result["text"]
             return
+        assert "建议另行确认" not in result["text"]
         assert "08:15" in result["text"] and "其余部分" not in result["text"]
         assert result["sources"][0]["quote"] == _HEAD
         if tail:

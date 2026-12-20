@@ -63,3 +63,18 @@ def literal_edit(prompt: str) -> LiteralEdit | None:
             final_newline=bool(match["final_newline"]),
         )
     return None
+
+
+def literal_create_arguments(prompt: str, arguments: dict) -> dict:
+    """Remove a single unrequested LF before binding an exact, uncited creation."""
+    if arguments.get("operation") not in ("create", "overwrite") or arguments.get("citations"):
+        return arguments
+    edit = literal_edit(prompt)
+    if (
+        edit
+        and edit.operation == "create"
+        and arguments.get("path") == edit.path
+        and arguments.get("content") == edit.line + "\n"
+    ):
+        return arguments | {"content": edit.line}
+    return arguments

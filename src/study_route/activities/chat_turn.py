@@ -1110,13 +1110,13 @@ def _finish(
             # Both supported sentences must share the same adopted material and quote.
             companion = ""
             if (
-                len(claims) == 2
-                and len(scoped) == 1
+                len(supported) == 2
                 and len(citations) == 1
-                and supported.get(1 - i) == [0]
+                and all(ids == [0] for ids in supported.values())
+                and all(c.claim in supported or c.verdict == "unrelated" for c in review.checks)
                 and standalone_question(goal, draft)
             ):
-                companion = claims[1 - i]
+                companion = next(claims[j] for j in supported if j != i)
             evidence = check_missing_field(
                 claims[i],
                 reviewed["current"],
@@ -1143,11 +1143,9 @@ def _finish(
                 supported[i] = [*prior, citations.index(ref)]
                 claims[i] = evidence.text
                 text = "\n".join(claims)
-            verified_pair = evidence.verified_pair
-            if verified_pair:
-                # Publish only the two verified fields, not the model's dependent commentary.
-                text = verified_pair
-            field_answered |= evidence.answered or bool(verified_pair)
+            if evidence.verified_pair:
+                verified_pair = evidence.verified_pair
+            field_answered |= evidence.answered
     if not supported:
         verdict = "unsupported" if review.answers_question else "off_topic"
         execution.record_issue(review_step, "verdict", verdict, used_repair)
@@ -1171,6 +1169,14 @@ def _finish(
     file_count = len(
         {(citations[i]["file_id"], citations[i]["version"]) for i in used if levels[i] == "file"}
     )
+    # Only replace the entire draft if both facts survived source checks.
+    # An unrelated comment is not a third requirement. A rejected fact is.
+    if verified_pair and len(supported) == 2:
+        text = verified_pair
+        removed = []
+        field_answered = True
+    else:
+        verified_pair = None
     review_gap = (review.partial and not verified_pair) or bool(
         removed
         and (
