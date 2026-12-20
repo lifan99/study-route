@@ -362,3 +362,68 @@ def test_untrusted_draft_diagnostics_rejected_on_restore(bad):
                 items=[child],
             )
         )
+
+
+_OUTLINE = (
+    "# 新流程\n\n按以下顺序执行：\n\n"
+    "1. **接收**：接收时先校验批号。[1]\n"
+    "2. **复核**：审批改为双人复核。[2]\n"
+    "3. **交付**：交付后归档回执。[3]"
+)
+
+
+@pytest.mark.parametrize(
+    "mode", ["partial", "uncited", "missing", "review-gap", "incomplete", "wrong-label"]
+)
+def test_only_complete_quoted_outlines_can_be_checked_again(tmp_path, mode):
+    pid, read, write, citations = scenario(tmp_path)
+    url = base(pid)
+    body = _OUTLINE
+    if mode == "incomplete":
+        body = body.rsplit("\n", 1)[0]
+    if mode == "wrong-label":
+        body = body.replace("**复核**", "**免审**")
+    draft = dict(
+        text="文件已保存。" if mode == "uncited" else "审批改为双人复核。",
+        partial=mode == "uncited",
+        citations=[] if mode == "uncited" else citations,
+        review=dict(items=[dict(quote=PROMPT, status="partial")], missing=[]),
+    )
+    if mode == "missing":
+        draft.pop("review")
+    repaired = answer(
+        dict(
+            text="\n".join(STEPS),
+            citations=citations,
+            review=dict(items=[dict(quote=PROMPT, status="done")], missing=[]),
+        )
+    )
+    verdict = answer(
+        dict(
+            answers_question=True,
+            partial=mode == "review-gap",
+            checks=[dict(claim=i, verdict="supported", sources=[i]) for i in range(3)],
+        )
+    )
+    script = NativeScript([read, write("save", body), answer(draft), repaired, verdict])
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("outline", PROMPT))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        client.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        status = observed(client, run, "completed")
+        result = output(client, run)
+        (receipt,) = status["chat_runtime"]["effects"]
+        saved = client.get(item(pid, receipt["file_id"], 1)).text
+        assert saved == card["preview"]["content"] and saved.startswith(body)
+        assert rows(tmp_path, "SELECT count(*) FROM workspace_file_commits") == [(1,)]
+        if mode in ("incomplete", "wrong-label"):
+            assert status.get("reason") == "partial" and len(script.requests) == 3
+            assert "尚未核实" in result["text"]
+            return
+        assert len(script.requests) == 5
+        assert not script.requests[3].get("tools")
+        assert facts(script.requests[4])["claims"] == list(STEPS)
+        assert [s["file_id"] for s in result["file_sources"]] == [s["file_id"] for s in citations]
+        assert all(q in result["text"] for q in STEPS)
+        assert ("其余部分" in result["text"]) == (mode == "review-gap")
+        assert status.get("reason") == ("partial" if mode == "review-gap" else None)

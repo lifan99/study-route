@@ -320,16 +320,29 @@ class _Run:
                 plan["issue"] = dict(
                     stage="completion", reason=decision.reason, used=self._completion_used(decision)
                 )
-            if decision.reason in {"review_missing", "review_invalid"}:
+            # A tentative self-review may have overlooked a completed save.
+            # The same bounded, tool-free recheck must first prove every source
+            # is present in the approved body. Never retry a stated missing task.
+            tentative = (
+                decision.state == "partial"
+                and not decision.reason
+                and window.saved_target
+                and draft.get("kind") == "answer"
+                and not (draft.get("partial") and draft.get("citations"))
+            )
+            if decision.reason in {"review_missing", "review_invalid"} or tentative:
                 review = draft.get("review") or {}
+                allowed = {"done", "partial"} if tentative else {"done"}
                 if (
                     not self.repairs.unread
-                    and not draft.get("partial")
+                    and (tentative or not draft.get("partial"))
                     and review.get("revision", self.revision) == self.revision
                     and not review.get("missing")
-                    and all(item["status"] == "done" for item in review.get("items", ()))
+                    and all(item["status"] in allowed for item in review.get("items", ()))
                     and self.host.completion_window(window, self.results) is not None
                 ):
+                    if tentative:
+                        plan["issue"] = dict(stage="completion", reason="evidence_gap", used=0)
                     # Retain only the request fingerprint. No draft or prior assessment
                     # is needed to reconstruct this no-tool decision after a takeover.
                     del plan["draft"]
@@ -873,6 +886,12 @@ class _Run:
         while True:
             state = self.ex.plan_state()
             window = self._window(state)
+            if not self.repairs.unread and not window.packet["source_required"]:
+                refusal = completion.literal_refusal(window.snapshot, window.facts)
+                if refusal:
+                    return replace(
+                        chat_turn.delivery_outcome(refusal), declined=window.snapshot["declined"]
+                    )
             if not self.repairs.unread and window.snapshot.get("effects"):
                 delivered = self.host.literal_delivery(window, self.results)
                 if delivered:

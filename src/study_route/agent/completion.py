@@ -283,8 +283,8 @@ def saved_answer_blocker(goal: dict, facts: tuple[ToolFact, ...], draft: dict) -
     return None
 
 
-def single_edit(goal: dict, facts: tuple[ToolFact, ...]) -> tuple[LiteralEdit, dict] | None:
-    """A full literal instruction can account for exactly one matching write."""
+def _literal_request(goal: dict) -> LiteralEdit | None:
+    """Only a single, unchanged user instruction can close without a model reply."""
     if (
         "directory" in goal
         or not goal.get("original_allowed")
@@ -293,15 +293,19 @@ def single_edit(goal: dict, facts: tuple[ToolFact, ...]) -> tuple[LiteralEdit, d
     ):
         return None
     edit = literal_edit(goal["current"])
-    if edit is None:
+    (request,) = goal["required_effects"]
+    if not edit or request["area"] != "file" or request["operation"] != edit.operation:
         return None
-    effect = applied_file(goal, facts)
+    return edit
+
+
+def single_edit(goal: dict, facts: tuple[ToolFact, ...]) -> tuple[LiteralEdit, dict] | None:
+    """A full literal instruction can account for exactly one matching write."""
     # The full user instruction and the approved operation take precedence
     # over a model's label (including "answer" or the pre-collision operation).
-    (request,) = goal["required_effects"]
-    if not effect or request["area"] != "file" or request["operation"] != edit.operation:
-        return None
-    return edit, effect
+    if (edit := _literal_request(goal)) and (effect := applied_file(goal, facts)):
+        return edit, effect
+    return None
 
 
 @dataclass(frozen=True)
@@ -346,6 +350,26 @@ def file_gap(goal, facts, *, invalid_draft: bool) -> Delivery | None:
     return None
 
 
+_CANCELED_SAVE = Delivery("按你的选择取消了保存，原件未变。")
+
+
+def literal_refusal(goal, facts) -> Delivery | None:
+    """A verified rejection settles the sole requested edit, even after reading the file."""
+    if (
+        not goal.get("declined")
+        or len(goal["declined"]) != 1
+        or goal["effects"]
+        or goal.get("needs_input")
+        or any(f.kind == "wait" for f in facts)
+        or not _literal_request(goal)
+    ):
+        return None
+    # The runtime revalidated the original version. Only the matching decision
+    # and its live tool fact can close this request, never a denied retry.
+    links = _effect_links(goal, facts)
+    return _CANCELED_SAVE if links and not links[0] else None
+
+
 def declined_delivery(goal, facts) -> Delivery | None:
     """A verified refusal closes the proposal, but cannot count as a saved file."""
     if not goal.get("declined") or not _available(goal):
@@ -367,7 +391,7 @@ def declined_delivery(goal, facts) -> Delivery | None:
         return Delivery(
             f"已核实保存 {saved} 份文件，另有 {canceled} 份已按你的选择取消保存。", "partial"
         )
-    return Delivery("按你的选择取消了保存，原件未变。")
+    return _CANCELED_SAVE
 
 
 def standalone_question(goal: dict, draft: dict) -> bool:

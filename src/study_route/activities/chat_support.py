@@ -570,6 +570,28 @@ def bind_postfix_citations(text: str) -> str:
     return _POSTFIX.sub(r"\2\1", text.replace("【", "[").replace("】", "]"))
 
 
+def ordered_excerpt_list(body: str, title: str, quotes: list[str]) -> bool:
+    """A numbered copy may add labels, but every actual step must be a whole source."""
+    lines = [s.strip() for s in bind_postfix_citations(body).splitlines() if s.strip()]
+    if lines and lines[0] == "# " + title:
+        lines.pop(0)
+    if lines and re.fullmatch(
+        r"(?:请)?按(?:照)?(?:以下|下列)顺序(?:执行|操作|进行)[：:]", lines[0]
+    ):
+        lines.pop(0)
+    if not quotes or len(lines) != len(quotes):
+        return False
+    for n, (line, quote) in enumerate(zip(lines, quotes, strict=True), 1):
+        item = re.fullmatch(rf"{n}[.、]\s+(?:\*\*([^*：:\n]+)\*\*[：:]\s*)?(.+)", line)
+        if not item or (item[1] and item[1] not in quote):
+            return False
+        expected = quote.rstrip("。.!?！？")
+        punctuation = quote[len(expected) :]
+        if item[2] != f"{expected}[{n}]{punctuation}":
+            return False
+    return True
+
+
 def _draft_sentences(text: str) -> list[str]:
     text = bind_postfix_citations(text)
     text = re.sub(r"(?<=\])[ \t]*[，,；;]", "\n", text)

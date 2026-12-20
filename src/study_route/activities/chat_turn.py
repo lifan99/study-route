@@ -68,6 +68,7 @@ from .chat_support import (
     covers_scope,
     matches_evidence,
     optional_comment,
+    ordered_excerpt_list,
     requested_page,
     supported_claims,
 )
@@ -1976,7 +1977,14 @@ class NativeHost:
             if citation["quote"] != result["data"]["text"]:
                 return None
             ordered.append(result)
-        if not _copied_body(args):
+        copied = _copied_body(args)
+        if copied is False:
+            return None
+        if copied is None and not ordered_excerpt_list(
+            args["content"],
+            args["path"].rsplit("/", 1)[-1].rsplit(".", 1)[0],
+            [c["quote"] for c in citations],
+        ):
             return None
         return [*ordered, entry.observation]
 

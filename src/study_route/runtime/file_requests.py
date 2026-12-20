@@ -32,6 +32,11 @@ _CREATE = re.compile(
     rf"(?:新建|创建|保存为)\s*{_TARGET}\s*[，,]\s*"
     rf"(?:文件)?(?:内容|正文)(?:就|只)?(?:写|为|是|放)\s*{_CONTENT}"
 )
+_SAVE_QUOTE = re.compile(
+    r"(?:把|将)\s*(?:(?:(?:今天|今日|本次|这次|刚才)的?)?"
+    r"(?:复习|学习|课堂|会议|讨论)?(?:结论|内容|笔记|记录|要点|总结|正文|这段话|这句话))?"
+    rf"\s*{_CONTENT}\s*保存为\s*{_TARGET}"
+)
 _APPEND = re.compile(
     rf"(?P<verb>在|向)\s*{_TARGET}\s*(?P<end>(?:的)?(?:末尾|结尾))?"
     rf"(?:只)?(?:追加|添加|加|新增)一行\s*{_CONTENT}"
@@ -43,7 +48,7 @@ _APPEND = re.compile(
 def literal_edit(prompt: str) -> LiteralEdit | None:
     """Match the entire user request. Never infer a target from tool arguments."""
     text = re.sub(r"^(?:请)?(?:帮我)?", "", prompt.strip().rstrip("。！!"))
-    for op, pattern in (("create", _CREATE), ("append", _APPEND)):
+    for op, pattern in (("create", _CREATE), ("create", _SAVE_QUOTE), ("append", _APPEND)):
         match = pattern.fullmatch(text)
         if not match:
             continue

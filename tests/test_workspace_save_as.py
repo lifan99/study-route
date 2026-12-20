@@ -205,17 +205,64 @@ def test_save_as_does_not_acknowledge_a_different_request(tmp_path, different):
         assert "不同的新请求" not in (history(c, base(pid))["text"] or "")
 
 
-def test_rejected_save_has_no_success_to_reuse(tmp_path):
-    pid, _, _ = setup(tmp_path, None)
-    seed(tmp_path, pid, ORIGINAL, "原文")
-    script = plans(write(path=ORIGINAL, content=BODY), write(path=ORIGINAL, content=BODY))
-    with routine(tmp_path, pid, script) as c:
-        status = observed(c, start(c, pid, "reject", prompt=LITERAL), "completed")
-        assert not status["chat_runtime"].get("effects")
-        from test_tool_effects import write_statuses
+@pytest.mark.parametrize(
+    "prompt,retry",
+    [(LITERAL, "create"), ("把今天的复习结论“背诵第二段”保存为《晨读.md》。", "append")],
+)
+def test_rejected_save_has_no_success_to_reuse(tmp_path, prompt, retry):
+    from test_tool_effects import write_statuses
 
-        assert write_statuses(tmp_path) == ["rejected", "denied"]
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, ORIGINAL, "原文")
+    script = NativeScript(
+        [
+            call("list", "list_files"),
+            call("read", "read_file", file_id=fid, version=1),
+            call("save", "write_file", operation="create", path=ORIGINAL, content=BODY),
+            call("retry", "write_file", operation=retry, path=ORIGINAL, content=BODY),
+        ]
+    )
+    with routine(tmp_path, pid, script) as c:
+        run = start(c, pid, "reject", prompt=prompt)
+        status = observed(c, run, "completed")
+        assert not status.get("reason") and not status["chat_runtime"].get("effects")
+        assert write_statuses(tmp_path) == ["rejected"]
+        assert len(script.requests) == 3
+        assert history(c, base(pid))["text"] == "按你的选择取消了保存，原件未变。"
+        assert c.get(item(pid, fid)).raise_for_status().text == "原文"
         assert len(c.get(endpoint(pid)).json()["files"]) == 1
+
+
+@pytest.mark.parametrize("case", ["changed", "other_target", "other_obligation"])
+def test_literal_rejection_closes_only_the_verified_edit(tmp_path, case):
+    pid, _, _ = setup(tmp_path, None)
+    fid = seed(tmp_path, pid, ORIGINAL, "原文")
+    prompt = {
+        "other_target": LITERAL.replace(ORIGINAL, "计划.md"),
+        "other_obligation": LITERAL + "再给我一句学习建议。",
+    }.get(case, LITERAL)
+    advice = "可以先读一遍再合书回忆。"
+    review = dict(revision=1, items=[dict(quote=prompt, status="done")], missing=[])
+    script = NativeScript(
+        [
+            call("save", "write_file", operation="create", path=ORIGINAL, content=BODY),
+            answer(dict(text=advice, citations=[], review=review)),
+        ]
+    )
+    with routine(tmp_path, pid, script) as c:
+        run = submit(c, base(pid), spec("decline", prompt))
+        card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        if case == "changed":
+            seed(tmp_path, pid, ORIGINAL, "新版本", version=2, file_id=fid)
+        c.post(run + "/tool-response", json=choice(card, "reject")).raise_for_status()
+        status = observed(c, run, "completed")
+        assert not status["chat_runtime"].get("effects")
+        assert len(script.requests) == 2
+        reply = history(c, base(pid))["text"]
+        if case == "other_obligation":
+            assert advice in reply and "取消" in reply
+        else:
+            assert status["reason"] == "partial" and "原件未变" not in reply
 
 
 def test_repeated_save_cannot_send_a_receipt_after_file_access_was_revoked(tmp_path):
