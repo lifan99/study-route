@@ -40,7 +40,13 @@ def _writer(request):
     return "write_file" if request["area"] == "file" else "write_memory"
 
 
-def _limited(text="目标尚未全部核实。已生效的操作请查看回执。"):
+# A provisional stop can still be superseded by a sibling in the same group.
+_GENERIC_LIMIT = Outcome(completion_reason="partial")
+
+
+def _limited(text=None):
+    if text is None:
+        return _GENERIC_LIMIT
     return Outcome(
         reply=dict(kind="general", text=text, citations=[]),
         completion_reason="partial",
@@ -601,14 +607,6 @@ class _Run:
                 self.problem = fact.kind + "_" + fact.status
                 if self.compound:
                     return None
-                if (
-                    fact.kind == "web_summary"
-                    and fact.status == "empty"
-                    and not (self.required or self.repairs.unread)
-                    and any(b.tool == "web_fetch" for b in self.prior)
-                ):
-                    window = self._window(self.ex.plan_state())
-                    return chat_turn.exhausted_search(window) or _limited()
                 return chat_turn._gap() if self.required else _limited()
         elif fact.kind != "plan":
             self.problem = None
@@ -895,6 +893,18 @@ class _Run:
         )
 
     def drive(self):
+        outcome = self._drive()
+        if outcome is not _GENERIC_LIMIT:
+            return outcome
+        # Resolve only the final generic stop, after all siblings and recovery.
+        if not (self.compound or self.required or self.repairs.unread) and any(
+            r.bound.tool == "web_fetch" and r.fact.status == "unavailable" for r in self.results
+        ):
+            if notice := chat_turn.exhausted_search(self._window(self.ex.plan_state())):
+                return notice
+        return _limited("目标尚未全部核实。已生效的操作请查看回执。")
+
+    def _drive(self):
         goal, history, recovery = self.host.resume()
         self.task = goal["task_id"]
         self.revision = goal["revision"]

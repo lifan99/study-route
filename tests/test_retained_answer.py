@@ -110,3 +110,92 @@ def test_definition_contrast_requires_a_complete_supplied_copy(change):
     assert claims_absence(claim, [(quote, quote)], current=comparison + "\n" + body) is (
         change != "missing"
     )
+
+
+def test_comparison_preserves_other_known_definitions():
+    from study_route.activities.chat_support import claims_absence
+
+    quote = "电压 U = I * R。U 是电压，I 是电流，R 是电阻。"
+    prompt = (
+        "请用教材核对物理笔记，下面是物理笔记全文。\n# 物理笔记\nU = I * R\nU 是电压，R 是电阻。"
+    )
+    claim = "符号说明少了 I：教材明确说明“I 是电流”，笔记只说明了 U 和 R，未说明 I。"
+    assert not claims_absence(claim, [(quote, quote)], current=prompt)
+    assert claims_absence(
+        claim, [(quote, quote)], current=prompt.replace("是物理笔记", "是化学笔记")
+    )
+    for wrong in (
+        claim.replace("未说明 I", "未说明 R"),
+        claim.replace("U 和 R", "U 和 K"),
+        claim.replace("U 和 R", "U"),
+        claim.replace("U 和 R", "U 和 U"),
+        claim.replace("教材明确", "笔记明确"),
+        claim.replace("笔记", "教材"),
+    ):
+        assert claims_absence(wrong, [(quote, quote)], current=prompt)
+
+
+@pytest.mark.parametrize(
+    "case", ["visible", "not_quoted", "version", "different", "later", "unrelated"]
+)
+def test_corroborating_file_line_requires_an_exact_match_in_both_sources_and_draft(case):
+    from study_route.activities.chat_evidence import align_comparison
+
+    line = "代号分别为鹊和雁。"
+    extra = "鹊负责起飞，雁负责降落。"
+    fragment = line + "\n" + extra + "\n后面还有不相关的文字。"
+    cited = {"file_id": "x", "version": 1, "offset": 9, "quote": line}
+    passage = {"passage_id": "p", "quote": line + (extra if case != "not_quoted" else "注意天气。")}
+    current = "帮我比较文件与教材，列出两项分工。" if case != "unrelated" else "只摘第一句。"
+    record = dict(
+        kind="file",
+        file_id="x",
+        version=2 if case == "version" else 1,
+        offset=9,
+        text=fragment.replace("降落", "降水") if case == "different" else fragment,
+    )
+    if case == "later":
+        record["text"] = line + "\n使用旧版。\n" + extra
+    packet = dict(
+        current=current,
+        tool_results=[dict(data=record, slot="read.1", status="found")],
+        passages=[dict(id="p", text=passage["quote"])],
+    )
+    aligned = align_comparison(packet, [cited, passage], extra)
+    assert aligned[0]["quote"] == (line + "\n" + extra if case == "visible" else line)
+    assert cited["quote"] == line
+    assert align_comparison(packet, [cited, passage], line) == [cited, passage]
+
+
+@pytest.mark.parametrize("stale", ["slice", "draft", "reference", "complete"])
+def test_comparison_never_extends_to_a_prefix_of_a_number(stale):
+    from study_route.activities.chat_evidence import align_comparison
+
+    first = "接待安排。"
+    number = "限额为 1"
+    data = dict(
+        kind="file",
+        file_id="file",
+        version=1,
+        offset=0,
+        text=first + "\n" + number,
+        next_offset=None,
+    )
+    if stale == "slice":
+        data["next_offset"] = len(data["text"])
+    refs = [
+        dict(file_id="file", version=1, offset=0, quote=first),
+        dict(
+            passage_id="p",
+            quote=first + number + ("0人" if stale in {"slice", "reference"} else ""),
+        ),
+    ]
+    packet = dict(
+        current="核对笔记与公告。",
+        passages=[dict(id="p", text=refs[1]["quote"])],
+        tool_results=[dict(data=data, slot="read.1", status="found", complete=stale != "slice")],
+    )
+    result = align_comparison(
+        packet, refs, number + ("0人" if stale in {"slice", "draft"} else "。")
+    )
+    assert (result != refs) is (stale == "complete")

@@ -227,9 +227,11 @@ def _omitted_from_input(claim: str, omission: re.Match[str], current: str, quote
     if (
         title
         and title in main
+        and owner
+        and (title in declaration[1] or "原件" in declaration[1])
         and not re.search(r"[和与及或、/&]", main)
         and not _ABSENCE.search(claim, omission.end())
-        and _definition_contrast(claim, omission, title, body, quote)
+        and _definition_contrast(claim, omission, title, body, quote, reference)
     ):
         return True
     # A later clause may move the same item to another object.
@@ -537,17 +539,44 @@ def supports_file_omission(claim: str, sources: list[dict]) -> bool:
     return _missing_definition(statement, body, reference, file_quotes)
 
 
-def _definition_contrast(claim, omission, title, body, quote):
-    before = claim[: omission.start()]
-    contrast = re.fullmatch(r"(.+)[,，;；](?:而|但)?([\w]{2,})", before)
-    if not contrast or not re.fullmatch(r"(?:它|此项|这一项)?[。.]?", claim[omission.end() :]):
+def _definition_contrast(claim, omission, title, body, quote, reference):
+    before = claim[: omission.start()].rstrip("，,；; ")
+    contrast = re.fullmatch(
+        r"(.+)[,，;；](?:而|但)?(\w{2,}?)(?:只(?:说明|列出|解释)了?(.+))?", before
+    )
+    if not contrast:
         return False
+    defined = set(_SYMBOL.findall(contrast[1]))
+    target = claim[omission.end() :].strip(" 。.")
+    if len(defined) != 1 or target not in {"它", "此项", "这一项", *defined}:
+        return False
+    if listed := contrast[3]:
+        names = re.split(r"\s*(?:和|与|及|、)\s*", listed.strip())
+        observed = [
+            match[1]
+            for part in re.split(r"[。；，,;\n]", body)
+            if (
+                match := re.fullmatch(
+                    r"\s*([A-Za-z_][A-Za-z_0-9]*)\s*(?:是|为|表示|指|即|[:：])\s*\S.*", part
+                )
+            )
+        ]
+        if (
+            set(names) & defined
+            or len(set(names)) != len(names)
+            or sorted(observed) != sorted(names)
+        ):
+            return False
     subject = contrast[2]
     if subject not in title:
         subject = subject.removesuffix("稿")
         if len(subject) < 2 or subject not in title:
             return False
     if _SCOPE_ID.search(claim) or _DOCUMENT_SUFFIX.search(claim) or _PAGE_NUMBER.search(claim):
+        return False
+    if subject in contrast[1] or not any(
+        word in contrast[1] and word not in title for word in reference
+    ):
         return False
     return _missing_definition(contrast[1], body, quote, body, verbatim=True)
 
@@ -935,3 +964,34 @@ def supporting_citations(
         return []
     used = {index for indices in by_claim.values() for index in indices}
     return [citation for i, citation in enumerate(citations) if i in used]
+
+
+# Match the entire request: a referent, its page, and optionally its exact wording.
+# Named texts, quoted terms or another task need the ordinary answer review.
+_PAGE_FOLLOWUP = re.compile(
+    r"(?:能否|能不能|能|可以|请问|请)?(?:帮我)?再?"
+    r"(?:(?:核实|核对|确认|查|告诉我|给出)(?:一下|下)?)?"
+    r"(?:刚才|刚刚|上轮|上一轮|上次)?(?:你)?(?:(?:引用|引述)的?)?"
+    r"(?:[这那](?:一)?(?:句话?|段话?|条))?(?:引句|原句|原话|引文|出处)?"
+    r"(?:是在|是|在|位于|出自|来自|的)?(?:哪一?页|第?几页|页码)(?:吗|呢)?"
+    r"(?:[？?。，,；;]?\s*(?:并|和|及|也)?(?:请)?(?:再)?"
+    r"(?:附上?|带上|给出|提供|引用|列出)?(?P<quote>原句|原话|引句))?[？?。！!]?"
+)
+
+
+def page_followup(current: str) -> Literal["page", "quote"] | None:
+    """Only a location request can be answered entirely from citation metadata."""
+    if match := _PAGE_FOLLOWUP.fullmatch(current.strip()):
+        return "quote" if match["quote"] else "page"
+    return None
+
+
+def cited_page_reply(source: dict, *, quote: bool) -> str | None:
+    """Use the checked location and excerpt, never a page number from the draft."""
+    page = source.get("page")
+    if type(page) is not int or page < 1 or source.get("locator"):
+        return None
+    text = f"上轮引文出自第{page}页。"
+    if quote:
+        text += f"原句为“{source['quote']}”"
+    return text

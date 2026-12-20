@@ -62,6 +62,7 @@ from .chat_support import (
     SupportReview,
     answer_claims,
     check_missing_field,
+    cited_page_reply,
     claims_absence,
     claims_file_content,
     conflicts_with_scope,
@@ -69,6 +70,7 @@ from .chat_support import (
     matches_evidence,
     optional_comment,
     ordered_excerpt_list,
+    page_followup,
     postfix_supported,
     requested_page,
     supported_claims,
@@ -923,6 +925,42 @@ def _reviewed_passages(db, owner, source, page, shown) -> dict[str, str]:
     return contents
 
 
+def _previous_page(db, execution, packet, checked, *, quote):
+    """A pooled history quote may belong to an older turn. Require the immediate parent."""
+    from . import jobs
+
+    parent, visible = db.execute(
+        """SELECT parent, json_extract(context, '$.history_ids[#-1]')
+        FROM runtime_chat_context WHERE turn_id=?""",
+        (execution.tid,),
+    ).fetchone()
+    if not parent:
+        return None
+    if (
+        parent != visible
+        or not packet.get("history")
+        or not packet["history"][-1].get("reply")
+        or len(checked.citations) != 1
+        or len(checked.sources) != 1
+        or checked.citations[0] not in packet.get("previous_quotes", ())
+    ):
+        return _gap(_UNSUPPORTED)
+    previous = json.loads(jobs.load(db, execution.pid, parent)["output"] or "{}")
+    if (
+        previous.get("text") != packet["history"][-1]["reply"]
+        or previous.get("sources") != checked.sources
+        or previous.get("external_sources")
+        or previous.get("file_sources")
+    ):
+        return _gap(_UNSUPPORTED)
+    text = cited_page_reply(checked.sources[0], quote=quote)
+    if not text:
+        return _gap(_UNSUPPORTED)
+    return Outcome(
+        reply=dict(text=text, citations=checked.citations, indices=[0], material_required=True)
+    )
+
+
 def _finish(
     execution: Execution,
     packet: dict,
@@ -1045,9 +1083,24 @@ def _finish(
                 db, execution.pid, execution.tid, execution.ports.model.route_id
             )
             checked = chat_evidence.verify_refs(db, pinned, draft["citations"], action="send")
+            if answer_policy == "review_citations" and checked.sources and checked.file_sources:
+                aligned = chat_evidence.align_comparison(packet, checked.citations, text)
+                if aligned != checked.citations:
+                    checked = chat_evidence.verify_refs(db, pinned, aligned, action="send")
+            in_window = chat_evidence.in_window(packet, checked.citations)
+            if (
+                in_window
+                and material_required
+                and not (receipt or unread or draft["partial"])
+                and standalone_question(goal, draft)
+                and (request := page_followup(goal["current"]))
+            ):
+                location = _previous_page(db, execution, packet, checked, quote=request == "quote")
+                if location:
+                    return location
         if material_required and not checked.sources:
             return source_gap("missing")
-        if not chat_evidence.in_window(packet, checked.citations):
+        if not in_window:
             return source_gap("outside_window")
     except Failure as exc:
         if exc.reason not in {"model_output_invalid", "uncited_answer"}:
@@ -1143,6 +1196,7 @@ def _finish(
             )
         )
     }
+    narrowed_page = False
     field_answered = False
     verified_pair = None
     all_cited = len({n for refs in supported.values() for n in refs}) == len(citations)
@@ -1153,17 +1207,23 @@ def _finish(
             s for s in checked.sources + checked.file_sources if s["citation_index"] in indices
         ]
         covered = _reviewed_sources(execution, reviewed, sources, page)
+        pages = {s["citation_index"]: s for s in checked.external_sources if s["kind"] == "page"}
         for i in sorted(scoped):
-            if (
-                levels == {0: "page"}
-                and any(j not in scoped for j in supported)
-                and claims_absence(claims[i])
-                and chat_web.complete_page_outline(
-                    checked.external_sources[0], packet, reviewed, claims[i]
+            # A summary supporting another sentence cannot attest to a whole page.
+            ids = supported[i]
+            if len(ids) == 1 and ids[0] in pages:
+                checked_page = chat_web.scoped_page_claim(
+                    pages[ids[0]],
+                    packet,
+                    reviewed,
+                    claims[i],
+                    allow_outline=len(citations) == 1 and any(j not in scoped for j in supported),
                 )
-            ):
-                # Scope the claim to the exact retrieved text, not the rest of the site.
-                claims[i] = "这段引文涵盖了该页可读取的全部正文。"
+                if not checked_page:
+                    del supported[i]
+                    continue
+                claims[i], narrowed = checked_page
+                narrowed_page |= narrowed
                 text = "\n".join(claims)
                 continue
             refs = [covered[n] for n in supported[i] if n in covered]
@@ -1231,13 +1291,13 @@ def _finish(
     limitation = _PARTIAL
     if web_gap:
         limitation = _WEB_NO_EVIDENCE
-    elif used_kinds == {"page"}:
+    elif "page" in used_kinds and used_kinds <= {"page", "summary"}:
         limitation = (
             "本次只读到部分正文，其余内容尚未核实。"
             if any(
                 not chat_web.whole_page(s, packet, reviewed)
                 for s in checked.external_sources
-                if s["citation_index"] in used
+                if s["kind"] == "page" and s["citation_index"] in used
             )
             else _WEB_PAGE_PARTIAL
         )
@@ -1258,7 +1318,7 @@ def _finish(
         field_answered = True
     else:
         verified_pair = None
-    review_gap = review.partial and not verified_pair
+    review_gap = narrowed_page or (review.partial and not verified_pair)
     if removed:
         review_gap |= len(used) != len(citations) or not (
             review.retained_answer(supported)
@@ -1352,24 +1412,21 @@ class NativeWindow:
 
 
 def exhausted_search(window: NativeWindow) -> Outcome | None:
-    """A terminal empty search can leave a failed public lookup without a draft."""
+    """Only a public search and a verified failure can replace a generic stop."""
     packet = window.packet
     hits = list(chat_web.observations(packet))
     if (
         not packet["public_web"]
         or window.trimmed
         or len(hits) != 1
-        or window.snapshot.get("declined")
+        or window.snapshot.get("needs_input")
+        or window.snapshot.get("declined") != {}
         or not standalone_question(window.snapshot, {})
         or any(
             packet.get(k) for k in ("missing", "passages", "attachments", "external_conversation")
         )
-        or any(
-            item["tool"] not in {"search_web_summaries", "web_fetch"}
-            or (item["tool"] == "web_fetch" and item["status"] != "unavailable")
-            or (item["status"] == "found" and not item["complete"])
-            for item in packet["tool_results"]
-        )
+        or any(item.get("reason") != "duplicate_read" for item in window.permitted_feedback)
+        or not chat_web.only_public_lookup(packet, window.host.prior)
     ):
         return None
     hit = hits[0]

@@ -511,18 +511,68 @@ def whole_page(source, packet, reviewed) -> bool:
     )
 
 
-def complete_page_outline(source, packet, reviewed, claim: str) -> bool:
-    """Only a whole-page quote can exhaust the remainder of that particular page."""
-    return (
-        whole_page(source, packet, reviewed)
-        and hashlib.sha256(source["quote"].encode()).hexdigest() == source["version"]
-        and bool(
-            re.search(
-                r"其余|其他|其它|别的|更多|另外|\b(?:other|additional|further)\b", claim, re.I
-            )
+def _paired_page_field(prompt: str, claim: str, quote: str) -> str | None:
+    """Bind a reported gap to one explicitly requested field and a complete quoted fact."""
+
+    def plain(text):
+        # Quotation marks may enclose only part of the copied fact.
+        return re.sub(r'[“「"]([^”」"]+)[”」"]', r"\1", text).rstrip("。.")
+
+    fact = plain(quote)
+    if not fact:
+        return None
+    before, found, after = plain(claim).partition(fact)
+    if not found:
+        return None
+    before = re.sub(
+        r"(?:据|根据)?(?:原文|网页|页面|正文)(?:记载|写道|显示)?[，,：:]\s*$", "", before
+    )
+    # The gap may precede or follow the quote. Nothing else may be discarded.
+    rest = [part.strip(" ，,；;") for part in (before, after) if part.strip(" ，,；;")]
+    if len(rest) != 1:
+        return None
+    gap = re.fullmatch(
+        r"(?:该|本)?(?:(?:原文|网页|页面)(?:正文)?|正文|页)[中里]?"
+        r"(?:没有|未)(?:注明|给出|列出|提到|标明|说明)([\u4e00-\u9fff]{2,16})",
+        rest[0],
+    )
+    if not gap:
+        return None
+    field = gap[1]
+    # A shorter form of the field label in the source may contain a value.
+    if field not in prompt or any(field[i : i + 2] in quote for i in range(len(field) - 1)):
+        return None
+    return field
+
+
+def scoped_page_claim(
+    source, packet, reviewed, claim: str, *, allow_outline: bool
+) -> tuple[str, bool] | None:
+    """Return publishable page text and whether we dropped unverified wording."""
+    quote = source["quote"]
+    if not whole_page(source, packet, reviewed) or (
+        hashlib.sha256(quote.encode()).hexdigest() != source["version"]
+    ):
+        return None
+    if not claims_absence(claim):
+        # A scope flag can apply to a direct quotation. It proves nothing about
+        # the surrounding interpretation, even when a reviewer approved both.
+        if quote not in claim:
+            return None
+        if claim == quote:
+            return quote, False
+        return f"网页正文写道「{quote}」", True
+    if field := _paired_page_field(packet["prompt"], claim, quote):
+        return f"该页可读取的完整正文为「{quote}」\n仅凭该页正文无法核实{field}。", False
+    if (
+        allow_outline
+        and re.search(
+            r"其余|其他|其它|别的|更多|另外|\b(?:other|additional|further)\b", claim, re.I
         )
         and not re.search(r"网站|全网|所有|其他页|[，,；;]|\d", claim)
-    )
+    ):
+        return "这段引文涵盖了该页可读取的全部正文。", False
+    return None
 
 
 _PENDING_FIELD = re.compile(
@@ -551,6 +601,38 @@ def _pending_notice(prompt, source, prior):
         and quote.count(notice["field"]) == 1
         and hashlib.sha256(quote.encode()).hexdigest() == source["version"]
     )
+
+
+def only_public_lookup(packet, prior) -> bool:
+    """Allow one initial public-terms confirmation, never another interaction or action."""
+    results = packet["tool_results"]
+    # A confirmed search phrase does not settle a separate file request.
+    if len(results) != len(prior) or _FILE.search(packet["prompt"]):
+        return False
+    term = None
+    for index, (row, bound) in enumerate(zip(results, prior, strict=True)):
+        if row["slot"] != bound.slot or row["tool"] != bound.tool:
+            return False
+        if bound.tool == "ask_user" and index == 0:
+            answers = row["data"].get("answers", ())
+            if (
+                row["status"] != "ok"
+                or not row["complete"]
+                or row["data"].get("questions") != [_PUBLIC_QUESTION]
+                or len(answers) != 1
+                or answers[0]["question_id"] != _PUBLIC_QUESTION["question_id"]
+                or not (term := answers[0].get("text"))
+            ):
+                return False
+        elif bound.tool == "search_web_summaries":
+            if row["status"] == "found":
+                if not row["complete"] or (term and bound.arguments["query"] != term):
+                    return False
+            elif row["status"] not in {"empty", "unavailable"}:
+                return False
+        elif bound.tool != "web_fetch" or row["status"] != "unavailable":
+            return False
+    return True
 
 
 def failed_page_notice(packet, prior, *, web_id, quote) -> str | None:

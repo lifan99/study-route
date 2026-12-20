@@ -9,7 +9,7 @@ import pytest
 from chat_activity_client import chat_client, prepare_chat
 from native_chat import NativeScript
 from test_activity_runs import observed, submit
-from test_agent_loop import call, output
+from test_agent_loop import answer, call, output
 from test_chat_read_tools import request_tool
 from test_chat_tool_planning import ModelScript
 from test_chat_web_sources import spec
@@ -514,6 +514,71 @@ def test_exhausted_web_search_reports_only_a_verified_failed_read(tmp_path, case
             assert summary not in reply["text"] and "未能读取网页正文" not in reply["text"]
 
 
+@pytest.mark.parametrize(
+    "case", ["confirmed", "unrelated_question", "different_terms", "attachment", "pending_write"]
+)
+def test_public_terms_then_duplicate_fetch_keeps_only_confirmed_summary(tmp_path, case):
+    base, _ = prepare_chat(tmp_path)
+    query, summary = "石浦工坊周末开放时间", "请查看周末的单独安排。"
+    term = "其他场馆" if case == "different_terms" else query
+    first = call("denied", "search_web_summaries", query="石浦工坊 周末 开放时间")
+    if case == "unrelated_question":
+        # A model-chosen question ID does not make an ordinary response a public grant.
+        first = call(
+            "other", "ask_user", questions=[dict(question_id="public_terms", text="有其他要求吗？")]
+        )
+    script = NativeScript(
+        [
+            first,
+            call("query", "search_web_summaries", query=query),
+            call("read", "web_fetch", link_id="web-1"),
+            answer(dict(kind="insufficient")),
+            call("duplicate", "web_fetch", link_id="web-1"),
+        ]
+    )
+    transport = Fake(wf.Response(503, {}, b""))
+    searches = []
+
+    def search(q):
+        searches.append(q)
+        return [dict(title="石浦工坊时间表", text=summary, url=OFFICIAL)]
+
+    with chat_client(
+        tmp_path,
+        base,
+        script=script,
+        web=search,
+        chat_web_transport=transport,
+        private=case == "attachment",
+    ) as client:
+        mode(client, "public")
+        suffix = "，并将结果保存为《安排.md》" if case == "pending_write" else ""
+        request = spec("repeat", f"帮我上网查找{query}{suffix}。")
+        if case == "attachment":
+            upload = client.post(
+                base + "/attachments?session_id=private-chat",
+                files={"file": ("notes.txt", b"Private notes.")},
+            )
+            request["attachment_ids"] = [upload.raise_for_status().json()["id"]]
+        run = submit(client, base, request)
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert not searches and not transport.sent
+        client.post(
+            run + "/tool-response", json=reply(card, "public_terms", (), term)
+        ).raise_for_status()
+        result = observed(client, run, "completed")
+        assert len(script.requests) == 5 and searches == [query]
+        assert transport.sent == [(OFFICIAL, IP)]
+        response = output(client, run)
+        if case == "confirmed":
+            assert "未能读取网页正文" in response["text"] and "无法核实" in response["text"]
+            assert result["reason"] == "missing_evidence" and summary in response["text"]
+            (ref,) = response["external_sources"]
+            assert (ref["url"], ref["kind"], ref["quote"]) == (OFFICIAL, "summary", summary)
+        else:
+            assert summary not in response["text"] and not response.get("external_sources")
+
+
 def test_timeout_or_missing_body_does_not_upgrade_summary(tmp_path):
     base, _ = prepare_chat(tmp_path)
     transport = Fake(TimeoutError())
@@ -815,6 +880,219 @@ def test_only_a_complete_reviewed_page_can_establish_no_further_items(tmp_path, 
             assert "未列出其余" not in reply["text"]
         if variant == "truncated":
             assert ref["truncated"] and "部分正文" in reply["text"]
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "recorded",
+        "summary_first",
+        "literal",
+        "review_gap",
+        "wrong_index",
+        "joint_claim",
+        "truncated",
+        "partial_quote",
+        "other_time",
+        "contradicted",
+        "extra_claim",
+    ],
+)
+def test_scoped_web_quote_is_checked_per_claim_not_per_answer(tmp_path, variant):
+    url, _ = prepare_chat(tmp_path)
+    topic = "Northbay 研讨会日程"
+    title = "Northbay 研讨会"
+    summary = "日程已更新。"
+    quote = "首场圆桌为 10:35 的图像检索。"
+    page_text = quote
+    if variant == "partial_quote":
+        page_text += "本场活动已取消。"
+    if variant == "truncated":
+        page_text += "x" * 6100
+    transport = Fake(page(page_text.encode(), "text/plain; charset=utf-8"))
+    page_index = int(variant == "summary_first")
+    queries = []
+
+    def search(query):
+        queries.append(query)
+        return [dict(title=title, text=summary, url=OFFICIAL)]
+
+    def plan(packet, _):
+        if not packet["tool_results"]:
+            return web(topic)
+        if len(packet["tool_results"]) == 1:
+            return request_tool("web_fetch", link_id="web-1")
+
+    statement = "；打开正文后，只能确认「" + quote + "」"
+    if variant in {"literal", "review_gap"}:
+        statement = quote
+    if variant == "other_time":
+        statement = statement.replace("10:35", "12:20")
+    if variant == "extra_claim":
+        statement = "；所有活动免费入场，页面原文为「" + quote + "」"
+    claims = [
+        f"按公开搜索词「{topic}」检索，命中的来源为 docs.example.org 的页面《{title}》。",
+        f"检索摘要显示该页面「{summary}」",
+        statement,
+    ]
+    if variant not in {"extra_claim", "literal", "review_gap"}:
+        claims.append("页面未给出其他场次或完整日程表，因此无法提供完整日程。")
+
+    def draft(packet):
+        refs = [dict(web_id="page-2", quote=quote), dict(web_id="web-1", quote=summary)]
+        return dict(text="".join(claims), citations=refs[::-1] if page_index else refs)
+
+    def verify(packet):
+        assert packet["claims"] == claims
+        assert packet["citation_kinds"][page_index] == "page"
+        refs = [page_index]
+        if variant == "wrong_index":
+            refs = [1 - page_index]
+        if variant == "joint_claim":
+            refs = [0, 1]
+        checks = [dict(claim=i, verdict="supported", sources=[1 - page_index]) for i in (0, 1)]
+        checks.append(
+            dict(
+                claim=2,
+                verdict="contradicted" if variant == "contradicted" else "supported",
+                sources=refs,
+                requires_full_scope=True,
+            )
+        )
+        if len(claims) == 4:
+            checks.append(
+                dict(claim=3, verdict="supported", sources=[0, 1], requires_full_scope=True)
+            )
+        return dict(
+            answers_question=True, partial=variant not in {"extra_claim", "literal"}, checks=checks
+        )
+
+    script = ModelScript(plan, answer=draft, verify=verify)
+    with chat_client(
+        tmp_path, url, script=script, web=search, chat_web_transport=transport
+    ) as client:
+        mode(client, "public")
+        run = submit(client, url, spec("scoped", f"公开搜索词：{topic}，标明出处。"))
+        state = observed(client, run, "completed")
+        reply = (
+            client.get(run.replace("/runs/activity/", "/activities/"))
+            .raise_for_status()
+            .json()["output"]
+        )
+        assert queries == [topic] and transport.sent == [(OFFICIAL, IP)]
+        assert script.stages.count("verify") == 1
+        assert state.get("reason") == (None if variant == "literal" else "partial")
+        assert summary in reply["text"]
+        assert all(word not in reply["text"] for word in ("未给出其他", "12:20", "免费"))
+        refs = reply["external_sources"]
+        if variant in {"recorded", "summary_first", "extra_claim", "literal", "review_gap"}:
+            assert quote in reply["text"]
+            assert ("尚未核实" in reply["text"]) == (variant != "literal")
+            assert len(refs) == 2 and refs[1 - page_index]["kind"] == "summary"
+            source = refs[page_index]
+            assert (source["kind"], source["quote"], source["url"]) == ("page", quote, OFFICIAL)
+            assert not source["truncated"] and source["citation_index"] == page_index
+        else:
+            assert "10:35" not in reply["text"]
+            assert [ref["kind"] for ref in refs] == ["summary"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "recorded",
+        "other_field",
+        "library",
+        "library_listed",
+        "listed",
+        "explicit",
+        "extra_assertion",
+        "truncated",
+        "wrong_time",
+        "other_request",
+        "review_gap",
+    ],
+)
+def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
+    url, _ = prepare_chat(tmp_path)
+    topic = "Northbay 研讨会日程"
+    field = "主讲人姓名" if case == "other_field" else "会场房间号"
+    prompt = f"公开搜索词：{topic}，请查原文告诉我首场圆桌的时间和{field}，注明依据。"
+    quote = "首场圆桌为 10:35 的图像检索。"
+    library = case in {"library", "library_listed"}
+    if library:
+        topic = "青石图书馆借阅规则"
+        field = "预约方式"
+        prompt = f"请公开搜索{topic}，网页写明预约方式吗？也请告诉我借阅上限。"
+        quote = "纸质图书最多可借 8 本。"
+    if case == "explicit":
+        quote = "首场圆桌为 10:35 的图像检索，房间号为 B402。"
+    body = quote
+    if case == "library_listed":
+        body += "预约方式为手机预约。"
+    if case == "listed":
+        body += "会场房间号为 B402。"
+    if case == "truncated":
+        body += "x" * 6100
+    transport = Fake(page(body.encode(), "text/plain; charset=utf-8"))
+    queries = []
+    steps = iter([web(topic), web(topic), request_tool("web_fetch", link_id="web-1"), None])
+
+    def search(query):
+        queries.append(query)
+        return [dict(title=topic, text="页面已更新。", url=OFFICIAL)]
+
+    def draft(packet):
+        fact = quote.rstrip("。").replace("图像检索", "“图像检索”")
+        if case == "wrong_time":
+            fact = fact.replace("10:35", "13:30")
+        missing = "报名方式" if case == "other_request" else field
+        gap = "原文正文未注明" + missing
+        if case == "extra_assertion":
+            gap = "所有活动免费，" + gap
+        return dict(
+            text=f"本页未列出{field}，{fact}。" if library else f"原文记载，{fact}；{gap}。",
+            citations=[dict(web_id="page-2", quote=quote)],
+        )
+
+    def verify(packet):
+        assert len(packet["claims"]) == 1
+        return dict(
+            answers_question=True,
+            partial=case == "review_gap",
+            checks=[dict(claim=0, verdict="supported", sources=[0], requires_full_scope=True)],
+            answer_basis=[0],
+        )
+
+    script = ModelScript(lambda *_: next(steps), answer=draft, verify=verify)
+    with chat_client(
+        tmp_path, url, script=script, web=search, chat_web_transport=transport
+    ) as client:
+        mode(client, "public")
+        run = submit(client, url, spec("paired", prompt))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert not queries
+        client.post(
+            run + "/tool-response", json=reply(card, "public_terms", (), topic)
+        ).raise_for_status()
+        state = observed(client, run, "completed")
+        output = (
+            client.get(run.replace("/runs/activity/", "/activities/"))
+            .raise_for_status()
+            .json()["output"]
+        )
+        assert queries == [topic] and transport.sent == [(OFFICIAL, IP)]
+        assert script.stages.count("verify") == 1
+        assert "13:30" not in output["text"] and "报名方式" not in output["text"]
+        if case in {"recorded", "other_field", "review_gap", "library"}:
+            assert state.get("reason") == ("partial" if case == "review_gap" else None)
+            assert quote in output["text"] and field in output["text"]
+            assert "正文" in output["text"] and "无法核实" in output["text"]
+            (ref,) = output["external_sources"]
+            assert (ref["kind"], ref["quote"], ref["url"]) == ("page", quote, OFFICIAL)
+        else:
+            assert state.get("reason") == "unverified_evidence"
+            assert field not in output["text"] and not output.get("external_sources")
 
 
 @pytest.mark.parametrize("pending", [False, True])

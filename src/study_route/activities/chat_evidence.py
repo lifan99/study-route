@@ -1,6 +1,7 @@
 """Rebuild typed sources from this turn's immutable evidence and actual model inputs."""
 
 import json
+import re
 from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -96,6 +97,56 @@ def in_window(packet: dict, citations: list[dict]) -> bool:
         ):
             return False
     return True
+
+
+def align_comparison(packet: dict, citations: list[dict], text: str) -> list[dict]:
+    """Complete an excerpt only where the next line already appears on both sides.
+
+    This runs before review. The caller reopens the extended citation and the
+    reviewer sees its exact bytes. Never search for another file or occurrence.
+    """
+    if len(citations) != 2 or not re.search(
+        r"比对|对比|对照|比较|核对|核查|校对|相比|跟.+比", packet.get("current", "")
+    ):
+        return citations
+    file = next((c for c in citations if "file_id" in c), None)
+    source = next((c for c in citations if "passage_id" in c), None)
+    if not file or not source or not in_window(packet, citations):
+        return citations
+    first = file["quote"]
+    for item in packet["tool_results"]:
+        row = item["data"]
+        if row.get("kind") != "file" or (row["file_id"], row["version"]) != (
+            file["file_id"],
+            file["version"],
+        ):
+            continue
+        start = file["offset"] - row["offset"]
+        if start < 0 or not row["text"].startswith(first, start):
+            continue
+        rest = row["text"][start + len(first) :]
+        if not rest.startswith("\n"):
+            continue
+        extra, newline, _ = rest[1:].partition("\n")
+        if not newline and (
+            row.get("next_offset") is not None or not item.get("complete") or item.get("truncated")
+        ):
+            continue
+        boundary = r"(?=$|[。；，！？,;!?\s\[”」]|\.(?!\d))"
+        full = first + "\n" + extra
+        if (
+            not extra.rstrip("。.")
+            or len(full) > 1600
+            or extra != extra.strip()
+            or not re.search(re.escape(extra.rstrip("。.")) + boundary, text)
+        ):
+            continue
+        if not re.search(
+            re.escape(first) + r"[。.\n\s]*" + re.escape(extra) + boundary, source["quote"]
+        ):
+            continue
+        return [c | {"quote": full} if c is file else c for c in citations]
+    return citations
 
 
 def verify_refs(
