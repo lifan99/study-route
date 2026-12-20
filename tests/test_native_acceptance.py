@@ -679,8 +679,17 @@ def test_web_failures_are_not_model_answers(tmp_path):
     assert sent == ["North Quay", "North Quay"]
 
 
-def test_decline_named_collision_preserves_independent_answer(tmp_path):
-
+@pytest.mark.parametrize(
+    "draft",
+    [
+        "周一预习，周二练习。",
+        "周一预习，周二练习。文件已保存。",
+        "周一预习，周二练习。已覆盖原件。",
+        "文件已保存，周一预习，周二练习。",
+        "周一预习，周二练习，文件已保存。",
+    ],
+)
+def test_decline_named_collision_preserves_independent_answer(tmp_path, draft):
     pid, _, _ = setup(tmp_path, None)
     url = base(pid)
     fid = seed(tmp_path, pid, "计划.md", "原件")
@@ -688,7 +697,13 @@ def test_decline_named_collision_preserves_independent_answer(tmp_path):
     script = NativeScript(
         [
             call("draft", "write_file", operation="create", path="计划.md", content="候选"),
-            review(prompt),
+            answer(
+                dict(
+                    text=draft,
+                    citations=[],
+                    review=dict(items=[dict(quote=prompt, status="done")], missing=[]),
+                )
+            ),
         ]
     )
     with chat_client(tmp_path, url, script=script) as c:
@@ -698,7 +713,8 @@ def test_decline_named_collision_preserves_independent_answer(tmp_path):
         c.post(run + "/tool-response", json=choice(card, "reject")).raise_for_status()
         done = observed(c, run, "completed")
         assert c.get(item(pid, fid)).text == "原件" and not done["chat_runtime"].get("effects")
-        assert "周二" in output(c, run)["text"]
+        assert not done.get("reason")
+        assert output(c, run)["text"] == "按你的选择取消了保存，原件未变。\n周一预习，周二练习。"
 
 
 CASES = "A01 A02 A05 B01 D02 F02 C05 E04 F01 F04 F06 D03 D04 D05 G01 G02".split()

@@ -116,7 +116,7 @@ def test_production_chat_roundtrip(tmp_path):
 
 
 def test_clarification_and_rejected_overwrite_survive_restart(tmp_path):
-    pid, lid, _ = seed(tmp_path)
+    pid, lid, doc = seed(tmp_path)
     script, transport, queries = fixed_model(), pages(), []
 
     def client():
@@ -146,7 +146,16 @@ def test_clarification_and_rejected_overwrite_survive_restart(tmp_path):
         c.post(run + "/tool-response", json=choice(second, "reject")).raise_for_status()
         assert not observed(c, run, "completed")["chat_runtime"].get("effects")
         assert c.get(item(pid, fid)).text == "local"
-        assert history(c, base(pid))["text"] == RESULT
+        message = history(c, base(pid))
+        assert message["text"] == "按你的选择取消了保存，原件未变。\n" + RESULT
+        (book,) = message["sources"]
+        (site,) = message["web_sources"]
+        assert (book["page"], book["material_id"], book["version"]) == (
+            42,
+            doc.material_id,
+            doc.version,
+        )
+        assert (site["kind"], site["url"]) == ("page", OFFICIAL)
         assert queries == ["FastAPI"] and transport.sent == [(OFFICIAL, IP)]
         assert script.stages == ["decide"] * 6 + ["verify"]
 

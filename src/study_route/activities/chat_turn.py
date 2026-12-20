@@ -985,10 +985,17 @@ def _finish(
             return source_gap("missing")
         if draft["citations"]:
             return source_gap("invalid")
-        text = draft["text"] + ("\n" + _WEB_NO_EVIDENCE if web_gap else "")
-        return Outcome(
-            reply={"kind": "general", "text": text, "citations": []},
-            completion_reason="partial" if web_gap else None,
+        return delivery_outcome(
+            reviewed_answer(
+                goal,
+                draft,
+                draft["text"],
+                absence_verified=False,
+                review_gap=web_gap,
+                limitation=_WEB_NO_EVIDENCE if web_gap else _PARTIAL,
+                receipt=receipt,
+                unread=_UNREAD if unread else None,
+            )
         )
 
     # Normalize quotes against the same visible text that the model saw. Publication
@@ -1238,11 +1245,34 @@ class NativeWindow:
         )
 
 
+# Following a refusal, only the host may report the result of the file operation.
+# Keep independent prose, including a plan the user chose not to save.
+_FILE_REPORT = re.compile(
+    r"(?:已|未|没|取消|拒绝|无法|成功)[^。！？\n]{0,16}(?:另存|保存|覆盖|写入|追加|创建|新建)"
+    r"|(?:另存|保存|覆盖|写入|追加|创建|新建)(?:成功|完成|失败|了)"
+    r"|(?:原件|原文件)(?:未变|没变|不变)|\b(?:saved|overwritten|written)\b",
+    re.I,
+)
+
+
 def _content_only(draft, target, *, declined=False):
-    """Remove only literal acknowledgements of the host-verified operation."""
+    """Let the verified receipt speak for the operation, preserving independent content."""
     if not (target or declined) or draft.get("kind") != "answer":
         return draft
     text = draft["text"]
+    if declined:
+        claims = answer_claims(text, join_items=True)
+        retained = []
+        for claim in claims:
+            clauses = re.split(r"(?<=[，,；;])", claim)
+            body = "".join(c for c in clauses if not _FILE_REPORT.search(c)).strip()
+            if body.endswith(("，", ",", "；", ";")):
+                body = body[:-1] + "。"
+            if body:
+                retained.append(body)
+        if not retained:
+            return {"kind": "insufficient"}
+        return draft if retained == claims else draft | {"text": "\n".join(retained)}
     # Other filenames, qualifiers and additional claims still require verification.
     phrases = ["文件已保存", "已保存"]
     if target:
@@ -1987,8 +2017,10 @@ class NativeHost:
     def finish(self, window, draft, step, *, unread=False):
         saved = window.saved_target
         refusal = declined_delivery(window.snapshot, window.facts)
-        # Declining a save settles the write, not an independent cited answer.
-        if refusal and not draft.get("citations"):
+        # A refusal settles only the save. Both ordinary prose and cited
+        # answers still go through the normal publication checks.
+        body = _content_only(draft, saved, declined=bool(refusal))
+        if refusal and body["kind"] == "insufficient":
             return replace(
                 delivery_outcome(refusal), answer_step=step, declined=window.snapshot["declined"]
             )
@@ -1999,7 +2031,7 @@ class NativeHost:
                 output_cap=self.frozen["stage_output_cap"],
                 reasoning_effort=self.frozen.get("reasoning_effort"),
                 answer_policy=self.frozen["answer_policy"],
-                draft=_content_only(draft, saved, declined=bool(refusal)),
+                draft=body,
                 parent=step,
                 goal=window.snapshot,
                 receipt=Delivery("文件已保存。") if saved else refusal,
