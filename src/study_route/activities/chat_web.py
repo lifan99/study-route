@@ -532,16 +532,27 @@ def _page_field_notice(prompt: str, claim: str, quote: str, *, allow_separate: b
     rest = [part.strip(" ，,；;") for part in (before, after) if part.strip(" ，,；;")]
     if len(rest) != 1:
         return None
-    gap = re.fullmatch(
-        r"(?:该|本)?(?:(?:原文|网页|页面)(?:正文)?|正文|页)[中里]?"
-        r"(?:没有|未)(?:注明|给出|列出|提到|标明|说明|提供)([\u4e00-\u9fff]{2,16})",
+    # The supported citation binds the page. Recover only the requested field
+    # from the predicate, even when the subject is implicit.
+    gap = re.search(
+        r"(?:没有|未)(?:注明|给出|列出|提到|标明|说明|提供)([\u4e00-\u9fff]{2,16})$",
         rest[0],
     )
     if not gap:
         return None
+    # An explicit subject must refer directly to this text. Never strip an
+    # extra assertion, a negation or a switch to a different source.
+    subject = rest[0][: gap.start()]
+    if subject and not re.fullmatch(
+        r"(?:[该本这]|所(?:查阅?|读(?:取)?|见|引用|访问)的?)?"
+        r"(?:(?:原文|网页|页面)(?:正文)?|正文|页)[中里]?",
+        subject,
+    ):
+        return None
     field = gap[1]
     # A shorter form of the field label in the source may contain a value.
-    if field not in prompt or any(field[i : i + 2] in quote for i in range(len(field) - 1)):
+    body = re.sub(r"\s+", "", quote)
+    if field not in prompt or any(field[i : i + 2] in body for i in range(len(field) - 1)):
         return None
     limitation = f"仅凭该页正文无法核实{field}。"
     return f"该页可读取的完整正文为「{quote}」\n{limitation}" if found else limitation

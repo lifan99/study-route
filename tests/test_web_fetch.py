@@ -1006,6 +1006,13 @@ def test_scoped_web_quote_is_checked_per_claim_not_per_answer(tmp_path, variant)
         "library_listed",
         "separate",
         "separate_library",
+        "separate_scoped",
+        "separate_no_subject",
+        "separate_negation",
+        "separate_extra",
+        "separate_other_source",
+        "separate_counter",
+        "separate_unknown",
         "separate_listed",
         "separate_truncated",
         "separate_other_field",
@@ -1025,12 +1032,14 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
     prompt = f"公开搜索词：{topic}，请查原文告诉我首场圆桌的时间和{field}，注明依据。"
     quote = "首场圆桌为 10:35 的图像检索。"
     separate = case.startswith("separate")
-    library = case in {"library", "library_listed", "separate_library"}
+    library = case in {"library", "library_listed", "separate_library", "separate_no_subject"}
     if library:
         topic = "青石图书馆借阅规则"
         field = "预约方式"
         prompt = f"请公开搜索{topic}，网页写明预约方式吗？也请告诉我借阅上限。"
         quote = "纸质图书最多可借 8 本。"
+    if case == "separate_counter":
+        quote += "房 间 号为 B402。"
     if case == "explicit":
         quote = "首场圆桌为 10:35 的图像检索，房间号为 B402。"
     body = quote
@@ -1058,7 +1067,23 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
             )
             if case == "separate_other_field":
                 text = text.replace("会场房间号", "报名方式")
-            return dict(text=text, partial=True, citations=[dict(web_id="page-2", quote=quote)])
+            if case == "separate_no_subject":
+                text = text.replace("本页未列出", "未提到")
+            gap = {
+                "separate_scoped": "所查原文未注明会场房间号。",
+                "separate_counter": "原文未注明会场房间号。",
+                "separate_unknown": "所查原文未注明会场房间号。",
+                "separate_negation": "所查原文并非未注明会场房间号。",
+                "separate_extra": "免费且所查原文未注明会场房间号。",
+                "separate_other_source": "所查另一页原文未注明会场房间号。",
+            }.get(case)
+            if gap:
+                text = "原文写明的首场圆桌时间是 10:35。" + gap
+            return dict(
+                text=text,
+                partial=not gap,
+                citations=[dict(web_id="page-2", quote=quote)],
+            )
         fact = quote.rstrip("。").replace("图像检索", "“图像检索”")
         if case == "wrong_time":
             fact = fact.replace("10:35", "13:30")
@@ -1080,7 +1105,7 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
                 checks=[
                     dict(
                         claim=i,
-                        verdict="supported",
+                        verdict="unknown" if case == "separate_unknown" and i else "supported",
                         sources=[0],
                         requires_full_scope=i == int(not library),
                     )
@@ -1117,11 +1142,12 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
         assert script.stages.count("verify") == 1
         assert "13:30" not in output["text"] and "报名方式" not in output["text"]
         if separate:
-            assert state.get("reason") == "partial"
+            assert state.get("reason") == (None if case == "separate_scoped" else "partial")
             assert ("8 本" if library else "10:35") in output["text"]
             assert [ref["quote"] for ref in output["external_sources"]] == [quote]
-            if case in {"separate", "separate_library"}:
-                assert field in output["text"] and "仅凭该页正文无法核实" in output["text"]
+            if case in {"separate", "separate_library", "separate_scoped", "separate_no_subject"}:
+                assert f"仅凭该页正文无法核实{field}" in output["text"]
+                assert "未注明" not in output["text"]
             else:
                 assert field not in output["text"]
             return

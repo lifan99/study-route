@@ -579,6 +579,105 @@ def extra_source_note(claim: str, current: str, name: str) -> bool:
     return not any(word in request.casefold() for word in words)
 
 
+def supplied_notes(current: str) -> str | None:
+    request, _, copy = current.partition("\n")
+    lines = current.splitlines()
+    mark = next(
+        (
+            i
+            for i, s in enumerate(lines[:2])
+            if re.search(r"原件[^。，；\n]*全文", s) and not re.search("节选|部分|片段", s)
+        ),
+        None,
+    )
+    if mark is None or not copy or len(lines) < mark + 3:
+        return None
+    title = lines[mark + 1].strip("# \t")
+    if (
+        not title
+        or not re.search(r"(?:^|[\s《“]|请把|工作区的)" + re.escape(title) + r"(?=\.)", request)
+        or len(_DOCUMENT_SUFFIX.findall(request)) != 1
+    ):
+        return None
+    return "\n".join(lines[mark + 1 :])
+
+
+def quoted_terms(current, source, claim, *, existing):
+    """Report only exact text shared by a supplied copy and its one cited glossary.
+
+    Whole-document silence is never inferred. Even a claim the reviewer
+    did not understand is replaced only by a direct transcription of both texts.
+    """
+    body = supplied_notes(current)
+    question = current.partition("\n")[0]
+    title = source["name"].rsplit(".", 1)[0]
+    if (
+        not body
+        or not title
+        or title not in question
+        or not re.search("公式|算式|表达式", question)
+        or not re.search("符号|变量|参数", question)
+        or not re.search("比对|对照|核对|比较|核查|对比", question)
+        or len(re.findall("[?？]", question)) > 1
+        or re.search("此外|还要|另外|还请|以及|全文|整本", question.split("。")[0])
+        or _PAGE_NUMBER.search(question + claim)
+    ):
+        return None
+    quote = source["quote"]
+    lines = [
+        line
+        for line in body.splitlines()
+        if line in quote
+        and re.fullmatch(r"[A-Za-z_0-9 \t+*/=.^()×÷−-]+", line)
+        and re.search(r"[+*/=^×÷−-]", line)
+    ]
+    if len(lines) != 1 or quote.count(lines[0]) != 1:
+        return None
+    (expression,) = lines
+    operands = set(_SYMBOL.findall(expression))
+    names = list(dict.fromkeys(_SYMBOL.findall(claim)))
+    if not names or not set(names) <= operands:
+        return None
+    if existing:
+        # Only a plain assertion that the definitions are present. A value,
+        # attribution to a third party or a contradiction requires review.
+        match = re.fullmatch(
+            r"(\w{2,}?)(?:已|已经)(?:说明|解释|列出|定义)了?([A-Za-z_0-9 \t和与及、]+)[。.]?", claim
+        )
+        if (
+            not match
+            or match[1].removesuffix("稿") not in body.splitlines()[0]
+            or re.split(r"\s*(?:和|与|及|、)\s*", match[2].strip()) != names
+        ):
+            return None
+        shared = []
+        for name in names:
+            pattern = rf"{re.escape(name)}\s*(?:是|指|表示|为|即|[:：])\s*\S.+"
+
+            def entries(text, pattern=pattern):
+                return [
+                    part.strip()
+                    for part in re.split(r"[。；，,;\n]", text)
+                    if re.fullmatch(pattern, part.strip())
+                ]
+
+            found = entries(quote)
+            if (
+                len(found) != 1
+                or entries(body) != found
+                or len([line for line in body.splitlines() if name in _SYMBOL.findall(line)]) != 2
+            ):
+                return None
+            shared.append(found[0])
+        return "你提供的全文和引文都写明了" + "、".join(f"“{item}”" for item in shared) + "。"
+    if not re.search(r"(?:未|没有|没)(?:另行|单独)?(?:说明|给出|解释|注明)", claim):
+        return None
+    elsewhere = set(_SYMBOL.findall(quote.replace(expression, " ")))
+    if elsewhere.intersection(names) or any(name in _SYMBOL.findall(question) for name in names):
+        return None
+    return "在这段引文中，" + "、".join(names) + " 只出现在公式里。"
+
+
 def definition_delta(
     claim: str, current: str, sources: list[dict], *, cited: list[int], passage: str
 ) -> str | None:
@@ -587,7 +686,7 @@ def definition_delta(
     Compare a shared expression and its glossary. Publish only the witnessed
     difference, never the draft's additional conclusions about either document.
     """
-    request, _, copy = current.partition("\n")
+    request = current.partition("\n")[0]
     if not (
         re.search("公式|算式|表达式", request)
         and re.search("符号|变量|参数", request)
@@ -617,25 +716,9 @@ def definition_delta(
         label = "文件"
         quoted = "\n".join(f["quote"] for f in files)
     else:
-        lines = current.splitlines()
-        mark = next(
-            (
-                i
-                for i, s in enumerate(lines[:2])
-                if re.search(r"原件[^。，；\n]*全文", s) and not re.search("节选|部分|片段", s)
-            ),
-            None,
-        )
-        if mark is None or not copy or len(lines) < mark + 3:
+        if not (body := supplied_notes(current)):
             return None
-        title = lines[mark + 1].strip("# \t")
-        if (
-            not title
-            or not re.search(r"(?:^|[\s《“]|请把|工作区的)" + re.escape(title) + r"(?=\.)", request)
-            or len(_DOCUMENT_SUFFIX.findall(request)) != 1
-        ):
-            return None
-        body = quoted = "\n".join(lines[mark + 1 :])
+        quoted = body
         label = "你提供的全文"
     definitions = []
     for part in re.split(r"[。；，,;\n]", passage):
@@ -671,7 +754,7 @@ def definition_delta(
         or not any(lines[0] in s["quote"] for s in refs)
     ):
         return None
-    return f"{label}的公式中有 {symbol}，但缺少该符号的解释。对照原文：“{definition}”。"
+    return f"{label}中出现了 {symbol}，但缺少该符号的解释。原文写道“{definition}”。"
 
 
 def _definition_contrast(claim, omission, title, body, quote, reference):

@@ -282,3 +282,86 @@ def test_paired_locators_are_rechecked_before_the_reader_sees_them(tmp_path):
         assert result["file_sources"][0]["offset"] == notes.index(expr)
         assert result["sources"][0]["page"] == 2
         assert "第2页" in script.packets[-1]["claims"][0]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "operand",
+        "existing",
+        "other",
+        "extra",
+        "excerpt",
+        "outside",
+        "partial",
+        "only_goal",
+        "changed",
+    ],
+)
+def test_only_claims_within_a_quoted_expression_can_be_replaced_by_direct_facts(tmp_path, mode):
+    pid, lid, _ = setup_library(tmp_path)
+    expr = "P = F * v * n"
+    defs = "P 是功率，F 是力，v 是速度。"
+    quote = "关系式为 " + expr + "。" + defs
+    if mode == "outside":
+        quote += "另有 n 的解释。"
+    with closing(connect(tmp_path)) as db, db:
+        editions.put(db, tmp_path, lid, "基础手册.pdf", pdf_bytes("前言。", quote))
+    prompt = "请把动力笔记.md 的公式和符号解释跟基础手册逐项比对。少了什么？给出原话。"
+    if mode == "extra":
+        prompt += "另外手册有没有说明 n 的单位？"
+    if mode == "only_goal":
+        prompt = "请核实基础手册有没有提到 n 的单位。"
+    prompt += (
+        "\n以下是工作区原件"
+        + ("节选" if mode == "excerpt" else "全文")
+        + "。\n# 动力笔记\n"
+        + expr
+        + "\nP 是功率，v 是速度。"
+    )
+    if mode == "changed":
+        prompt = prompt.replace("v 是速度", "v 是体积")
+    steps = iter([request_tool("search_materials", query="功率"), None])
+    assertion = mode in {"existing", "changed", "other"}
+
+    def draft(packet):
+        other = "手册也没有说明 n 的含义。"
+        if assertion:
+            other = "笔记已说明 P 和 v。" if mode != "other" else "有人反驳了 P 和 v。"
+        return dict(
+            text="公式一致，漏了 F 的释义，F 是力。" + other,
+            citations=[
+                dict(
+                    passage_id=next(p["id"] for p in packet["passages"] if "功率" in p["text"]),
+                    quote=quote,
+                )
+            ],
+        )
+
+    def verify(packet):
+        return dict(
+            answers_question=True,
+            partial=mode == "partial",
+            answer_basis=[0] if assertion else [0, 1],
+            checks=[
+                dict(claim=0, verdict="supported", sources=[0]),
+                dict(
+                    claim=1,
+                    verdict="unknown" if assertion else "supported",
+                    sources=[] if assertion else [0],
+                    requires_full_scope=not assertion,
+                ),
+            ],
+        )
+
+    script = ModelScript(lambda *_: next(steps), answer=draft, verify=verify)
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("locate", prompt))
+        status = observed(client, run, "completed")
+        answer = output(client, run)
+        assert not answer["text"].endswith("手册也没有说明 n 的含义。")
+        assert (status.get("reason") is None) == (mode in ("operand", "existing")), answer
+        if mode == "operand":
+            assert "n" in answer["text"] and "引文" in answer["text"]
+        if mode == "existing":
+            assert "P 是功率" in answer["text"] and "v 是速度" in answer["text"]

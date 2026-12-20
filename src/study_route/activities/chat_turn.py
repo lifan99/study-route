@@ -75,7 +75,9 @@ from .chat_support import (
     ordered_excerpt_list,
     page_followup,
     postfix_supported,
+    quoted_terms,
     requested_page,
+    supplied_notes,
     supported_claims,
     supports_file_omission,
 )
@@ -866,12 +868,6 @@ def _reviewed_file(db, pinned, packet, source) -> str | None:
     return original if end == len(original) else None
 
 
-def _copied_document(current):
-    return re.search(r"原件[^。，；\n]*全文", current) and re.search(
-        "核对|对照|比对|对比|核查|比较", current
-    )
-
-
 def _reviewed_sources(
     execution, packet, sources, page, *, pinned_materials=None
 ) -> dict[int, dict]:
@@ -907,7 +903,7 @@ def _reviewed_sources(
                 packet["current"],
                 comparison=len(groups) > 1
                 or bool(files)
-                or bool(pinned_materials is not None and _copied_document(packet["current"])),
+                or bool(pinned_materials is not None and supplied_notes(packet["current"])),
             ):
                 continue
             if pinned_materials is not None:
@@ -1240,9 +1236,18 @@ def _finish(
     field_answered = False
     verified_pair = None
     all_cited = len({n for refs in supported.values() for n in refs}) == len(citations)
-    if scoped:
+    direct_comparison = (
+        reviewed
+        and len(checked.sources) == len(citations) == 1
+        and supplied_notes(reviewed["current"])
+        and all_cited
+        and any(c.verdict == "unknown" for c in review.checks)
+    )
+    if scoped or direct_comparison:
         page = requested_page(goal["current"])
         indices = {i for claim in scoped for i in supported[claim]}
+        if direct_comparison:
+            indices.add(0)
         sources = [
             s for s in checked.sources + checked.file_sources if s["citation_index"] in indices
         ]
@@ -1277,6 +1282,19 @@ def _finish(
                 ),
                 "",
             )
+            if len(checked.sources) == len(citations) == 1 and review.answer_basis:
+                for check in review.checks:
+                    i = check.claim
+                    existing = check.verdict == "unknown" and not check.sources
+                    if not (existing or i in scoped):
+                        continue
+                    if note := quoted_terms(
+                        reviewed["current"], checked.sources[0], claims[i], existing=existing
+                    ):
+                        claims[i] = note
+                        supported[i] = [0]
+                        scoped.discard(i)
+                        text = "\n".join(claims)
         for i in sorted(scoped):
             if (
                 comparative
