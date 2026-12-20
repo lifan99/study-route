@@ -99,6 +99,43 @@ def in_window(packet: dict, citations: list[dict]) -> bool:
     return True
 
 
+def normalize_file_quotes(packet: dict, citations: list[dict]) -> list[dict]:
+    """Correct a final draft's position only within an unambiguous, fully visible file.
+
+    This grants no access. Both review and publication must verify the corrected refs.
+    """
+    corrected = citations.copy()
+    for i, raw in enumerate(citations):
+        if "file_id" not in raw:
+            continue
+        try:
+            ref = FileCitation.model_validate(raw)
+        except ValidationError:
+            continue
+        if ref.model_dump() != raw:
+            continue
+        texts = [
+            data["text"]
+            for item in packet.get("tool_results", ())
+            if (data := item["data"]).get("kind") == "file"
+            and isinstance(data.get("text"), str)
+            and (data["file_id"], data["version"]) == (ref.file_id, ref.version)
+            and item.get("complete")
+            and not item.get("truncated")
+            and data["offset"] == 0
+            and data.get("next_offset") is None
+        ]
+        if len(texts) != 1:
+            continue
+        text = texts[0]
+        if ref.offset + len(ref.quote) > len(text) or text.startswith(ref.quote, ref.offset):
+            continue
+        start = text.find(ref.quote)
+        if start >= 0 and start == text.rfind(ref.quote):
+            corrected[i] = raw | {"offset": start}
+    return corrected
+
+
 def align_comparison(packet: dict, citations: list[dict], text: str) -> list[dict]:
     """Complete an excerpt only where the next line already appears on both sides.
 

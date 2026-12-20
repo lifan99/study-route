@@ -65,8 +65,11 @@ from .chat_support import (
     cited_page_reply,
     claims_absence,
     claims_file_content,
+    comparison_location,
     conflicts_with_scope,
     covers_scope,
+    definition_delta,
+    extra_source_note,
     matches_evidence,
     optional_comment,
     ordered_excerpt_list,
@@ -822,9 +825,9 @@ def _requested_document(db, editions, source, current, *, comparison):
             not stem
             or not ext
             or not re.search(
-                r"(?:^|[《“、，和与及\s]|核对|对一下|对照|比对|比较|对比)"
+                r"(?:^|[《“、，和与及跟拿\s]|核对|对一下|对照|比对|比较|对比)"
                 + re.escape(stem)
-                + r"(?=$|[》”、，。和与及\s])",
+                + r"(?=$|[》”、，。和与及\s]|(?:逐项)?(?:比对|核对|比较|对照|对比))",
                 current,
             )
         ):
@@ -863,7 +866,15 @@ def _reviewed_file(db, pinned, packet, source) -> str | None:
     return original if end == len(original) else None
 
 
-def _reviewed_sources(execution, packet, sources, page) -> dict[int, dict]:
+def _copied_document(current):
+    return re.search(r"原件[^。，；\n]*全文", current) and re.search(
+        "核对|对照|比对|对比|核查|比较", current
+    )
+
+
+def _reviewed_sources(
+    execution, packet, sources, page, *, pinned_materials=None
+) -> dict[int, dict]:
     """Check full coverage separately for each distinct pinned edition."""
     if not packet or packet.get("selected_passage"):
         return {}
@@ -890,9 +901,17 @@ def _reviewed_sources(execution, packet, sources, page) -> dict[int, dict]:
             if len({(s["version"], s["parser_version"]) for s in group}) != 1:
                 continue
             if not _requested_document(
-                db, editions, first, packet["current"], comparison=len(groups) > 1 or bool(files)
+                db,
+                editions,
+                first,
+                packet["current"],
+                comparison=len(groups) > 1
+                or bool(files)
+                or bool(pinned_materials is not None and _copied_document(packet["current"])),
             ):
                 continue
+            if pinned_materials is not None:
+                pinned_materials.add(first["material_id"])
             if contents := _reviewed_passages(db, owner, first, page, shown):
                 covered.update((s["citation_index"], s | {"contents": contents}) for s in group)
     return covered
@@ -925,7 +944,7 @@ def _reviewed_passages(db, owner, source, page, shown) -> dict[str, str]:
     return contents
 
 
-def _previous_page(db, execution, packet, checked, *, quote):
+def _previous_page(db, execution, packet, pinned, checked, *, quote):
     """A pooled history quote may belong to an older turn. Require the immediate parent."""
     from . import jobs
 
@@ -942,16 +961,29 @@ def _previous_page(db, execution, packet, checked, *, quote):
         or not packet["history"][-1].get("reply")
         or len(checked.citations) != 1
         or len(checked.sources) != 1
-        or checked.citations[0] not in packet.get("previous_quotes", ())
     ):
         return _gap(_UNSUPPORTED)
     previous = json.loads(jobs.load(db, execution.pid, parent)["output"] or "{}")
     if (
         previous.get("text") != packet["history"][-1]["reply"]
-        or previous.get("sources") != checked.sources
+        or len(previous.get("sources", ())) != 1
         or previous.get("external_sources")
         or previous.get("file_sources")
     ):
+        return _gap(_UNSUPPORTED)
+    # An excerpt may be shorter on a follow-up. Reopen the *entire*
+    # previous quote so shortening a condition never changes its meaning.
+    (old,) = previous["sources"]
+    (current,) = checked.citations
+    original = current | {"quote": old["quote"]}
+    if (
+        current["quote"] not in old["quote"]
+        or original not in packet.get("previous_quotes", ())
+        or not chat_evidence.in_window(packet, [original])
+    ):
+        return _gap(_UNSUPPORTED)
+    checked = chat_evidence.verify_refs(db, pinned, [original], action="send")
+    if checked.sources != [old]:
         return _gap(_UNSUPPORTED)
     text = cited_page_reply(checked.sources[0], quote=quote)
     if not text:
@@ -1082,7 +1114,10 @@ def _finish(
             pinned = tool_scope.pin(
                 db, execution.pid, execution.tid, execution.ports.model.route_id
             )
-            checked = chat_evidence.verify_refs(db, pinned, draft["citations"], action="send")
+            proposed = draft["citations"]
+            if answer_policy == "review_citations":
+                proposed = chat_evidence.normalize_file_quotes(packet, proposed)
+            checked = chat_evidence.verify_refs(db, pinned, proposed, action="send")
             if answer_policy == "review_citations" and checked.sources and checked.file_sources:
                 aligned = chat_evidence.align_comparison(packet, checked.citations, text)
                 if aligned != checked.citations:
@@ -1095,7 +1130,9 @@ def _finish(
                 and standalone_question(goal, draft)
                 and (request := page_followup(goal["current"]))
             ):
-                location = _previous_page(db, execution, packet, checked, quote=request == "quote")
+                location = _previous_page(
+                    db, execution, packet, pinned, checked, quote=request == "quote"
+                )
                 if location:
                     return location
         if material_required and not checked.sources:
@@ -1109,6 +1146,8 @@ def _finish(
         return source_gap("invalid")
     citations = checked.citations
     join_citations = answer_policy == "review_citations"
+    if join_citations and len(checked.sources) == 1 and not checked.external_sources:
+        text = comparison_location(goal["current"], text, checked.sources[0], checked.file_sources)
     claims = answer_claims(
         text,
         legacy=answer_policy == "legacy",
@@ -1196,6 +1235,7 @@ def _finish(
             )
         )
     }
+    confirmed_delta = False
     narrowed_page = False
     field_answered = False
     verified_pair = None
@@ -1206,9 +1246,55 @@ def _finish(
         sources = [
             s for s in checked.sources + checked.file_sources if s["citation_index"] in indices
         ]
-        covered = _reviewed_sources(execution, reviewed, sources, page)
+        pinned_materials = set()
+        covered = _reviewed_sources(
+            execution, reviewed, sources, page, pinned_materials=pinned_materials
+        )
         pages = {s["citation_index"]: s for s in checked.external_sources if s["kind"] == "page"}
+        comparative = (
+            review.answers_question
+            and reviewed
+            and not reviewed.get("selected_passage")
+            and checked.sources
+            and checked.sources[0]["material_id"] in pinned_materials
+            and not checked.external_sources
+            and standalone_question(goal, draft)
+            and all_cited
+            and not (receipt or unread)
+        )
+        if comparative:
+            others = [s for s in checked.file_sources if s["citation_index"] not in indices]
+            if others:
+                covered.update(_reviewed_sources(execution, reviewed, others, None))
+            comparison = checked.sources + [
+                covered.get(s["citation_index"], s) for s in checked.file_sources
+            ]
+            passage = next(
+                (
+                    p["text"]
+                    for p in reviewed["passages"]
+                    if p["id"] == checked.sources[0]["passage_id"]
+                ),
+                "",
+            )
         for i in sorted(scoped):
+            if (
+                comparative
+                and i in review.answer_basis
+                and (
+                    difference := definition_delta(
+                        claims[i],
+                        reviewed["current"],
+                        comparison,
+                        cited=supported[i],
+                        passage=passage,
+                    )
+                )
+            ):
+                claims[i] = difference
+                text = "\n".join(claims)
+                confirmed_delta = True
+                continue
             # A summary supporting another sentence cannot attest to a whole page.
             ids = supported[i]
             if len(ids) == 1 and ids[0] in pages:
@@ -1322,6 +1408,23 @@ def _finish(
     if removed:
         review_gap |= len(used) != len(citations) or not (
             review.retained_answer(supported)
+            or (
+                confirmed_delta
+                and set(review.answer_basis) <= supported.keys()
+                and all(
+                    c.verdict == "unrelated"
+                    or (
+                        c.requires_full_scope
+                        and c.verdict == "supported"
+                        and set(c.sources) <= used
+                        and all(levels[n] == "material" for n in c.sources)
+                        and extra_source_note(
+                            claims[c.claim], goal["current"], checked.sources[0]["name"]
+                        )
+                    )
+                    for c in removed
+                )
+            )
             or all(
                 optional_comment(
                     claims[check.claim], check, material_count=material_count, file_count=file_count
@@ -2043,10 +2146,14 @@ class NativeHost:
 
     def literal_delivery(self, window, results):
         """Read back the exact version locally, without extending model access."""
+        from study_route.runtime.file_requests import DefinitionInsertion
+
         goal = window.snapshot
-        if window.packet["source_required"] or not (single := single_edit(goal, window.facts)):
+        if not (single := single_edit(goal, window.facts)):
             return None
         expected, effect = single
+        if window.packet["source_required"] and not isinstance(expected, DefinitionInsertion):
+            return None
         entry = next(
             (r for r in results if r.fact.refs == ("effect:" + effect["effect_id"],)), None
         )
@@ -2078,7 +2185,16 @@ class NativeHost:
             except FileNotFoundError:
                 raise Failure("scope_changed") from None
         return delivery_outcome(
-            verify_edit(expected, proof["path"], args["content"], text, previous_digest=previous)
+            verify_edit(
+                expected,
+                proof["path"],
+                args["content"],
+                text,
+                previous_digest=previous,
+                sources=tuple(json.loads(proof["sources"]))
+                if isinstance(expected, DefinitionInsertion)
+                else (),
+            )
         )
 
     def _published_file(self, db, goal, effect):

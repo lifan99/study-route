@@ -6,7 +6,12 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from study_route.runtime.file_requests import FieldReplacement, LiteralEdit, literal_edit
+from study_route.runtime.file_requests import (
+    DefinitionInsertion,
+    FieldReplacement,
+    LiteralEdit,
+    literal_edit,
+)
 from study_route.tools.catalog import ToolFact
 
 Quote = Annotated[str, Field(min_length=1, max_length=2000)]
@@ -283,7 +288,7 @@ def saved_answer_blocker(goal: dict, facts: tuple[ToolFact, ...], draft: dict) -
     return None
 
 
-def _literal_request(goal: dict) -> LiteralEdit | FieldReplacement | None:
+def _literal_request(goal: dict) -> LiteralEdit | FieldReplacement | DefinitionInsertion | None:
     """Only a single, unchanged user instruction can close without a model reply."""
     if (
         "directory" in goal
@@ -301,7 +306,7 @@ def _literal_request(goal: dict) -> LiteralEdit | FieldReplacement | None:
 
 def single_edit(
     goal: dict, facts: tuple[ToolFact, ...]
-) -> tuple[LiteralEdit | FieldReplacement, dict] | None:
+) -> tuple[LiteralEdit | FieldReplacement | DefinitionInsertion, dict] | None:
     """A full literal instruction can account for exactly one matching write."""
     # The full user instruction and the approved operation take precedence
     # over a model's label (including "answer" or the pre-collision operation).
@@ -317,15 +322,27 @@ class Delivery:
 
 
 def verify_edit(
-    edit: LiteralEdit | FieldReplacement,
+    edit: LiteralEdit | FieldReplacement | DefinitionInsertion,
     target: str,
     delta: str,
     published: str,
     *,
     previous_digest: str | None = None,
+    sources: tuple[dict, ...] = (),
 ) -> Delivery:
     """Use the committed target for the reply, and the user's text as ground truth."""
     copy = edit.path is not None and target != edit.path
+    if isinstance(edit, DefinitionInsertion):
+        if (
+            not copy
+            and previous_digest
+            and len(sources) == 1
+            and "passage_id" in sources[0]
+            and (verified := edit.candidate(delta, previous_digest, sources[0]["quote"]))
+            and verified[0] == published
+        ):
+            return Delivery("文件已保存，新增定义与引句逐字一致，其他内容未改动。")
+        return Delivery("文件已保存，但新增定义或原文格式尚未核实。", "partial")
     if isinstance(edit, FieldReplacement):
         matches = edit.matches(published, previous_digest) if previous_digest else None
         if matches is None:

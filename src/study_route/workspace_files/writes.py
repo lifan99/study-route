@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from study_route.runtime import effects, task_commands
 from study_route.runtime.contracts import Conflict
-from study_route.runtime.file_requests import FieldReplacement, literal_edit
+from study_route.runtime.file_requests import DefinitionInsertion, FieldReplacement, literal_edit
 from study_route.runtime.gateway import Failure
 from study_route.tools.draft import InvalidDraft
 
@@ -174,15 +174,13 @@ def _sole_file(db, pid, fid):
     ).fetchone()
 
 
-def _exact_self_edit(db, scope, prior, body, sources):
+def _exact_self_edit(db, scope, prior, body, sources, edit):
     """Keep evidence for an exact edit without adding a footer to the source itself."""
     if not prior or any(
         (ref.get("file_id"), ref.get("version")) != (prior["file_id"], prior["version"])
         for ref in sources
     ):
         return False
-    task = task_commands.current(db, scope.tid)
-    edit = literal_edit(task["goal"]) if task else None
     if not isinstance(edit, FieldReplacement):
         return False
     if edit.path is None:
@@ -195,17 +193,45 @@ def _exact_self_edit(db, scope, prior, body, sources):
 
 def draft(db, scope, arguments):
     """Compute complete bytes, including an existing prefix, before asking for a decision."""
-    from study_route.activities import chat_support, chat_web
+    from study_route.activities import chat_context, chat_support, chat_web
 
     path, op = arguments["path"], arguments["operation"]
     prior, before = _current(db, scope, path)
     body = arguments["content"]
     proposals = arguments["citations"]
+    task = task_commands.current(db, scope.tid)
+    edit = literal_edit(task["goal"]) if task else None
+    insertion = isinstance(edit, DefinitionInsertion)
+    if insertion:
+        if op != "overwrite" or not prior or not _sole_file(db, scope.pid, prior["file_id"]):
+            raise InvalidDraft([dict(claim=1, reason="ambiguous_source")])
+        if not proposals:
+            # The user can refer back to an adopted quote. It must also pass
+            # the normal current-window and commit-time checks in _sources.
+            ctx = chat_context.load(db, scope.pid, scope.tid)
+            proposals = [
+                q
+                for q in ctx.get("previous_quotes", ())
+                if edit.candidate(body, prior["digest"], q["quote"]) is not None
+            ]
     sources, levels = _sources(db, scope, proposals)
+    claims = body
+    if insertion:
+        verified = (
+            edit.candidate(body, prior["digest"], sources[0]["quote"])
+            if levels == {0: "material"}
+            else None
+        )
+        if not verified:
+            raise InvalidDraft(
+                [dict(claim=1, reason="wrong_source" if sources else "missing_source")]
+            )
+        # The digest already proves every other character came from the old file.
+        body, claims = verified
     if chat_web.contains_model_link(body):
         raise Failure("model_output_invalid")
     if problems := chat_support.file_claim_issues(
-        body,
+        claims,
         levels,
         [ref["quote"] for ref in sources],
         material_pages={
@@ -217,7 +243,9 @@ def draft(db, scope, arguments):
         if Path(path).suffix.lower() not in {".md", ".txt"}:
             raise Failure("model_output_invalid")
         # Keep the original evidence for approval and commit-time validation.
-        if op != "overwrite" or not _exact_self_edit(db, scope, prior, body, sources):
+        if not insertion and (
+            op != "overwrite" or not _exact_self_edit(db, scope, prior, body, sources, edit)
+        ):
             body += _footer(sources)
     if op == "append":
         body = before + body

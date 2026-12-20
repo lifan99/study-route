@@ -499,6 +499,33 @@ def requested_page(current: str) -> int | None:
     return int(locator[1] or locator[2]) if direct else None
 
 
+def comparison_location(current: str, text: str, source: dict, files: list[dict]) -> str:
+    """Fix an attribution before review only when both quotes show the exact same text."""
+    page = source.get("page")
+    if (
+        type(page) is not int
+        or page < 1
+        or source.get("locator")
+        or not files
+        or _PAGE_NUMBER.search(current)
+        or not _single_locator(text)
+        or not re.search(r"比对|对比|对照|比较|核对|核查|校对", current)
+    ):
+        return text
+    number = re.search(r"(?:与|跟|和|同)(?:讲义|教材|原文)(第\s*[1-9]\d{0,5}\s*页)", text)
+    if not number or number[0] in source["quote"]:
+        return text
+    start, end = number.span(1)
+    direct = re.search(r"[「“\x60]([^「“」”\x60\n]{4,})[」”\x60]\s*$", text[: number.start()])
+    if (
+        direct
+        and direct[1] in source["quote"]
+        and any(direct[1] in f["quote"].splitlines() for f in files)
+    ):
+        return text[:start] + f"第{page}页" + text[end:]
+    return text
+
+
 def conflicts_with_scope(text: str, sources: list[dict], page: int | None = None) -> bool:
     """Reject an explicit switch of document, edition, or requested page."""
     ids = set(_SCOPE_ID.findall(text))
@@ -537,6 +564,114 @@ def supports_file_omission(claim: str, sources: list[dict]) -> bool:
     reference = "\n".join(s["quote"] for s in materials)
     file_quotes = "\n".join(s["quote"] for s in files)
     return _missing_definition(statement, body, reference, file_quotes)
+
+
+def extra_source_note(claim: str, current: str, name: str) -> bool:
+    """Do not discard a distinct requested field along with source commentary."""
+    request = current.partition("\n")[0].replace(name.rsplit(".", 1)[0], "")
+    if len(re.findall(r"[?？]", request)) > 1 or re.search(r"此外|还要|另外|还请|以及", request):
+        return False
+    words = (
+        w
+        for w in tokens(claim)
+        if (len(w) > 1 or w.isascii() and w.isalpha()) and w not in {"公式", "表达式", "算式"}
+    )
+    return not any(word in request.casefold() for word in words)
+
+
+def definition_delta(
+    claim: str, current: str, sources: list[dict], *, cited: list[int], passage: str
+) -> str | None:
+    """An omission needs the complete target, not every page of the positive source.
+
+    Compare a shared expression and its glossary. Publish only the witnessed
+    difference, never the draft's additional conclusions about either document.
+    """
+    request, _, copy = current.partition("\n")
+    if not (
+        re.search("公式|算式|表达式", request)
+        and re.search("符号|变量|参数", request)
+        and re.search("核对|对照|比对|对比|核查|比较", request)
+        and re.search("缺|漏|少|没(?:有)?解释|未(?:说明|解释)", claim)
+    ):
+        return None
+    files = [s for s in sources if "file_id" in s]
+    refs = [s for s in sources if "passage_id" in s]
+    if not refs or len({s["passage_id"] for s in refs}) != 1 or not passage:
+        return None
+    name = refs[0]["name"].rsplit(".", 1)[0]
+    if not name or name not in request or _PAGE_NUMBER.search(request):
+        return None
+    if files:
+        if (
+            len({(f["file_id"], f["version"]) for f in files}) != 1
+            or not any(f["citation_index"] in cited for f in files)
+            or not (body := files[0].get("body"))
+            or conflicts_with_scope(
+                re.sub(r"(?:^请把|工作区的)(?=" + re.escape(files[0]["path"]) + r")", " ", request),
+                sources,
+            )
+            or conflicts_with_scope(claim, sources)
+        ):
+            return None
+        label = "文件"
+        quoted = "\n".join(f["quote"] for f in files)
+    else:
+        lines = current.splitlines()
+        mark = next(
+            (
+                i
+                for i, s in enumerate(lines[:2])
+                if re.search(r"原件[^。，；\n]*全文", s) and not re.search("节选|部分|片段", s)
+            ),
+            None,
+        )
+        if mark is None or not copy or len(lines) < mark + 3:
+            return None
+        title = lines[mark + 1].strip("# \t")
+        if (
+            not title
+            or not re.search(r"(?:^|[\s《“]|请把|工作区的)" + re.escape(title) + r"(?=\.)", request)
+            or len(_DOCUMENT_SUFFIX.findall(request)) != 1
+        ):
+            return None
+        body = quoted = "\n".join(lines[mark + 1 :])
+        label = "你提供的全文"
+    definitions = []
+    for part in re.split(r"[。；，,;\n]", passage):
+        if match := re.fullmatch(
+            r"\s*([A-Za-z_]\w*?)\s*(?:是|为|表示|指|即|[:：])\s*([^。！？，；]+)", part
+        ):
+            name, meaning = match[1], match[2].strip()
+            if name.isascii() and meaning:
+                definitions.append((name, meaning, part.strip()))
+    if not definitions or len({s for s, _, _ in definitions}) != len(definitions):
+        return None
+    missing = [d for d in definitions if d[2] not in body]
+    if len(missing) != 1:
+        return None
+    symbol, meaning, definition = missing[0]
+    if (
+        symbol not in _SYMBOL.findall(claim)
+        or meaning not in claim
+        or not any(s["citation_index"] in cited and definition in s["quote"] for s in refs)
+        or not _missing_definition(definition, body, passage, quoted, verbatim=True)
+    ):
+        return None
+    # Additional symbols must be the exact, separately present definitions,
+    # not a second allegation attached to the first one.
+    head = re.split(r"[,，;；]", claim, maxsplit=1)[0]
+    if set(_SYMBOL.findall(head)) != {symbol}:
+        return None
+    lines = [line for line in body.splitlines() if symbol in _SYMBOL.findall(line)]
+    if (
+        len(lines) != 1
+        or not re.fullmatch(r"[A-Za-z_0-9 \t+*/=.^()×÷−-]+", lines[0])
+        or not re.search(r"[+*/=^×÷−-]", lines[0])
+        or not any(lines[0] in s["quote"] for s in refs)
+    ):
+        return None
+    return f"{label}的公式中有 {symbol}，但缺少该符号的解释。对照原文：“{definition}”。"
 
 
 def _definition_contrast(claim, omission, title, body, quote, reference):

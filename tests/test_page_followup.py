@@ -35,6 +35,8 @@ def _script(mid, *, page=2, variant=None, other_mid=None):
         ref = dict(passage_id=hit["id"], quote=QUOTE)
         other = ref | {"quote": OTHER}
         if first:
+            if variant == "subset":
+                return dict(text=QUOTE, citations=[ref | {"quote": QUOTE + OTHER}])
             if variant == "multiple":
                 return dict(text=QUOTE + OTHER, citations=[ref, other])
             return dict(text=QUOTE, citations=[ref])
@@ -99,6 +101,22 @@ def test_page_followup_uses_published_location(tmp_path, prompt, quote, page):
             params=dict(passage_id=previous["passage_id"], turn_id=second.rsplit("/", 1)[1]),
         ).raise_for_status()
         assert QUOTE in opened.text
+
+
+def test_shorter_followup_cannot_cut_a_prior_quotation(tmp_path):
+    url, _, doc = _notice(tmp_path, QUOTE + OTHER)
+    script = _script(doc.material_id, variant="subset")
+    with chat_client(tmp_path, url, script=script) as client:
+        first = submit(client, url, spec("read", FIRST))
+        observed(client, first, "completed")
+        (previous,) = output(client, first)["sources"]
+        assert previous["quote"] == QUOTE + OTHER
+        second = submit(client, url, spec("page", FOLLOWUP))
+        status = observed(client, second, "completed")
+        answer = output(client, second)
+        assert not status.get("reason"), answer
+        assert "第2页" in answer["text"] and QUOTE + OTHER in answer["text"]
+        assert answer["sources"] == [previous]
 
 
 @pytest.mark.parametrize(

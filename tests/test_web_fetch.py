@@ -1004,6 +1004,11 @@ def test_scoped_web_quote_is_checked_per_claim_not_per_answer(tmp_path, variant)
         "other_field",
         "library",
         "library_listed",
+        "separate",
+        "separate_library",
+        "separate_listed",
+        "separate_truncated",
+        "separate_other_field",
         "listed",
         "explicit",
         "extra_assertion",
@@ -1019,7 +1024,8 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
     field = "主讲人姓名" if case == "other_field" else "会场房间号"
     prompt = f"公开搜索词：{topic}，请查原文告诉我首场圆桌的时间和{field}，注明依据。"
     quote = "首场圆桌为 10:35 的图像检索。"
-    library = case in {"library", "library_listed"}
+    separate = case.startswith("separate")
+    library = case in {"library", "library_listed", "separate_library"}
     if library:
         topic = "青石图书馆借阅规则"
         field = "预约方式"
@@ -1030,9 +1036,9 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
     body = quote
     if case == "library_listed":
         body += "预约方式为手机预约。"
-    if case == "listed":
+    if case in {"listed", "separate_listed"}:
         body += "会场房间号为 B402。"
-    if case == "truncated":
+    if case in {"truncated", "separate_truncated"}:
         body += "x" * 6100
     transport = Fake(page(body.encode(), "text/plain; charset=utf-8"))
     queries = []
@@ -1043,6 +1049,16 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
         return [dict(title=topic, text="页面已更新。", url=OFFICIAL)]
 
     def draft(packet):
+        if separate:
+            text = (
+                "本页未列出预约方式。每人最多可借 8 本纸质图书。"
+                if library
+                else "Northbay 研讨会日程的原文写明：首场圆桌于 **10:35** 开始，主题为“图像检索”。"
+                "原文没有提供会场房间号。"
+            )
+            if case == "separate_other_field":
+                text = text.replace("会场房间号", "报名方式")
+            return dict(text=text, partial=True, citations=[dict(web_id="page-2", quote=quote)])
         fact = quote.rstrip("。").replace("图像检索", "“图像检索”")
         if case == "wrong_time":
             fact = fact.replace("10:35", "13:30")
@@ -1056,6 +1072,22 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
         )
 
     def verify(packet):
+        if separate:
+            assert len(packet["claims"]) == 2
+            return dict(
+                answers_question=True,
+                partial=False,
+                checks=[
+                    dict(
+                        claim=i,
+                        verdict="supported",
+                        sources=[0],
+                        requires_full_scope=i == int(not library),
+                    )
+                    for i in range(2)
+                ],
+                answer_basis=[0, 1],
+            )
         assert len(packet["claims"]) == 1
         return dict(
             answers_question=True,
@@ -1084,6 +1116,15 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
         assert queries == [topic] and transport.sent == [(OFFICIAL, IP)]
         assert script.stages.count("verify") == 1
         assert "13:30" not in output["text"] and "报名方式" not in output["text"]
+        if separate:
+            assert state.get("reason") == "partial"
+            assert ("8 本" if library else "10:35") in output["text"]
+            assert [ref["quote"] for ref in output["external_sources"]] == [quote]
+            if case in {"separate", "separate_library"}:
+                assert field in output["text"] and "仅凭该页正文无法核实" in output["text"]
+            else:
+                assert field not in output["text"]
+            return
         if case in {"recorded", "other_field", "review_gap", "library"}:
             assert state.get("reason") == ("partial" if case == "review_gap" else None)
             assert quote in output["text"] and field in output["text"]

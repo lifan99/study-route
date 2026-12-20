@@ -511,8 +511,8 @@ def whole_page(source, packet, reviewed) -> bool:
     )
 
 
-def _paired_page_field(prompt: str, claim: str, quote: str) -> str | None:
-    """Bind a reported gap to one explicitly requested field and a complete quoted fact."""
+def _page_field_notice(prompt: str, claim: str, quote: str, *, allow_separate: bool) -> str | None:
+    """Limit an explicit field gap to the complete page used for the supported fact."""
 
     def plain(text):
         # Quotation marks may enclose only part of the copied fact.
@@ -522,7 +522,8 @@ def _paired_page_field(prompt: str, claim: str, quote: str) -> str | None:
     if not fact:
         return None
     before, found, after = plain(claim).partition(fact)
-    if not found:
+    # A standalone gap needs a supported sibling citing this same page.
+    if not found and not allow_separate:
         return None
     before = re.sub(
         r"(?:据|根据)?(?:原文|网页|页面|正文)(?:记载|写道|显示)?[，,：:]\s*$", "", before
@@ -533,7 +534,7 @@ def _paired_page_field(prompt: str, claim: str, quote: str) -> str | None:
         return None
     gap = re.fullmatch(
         r"(?:该|本)?(?:(?:原文|网页|页面)(?:正文)?|正文|页)[中里]?"
-        r"(?:没有|未)(?:注明|给出|列出|提到|标明|说明)([\u4e00-\u9fff]{2,16})",
+        r"(?:没有|未)(?:注明|给出|列出|提到|标明|说明|提供)([\u4e00-\u9fff]{2,16})",
         rest[0],
     )
     if not gap:
@@ -542,7 +543,8 @@ def _paired_page_field(prompt: str, claim: str, quote: str) -> str | None:
     # A shorter form of the field label in the source may contain a value.
     if field not in prompt or any(field[i : i + 2] in quote for i in range(len(field) - 1)):
         return None
-    return field
+    limitation = f"仅凭该页正文无法核实{field}。"
+    return f"该页可读取的完整正文为「{quote}」\n{limitation}" if found else limitation
 
 
 def scoped_page_claim(
@@ -562,8 +564,8 @@ def scoped_page_claim(
         if claim == quote:
             return quote, False
         return f"网页正文写道「{quote}」", True
-    if field := _paired_page_field(packet["prompt"], claim, quote):
-        return f"该页可读取的完整正文为「{quote}」\n仅凭该页正文无法核实{field}。", False
+    if notice := _page_field_notice(packet["prompt"], claim, quote, allow_separate=allow_outline):
+        return notice, False
     if (
         allow_outline
         and re.search(

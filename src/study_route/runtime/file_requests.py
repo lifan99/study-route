@@ -70,6 +70,62 @@ class FieldReplacement:
         return hashlib.sha256(restored.encode()).hexdigest() == previous_digest
 
 
+@dataclass(frozen=True)
+class DefinitionInsertion:
+    """One verbatim definition between two existing entries of a single file."""
+
+    left: str
+    right: str
+    path: None = None
+    operation: Literal["overwrite"] = "overwrite"
+
+    def candidate(self, body: str, previous_digest: str, quote: str) -> tuple[str, str] | None:
+        """Return the exact preview and the single new claim, or no proof."""
+        # Removing the single insertion must recover the entire old version.
+        # Never normalize unrelated markers, separators or final newlines.
+        meaning = r"[ \t]*(?:是|指|表示|代表|为|[:：=])[ \t]*[^，,；;。！？\[\]\r\n]{1,160}"
+        pattern = re.compile(
+            rf"(?<![\w-])(?P<left>{re.escape(self.left)}{meaning})(?P<sep>[，,；;][ \t]*)"
+            rf"(?P<entry>(?P<name>[\w-]{{1,64}}?){meaning})(?P<marker>\[1\])?"
+            rf"(?P=sep)(?P<right>{re.escape(self.right)}{meaning})"
+        )
+        matches = list(pattern.finditer(body))
+        if len(matches) != 1:
+            return None
+        (match,) = matches
+        entry = match["entry"]
+        # Quoting a true definition from elsewhere is insufficient. The
+        # cited sentence must show this one item between both known entries.
+        triplet = r"[，,；;][ \t]*".join(re.escape(match[k]) for k in ("left", "entry", "right"))
+        if len(match[0].splitlines()) != 1 or not re.search(
+            rf"(?:^|[。；;，,\n])[ \t]*{triplet}(?=$|[。；;，,\r\n])", quote
+        ):
+            return None
+        labels = (self.left, match["name"], self.right)
+        if len(set(labels)) != 3 or any(
+            len(re.findall(rf"(?<![\w-]){re.escape(name)}{meaning}", text)) != 1
+            for name in labels
+            for text in (body, quote)
+        ):
+            return None
+        previous = body[: match.start("entry")] + body[match.start("right") :]
+        if hashlib.sha256(previous.encode()).hexdigest() != previous_digest:
+            return None
+        # A variable may already occur as an operand. If a mention is
+        # outside a simple expression or defines the variable, abstain.
+        term = rf"(?<![a-zA-Z0-9_]){re.escape(match['name'])}(?![a-zA-Z0-9_])"
+        for line in previous.splitlines():
+            if re.search(term, line) and not (
+                re.fullmatch(r"[a-zA-Z0-9_ \t+*/×÷.^()=$-]+", line)
+                and re.search(r"[+*/×÷^-]", line)
+                and not re.search(rf"{term}\s*=", line)
+            ):
+                return None
+        if match["marker"]:
+            body = body[: match.start("marker")] + body[match.end("marker") :]
+        return body, entry
+
+
 _TARGET = r"(?:《(?P<wrapped>[^《》\r\n]+)》|(?P<bare>[^\s《》“”，,。；;、](?:[^《》“”，,。；;、\r\n]*?[^\s《》“”，,。；;、])?))"
 _CONTENT = r'(?:“(?P<cn>[^“”\r\n]+)”|"(?P<en>[^"\r\n]+)")'
 _CREATE = re.compile(
@@ -109,9 +165,32 @@ _REPLACE = re.compile(
 )
 
 
-def literal_edit(prompt: str) -> LiteralEdit | FieldReplacement | None:
+# Only a closed request to fill one gap can leave citations outside the file.
+_FILL = (
+    r"(?:只|仅)?(?:按|用|根据|照)(?:资料|讲义|教材|原书)的?(?:原话|原文|原句)"
+    r"(?:只|仅)?(?:补上|补充|补齐|补入|插入)(?:(?:缺失?|缺少|漏掉?|遗漏)的)?"
+    r"(?:这|那)?(?:一?[个条])?(?:定义|释义|解释|说明)"
+)
+_GAP = (
+    r"\s*(?P<left>[\w-]{1,64}?)\s*(?:和|与|、)\s*"
+    r"(?P<right>[\w-]{1,64}?)\s*(?:中间|之间)"
+)
+_PRESERVE = (
+    r"[，,。]\s*(?:(?:标点|格式)(?:照|按|沿用)(?:原来|原有)的?(?:格式|样式)?[，,。]\s*)?"
+    rf"{_OTHERS}(?:保持原样|保持不变|不变|不动|(?:一个字|一字)?都?(?:别|不|不要)改)"
+)
+_INSERT = tuple(
+    re.compile(rf"{_REQUEST}(?:那就|现在|接着)?{form}{_PRESERVE}")
+    for form in (rf"{_FILL}[，,。]\s*(?:放|插|补|加)(?:在|到){_GAP}", rf"在{_GAP}\s*{_FILL}")
+)
+
+
+def literal_edit(prompt: str) -> LiteralEdit | FieldReplacement | DefinitionInsertion | None:
     """Match the entire user request. Never infer a target from tool arguments."""
     text = prompt.strip().rstrip("。！!")
+    for pattern in _INSERT:
+        if (match := pattern.fullmatch(text)) and match["left"] != match["right"]:
+            return DefinitionInsertion(match["left"], match["right"])
     if match := _REPLACE.fullmatch(text):
         label, before, after, keep = (
             token[1:-1] if token.startswith(("“", '"')) else token

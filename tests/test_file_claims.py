@@ -38,6 +38,17 @@ def test_numbered_draft_checks_sources_before_approval(tmp_path, first, offset, 
     ]
     citations[0]["offset"] = offset
     body = f"# 新流程\n\n{first}\n2. 审批改为双人复核[2]。\n3. 交付后归档回执[3]。"
+    prompt = "请合并三份流程，保存为新流程.md"
+    summary = "接收时先校验批号，审批改为双人复核，交付后归档回执。"
+    # Only plain inputs are reproduced verbatim by this numbered list.
+    repair = []
+    if valid and not numbered:
+        review = dict(items=[dict(quote=prompt, status="done")], missing=[])
+        checks = [dict(claim=0, verdict="supported", sources=[0, 1, 2])]
+        repair = [
+            answer(dict(text=summary, citations=citations, review=review)),
+            answer(dict(answers_question=True, checks=checks)),
+        ]
     script = NativeScript(
         [
             batch(*(call(fid, "read_file", file_id=fid, version=1) for fid in files)),
@@ -50,10 +61,11 @@ def test_numbered_draft_checks_sources_before_approval(tmp_path, first, offset, 
                 citations=citations,
             ),
             answer("已保存。"),
+            *repair,
         ]
     )
     with chat_client(tmp_path, base(pid), script=script) as client:
-        run = submit(client, base(pid), spec("steps", "请合并三份流程，保存为新流程.md"))
+        run = submit(client, base(pid), spec("steps", prompt))
         if not valid:
             if offset:
                 assert observed(client, run, "failed")["reason"] == "model_output_invalid"
@@ -71,11 +83,35 @@ def test_numbered_draft_checks_sources_before_approval(tmp_path, first, offset, 
         card = observed(client, run, "waiting")["chat_runtime"]["pending"]
         assert not rows(tmp_path, "SELECT effect_id FROM workspace_file_commits")
         client.post(run + "/tool-response", json=choice(card)).raise_for_status()
-        (effect,) = observed(client, run, "completed")["chat_runtime"]["effects"]
+        result = observed(client, run, "completed")
+        (effect,) = result["chat_runtime"]["effects"]
         saved = client.get(item(pid, effect["file_id"], 1)).raise_for_status().text
         assert saved.startswith(body)
         assert all(quote in saved[len(body) :] for quote in quotes)
         assert rows(tmp_path, "SELECT count(*) FROM workspace_file_commits") == [(1,)]
+        assert saved == card["preview"]["content"]
+        text = output(client, run)["text"]
+        if numbered:
+            assert len(script.requests) == 3 and result["reason"] == "partial"
+            assert "已保存" in text and "尚未核实" in text
+        else:
+            repair_request, verify_request = script.requests[3:]
+            assert not repair_request.get("tools")
+            assert rows(
+                tmp_path, "SELECT step, state FROM runtime_calls WHERE step LIKE 'answer.%'"
+            ) == [("answer.3", "completed")]
+            packet = facts(repair_request)
+            assert packet["current"] == prompt and packet["review_required"]
+            *reads, write = packet["tool_results"]
+            assert [r["data"]["file_id"] for r in reads] == files
+            assert [r["data"]["text"] for r in reads] == quotes
+            assert write["tool"] == "write_file" and write["status"] == "applied"
+            assert write["data"] == dict(
+                area="file", operation="create", target="新流程.md", version=1
+            )
+            verified = facts(verify_request)
+            assert verified["claims"] == [summary] and verified["citations"] == citations
+            assert not result.get("reason") and text == "文件已保存。\n" + summary
 
 
 @pytest.mark.parametrize("prefix", ["1. ", "  12) ", "   3.\t"])
