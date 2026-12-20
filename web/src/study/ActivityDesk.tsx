@@ -142,7 +142,7 @@ function JobOutput({
   latestRevision,
   versionState,
   onRecheckLatest,
-  initiallyOpened,
+  openOnLoad,
   onOpenLatest,
 }: {
   job: Job;
@@ -154,7 +154,7 @@ function JobOutput({
   latestRevision?: number | null;
   versionState?: 'checking' | 'ready' | 'failed';
   onRecheckLatest?: () => void;
-  initiallyOpened?: boolean;
+  openOnLoad?: boolean;
   onOpenLatest?: () => void;
 }) {
   const endpoint = projectUrl(projectId) + '/activities/' + job.id,
@@ -164,7 +164,9 @@ function JobOutput({
   const parts = o.steps || o.lines || o.nodes || o.chapters || o.sections || emptyParts;
   const chatHelp = job.activity === 'chat' && o.kind === 'answer' && !!job.objective_id;
   const track = chatHelp || (!!job.objective_id && ['solve', 'audio', 'diagram', 'book'].includes(job.activity));
-  const [opened, setOpened] = useState(!!initiallyOpened);
+  const [opened, setOpened] = useState(false);
+  const [opening, setOpening] = useState(!!openOnLoad && track);
+  const registration = useRef<Promise<void> | null>(null);
   const [openId, setOpenId] = useState(() => crypto.randomUUID());
   const visible = !track || opened;
   const [chapter, setChapter] = useState(0),
@@ -213,6 +215,18 @@ function JobOutput({
     },
     [endpoint, parts, track, o, chatHelp, chapter, session,job.revision,openId],
   );
+  // Each edition has its own open ID. Do not show the new edition until
+  // its first display has been registered, including the restored book chapter.
+  useEffect(() => {
+    if (!opening || !placeReady || chapterGap) return;
+    let live = true;
+    registration.current ??= display('uncertain');
+    void registration.current.then(
+      () => { if (live) { setOpened(true); setOpening(false); } },
+      error => { if (live) { setPlaceError(message(error)); setOpening(false); } },
+    );
+    return () => { live = false; };
+  }, [opening, placeReady, chapterGap, display]);
   const delivered = useCallback(() => display('delivered'), [display]);
   const receipt = useVisibleReceipt(ref, track && visible && !chapterGap, delivered);
   const plan = o.plan || o.topics || o.outline?.chapters;
@@ -244,6 +258,7 @@ function JobOutput({
         <label>
           当前教材章节
           <select
+            disabled={opening && !chapterGap}
             value={chapter}
             onChange={(e) => {
               const index = Number(e.target.value);
@@ -259,11 +274,13 @@ function JobOutput({
         </label>
       )}
       {chapterGap && <p role="alert">{chapterGap}</p>}
-      {(parts.length > 0 || chatHelp) && placeReady && !chapterGap && !visible && (
+      {opening && placeReady && !chapterGap && <p role="status">正在打开最新版…</p>}
+      {(parts.length > 0 || chatHelp) && placeReady && !chapterGap && !visible && !opening && (
         <button
           onClick={() =>
             void run(async () => {
               await display('uncertain');
+              setPlaceError('');
               setOpened(true);
             })
           }
@@ -377,6 +394,7 @@ function JobOutput({
   );
 }
 export function ActivityDesk({
+  readOnly = false,
   projectId,
   materials,
   selected,
@@ -389,6 +407,7 @@ export function ActivityDesk({
   materials: Material[];
   selected: string[];
   explicitSelection: boolean;
+  readOnly?: boolean;
   snapshot: Snapshot;
   selection: StudySelection | null;
   tab?: string | null;
@@ -768,7 +787,7 @@ export function ActivityDesk({
           <p>不再找回不会取消后端可能已经收到的消息，你仍可从已保存活动中查看。</p>
         </>}
       </fieldset>)}
-      {!worksMode && <fieldset className="activity-create" disabled={busy}>
+      {!worksMode && <fieldset className="activity-create" disabled={busy || readOnly}>
         <legend>创建活动</legend>
         <ActivityCatalog items={caps} selected={kind} onSelect={(name) => { setKind(name); setExtra([]); }} />
         <label>
@@ -821,7 +840,7 @@ export function ActivityDesk({
             type="file"
             onChange={(e) => {
               const file = e.target.files?.[0];
-              if (!file) return;
+              if (!file || readOnly) return;
               void run(async () => {
                 const form = new FormData();
                 form.append('file', file);
@@ -965,7 +984,7 @@ export function ActivityDesk({
               latestRevision={latestForJob}
               versionState={versionState}
               onRecheckLatest={() => { void run(async () => { await open(job.id, job.revision || 1); }); }}
-              initiallyOpened={openAfterLatest === job.id && versionState === 'ready' && (job.revision || 1) >= (latestForJob ?? 0)}
+              openOnLoad={openAfterLatest === job.id && versionState === 'ready' && (job.revision || 1) >= (latestForJob ?? 0)}
               onOpenLatest={() => {
                 setOpenAfterLatest(job.id);
                 void run(async () => { await open(job.id); });

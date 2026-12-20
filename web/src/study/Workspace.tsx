@@ -102,7 +102,7 @@ export function SelectedWorkspace({
   const unresolved = runPage?.reason === 'external_result_unknown';
   const nativeRun = runPage?.engine_version === 2;
   const canCancel = nativeRun ? runPage.allowed_actions?.includes('cancel') === true : busyRun;
-  const locked = working || busyRun || unresolved;
+  const locked = !!modelStatus.shared_demo || working || busyRun || unresolved;
   const needsNewRun = runPage?.state === 'canceled' || runPage?.reason === 'budget_exhausted' || runPage?.reason === 'material_changed';
   const canRetry = nativeRun ? runPage.allowed_actions?.includes('retry') === true :
     ((runPage?.state === 'failed' || runPage?.state === 'interrupted') && !needsNewRun);
@@ -181,7 +181,8 @@ export function SelectedWorkspace({
         window.location.hash = studyLink(project.id, nextView, origin);
         return;
       }
-      setSnapshot(null);
+      // Keep local editors mounted while the same workspace refreshes.
+      if (view !== 'library' && view !== 'organizer') setSnapshot(null);
       setError('');
       refresh().catch((e) => {
         if (alive.current) setError(message(e));
@@ -414,9 +415,10 @@ export function SelectedWorkspace({
               tab={tab}
             />
           ) : view === 'organizer' ? (
-            <Organizer key={project.id} projectId={project.id} readOnly={modelStatus.shared_demo} tab={tab}/>
+            <Organizer key={project.id} projectId={project.id} readOnly={modelStatus.shared_demo} tab={tab} snapshot={snapshot}/>
           ) : view === 'activities' ? (
             <ActivityDesk
+              readOnly={modelStatus.shared_demo}
               projectId={project.id}
               snapshot={snapshot}
               materials={materials}

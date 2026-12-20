@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {ApiError, message, projectUrl, request, type ActivityDraft} from '../api/client';
 import type {components} from '../api/generated';
 import {projectLink, sectionLink} from '../learning/navigation';
@@ -20,9 +20,12 @@ function jsonBody(method:string, value:unknown) {
 }
 export type Act = (work:()=>Promise<unknown>)=>Promise<void>;
 
-export function Organizer({projectId, readOnly, tab}:{projectId:string; readOnly?:boolean; tab?:string|null}) {
+export function Organizer({projectId, readOnly, tab, snapshot}:{
+  projectId:string; readOnly?:boolean; tab?:string|null; snapshot:object;
+}) {
   const project=projectUrl(projectId), base=project+'/organizer';
   const view = useActivityView();
+  const boardGeneration = useRef(0);
   const [board,setBoard]=useState<Board|null>(null);
   const [products,setProducts]=useState<{id:string;prompt:string;state:string}[]>([]);
   const [product,setProduct]=useState("");
@@ -31,12 +34,17 @@ export function Organizer({projectId, readOnly, tab}:{projectId:string; readOnly
   const [note,setNote]=useState("");
   const [title,setTitle]=useState(''),[day,setDay]=useState(''),[kind,setKind]=useState('task');
   useEffect(()=>{
-    const signal=view.current;
+    const generation = boardGeneration.current;
+    const controller = new AbortController();
+    const signal = controller.signal;
     Promise.all([request<Board>(base,{signal}),request<typeof products>(project+'/activities',{signal})]).then(([b,items])=>{
-      if(!signal.aborted){setBoard(b);setProducts(items.filter(item=>item.state==="completed"));}
+      if (signal.aborted) return;
+      if (generation === boardGeneration.current) setBoard(b);
+      setProducts(items.filter(item=>item.state==="completed"));
     }).catch(e=>{if(!signal.aborted)setError(message(e));});
     request<Ops>(project+'/operations',{signal}).then(o=>{if(!signal.aborted)setOps(o);}).catch(()=>{});
-  },[base,project,view]);
+    return () => controller.abort();
+  },[base,project,snapshot]);
   async function act(work:()=>Promise<unknown>) {
     const signal=view.current;
     if (readOnly || busy || signal.aborted) return;
@@ -50,7 +58,10 @@ export function Organizer({projectId, readOnly, tab}:{projectId:string; readOnly
       }
       if (signal.aborted) return;
       const next = await request<Board>(base, {signal});
-      if (!signal.aborted) setBoard(next);
+      if (!signal.aborted) {
+        boardGeneration.current++;
+        setBoard(next);
+      }
     } catch (e) {
       if (!signal.aborted) setError(message(e));
     } finally {

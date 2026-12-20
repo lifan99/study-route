@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Route } from '@playwright/test';
 import { progressPage } from './runPage';
 
 test('进度断线与刷新只续读，点击停止才结束原回合', async ({ page }) => {
@@ -226,8 +226,23 @@ test('F09 同页 run 深链切换立即打开目标并支持后退', async ({pag
 });
 
 
+function trackDisplays() {
+  const opened = new Set<string>();
+  const latest: string[] = [];
+  function display(route:Route) {
+    const {revision,index,open_id,delivery}=route.request().postDataJSON();
+    if (revision === 2) latest.push(delivery);
+    const key = JSON.stringify([revision,index,open_id]);
+    if (delivery === 'uncertain' && open_id) opened.add(key);
+    if (!opened.has(key)) return route.fulfill({status:409,json:{detail:'请先登记本次展示'}});
+    return route.fulfill({status:200,json:{id:key}});
+  }
+  return {display,latest};
+}
+
 test('F11 历史版本只提示旧版并提供去最新版修改入口', async ({page}) => {
   const project = {id:'p', title:'年度读数', goal:'比较年度读数'};
+  const {display, latest} = trackDisplays();
   const product = (revision:number) => ({
     id:'d1', revision, activity:'diagram', prompt:'画一张观测关系图', state:'completed', workflow_state:'completed',
     output:{kind:'image', title:'观测关系', text:'', file_type:'image/png', sources:[],
@@ -251,7 +266,7 @@ test('F11 历史版本只提示旧版并提供去最新版修改入口', async (
       delete listed.revision;
       return json([listed]);
     }
-    if (path === '/api/projects/p/activities/d1/display') return route.fulfill({status:204});
+    if (path === '/api/projects/p/activities/d1/display') return display(route);
     if (path === '/api/projects/p/activities/d1/file') return route.fulfill({contentType:'image/png', body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/atEAAAAASUVORK5CYII=','base64')});
     if (path.includes('/runs/activity/')) {
       const after = Number(url.searchParams.get('after'));
@@ -273,6 +288,9 @@ test('F11 历史版本只提示旧版并提供去最新版修改入口', async (
   await expect(page.getByRole('button', {name:'预览修改', exact:true})).toHaveCount(0);
   await page.getByRole('button', {name:'去最新版修改', exact:true}).click();
   await expect(page.getByLabel('修改正文')).toBeVisible();
+  await page.locator('.activity-saved article').last().scrollIntoViewIfNeeded();
+  await expect.poll(() => latest).toEqual(['uncertain','delivered']);
+  await expect(page.getByRole('button',{name:'重试展示回执'})).toHaveCount(0);
   await expect(page.getByText('编辑第 2 版', {exact:true})).toBeVisible();
   await expect(page.getByRole('button', {name:'去最新版修改', exact:true})).toHaveCount(0);
   expect(reads).toContain('?revision=1');
@@ -282,6 +300,7 @@ test('F11 历史版本只提示旧版并提供去最新版修改入口', async (
 
 test('F11 最新版核对失败时不开放编辑，重试确认后才能去最新版', async ({page}) => {
   const project = {id:'p', title:'年度读数', goal:'比较年度读数'};
+  const {display, latest} = trackDisplays();
   const product = (revision:number) => ({
     id:'d1', revision, activity:'diagram', prompt:'画一张观测关系图', state:'completed', workflow_state:'completed',
     output:{kind:'image', title:'观测关系', text:'', file_type:'image/png', sources:[],
@@ -308,7 +327,7 @@ test('F11 最新版核对失败时不开放编辑，重试确认后才能去最�
       delete listed.revision;
       return json([listed]);
     }
-    if (path === '/api/projects/p/activities/d1/display') return route.fulfill({status:204});
+    if (path === '/api/projects/p/activities/d1/display') return display(route);
     if (path === '/api/projects/p/activities/d1/file') return route.fulfill({contentType:'image/png', body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/atEAAAAASUVORK5CYII=','base64')});
     if (path.includes('/runs/activity/')) return json(progressPage('activity', 'd1', ['completed'], Number(url.searchParams.get('after'))));
     if (path === '/api/projects/p/activities/d1') {
@@ -341,6 +360,9 @@ test('F11 最新版核对失败时不开放编辑，重试确认后才能去最�
   await expect(page.getByLabel('修改正文')).toHaveCount(0);
   await page.getByRole('button', {name:'去最新版修改', exact:true}).click();
   await expect(page.getByLabel('修改正文')).toBeVisible();
+  await page.locator('.activity-saved article').last().scrollIntoViewIfNeeded();
+  await expect.poll(() => latest).toEqual(['uncertain','delivered']);
+  await expect(page.getByRole('button',{name:'重试展示回执'})).toHaveCount(0);
   await expect(page.getByLabel('修改正文')).toHaveValue('最新版条件');
   await expect(page.getByRole('button', {name:'去最新版修改', exact:true})).toHaveCount(0);
 });

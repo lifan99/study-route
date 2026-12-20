@@ -100,6 +100,9 @@ export function ReadingDesk({
   pendingSourceRef.current = pendingSource;
   const openTicket = useRef(0);
   const interaction = useRef(0);
+  const loaded = useRef(false);
+  const noteWrites = useRef(0);
+  const annotationWrites = useRef(0);
   const deliveredShown = useRef(new Set<string>());
   async function act(fn: () => Promise<unknown>) {
     if (busy) return;
@@ -180,30 +183,45 @@ export function ReadingDesk({
     const launchedTicket = openTicket.current;
     const stillOwnsRecovery = () =>
       live && interaction.current === launchedInteraction && openTicket.current === launchedTicket;
-    Promise.all([
-      request<Pointer | null>(endpoint + '/reading'),
-      request<Page[]>(endpoint + '/notes'),
+    // Refresh the notebook independently of the reading position. A late
+    // list from before a successful save must never downgrade that revision.
+    const writes = noteWrites.current;
+    const annotationVersion = annotationWrites.current;
+    void request<Page[]>(endpoint + '/notes').then(rows => {
+      if (live && writes === noteWrites.current) setNotes(rows);
+    }).catch(e => { if (live) setError(message(e)); });
+    void Promise.all([
       request<Margin[]>(endpoint + '/annotations'),
       request<{id:string;path:string}[]>(endpoint+'/reading/extensions'),
-    ])
-      .then(async ([p, n, a, available]) => {
-        if (!live) return;
-        setExtensions(available);
-        setNotes(n);
-        setAnnotations(a);
-        if (!p || !stillOwnsRecovery()) return;
-        if (tabRef.current === 'notebook') setDeferredPlace({pointer: p, persist: false});
-        else await open(p, false);
-      })
-      .catch((e) => {
-        if (stillOwnsRecovery()) setError(message(e));
-      });
+    ]).then(([a, available]) => {
+      if (!live) return;
+      setExtensions(available);
+      if (annotationVersion === annotationWrites.current) setAnnotations(a);
+    }).catch(e => { if (live) setError(message(e)); });
+    void request<Pointer | null>(endpoint + '/reading').then(async p => {
+      if (!stillOwnsRecovery() || loaded.current) return;
+      loaded.current = true;
+      if (!p) return;
+      if (tabRef.current === 'notebook') setDeferredPlace({pointer: p, persist: false});
+      else await open(p, false);
+    }).catch(e => {
+      if (!stillOwnsRecovery()) return;
+      setPlace(null);
+      setPage(null);
+      setShown(null);
+      setDeferredPlace(null);
+      setError(message(e));
+    });
     return () => {
       live = false;
     };
-  }, [endpoint, open]);
-  function savePage(saved: Page) {
-    setNote(saved);
+  }, [endpoint, open, snapshot]);
+  function savePage(saved: Page, excerpt = false) {
+    noteWrites.current++;
+    const hasDraft = note.id ? JSON.stringify(note) !== JSON.stringify(latest)
+      : !!note.title || note.blocks.length > 1 || note.blocks.some(b => b.text || b.source);
+    if (excerpt && hasDraft) setRelocation('摘录已另存为新笔记。原稿仍保留在笔记本中。');
+    else setNote(saved);
     setNotes((old) => [saved, ...old.filter((n) => n.id !== saved.id)]);
   }
   const latest = notes.find((n) => n.id === note.id);
@@ -254,7 +272,10 @@ export function ReadingDesk({
     <label>
       笔记页
       <select value={note.id || ''}
-        onChange={(e) => setNote(notes.find((n) => n.id === e.target.value) || blank())}>
+        onChange={(e) => {
+          const id = e.target.value;
+          if (id !== (note.id || '')) setNote(notes.find(n => n.id === id) || blank());
+        }}>
         <option value="">{readOnly ? '选择笔记页' : '新建笔记页'}</option>
         {notes.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
       </select>
@@ -387,7 +408,7 @@ export function ReadingDesk({
             <a href={editionUrl(projectId,place)+'/annotations.md'} download>导出 Markdown 批注</a>
             {materials.find(m=>m.id===place.material_id)?.format==='pdf' && <a href={editionUrl(projectId,place)+'/annotations.pdf'} download>导出 PDF 批注</a>}
             {!readOnly && shown && extensions.some(e=>e.id==='note') && <button onClick={()=>void act(async()=>{
-              savePage(await post<Page>(endpoint+'/reading/extensions/note',{source:place,text:shown.block.text.slice(0,80)}));
+              savePage(await post<Page>(endpoint+'/reading/extensions/note',{source:place,text:shown.block.text.slice(0,80)}), true);
             })}>摘录选段到笔记</button>}
             {!readOnly && extensions.some(e=>e.id==='quiz') && shown?.block.evidence_use === 'eligible' && (
               <button
@@ -449,7 +470,8 @@ export function ReadingDesk({
                     source: place,
                     text: margin,
                   });
-                  setAnnotations([...annotations, a]);
+                  annotationWrites.current++;
+                  setAnnotations(old => [...old, a]);
                   setMargin('');
                 })
               }
@@ -463,7 +485,8 @@ export function ReadingDesk({
               <button onClick={() => void choose(a.source)}>回到批注位置</button> {a.text}
               {!readOnly && <button onClick={()=>void act(async()=>{
                 const result=await post<{source:Pointer;status:'located'|'ambiguous'|'missing'}>(endpoint+'/annotations/'+a.id+'/relocate',{});
-                setAnnotations(annotations.map(item=>item.id===a.id?{...item,source:result.source}:item));
+                annotationWrites.current++;
+                setAnnotations(old => old.map(item=>item.id===a.id?{...item,source:result.source}:item));
                 setRelocation({located:'已定位到当前版',ambiguous:'多处匹配，保留原版',missing:'未找到引句，保留原版'}[result.status]);
               })}>核对新版位置</button>}
             </p>

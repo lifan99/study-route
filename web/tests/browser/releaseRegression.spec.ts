@@ -145,3 +145,84 @@ test('发布回归：分区往返保留未保存的教学偏好，切换工作�
   await expect(style).toHaveValue('standard');
   expect(writes).toEqual([]);
 });
+
+for (const view of ['activities','study']) {
+  test('合并回归：只读样例不能选择文件或上传 · '+view, async ({page}) => {
+    const writes = await fixture(page, true);
+    await page.route('**/material-formats', r => r.fulfill({json:{extensions:['.txt'],previews:{}}}));
+    await page.goto('/#/projects/a/'+view);
+    const f = page.locator(view === 'activities' ? '.activity-attachment input' : '.materials input[type=file]');
+    if (view === 'study') await expect(page.locator('.formats-note').first()).toContainText('.txt');
+    await expect(f).toBeDisabled();
+    // A synthetic change event must not get as far as the HTTP client either.
+    await f.setInputFiles({name:'测试.txt',mimeType:'text/plain',buffer:Buffer.from('本地测试')});
+    await page.waitForLoadState('networkidle');
+    expect(writes).toEqual([]);
+  });
+}
+
+for (const target of ['organizer?tab=imports','library?tab=notebook']) {
+  test('合并回归：切回窗口、收到工作区更新均保留未保存文字 · '+target, async ({page}) => {
+    await fixture(page);
+    await page.goto('/#/projects/a/'+target);
+    const field=page.locator('.organizer-imports textarea, .notebook-blocks textarea').first();
+    await field.fill('这段内容尚未保存');
+    for (const event of ['visibilitychange','storage']) {
+      const loaded=page.waitForResponse(r=>r.url().endsWith('/projects/a'));
+      await page.evaluate(event=>{
+        if (event==='storage') window.dispatchEvent(new StorageEvent('storage',{key:'studyroute.revision.a',newValue:'new'}));
+        else document.dispatchEvent(new Event('visibilitychange'));
+      },event);
+      await loaded;
+      await page.waitForLoadState('networkidle');
+      await expect(field).toHaveValue('这段内容尚未保存');
+    }
+  });
+}
+
+test('合并回归：阅读摘录另建笔记，保留当前尚未保存的笔记', async ({page}) => {
+  await fixture(page);
+  await page.route('**/a/materials', r=>r.fulfill({json:[{id:'m',name:'课本.txt',version:'v1'}]}));
+  await page.route('**/versions/v1/units/1',r=>r.fulfill({json:{id:'u',blocks:[{id:'p',text:'正文'}]}}));
+  await page.route('**/a/reading/extensions',r=>r.fulfill({json:[{id:'note',path:'note'}]}));
+  await page.route('**/a/reading/display',r=>r.fulfill({json:{id:null}}));
+  await page.route('**/a/reading',r=>r.fulfill({body:'null',contentType:'application/json'}));
+  await page.route('**/a/reading/extensions/note',r=>r.fulfill({json:{id:'copy',revision:1,title:'摘录一',blocks:[{text:'正文'}]}}));
+  await page.goto('/#/projects/a/library?tab=notebook');
+  const title = page.locator('.notebook-title input'), body=page.locator('.notebook-blocks textarea');
+  await title.fill('自己写的笔记');
+  await body.fill('我的原稿');
+  await tab(page,'阅读材料').click();
+  await page.locator('.reading-picker select').first().selectOption({index:1});
+  await page.getByRole('button',{name:'摘录选段到笔记'}).click();
+  await page.waitForLoadState('networkidle');
+  await tab(page,'笔记本').click();
+  await expect(page.locator('option[value=copy]')).toHaveText('摘录一');
+  await expect(title).toHaveValue('自己写的笔记');
+  await expect(body).toHaveValue('我的原稿');
+});
+
+test('合并回归：刷新中迟到的笔记列表不会把刚保存的版本锁成只读',async({page})=>{
+  await fixture(page);
+  const hold = barrier(), seen = barrier();
+  let slow=false;
+  await page.route('**/a/notes', async route=>{
+    if (slow) { seen.release(); await hold.ready; }
+    await route.fulfill({json:[saved]});
+  });
+  await page.route('**/a/notes/n',route=>route.fulfill({json:{...saved,revision:2,blocks:[{text:'更新后的笔记'}]}}));
+  await page.goto('/#/projects/a/library?tab=notebook');
+  await page.getByRole('combobox',{name:/^笔记页/}).selectOption('n');
+  const body=page.locator('.notebook-blocks textarea');
+  await body.fill('更新后的笔记');
+  slow=true;
+  await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  await seen.ready;
+  try {
+    await page.getByRole('button',{name:'保存笔记'}).click();
+    await expect(page.getByRole('combobox',{name:/^修订版本/})).toHaveValue('2');
+  } finally {hold.release();}
+  await page.waitForLoadState('networkidle');
+  await expect(body).toBeEditable();
+  await expect(body).toHaveValue('更新后的笔记');
+});
