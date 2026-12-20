@@ -578,6 +578,9 @@ def _page_field_notice(prompt: str, claim: str, quote: str, *, allow_separate: b
     # An explicit subject must refer directly to this text. Never strip an
     # extra assertion, a negation or a switch to a different source.
     subject = rest[0][: gap.start()]
+    if found:
+        # A linking conjunction cannot itself introduce another source or claim.
+        subject = re.sub(r"^(?:但是|然而|但|而|且|同时)\s*", "", subject)
     if subject and not re.fullmatch(
         r"(?:[该本这]|所(?:查阅?|读(?:取)?|见|引用|访问)的?)?"
         r"(?:(?:原文|网页|页面)(?:正文)?|正文|页)[中里]?",

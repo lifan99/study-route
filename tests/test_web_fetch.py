@@ -1009,6 +1009,7 @@ def test_scoped_web_quote_is_checked_per_claim_not_per_answer(tmp_path, variant)
         "separate_scoped",
         "separate_no_subject",
         "paired_reword",
+        "paired_transition",
         "paired_changed",
         "paired_added",
         "separate_negation",
@@ -1097,6 +1098,8 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
             )
         missing = "报名方式" if case == "other_request" else field
         gap = "原文正文未注明" + missing
+        if case == "paired_transition":
+            gap = "但原文未注明" + field
         if case == "extra_assertion":
             gap = "所有活动免费，" + gap
         return dict(
@@ -1159,7 +1162,14 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
             else:
                 assert field not in output["text"]
             return
-        if case in {"recorded", "other_field", "review_gap", "library", "paired_reword"}:
+        if case in {
+            "recorded",
+            "other_field",
+            "review_gap",
+            "library",
+            "paired_reword",
+            "paired_transition",
+        }:
             assert state.get("reason") == ("partial" if case == "review_gap" else None)
             assert quote in output["text"] and field in output["text"]
             assert "正文" in output["text"] and "无法核实" in output["text"]

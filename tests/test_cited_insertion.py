@@ -194,3 +194,104 @@ def test_variable_inside_expression_is_not_a_definition():
         new,
         "y 为中位数",
     )
+
+
+def test_short_definition_uses_the_adopted_quote_after_a_mixed_file_read(tmp_path):
+    url, _, doc = _notice(tmp_path, FIXED)
+    pid = url.split("/")[-1]
+    prompts = ("引用色卡的定义。", "刚才那句在第几页？带上原话。", "再与旧稿核对。", REQUEST)
+
+    def reply(packet):
+        stage = prompts.index(packet["prompt"])
+        tools = [row["tool"] for row in packet["tool_results"]]
+        if stage < 3 and not tools:
+            return call("lookup", "read_material_page", material_id=doc.material_id, page=2)
+        if stage >= 2 and "read_file" not in tools:
+            return call("read", "read_file", file_id=fid, version=1)
+        ref = dict(passage_id=packet["passages"][0]["id"], quote=FIXED)
+        if stage == 3:
+            return call(
+                "save" if not packet.get("tool_feedback") else "retry",
+                "write_file",
+                operation="overwrite",
+                path=NAME,
+                content=NEW,
+                citations=[ref | {"quote": MISSING}],
+            )
+        if stage == 2:
+            old = dict(file_id=fid, version=1, quote=LINE, offset=OLD.index(LINE))
+            return dict(text=f"旧稿写着“{LINE}”[1]教材写着“{FIXED}”[2]", citations=[old, ref])
+        return dict(text=FIXED, citations=[ref])
+
+    def verify(packet):
+        sources = list(range(len(packet["citations"])))
+        return dict(
+            answers_question=True,
+            checks=[
+                dict(claim=i, verdict="supported", sources=sources)
+                for i in range(len(packet["claims"]))
+            ],
+        )
+
+    script = NativeResponder(reply, verify=verify)
+    with chat_client(tmp_path, url, script=script) as client:
+        fid = upload(client, pid, NAME, OLD.encode()).raise_for_status().json()["file_id"]
+        for i, prompt in enumerate(prompts[:3]):
+            run = submit(client, url, spec(f"source-{i}", prompt))
+            observed(client, run, "completed")
+            answer = output(client, run)
+            assert answer["sources"][0]["quote"] == FIXED
+        assert answer["file_sources"][0]["version"] == 1
+        run = submit(client, url, spec("insert", REQUEST))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["content"] == NEW
+        assert client.get(item(pid, fid, 1)).content == OLD.encode()
+        client.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        result = observed(client, run, "completed")
+        assert result.get("reason") is None and "已保存" in output(client, run)["text"]
+        assert client.get(item(pid, fid, 2)).content == NEW.encode()
+        with closing(connect(tmp_path)) as db:
+            (sources,) = db.execute(
+                "SELECT sources FROM workspace_file_intents WHERE file_id=? AND version=2", (fid,)
+            ).fetchone()
+            (proof,) = json.loads(sources)
+            assert proof["quote"] == FIXED and proof["version"] == doc.version
+            assert proof["passage_id"] == answer["sources"][0]["passage_id"]
+        after = [packet for packet in script.packets if packet["prompt"] == REQUEST]
+        assert len(after) == 2 and "旧稿写着" not in str(after)
+
+
+def test_short_definition_alignment_requires_a_unique_complete_witness():
+    from study_route.activities.chat_evidence import align_insertion
+
+    short = dict(passage_id="a", quote=MISSING)
+    full = short | {"quote": FIXED}
+    args = dict(operation="overwrite", path=NAME, content=NEW, citations=[short])
+    read = dict(
+        tool="read_file",
+        slot="read.1",
+        status="ok",
+        complete=True,
+        data=dict(path=NAME, text=OLD, offset=0, next_offset=None),
+    )
+    packet = dict(tool_results=[read], previous_quotes=[full], passages=[dict(id="a", text=FIXED)])
+    assert align_insertion(packet, REQUEST, args) == args | {"citations": [full]}
+    for change in (
+        dict(previous_quotes=[]),
+        dict(previous_quotes=[full | {"passage_id": "b"}]),
+        dict(previous_quotes=[full, full]),
+        dict(passages=[dict(id="b", text=FIXED)]),
+        dict(passages=[dict(id="a", text=MISSING)]),
+        dict(passages=[dict(id="a", text=FIXED * 2)]),
+        dict(tool_results=[read | {"truncated": True}]),
+        dict(tool_results=[read | {"data": read["data"] | {"text": OLD + "extra"}}]),
+    ):
+        assert align_insertion(packet | change, REQUEST, args) == args
+    for citation in (
+        short | {"quote": "灰色"},
+        short | {"quote": "暖色 是红色"},
+        short | {"passage_id": "b"},
+        short | {"version": 1},
+    ):
+        other = args | {"citations": [citation]}
+        assert align_insertion(packet, REQUEST, other) == other

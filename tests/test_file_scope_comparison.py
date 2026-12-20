@@ -288,6 +288,7 @@ def test_paired_locators_are_rechecked_before_the_reader_sees_them(tmp_path):
     "mode",
     [
         "operand",
+        "indirect",
         "split",
         "existing",
         "other",
@@ -335,7 +336,11 @@ def test_only_claims_within_a_quoted_expression_can_be_replaced_by_direct_facts(
                     dict(passage_id=hit, quote=defs),
                 ],
             )
-        other = "手册也没有说明 n 的含义。"
+        other = (
+            "手册也没有说明 n 的含义。"
+            if mode != "indirect"
+            else "这段引文没有用文字给出 n 的含义。"
+        )
         if assertion:
             other = "笔记已说明 P 和 v。" if mode != "other" else "有人反驳了 P 和 v。"
         return dict(
@@ -384,8 +389,10 @@ def test_only_claims_within_a_quoted_expression_can_be_replaced_by_direct_facts(
         status = observed(client, run, "completed")
         answer = output(client, run)
         assert not answer["text"].endswith("手册也没有说明 n 的含义。")
-        assert (status.get("reason") is None) == (mode in ("operand", "existing", "split")), answer
-        if mode in ("operand", "split"):
+        assert (status.get("reason") is None) == (
+            mode in ("operand", "existing", "split", "indirect")
+        ), answer
+        if mode in ("operand", "split", "indirect"):
             assert "n" in answer["text"] and "引文" in answer["text"]
         if mode == "existing":
             assert "P 是功率" in answer["text"] and "v 是速度" in answer["text"]

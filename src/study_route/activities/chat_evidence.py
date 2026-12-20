@@ -1,5 +1,6 @@
 """Rebuild typed sources from this turn's immutable evidence and actual model inputs."""
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from study_route.runtime import ledger
 from study_route.runtime.contracts import Conflict, Publication
+from study_route.runtime.file_requests import DefinitionInsertion, literal_edit
 from study_route.runtime.gateway import Failure
 from study_route.workspace_files import store as file_store
 
@@ -134,6 +136,52 @@ def normalize_file_quotes(packet: dict, citations: list[dict]) -> list[dict]:
         if start >= 0 and start == text.rfind(ref.quote):
             corrected[i] = raw | {"offset": start}
     return corrected
+
+
+def align_insertion(packet: dict, prompt: str, arguments: dict) -> dict:
+    """Restore one adopted quote only if it proves the exact short insertion."""
+    citations = arguments.get("citations")
+    body = arguments.get("content")
+    if (
+        arguments.get("operation") != "overwrite"
+        or not isinstance(body, str)
+        or len(body) > 32000
+        or not isinstance(citations, list)
+        or len(citations) != 1
+        or not isinstance(citations[0], dict)
+        or citations[0].keys() != {"passage_id", "quote"}
+        or not isinstance(edit := literal_edit(prompt), DefinitionInsertion)
+    ):
+        return arguments
+    # The read and the entire earlier quotation must both be in this window.
+    # Approval still checks the actual version, original bytes and live grant.
+    originals = [
+        row["data"]["text"]
+        for row in packet.get("tool_results", ())
+        if row["tool"] == "read_file"
+        and row["status"] == "ok"
+        and row["complete"]
+        and not row.get("truncated")
+        and row["data"].get("path") == arguments.get("path")
+        and row["data"].get("offset") == 0
+        and row["data"].get("next_offset") is None
+        and row["data"].get("text")
+    ]
+    (short,) = citations
+    texts = [p["text"] for p in packet.get("passages", ()) if p["id"] == short["passage_id"]]
+    if len(originals) != 1 or len(texts) != 1:
+        return arguments
+    digest = hashlib.sha256(originals[0].encode()).hexdigest()
+    matches = [
+        q
+        for q in packet.get("previous_quotes", ())
+        if q["passage_id"] == short["passage_id"]
+        and q["quote"] in texts[0]
+        and (verified := edit.candidate(body, digest, q["quote"]))
+        and verified[1] == short["quote"]
+        and texts[0].count(verified[1]) == 1
+    ]
+    return arguments | {"citations": matches} if len(matches) == 1 else arguments
 
 
 def align_comparison(packet: dict, citations: list[dict], text: str) -> list[dict]:

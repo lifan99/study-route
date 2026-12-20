@@ -499,6 +499,40 @@ def requested_page(current: str) -> int | None:
     return int(locator[1] or locator[2]) if direct else None
 
 
+def shared_entry(question: str, body: str, file_quote: str, reference: str) -> str | None:
+    """A presence question can be answered by a unique verbatim entry in both texts."""
+    question = question.strip()
+    asked = re.fullmatch(
+        r"(?:我(?:记得|印象中)|请问|你确定|是不是|是否)?\s*(?:根本|真的)?"
+        r"(?:(?:没(?:有)?写|漏(?:写|掉)?了?|没提到)\s*(\w+?)|"
+        r"([a-zA-Z_]\w*?)\s*的(?:解释|释义|定义|说明)(?:也)?(?:漏了|没写|漏掉了))"
+        r"(?:吗|呢)?[?？，,。]?\s*(?:请|你)?(?:再)?(?:确定|核对|核实|看|查)?(?:一下|下)?(?:吗)?[?？。]?",
+        question,
+    )
+    if not asked:
+        return None
+    entries = []
+    for part in re.split(r"[。；，,;\n]", file_quote):
+        value = part.strip()
+        m = re.fullmatch(
+            r"([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:是|为|指|表示|[:：])\s*([^。；，,;\n]+)", value
+        )
+        if not m or not (asked[2] == m[1] or asked[1] in (m[1], m[2])):
+            continue
+        if not all(
+            [
+                line.strip()
+                for line in re.split(r"[。；，,;\n]", source)
+                if m[1] in _SYMBOL.findall(line) and not re.search(r"[*/^+×÷]", line)
+            ]
+            == [value]
+            for source in (body, reference)
+        ):
+            continue
+        entries.append(value)
+    return entries[0] if len(entries) == 1 else None
+
+
 def comparison_location(current: str, text: str, source: dict, files: list[dict]) -> str:
     """Fix an attribution before review only when both quotes show the exact same text."""
     page = source.get("page")
@@ -638,7 +672,7 @@ def quoted_terms(current: str, source: dict, claim: str) -> str | None:
     names = list(dict.fromkeys(_SYMBOL.findall(claim)))
     if not names or not set(names) <= operands:
         return None
-    if not re.search(r"(?:未|没有|没)(?:另行|单独)?(?:说明|给出|解释|注明)", claim):
+    if not (re.search(r"未|没有|没", claim) and re.search(r"说明|解释|定义|含义|释义", claim)):
         # Only a plain assertion that the definitions are present. A value,
         # attribution to a third party or a contradiction requires review.
         match = re.fullmatch(

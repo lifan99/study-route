@@ -77,6 +77,7 @@ from .chat_support import (
     postfix_supported,
     quoted_terms,
     requested_page,
+    shared_entry,
     supplied_notes,
     supported_claims,
     supports_file_omission,
@@ -849,6 +850,10 @@ def _reviewed_file(db, pinned, packet, source) -> str | None:
     path, fid, version = source["path"], source["file_id"], source["version"]
     if path not in packet["current"]:
         return None
+    return _read_entire_file(db, pinned, packet, path, fid, version)
+
+
+def _read_entire_file(db, pinned, packet, path, fid, version):
     slices = sorted(
         (data["offset"], data["text"])
         for item in packet["tool_results"]
@@ -938,6 +943,46 @@ def _reviewed_passages(db, owner, source, page, shown) -> dict[str, str]:
     except (FileNotFoundError, KeyError, ValueError):
         return {}
     return contents
+
+
+def _presence_evidence(db, pinned, packet, checked):
+    """Cross-check a positive lookup against an adopted, still visible passage."""
+    if (
+        len(checked.file_sources) != 1
+        or len(checked.sources) > 1
+        or checked.external_sources
+        or not packet.get("history")
+        or not packet["history"][-1].get("reply")
+    ):
+        return None
+    (file,) = checked.file_sources
+    if not any(file["path"] in row["prompt"] for row in packet["history"]):
+        return None
+    # The original file is checked locally, and only its already visible quote is published.
+    body = _read_entire_file(db, pinned, packet, file["path"], file["file_id"], file["version"])
+    if not body:
+        return None
+    file_citation = checked.citations[file["citation_index"]]
+    choices = []
+    for ref in packet.get("previous_quotes", ()):
+        if checked.sources and ref not in checked.citations:
+            continue
+        if not chat_evidence.in_window(packet, [ref]):
+            continue
+        if value := shared_entry(packet["current"], body, file["quote"], ref["quote"]):
+            choices.append((ref, value))
+    if len(choices) != 1:
+        return None
+    ((ref, value),) = choices
+    evidence = chat_evidence.verify_refs(db, pinned, [file_citation, ref], action="send")
+    return Outcome(
+        reply=dict(
+            text=f"《{file['path']}》里有这一项。文件和所引资料都写明了“{value}”。",
+            citations=evidence.citations,
+            indices=[0, 1],
+            material_required=True,
+        )
+    )
 
 
 def _previous_page(db, execution, packet, pinned, checked, *, quote):
@@ -1124,13 +1169,17 @@ def _finish(
                 and material_required
                 and not (receipt or unread or draft["partial"])
                 and standalone_question(goal, draft)
-                and (request := page_followup(goal["current"]))
             ):
-                location = _previous_page(
-                    db, execution, packet, pinned, checked, quote=request == "quote"
-                )
-                if location:
-                    return location
+                if request := page_followup(goal["current"]):
+                    location = _previous_page(
+                        db, execution, packet, pinned, checked, quote=request == "quote"
+                    )
+                    if location:
+                        return location
+                elif checked.file_sources and (
+                    evidence := _presence_evidence(db, pinned, packet, checked)
+                ):
+                    return evidence
         if material_required and not checked.sources:
             return source_gap("missing")
         if not in_window:

@@ -186,3 +186,80 @@ def test_page_followup_cannot_restore_a_revoked_source(tmp_path):
 )
 def test_page_followup_cannot_guess_missing_pages(location):
     assert cited_page_reply(location | {"quote": QUOTE}, quote=True) is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["term", "meaning", "compound", "different", "copied", "unrelated", "negated", "partial_term"],
+)
+def test_shared_fact_on_a_presence_followup(tmp_path, case):
+    from test_workspace_writes import upload
+
+    line = "F 是力，m 是质量。"
+    reference = "F 是力，a 是加速度，m 是质量。"
+    url, _, doc = _notice(tmp_path, reference)
+    pid = url.split("/")[-1]
+    if case == "different":
+        line = line.replace("质量", "长度")
+    if case == "negated":
+        line = "F 是力，m 不是质量。"
+    if case == "copied":
+        line = "F 是力，m 是质量，m 是长度。"
+    with chat_client(tmp_path, url) as client:
+        fid = upload(client, pid, "物理笔记.md", line.encode()).raise_for_status().json()["file_id"]
+    prompt = "请比较物理笔记.md 和这份讲义。"
+    ask = {
+        "term": "我记得 m 的解释也漏了，你确定吗？",
+        "compound": "是不是没写质量？顺便说明这个公式怎么用。",
+        "unrelated": "是不是漏写了加速度？",
+        "partial_term": "是不是没写质量单位？",
+    }.get(case, "是不是根本没写质量？请再核对一下。")
+
+    def answer(packet):
+        first = packet["prompt"] == prompt
+        if not packet["tool_results"]:
+            return call("lookup" if first else "next-lookup", "read_file", file_id=fid, version=1)
+        if len(packet["tool_results"]) == 1:
+            return call(
+                "read" if first else "next-read",
+                "read_material_page",
+                material_id=doc.material_id,
+                page=2,
+            )
+        fi = dict(file_id=fid, version=1, offset=0, quote=line)
+        source = dict(passage_id=packet["passages"][-1]["id"], quote=reference)
+        if first:
+            return dict(text="两份都写了 F 是力。", citations=[fi, source])
+        if case == "term":
+            return dict(
+                text="m 的解释已经有了。讲义还写了 a 是加速度，笔记未说明 a 的含义。",
+                citations=[fi, source],
+            )
+        return dict(text="笔记确实写了 m 是质量。", citations=[fi])
+
+    def verify(packet):
+        return dict(
+            answers_question=True,
+            partial=False,
+            answer_basis=list(range(len(packet["claims"]))),
+            checks=[
+                dict(claim=i, verdict="supported", sources=[0, 1], requires_full_scope=i > 0)
+                for i in range(len(packet["claims"]))
+            ],
+        )
+
+    script = NativeResponder(answer, verify=verify)
+    with chat_client(tmp_path, url, script=script) as client:
+        first = submit(client, url, spec("pair", prompt))
+        observed(client, first, "completed")
+        old = output(client, first)
+        assert old.get("sources") and old.get("file_sources"), old
+        second = submit(client, url, spec("challenge", ask))
+        status = observed(client, second, "completed")
+        result = output(client, second)
+        if case in ("term", "meaning"):
+            assert not status.get("reason"), result
+            assert "m 是质量" in result["text"] and len(result["sources"]) == 1
+            assert result["file_sources"][0]["version"] == 1
+        else:
+            assert status.get("reason") and "m 是质量" not in result["text"]
