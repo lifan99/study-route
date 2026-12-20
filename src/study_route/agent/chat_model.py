@@ -50,7 +50,9 @@ _VERIFY = (
     "用户问指定资料或某页是否记载某事时，核对该范围所有原文后，确未记载也能作答。"
     "这类断言逐句标 requires_full_scope 为 true，sources 给出定位到该范围的真实引句编号。"
     "检索为空、仅有目录、摘要或片段均不足。原文明说的否定可由引句直接支持，无需此标记。"
-    "用户要求具体事实时，仅说资料没有写须标 unrelated，不能据此令 answers_question 为 true。"
+    "用户限定按某份资料回答多项事实时，已据引句答出其中一项，另一项明确说明该范围未记载，"
+    "核对原文无反证时，缺项声明标 supported 和 requires_full_scope，全部所问已处理则 partial 为 false。"
+    "未限定资料范围而要求实际事实时，仅说资料没有写须标 unrelated，不能据此令 answers_question 为 true。"
     "每个 claim 返回一项，claim 和 sources 均从零开始。supported 需列出实际支持的引句序号。"
     "切题但引句不足标 unknown，被同一适用范围内的原文反驳标 contradicted。"
     '返回一个 JSON 对象。例如仅有一条无关主张时：{"answers_question":false,"partial":true,"checks":[{"claim":0,"verdict":"unrelated","sources":[]}]}。'
@@ -136,6 +138,8 @@ _NATIVE_ANSWER = (
     "聊天出处由系统按 citations 展示。除非用户另有要求，text 直接回答问题，无需复述来源标题、域名或链接。"
     "文件用 data.kind=file 的 data.file_id 和整数 data.version，整数 offset 为 data.offset 加引句在切片内从零起的字符位置。"
     '目录、链接不可引用。可选 "kind":"answer"。部分有据时只答有据部分并加 "partial":true。'
+    "仅按指定资料查多项信息时，分别说明有据的值和原文未注明的字段，每项独立成句。"
+    "不能把检索未命中当作原文未记载，不要追加推测或未要求的建议。"
     '确实没有依据时才单独返回 {"kind":"insufficient"}。'
     'review_required 为真时另加 "review":{"revision":1,"items":'
     '[{"quote":"当前目标原话","status":"done"}],"missing":[]}。'

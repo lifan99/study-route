@@ -370,6 +370,16 @@ def declined_delivery(goal, facts) -> Delivery | None:
     return Delivery("按你的选择取消了保存，原件未变。")
 
 
+def standalone_question(goal: dict, draft: dict) -> bool:
+    """A source lookup cannot settle another deliverable or a declared gap."""
+    return not (
+        goal.get("items")
+        or goal.get("required_effects")
+        or goal.get("effects")
+        or (draft.get("review") or {}).get("missing")
+    )
+
+
 def reviewed_answer(
     goal: dict,
     draft: dict,
@@ -382,13 +392,7 @@ def reviewed_answer(
     unread: str | None,
 ) -> Delivery:
     """Resolve a cited answer once. An omission can settle only the question it answers."""
-    resolved = (
-        absence_verified
-        and not goal.get("items")
-        and not goal.get("required_effects")
-        and not goal.get("effects")
-        and not (draft.get("review") or {}).get("missing")
-    )
+    resolved = absence_verified and standalone_question(goal, draft)
     gap = review_gap or (draft["partial"] and not resolved)
     parts = [receipt.text] if receipt else []
     parts.append(text)

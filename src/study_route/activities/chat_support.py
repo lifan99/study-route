@@ -245,6 +245,7 @@ class FieldEvidence:
     text: str | None
     citation: dict | None = None
     answered: bool = False
+    verified_pair: str | None = None
 
 
 # Only simple identifiers can be substituted verbatim. Other assertions retain
@@ -255,31 +256,62 @@ _TRAIN = r"(?:的)?(?:火车|列车)?(?:车次|班次)"
 _VALUE = r"\s*(?:为|是|[:：])?\s*(?P<value>[A-Za-z]{0,5}\d{1,12})"
 
 
-def _answers_request(request: re.Match, prior: str, quotes: list[str]) -> bool:
-    """Only resolve a draft gap for a single field or one verified pair."""
+def _other_field(request: re.Match) -> str | None:
+    """Return the companion label, empty for one field, None for a wider request."""
     question = request.string
     after = question[request.end() :].strip(" ，,。！？!?")
     if after and not re.fullmatch(
         r"(?:请)?(?:给出|提供|附上|引用|标明|标注)(?:你找到的|对应的)?(?:依据|出处|来源|原文)",
         after,
     ):
-        return False
+        return None
     before = question[: request.start()]
     if re.search(r"[，,；;。！？?!\n]|原因|解释|为何|还有|并且", before):
-        return False
+        return None
     parts = re.split(r"以及|[和与及、]", before)
     if len(parts) == 1:
-        return True
+        return ""
     if len(parts) != 2 or parts[1].strip():
-        return False
-    # Match the entire sibling field and its answer to an adopted quote.
-    # An arrival time is not a departure time, even in the same document.
+        return None
     sibling = re.split(r"告诉我|说明|告知|列出|核对|的", parts[0])[-1].strip()
-    return len(sibling) >= 2 and sibling in prior and any(prior in quote for quote in quotes)
+    return sibling if len(sibling) >= 2 else None
+
+
+def _quoted_field(
+    request: re.Match, field: str, companion: str, passages: dict[str, str], quotes: list[str]
+) -> str | None:
+    """Require a unique labelled value, both quoted and independently stated in the answer."""
+    # Match the entire request prefix. Discarding an earlier task or changing
+    # the named subject would turn the two fields into an incomplete answer.
+    scope = re.fullmatch(
+        r"(?:请)?(?:按照?|根据|依据|参照|查阅)(?:这份|该)?(?:通知|资料|原文|文件|材料|公告|文档)"
+        r"(?:告诉我|说明|告知|列出|核对)?(?:([\u4e00-\u9fff]{1,16})的)?"
+        + re.escape(field)
+        + r"(?:以及|[和与及、])",
+        request.string[: request.start()],
+    )
+    if not scope or not companion:
+        return None
+    # A time in a different role, an alternative, or a changed value is not a match.
+    original = "\n".join(passages.values())
+    if original.count(field) != 1 or re.search(
+        r"原定|暂定|取消|更正|推迟|变更|改为|待定", original
+    ):
+        return None
+    value = re.compile(
+        re.escape(field) + r"\s*(?:为|是|[:：])?\s*([A-Za-z]{0,5}\d{1,12}(?:[:：]\d{2})?)"
+        r"(?=\s*(?:[。；;，,\n]|$))"
+    )
+    match = value.search(original)
+    if not match or not any((scope[1] or "") + match[0] in q for q in quotes):
+        return None
+    if value.findall(companion) != [match[1]]:
+        return None
+    return match[0]
 
 
 def check_missing_field(
-    claim: str, current: str, passages: dict[str, str], quotes: list[str]
+    claim: str, current: str, passages: dict[str, str], quotes: list[str], *, companion: str = ""
 ) -> FieldEvidence:
     """Check only the complete, pinned passages in this review, never another hit."""
     # Never carry over a negation from a different clause or interpret an
@@ -299,7 +331,7 @@ def check_missing_field(
     label = re.sub(r"^(?:及|到|明|出|了|有|关于)+", "", clause[missing.end() :].strip())
     if not label:
         label = clause[: missing.start()].strip()
-    label = label.removesuffix("信息")
+    label = label.removesuffix("信息").removesuffix("的")
     if not _IDENTIFIER.fullmatch(label):
         return FieldEvidence(claim)
 
@@ -321,7 +353,15 @@ def check_missing_field(
         )
 
     requested = re.search(field, current)
-    answered = bool(requested and _answers_request(requested, sibling, quotes))
+    other = _other_field(requested) if requested else None
+    answered = other == "" or bool(other and other in sibling and any(sibling in q for q in quotes))
+    # An explicit source restriction changes what a verified absence can establish.
+    # Never use a notice's silence to answer an unrestricted real-world question.
+    verified = (
+        _quoted_field(requested, other, companion, passages, quotes)
+        if requested and other
+        else None
+    )
     values = {}
     withdrawn = []
     for pid, paragraph in passages.items():
@@ -336,7 +376,8 @@ def check_missing_field(
                 return FieldEvidence(None)
             values.setdefault(match["value"], dict(passage_id=pid, quote=quote))
     if not values:
-        return FieldEvidence(claim, answered=answered)
+        pair = f"{verified}。该资料未注明{label}。" if verified else None
+        return FieldEvidence(claim, answered=answered, verified_pair=pair)
     if len(values) != 1:
         return FieldEvidence(None)
     ((value, citation),) = values.items()
@@ -346,7 +387,11 @@ def check_missing_field(
     if part.end() < len(claim):
         quote = quote.rstrip("。；;.")
     text = claim[: part.start()] + quote + claim[part.end() :]
-    return FieldEvidence(text, citation, answered=answered)
+    # Do not leave a dependent "therefore I cannot provide it" behind after a correction.
+    pair = f"{verified}。{citation['quote']}" if verified else None
+    if not pair and re.search(r"无法|不能据此|只找到|未找到", sibling + companion):
+        return FieldEvidence(None)
+    return FieldEvidence(text, citation, answered=answered, verified_pair=pair)
 
 
 _SCOPE_ID = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?:[0-9a-f]{32})?(?![0-9a-f])")

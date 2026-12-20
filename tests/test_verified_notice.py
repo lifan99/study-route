@@ -211,3 +211,85 @@ def test_identifier_omission_cannot_resolve_another_gap(
             if answer == "R608":
                 assert denial not in reply["text"]
                 assert any(s["quote"] == tail and s["page"] == 2 for s in reply["sources"])
+
+
+_LIVE = (
+    "通知里只找到集合时间：冬令营集合时间为 08:15，地点在北门，并注明去程大巴编号为 A4。"
+    "通知中没有给出返程车次信息，因此无法提供返程车次，建议另行查看返程安排通知。"
+)
+_REPEAT = (
+    "根据已找到的通知内容，冬令营集合时间为 08:15，集合地点为北门，去程大巴编号为 A4。"
+    "通知中没有出现返程车次的信息，因此无法据此告知返程车次，建议向组织方另行确认。"
+)
+
+
+@pytest.mark.parametrize(
+    "text,tail,question,reason",
+    [
+        pytest.param(_LIVE, "", _PROMPT, None, id="separate-sentences"),
+        pytest.param(_REPEAT, "", _PROMPT, None, id="qualified-label"),
+        pytest.param(_REPEAT, "返程车次是 G931。", _PROMPT, None, id="return-listed"),
+        pytest.param(_LIVE, "返程车次是 G931。G931 已取消。", _PROMPT, "partial", id="cancelled"),
+        pytest.param(_LIVE, "", _PROMPT.replace("时间和", "时间、费用和"), "partial", id="third"),
+        pytest.param(_LIVE, "", _PROMPT.replace("集合时间", "出发时间"), "partial", id="other"),
+        pytest.param(_LIVE.replace("08:15", "08:45"), "", _PROMPT, "partial", id="wrong-time"),
+        pytest.param(_LIVE, "另有集合时间 09:00。", _PROMPT, "partial", id="competing-time"),
+        pytest.param(_LIVE, "", "请查清实际集合时间和返程车次。", "partial", id="unbounded"),
+        pytest.param(
+            _LIVE,
+            "",
+            _PROMPT.replace("告诉我", "先列出集合地点再告诉我"),
+            "partial",
+            id="extra-action",
+        ),
+        pytest.param(_LIVE, "", _PROMPT.replace("冬令营", "夏令营"), "partial", id="other-subject"),
+    ],
+)
+def test_scoped_pair_requires_two_independent_facts(tmp_path, text, tail, question, reason):
+    pid, doc, _ = setup(tmp_path, _HEAD + tail)
+
+    def plan(packet, _):
+        if not packet["tool_results"]:
+            return dict(tool="search_materials", arguments=dict(query="冬令营"))
+
+    def draft(packet):
+        hit = next(p for p in packet["passages"] if _HEAD in p["text"])
+        return dict(text=text, citations=[dict(passage_id=hit["id"], quote=_HEAD)], partial=True)
+
+    def verify(packet):
+        assert len(packet["claims"]) == 2
+        return dict(
+            answers_question=True,
+            partial=True,
+            checks=[dict(claim=i, verdict="supported", sources=[0]) for i in (0, 1)],
+        )
+
+    script = ModelScript(plan, answer=draft, verify=verify)
+    mid = doc["id"]
+    with chat_client(tmp_path, base(pid), [mid], script=script) as client:
+        run = submit(
+            client,
+            base(pid),
+            spec(
+                "notice",
+                question,
+                tools=["materials"],
+                material_ids=[mid],
+                editions={mid: doc["version"]},
+            ),
+        )
+        page = observed(client, run, "completed")
+        result = output(client, run)
+        assert page.get("reason") == reason
+        if reason:
+            if "取消" in tail:
+                assert "G931" not in result["text"] and "没有给出" not in result["text"]
+            return
+        assert "08:15" in result["text"] and "其余部分" not in result["text"]
+        assert result["sources"][0]["quote"] == _HEAD
+        if tail:
+            assert "G931" in result["text"]
+            assert result["sources"][1]["quote"] == tail
+            assert not any(s in result["text"] for s in ("无法", "没有", "只找到", "建议"))
+        else:
+            assert "返程车次" in result["text"] and "A4" not in result["text"].split("返程车次")[-1]

@@ -24,6 +24,7 @@ from study_route.agent.completion import (
     reviewed_answer,
     saved_answer_blocker,
     single_edit,
+    standalone_question,
     verify_edit,
 )
 from study_route.agent.native import unique_fields
@@ -1088,6 +1089,7 @@ def _finish(
         )
     }
     field_answered = False
+    verified_pair = None
     all_cited = len({n for refs in supported.values() for n in refs}) == len(citations)
     if scoped:
         page = requested_page(goal["current"])
@@ -1105,8 +1107,22 @@ def _finish(
                 continue
             if len({ref["material_id"] for ref in refs}) != 1:
                 continue
+            # Both supported sentences must share the same adopted material and quote.
+            companion = ""
+            if (
+                len(claims) == 2
+                and len(scoped) == 1
+                and len(citations) == 1
+                and supported.get(1 - i) == [0]
+                and standalone_question(goal, draft)
+            ):
+                companion = claims[1 - i]
             evidence = check_missing_field(
-                claims[i], reviewed["current"], refs[0]["contents"], [ref["quote"] for ref in refs]
+                claims[i],
+                reviewed["current"],
+                refs[0]["contents"],
+                [ref["quote"] for ref in refs],
+                companion=companion,
             )
             if evidence.text is None:
                 del supported[i]
@@ -1127,7 +1143,11 @@ def _finish(
                 supported[i] = [*prior, citations.index(ref)]
                 claims[i] = evidence.text
                 text = "\n".join(claims)
-            field_answered |= evidence.answered
+            verified_pair = evidence.verified_pair
+            if verified_pair:
+                # Publish only the two verified fields, not the model's dependent commentary.
+                text = verified_pair
+            field_answered |= evidence.answered or bool(verified_pair)
     if not supported:
         verdict = "unsupported" if review.answers_question else "off_topic"
         execution.record_issue(review_step, "verdict", verdict, used_repair)
@@ -1151,7 +1171,7 @@ def _finish(
     file_count = len(
         {(citations[i]["file_id"], citations[i]["version"]) for i in used if levels[i] == "file"}
     )
-    review_gap = review.partial or bool(
+    review_gap = (review.partial and not verified_pair) or bool(
         removed
         and (
             len(used) != len(citations)
