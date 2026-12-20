@@ -40,6 +40,8 @@ def _script(mid, *, page=2, variant=None, other_mid=None):
             if variant == "multiple":
                 return dict(text=QUOTE + OTHER, citations=[ref, other])
             return dict(text=QUOTE, citations=[ref])
+        if variant == "uncertain":
+            return dict(text="已找到这句，但我无法确认页码。", partial=True, citations=[ref])
         return dict(text="原文在第1页。" + QUOTE, citations=[other if variant == "other" else ref])
 
     def verify(packet):
@@ -101,6 +103,20 @@ def test_page_followup_uses_published_location(tmp_path, prompt, quote, page):
             params=dict(passage_id=previous["passage_id"], turn_id=second.rsplit("/", 1)[1]),
         ).raise_for_status()
         assert QUOTE in opened.text
+
+
+def test_uncertain_draft_does_not_hide_a_recorded_page(tmp_path):
+    url, _, doc = _notice(tmp_path, QUOTE + OTHER)
+    script = _script(doc.material_id, variant="uncertain")
+    with chat_client(tmp_path, url, script=script) as client:
+        first = submit(client, url, spec("read", FIRST))
+        observed(client, first, "completed")
+        second = submit(client, url, spec("page", FOLLOWUP))
+        status = observed(client, second, "completed")
+        result = output(client, second)
+        assert not status.get("reason"), result
+        assert "第2页" in result["text"] and QUOTE in result["text"]
+        assert result["sources"] == output(client, first)["sources"]
 
 
 def test_shorter_followup_cannot_cut_a_prior_quotation(tmp_path):

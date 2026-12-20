@@ -1167,17 +1167,21 @@ def _finish(
             if (
                 in_window
                 and material_required
-                and not (receipt or unread or draft["partial"])
+                and not (receipt or unread)
                 and standalone_question(goal, draft)
             ):
+                # A page-only lookup is answered from the published record.
+                # The model's uncertainty cannot change its recorded location.
                 if request := page_followup(goal["current"]):
                     location = _previous_page(
                         db, execution, packet, pinned, checked, quote=request == "quote"
                     )
                     if location:
                         return location
-                elif checked.file_sources and (
-                    evidence := _presence_evidence(db, pinned, packet, checked)
+                elif (
+                    not draft["partial"]
+                    and checked.file_sources
+                    and (evidence := _presence_evidence(db, pinned, packet, checked))
                 ):
                     return evidence
         if material_required and not checked.sources:
