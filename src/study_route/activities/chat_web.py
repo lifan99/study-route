@@ -460,7 +460,7 @@ def completed_hits(db: sqlite3.Connection, tid: str) -> list[dict]:
     hits = []
     rows = db.execute(
         """SELECT step,checkpoint FROM runtime_calls WHERE turn_id=?
-        AND state='completed' AND step GLOB 'external.*' ORDER BY rowid""",
+        AND state='completed' AND checkpoint IS NOT NULL AND step GLOB 'external.*' ORDER BY rowid""",
         (tid,),
     )
     for step, raw in rows:
@@ -553,28 +553,34 @@ def _pending_notice(prompt, source, prior):
     )
 
 
-def summary_result(source, packet, reviewed, prior, review) -> tuple[str, str | None] | None:
-    """Report only a verified announcement or a failure bound to this exact search hit."""
-    if not (_whole_snapshot(source, packet) and _whole_snapshot(source, reviewed)):
-        return None
+def failed_page_notice(packet, prior, *, web_id, quote) -> str | None:
     failed = any(
         bound.tool == "web_fetch"
-        and bound.plan_arguments.get("origin") == source["web_id"]
+        and bound.plan_arguments.get("origin") == web_id
         and any(
             item["slot"] == bound.slot and item["status"] == "unavailable"
             for item in packet["tool_results"]
         )
         for bound in prior
     )
+    if failed and not contains_model_link(quote):
+        return f"未能读取网页正文，无法核实所问信息。搜索摘要写道「{quote}」"
+    return None
+
+
+def summary_result(source, packet, reviewed, prior, review) -> tuple[str, str | None] | None:
+    """Report only a verified announcement or a failure bound to this exact search hit."""
+    if not (_whole_snapshot(source, packet) and _whole_snapshot(source, reviewed)):
+        return None
     quote = source["quote"]
     if contains_model_link(quote):
         return None
-    summary = f"搜索摘要写道「{quote}」"
+    failed = failed_page_notice(packet, prior, web_id=source["web_id"], quote=quote)
     if all(
         check.verdict == "supported" and check.sources == [0] for check in review.checks
     ) and _pending_notice(packet["prompt"], source, prior):
         prefix = "未能读取网页正文。" if failed else "本次只核对了搜索摘要。"
-        return prefix + summary, None
+        return prefix + f"搜索摘要写道「{quote}」", None
     if failed:
         # A failed fetch cannot contribute a number or time absent from the quote.
         figures = re.compile(r"\d+(?:[.:：/-]\d+)*")
@@ -588,7 +594,7 @@ def summary_result(source, packet, reviewed, prior, review) -> tuple[str, str | 
             )
             or set(figures.findall(prose)) - set(figures.findall(quote))
         ):
-            return f"未能读取网页正文，无法核实所问信息。{summary}", "missing_evidence"
+            return failed, "missing_evidence"
     return None
 
 

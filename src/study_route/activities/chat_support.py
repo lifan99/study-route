@@ -179,7 +179,7 @@ _ABSENCE = re.compile(
     r"(?:写|提(?![交供前取升醒])|列(?:出|明)?|载明|说明|注明|标明|记载|记录|涉及|给出|披露|出现|明确)"
     r"|没(?:有)?找到|找不到|只字未提|一栏空缺"
     r"|(?:没有|未见|缺少)(?=[\u4e00-\u9fff]{0,10}(?:编号|代码|单号|号码|车次|班次|航班))"
-    r"|(?:未见|没有|未提供|缺少|并无|无)[^。！？\n]{0,32}(?:信息|记载|描述|记录|说明|内容)"
+    r"|(?:未见|没有|未提供|缺少|并无|无)[^。！？；;，,\n]{0,32}(?:信息|记载|描述|记录|说明|内容)"
     r"|\b(?:not|never|doesn't|isn't|no)\s+(?:explicitly\s+)?"
     r"(?:mention\w*|stat(?:e|ed)|list(?:ed)?|specif(?:y|ied)|record(?:ed)?)\b"
     r"|\b(?:silent on|no reference to|not found in)\b",
@@ -220,6 +220,18 @@ def _omitted_from_input(claim: str, omission: re.Match[str], current: str, quote
     owner = supplied_as.intersection(terms(main)) - reference
     before = claim[: omission.start()]
     prefix = terms(before)
+    # A direct contrast can name both sides. Only accept it when the
+    # definition occurs verbatim on the cited side and the supplied original
+    # contains its subject in the same expression, without a definition.
+    title = body.partition("\n")[0].strip("# \t")
+    if (
+        title
+        and title in main
+        and not re.search(r"[和与及或、/&]", main)
+        and not _ABSENCE.search(claim, omission.end())
+        and _definition_contrast(claim, omission, title, body, quote)
+    ):
+        return True
     # A later clause may move the same item to another object.
     clauses = re.split(r"[，,；;]", before, maxsplit=1)
     stated = set(terms(claim))
@@ -522,6 +534,25 @@ def supports_file_omission(claim: str, sources: list[dict]) -> bool:
     body = files[0]["body"]
     reference = "\n".join(s["quote"] for s in materials)
     file_quotes = "\n".join(s["quote"] for s in files)
+    return _missing_definition(statement, body, reference, file_quotes)
+
+
+def _definition_contrast(claim, omission, title, body, quote):
+    before = claim[: omission.start()]
+    contrast = re.fullmatch(r"(.+)[,，;；](?:而|但)?([\w]{2,})", before)
+    if not contrast or not re.fullmatch(r"(?:它|此项|这一项)?[。.]?", claim[omission.end() :]):
+        return False
+    subject = contrast[2]
+    if subject not in title:
+        subject = subject.removesuffix("稿")
+        if len(subject) < 2 or subject not in title:
+            return False
+    if _SCOPE_ID.search(claim) or _DOCUMENT_SUFFIX.search(claim) or _PAGE_NUMBER.search(claim):
+        return False
+    return _missing_definition(contrast[1], body, quote, body, verbatim=True)
+
+
+def _missing_definition(statement, body, reference, file_quotes, *, verbatim=False):
     # Search tokens fold case and split identifiers. Neither is safe for a symbol.
     symbols = set(_SYMBOL.findall(statement))
     if len(symbols) != 1:
@@ -540,7 +571,9 @@ def supports_file_omission(claim: str, sources: list[dict]) -> bool:
         meaning = definition[2].strip()
         if not meaning or meaning in body or claims_absence(clause):
             continue
-        if meaning in claim or re.search(r"定义|解释|含义|意义|释义|说明", claim):
+        if verbatim:
+            return clause.strip() in statement
+        if meaning in statement or re.search(r"定义|解释|含义|意义|释义|说明", statement):
             return True
     return False
 

@@ -1351,6 +1351,39 @@ class NativeWindow:
         )
 
 
+def exhausted_search(window: NativeWindow) -> Outcome | None:
+    """A terminal empty search can leave a failed public lookup without a draft."""
+    packet = window.packet
+    hits = list(chat_web.observations(packet))
+    if (
+        not packet["public_web"]
+        or window.trimmed
+        or len(hits) != 1
+        or window.snapshot.get("declined")
+        or not standalone_question(window.snapshot, {})
+        or any(
+            packet.get(k) for k in ("missing", "passages", "attachments", "external_conversation")
+        )
+        or any(
+            item["tool"] not in {"search_web_summaries", "web_fetch"}
+            or (item["tool"] == "web_fetch" and item["status"] != "unavailable")
+            or (item["status"] == "found" and not item["complete"])
+            for item in packet["tool_results"]
+        )
+    ):
+        return None
+    hit = hits[0]
+    citation = dict(web_id=hit["id"], quote=hit["text"])
+    text = chat_web.failed_page_notice(packet, window.host.prior, **citation)
+    if not text:
+        return None
+    # Publication checks the original receipt and the exact text previously sent.
+    return Outcome(
+        reply=dict(text=text, citations=[citation], indices=[0], material_required=False),
+        completion_reason="missing_evidence",
+    )
+
+
 # Following a refusal, only the host may report the result of the file operation.
 # Keep independent prose, including a plan the user chose not to save.
 _FILE_REPORT = re.compile(

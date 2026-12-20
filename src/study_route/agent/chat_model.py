@@ -51,6 +51,8 @@ _VERIFY = (
     "不要自行增加要求。例如只问开放时间并要求出处，原句支持该时间且已附对应引文就答全了。"
     '此时返回 {"answers_question":true,"partial":false,"answer_basis":[0],"checks":[{"claim":0,"verdict":"supported","sources":[0]}]}。'
     "若还问费用却只回答了时间，同一句仍是 supported，但 partial 必须为 true。"
+    "比较两份文本时，逐项比对参照文本实际列出的信息。双方都未涉及的额外项目按 unrelated 处理，"
+    "用户明确追问的除外。两段引文已直接展示对应内容时，确认两者一致不需要推断全文缺项。"
     "用户问指定资料或某页是否记载某事时，核对该范围所有原文后，确未记载也能作答。"
     "这类断言逐句标 requires_full_scope 为 true，sources 给出定位到该范围的真实引句编号。"
     "检索为空、仅有目录、摘要或片段均不足。原文明说的否定可由引句直接支持，无需此标记。"
@@ -144,6 +146,9 @@ _NATIVE_ANSWER = (
     '目录、链接不可引用。可选 "kind":"answer"。部分有据时只答有据部分并加 "partial":true。'
     "仅按指定资料查多项信息时，分别说明有据的值和原文未注明的字段，每项独立成句。"
     "不能把检索未命中当作原文未记载，不要追加推测或未要求的建议。"
+    "对照内容时，以用户指定的参照文本和检查项目为边界。按项报告实际对应内容或可定位的差异。"
+    "引文和待核文本都有的，直接列出对应内容。只在参照文本中出现的，列出原句并指出被检查一侧。"
+    "不要自行扩展到两边都未涉及的项目，也不要把检索过程、未执行的操作混入核对结果。"
     '确实没有依据时才单独返回 {"kind":"insufficient"}。'
     'review_required 为真时另加 "review":{"revision":1,"items":'
     '[{"quote":"当前目标原话","status":"done"}],"missing":[]}。'
@@ -265,7 +270,9 @@ class ChatModelGateway(ModelGateway):
             if "web_fetch" in names:
                 instructions += (
                     "摘要不足或要求正文时，将相关 data.hits[].id 原样传给 web_fetch 的 link_id。"
+                    "摘要只指向别处或缺少所问数据时，先读已有链接的正文，避免改写搜索词反复查摘要。"
                     "若正文指向下级页面，使用 data.links[].id 继续读取。网页 data.id 仅用于引用。"
+                    "正文足以回答时直接引用正文；不要把摘要、标题或检索过程当成另一个结论。"
                 )
             if {"search_web_summaries", "web_fetch", "write_file"} <= names:
                 instructions += "若需检索网页、读取正文再据此写文件，三步各占一轮，及早开始检索。"

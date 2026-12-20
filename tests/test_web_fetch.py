@@ -7,7 +7,9 @@ from threading import Event
 
 import pytest
 from chat_activity_client import chat_client, prepare_chat
+from native_chat import NativeScript
 from test_activity_runs import observed, submit
+from test_agent_loop import call, output
 from test_chat_read_tools import request_tool
 from test_chat_tool_planning import ModelScript
 from test_chat_web_sources import spec
@@ -449,6 +451,67 @@ def test_unanswered_lookup_uses_only_the_matching_failed_page_receipt(tmp_path, 
         else:
             assert not reply.get("external_sources")
             assert result["reason"] == "unverified_evidence"
+
+
+@pytest.mark.parametrize(
+    "case", ["failed", "no_fetch", "page_read", "unsafe_quote", "ambiguous", "revoked"]
+)
+def test_exhausted_web_search_reports_only_a_verified_failed_read(tmp_path, case):
+    """Two empty searches can end a native turn before it produces a draft."""
+    from test_group_execution import batch
+
+    base, _ = prepare_chat(tmp_path)
+    query, title = "石浦工坊周末开放时间", "石浦工坊时间表"
+    summary = "请查看周末的单独安排。" if case != "unsafe_quote" else "请打开 " + RELATED
+    searches = []
+
+    def search(q):
+        searches.append(q)
+        if q == title and case == "revoked":
+            mode(client, "off")
+            mode(client, "public")
+        if q != query:
+            return []
+        rows = [dict(title=title, text=summary, url=OFFICIAL)]
+        if case == "ambiguous":
+            rows.append(dict(title="另一场馆", text="请查阅另一份通知。", url=RELATED))
+        return rows
+
+    transport = Fake(page() if case == "page_read" else wf.Response(503, {}, b""))
+    script = NativeScript(
+        [
+            batch(
+                call("main", "search_web_summaries", query=query),
+                call("short", "search_web_summaries", query="石浦工坊"),
+            ),
+            *([] if case == "no_fetch" else [call("read", "web_fetch", link_id="web-1")]),
+            call("more", "search_web_summaries", query=title),
+        ]
+    )
+    with chat_client(
+        tmp_path, base, script=script, web=search, chat_web_transport=transport
+    ) as client:
+        mode(client, "public")
+        run = submit(client, base, spec("weekend", f"帮我上网查找{query}。"))
+        result = observed(client, run, "interrupted" if case == "revoked" else "completed")
+        assert searches == [query, "石浦工坊", title]
+        assert transport.sent == ([] if case == "no_fetch" else [(OFFICIAL, IP)])
+        assert len(script.requests) == (2 if case == "no_fetch" else 3)
+        history = client.get(base + "/chats/private-chat").raise_for_status().json()
+        sources = history["messages"][-1]["web_sources"]
+        if case == "revoked":
+            assert not sources
+            return
+        reply = output(client, run)
+        if case == "failed":
+            assert "未能读取网页正文" in reply["text"] and "无法核实" in reply["text"]
+            assert result["reason"] == "missing_evidence" and summary in reply["text"]
+            assert sources == reply["external_sources"]
+            (ref,) = reply["external_sources"]
+            assert (ref["url"], ref["kind"], ref["quote"]) == (OFFICIAL, "summary", summary)
+        else:
+            assert not reply.get("external_sources")
+            assert summary not in reply["text"] and "未能读取网页正文" not in reply["text"]
 
 
 def test_timeout_or_missing_body_does_not_upgrade_summary(tmp_path):

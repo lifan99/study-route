@@ -601,6 +601,14 @@ class _Run:
                 self.problem = fact.kind + "_" + fact.status
                 if self.compound:
                     return None
+                if (
+                    fact.kind == "web_summary"
+                    and fact.status == "empty"
+                    and not (self.required or self.repairs.unread)
+                    and any(b.tool == "web_fetch" for b in self.prior)
+                ):
+                    window = self._window(self.ex.plan_state())
+                    return chat_turn.exhausted_search(window) or _limited()
                 return chat_turn._gap() if self.required else _limited()
         elif fact.kind != "plan":
             self.problem = None
