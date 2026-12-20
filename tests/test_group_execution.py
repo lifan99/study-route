@@ -1306,3 +1306,113 @@ def test_page_repair_rechecks_only_its_edition_at_dispatch(tmp_path, monkeypatch
     assert all(
         value not in str(script.requests) for value in ("PRIVATE", "Replacement", "REV-TEXT")
     )
+
+
+@pytest.mark.parametrize("case", ["answer", "takeover", "write", "web", "group", "empty", "later"])
+def test_last_local_search_only_allows_a_verified_answer(tmp_path, monkeypatch, case):
+    from test_chat_support import _capture_services, _take_over
+    from test_chat_tool_planning import NOTE, PROMPT, ModelScript
+
+    pid, doc, _ = setup(tmp_path)
+    hidden = call("hidden-id", "search_materials", query="PrivateMarker")
+    if case == "web":
+        hidden = call("hidden-id", "search_web_summaries", query="PrivateMarker")
+    if case == "group":
+        hidden = batch(hidden, call("another", "search_materials", query="Unpaired"))
+    replies = [
+        call("first", "search_materials", query="月标"),
+        call("last", "search_materials", query="纸轮" if case != "empty" else "不存在的词"),
+    ]
+    if case == "later":
+        replies.append(call("other", "list_files"))
+    position = len(replies)
+    replies.append(hidden)
+    if case == "write":
+        replies.append(
+            call("write", "write_file", operation="create", path="X.md", content="未授权")
+        )
+    steps = iter(replies)
+    script = ModelScript(lambda *_: next(steps, None))
+    services = _capture_services(monkeypatch)
+    request = spec(
+        "last-local",
+        PROMPT,
+        tools=["materials"],
+        material_ids=[doc["id"]],
+        editions={doc["id"]: doc["version"]},
+    )
+    bind = gateway.Execution.bind_item
+
+    def crash(self, step, ordinal, child):
+        bind(self, step, ordinal, child)
+        if step == "plan.2":
+            raise PowerLoss
+
+    with chat_client(tmp_path, base(pid), [doc["id"]], script=script, start_worker=False) as client:
+        run = submit(client, base(pid), request)
+        (service,) = services
+        owner = service.claim()
+        if case == "takeover":
+            with monkeypatch.context() as patch:
+                patch.setattr(gateway.Execution, "bind_item", crash)
+                with pytest.raises(PowerLoss):
+                    service.execute(owner)
+            owner = _take_over(service, owner)
+        result = service.execute(owner)
+        assert service.finish(owner, result)
+        if case in {"answer", "takeover"}:
+            observed(client, run, "completed")
+            assert output(client, run)["sources"][0]["quote"] == NOTE
+            assert script.stages == ["decide"] * 4 + ["verify"]
+        else:
+            assert observed(client, run, "failed")["reason"] == "model_output_invalid"
+    assert "search_materials" in {t["name"] for t in script.packets[1]["tools"]}
+    assert "search_materials" not in {t["name"] for t in script.packets[position]["tools"]}
+    assert rows(
+        tmp_path, "SELECT step FROM runtime_call_attempts WHERE step GLOB 'search.*' ORDER BY step"
+    ) == [("search.1",), ("search.2",)]
+    assert not rows(tmp_path, "SELECT effect_id FROM runtime_effects")
+    assert "PrivateMarker" not in str(script.requests) + str(plan(tmp_path, position))
+    if case in {"answer", "takeover", "write"}:
+        assert len(script.requests) == (4 if case == "write" else 5)
+        assert "hidden-id" not in str(script.requests[3:])
+        assert not script.requests[3].get("tools")
+        assert [m["role"] for m in script.requests[3]["messages"]] == ["system", "user"]
+        assert script.packets[3]["tool_feedback"] == [
+            dict(ordinal=0, status="not_executed", reason="budget_exhausted")
+        ]
+        assert script.packets[3]["passages"] == script.packets[2]["passages"]
+        assert not charges(tmp_path)
+    else:
+        assert len(script.requests) == position + 1
+        assert plan(tmp_path, position)["items"][0]["blocked"] == "tool_not_visible"
+
+
+def test_last_local_search_rechecks_consent_before_answer(tmp_path, monkeypatch):
+    from study_route.source_library import selection
+
+    pid, _, doc = setup_library(tmp_path)
+    script = NativeScript(
+        [
+            call("first", "search_materials", query="quartzsignal"),
+            call("hidden-id", "search_materials", query="PrivateMarker"),
+            answer("不应发出"),
+        ]
+    )
+    send = gateway.Execution._send
+
+    def revoke(self, step, *args, **kwargs):
+        if step == "answer.2":
+            with closing(connect(tmp_path)) as db, db:
+                selection.set_selection(db, pid, "private-chat", "none", [])
+        return send(self, step, *args, **kwargs)
+
+    monkeypatch.setattr(gateway.Execution, "_send", revoke)
+    with chat_client(
+        tmp_path, base(pid), [doc.material_id], script=script, gateway_options={"max_searches": 1}
+    ) as client:
+        run = submit(client, base(pid), spec("revoke-search", "请从资料中找出暗号"))
+        observed(client, run, "interrupted")
+    assert len(script.requests) == 2
+    assert "REV-TEXT" in str(script.requests[1])
+    assert "PrivateMarker" not in str(plan(tmp_path, 1))

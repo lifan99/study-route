@@ -602,7 +602,7 @@ def supplied_notes(current: str) -> str | None:
     return "\n".join(lines[mark + 1 :])
 
 
-def quoted_terms(current, source, claim, *, existing):
+def quoted_terms(current: str, source: dict, claim: str) -> str | None:
     """Report only exact text shared by a supplied copy and its one cited glossary.
 
     Whole-document silence is never inferred. Even a claim the reviewer
@@ -638,7 +638,7 @@ def quoted_terms(current, source, claim, *, existing):
     names = list(dict.fromkeys(_SYMBOL.findall(claim)))
     if not names or not set(names) <= operands:
         return None
-    if existing:
+    if not re.search(r"(?:未|没有|没)(?:另行|单独)?(?:说明|给出|解释|注明)", claim):
         # Only a plain assertion that the definitions are present. A value,
         # attribution to a third party or a contradiction requires review.
         match = re.fullmatch(
@@ -670,8 +670,6 @@ def quoted_terms(current, source, claim, *, existing):
                 return None
             shared.append(found[0])
         return "你提供的全文和引文都写明了" + "、".join(f"“{item}”" for item in shared) + "。"
-    if not re.search(r"(?:未|没有|没)(?:另行|单独)?(?:说明|给出|解释|注明)", claim):
-        return None
     elsewhere = set(_SYMBOL.findall(quote.replace(expression, " ")))
     if elsewhere.intersection(names) or any(name in _SYMBOL.findall(question) for name in names):
         return None

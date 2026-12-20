@@ -288,6 +288,7 @@ def test_paired_locators_are_rechecked_before_the_reader_sees_them(tmp_path):
     "mode",
     [
         "operand",
+        "split",
         "existing",
         "other",
         "extra",
@@ -325,6 +326,15 @@ def test_only_claims_within_a_quoted_expression_can_be_replaced_by_direct_facts(
     assertion = mode in {"existing", "changed", "other"}
 
     def draft(packet):
+        if mode == "split":
+            hit = next(p["id"] for p in packet["passages"] if "功率" in p["text"])
+            return dict(
+                text="公式一致。漏了 F 的释义，F 是力。手册没有单独解释 n 的含义。",
+                citations=[
+                    dict(passage_id=hit, quote="关系式为 " + expr + "。"),
+                    dict(passage_id=hit, quote=defs),
+                ],
+            )
         other = "手册也没有说明 n 的含义。"
         if assertion:
             other = "笔记已说明 P 和 v。" if mode != "other" else "有人反驳了 P 和 v。"
@@ -339,6 +349,20 @@ def test_only_claims_within_a_quoted_expression_can_be_replaced_by_direct_facts(
         )
 
     def verify(packet):
+        if mode == "split":
+            return dict(
+                answers_question=True,
+                partial=False,
+                answer_basis=[0, 1],
+                checks=[
+                    dict(
+                        claim=i,
+                        verdict="unknown" if i == 2 else "supported",
+                        sources=[] if i == 2 else [i],
+                    )
+                    for i in range(3)
+                ],
+            )
         return dict(
             answers_question=True,
             partial=mode == "partial",
@@ -360,8 +384,8 @@ def test_only_claims_within_a_quoted_expression_can_be_replaced_by_direct_facts(
         status = observed(client, run, "completed")
         answer = output(client, run)
         assert not answer["text"].endswith("手册也没有说明 n 的含义。")
-        assert (status.get("reason") is None) == (mode in ("operand", "existing")), answer
-        if mode == "operand":
+        assert (status.get("reason") is None) == (mode in ("operand", "existing", "split")), answer
+        if mode in ("operand", "split"):
             assert "n" in answer["text"] and "引文" in answer["text"]
         if mode == "existing":
             assert "P 是功率" in answer["text"] and "v 是速度" in answer["text"]

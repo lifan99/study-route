@@ -207,6 +207,39 @@ def has_budget(definition, state):
     return True
 
 
+def _last_local_search(run, call, host, window):
+    """A live hit from the immediately preceding decision proves this tool was offered."""
+    if (
+        call.name != "search_materials"
+        or len(run.calls) != 1
+        or run.denied != {0}
+        or call.name in run.offered
+        or call.name in run.reported_limits
+        or call.name in run.disabled
+        or run.repairs.unread
+        or not window.packet["source_required"]
+        or window.snapshot["required_effects"]
+        or window.snapshot["effects"]
+        or window.snapshot.get("declined")
+        or any(
+            view.has_fixed_source or not view.material_count or view.remaining_searches
+            for view in (window.host.view, host.view)
+        )
+    ):
+        return False
+    previous = task_inputs.key(run.ex.tid, f"plan.{run.number - 2}")
+    visible = {"passage:" + p["id"] for p in window.packet["passages"] if p["text"]}
+    return previous in window.parents and any(
+        entry.node == previous
+        and entry.revision == run.revision
+        and entry.bound.tool == call.name
+        and entry.bound.channel == "local"
+        and entry.fact.status == "found"
+        and visible.intersection(entry.fact.refs)
+        for entry in run.results
+    )
+
+
 def _binding(run, call, item, state, host, after_read, window):
     def refused(reason, *, replayable=False, **extra):
         return item | dict(state="blocked", blocked=reason, **extra), None, replayable
@@ -215,6 +248,8 @@ def _binding(run, call, item, state, host, after_read, window):
     if item["ordinal"] in run.denied or call.name not in run.offered:
         # Exhaustion hides the schema and the decoder scrubs the arguments.
         # Report only the limit, never infer a match or replay this proposal.
+        if _last_local_search(run, call, host, window):
+            return refused("budget_exhausted", tool=call.name)
         if (
             definition.channel == "external"
             and not has_budget(definition, state)
@@ -305,7 +340,7 @@ def _binding(run, call, item, state, host, after_read, window):
     )
 
 
-def blocked(run: _Run, node, item, *, step=None):
+def blocked(run: _Run, node, item, *, step=None, single=False):
     """The same recorded rejection must make the same decision after a takeover."""
     reason = item["blocked"]
     feedback = dict(ordinal=item["ordinal"], status="not_executed", reason=reason)
@@ -367,6 +402,10 @@ def blocked(run: _Run, node, item, *, step=None):
         # Replaying the blocked item rebuilds this guard without a correction debit.
         retry = item["tool"] not in run.reported_limits
         run.reported_limits.add(item["tool"])
+        # A sibling can exhaust a visible search in a batch. Only the lone,
+        # hidden proposal closes the turn, even after a worker takes over.
+        if single and item["tool"] == "search_materials":
+            run.answer_only = True
     elif reason in {"needs_results", "budget_exhausted"}:
         retry = True
     elif reason not in {
@@ -449,7 +488,7 @@ def advance(run: _Run, plan: dict, step: str, window: NativeWindow) -> Outcome |
                 if item["ordinal"] in run.denied:
                     hidden += 1
                 run.ex.record_issue(step, "bind", "rejected")
-            outcome, feedback = blocked(run, node, child, step=step)
+            outcome, feedback = blocked(run, node, child, step=step, single=len(group) == 1)
             # A safe feedback object does not attest to the original arguments.
             # Without proof for every child, discard the entire native exchange.
             if feedback is not None and replayable:

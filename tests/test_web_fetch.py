@@ -1008,6 +1008,9 @@ def test_scoped_web_quote_is_checked_per_claim_not_per_answer(tmp_path, variant)
         "separate_library",
         "separate_scoped",
         "separate_no_subject",
+        "paired_reword",
+        "paired_changed",
+        "paired_added",
         "separate_negation",
         "separate_extra",
         "separate_other_source",
@@ -1087,6 +1090,11 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
         fact = quote.rstrip("。").replace("图像检索", "“图像检索”")
         if case == "wrong_time":
             fact = fact.replace("10:35", "13:30")
+        if case.startswith("paired_"):
+            time = "09:30" if case == "paired_changed" else "10:35"
+            fact = f"首场圆桌的时间为 {time}，主题为图像检索" + (
+                "，免报名" if case == "paired_added" else ""
+            )
         missing = "报名方式" if case == "other_request" else field
         gap = "原文正文未注明" + missing
         if case == "extra_assertion":
@@ -1151,7 +1159,7 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
             else:
                 assert field not in output["text"]
             return
-        if case in {"recorded", "other_field", "review_gap", "library"}:
+        if case in {"recorded", "other_field", "review_gap", "library", "paired_reword"}:
             assert state.get("reason") == ("partial" if case == "review_gap" else None)
             assert quote in output["text"] and field in output["text"]
             assert "正文" in output["text"] and "无法核实" in output["text"]

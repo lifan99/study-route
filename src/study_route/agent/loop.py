@@ -116,6 +116,7 @@ class _Run:
         self.repairs = group_execution.ArgumentRepairs()
         self.disabled = set()
         self.reported_limits = set()
+        self.answer_only = False
         self.plans = {}
         self.paused_plans = set()
         self.confirmed = set()
@@ -745,7 +746,12 @@ class _Run:
                     )
                 )
             if live and item.get("state") == "blocked":
-                outcome, _ = group_execution.blocked(self, node, item)
+                outcome, _ = group_execution.blocked(
+                    self,
+                    node,
+                    item,
+                    single=row["turn_id"] == self.ex.tid and len(row["children"]) == 1,
+                )
                 return outcome
             if live and item.get("state", "blocked") == "blocked" and item.get("blocked"):
                 if item["blocked"] == "duplicate_plan":
@@ -871,7 +877,7 @@ class _Run:
 
     def _tools(self, state, window):
         """Share the same live tool and evidence budget filters with continuation."""
-        if not state.remaining_actions:
+        if self.answer_only or not state.remaining_actions:
             return ()
         can_verify = stage_cap(
             state.limits, state.model_calls, state.reserved_tokens, "decide", verify=True

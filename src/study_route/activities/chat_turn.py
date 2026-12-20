@@ -1238,7 +1238,8 @@ def _finish(
     all_cited = len({n for refs in supported.values() for n in refs}) == len(citations)
     direct_comparison = (
         reviewed
-        and len(checked.sources) == len(citations) == 1
+        and len(checked.sources) == len(citations)
+        and len({s["passage_id"] for s in checked.sources}) == 1
         and supplied_notes(reviewed["current"])
         and all_cited
         and any(c.verdict == "unknown" for c in review.checks)
@@ -1247,7 +1248,7 @@ def _finish(
         page = requested_page(goal["current"])
         indices = {i for claim in scoped for i in supported[claim]}
         if direct_comparison:
-            indices.add(0)
+            indices.update(range(len(citations)))
         sources = [
             s for s in checked.sources + checked.file_sources if s["citation_index"] in indices
         ]
@@ -1282,17 +1283,27 @@ def _finish(
                 ),
                 "",
             )
-            if len(checked.sources) == len(citations) == 1 and review.answer_basis:
+            if (
+                len(checked.sources) == len(citations)
+                and len({s["passage_id"] for s in checked.sources}) == 1
+                and review.answer_basis
+            ):
                 for check in review.checks:
                     i = check.claim
-                    existing = check.verdict == "unknown" and not check.sources
-                    if not (existing or i in scoped):
+                    if not (i in scoped or check.verdict == "unknown" and not check.sources):
                         continue
-                    if note := quoted_terms(
-                        reviewed["current"], checked.sources[0], claims[i], existing=existing
-                    ):
+                    # Only a single, actually published excerpt can prove this
+                    # fact. Never assemble an artificial quote from fragments.
+                    matches = [
+                        (s["citation_index"], note)
+                        for s in checked.sources
+                        if (not check.sources or s["citation_index"] in check.sources)
+                        and (note := quoted_terms(reviewed["current"], s, claims[i]))
+                    ]
+                    if len(matches) == 1:
+                        ((index, note),) = matches
                         claims[i] = note
-                        supported[i] = [0]
+                        supported[i] = [index]
                         scoped.discard(i)
                         text = "\n".join(claims)
         for i in sorted(scoped):

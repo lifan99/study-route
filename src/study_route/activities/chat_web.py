@@ -511,6 +511,34 @@ def whole_page(source, packet, reviewed) -> bool:
     )
 
 
+def _labelled_values(text: str, fact: str, prompt: str) -> bool:
+    """Accept only the same subject, literal quantity and complete qualifier."""
+    value = r"([0-9]+(?:[:./-][0-9]+)*)"
+    parts = re.fullmatch(r"([^，；。0-9]+?)(?:为|是)\s*" + value + r"\s*的([^，；。]+)", fact)
+    if not parts:
+        return False
+    subject, number, qualifier = map(re.escape, parts.groups())
+    label = r"([\u4e00-\u9fff]{1,8})"
+    paired = re.fullmatch(
+        subject
+        + "的"
+        + label
+        + r"(?:为|是)\s*"
+        + number
+        + r"\s*[，,]"
+        + label
+        + r"(?:为|是)"
+        + qualifier,
+        text,
+    )
+    return bool(
+        paired
+        and paired[1] in prompt
+        and paired[1] != paired[2]
+        and not re.search(r"否|非|不|未|没|无|另|改|取消|禁止", paired[1] + paired[2])
+    )
+
+
 def _page_field_notice(prompt: str, claim: str, quote: str, *, allow_separate: bool) -> str | None:
     """Limit an explicit field gap to the complete page used for the supported fact."""
 
@@ -522,6 +550,13 @@ def _page_field_notice(prompt: str, claim: str, quote: str, *, allow_separate: b
     if not fact:
         return None
     before, found, after = plain(claim).partition(fact)
+    # Some replies render a compact source value as labelled fields. Only
+    # recover the source, never the paraphrase, and require every value intact.
+    if not found:
+        fact_part, sep, limitation = plain(claim).partition("；")
+        fact_part = re.sub(r"^(?:原文|页面|正文)(?:记载|显示|写道)?[，：]", "", fact_part)
+        if sep and _labelled_values(fact_part, fact, prompt):
+            before, found, after = "", fact, limitation
     # A standalone gap needs a supported sibling citing this same page.
     if not found and not allow_separate:
         return None
