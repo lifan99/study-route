@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from study_route.agent.model import ModelUnavailable
 from study_route.materials import library
 from study_route.materials.ingest import prepare_material
-from study_route.runtime.contracts import ReasoningEffort, TaskOptions
+from study_route.runtime.contracts import ChatRequestOptions, ReasoningEffort
 from study_route.turns import questions, store
 
 from . import book, media, progress, reading, research, solve
@@ -34,7 +34,7 @@ class Denied(ValueError):
     """The workspace has not enabled this activity or its requested resource."""
 
 
-class Request(TaskOptions):
+class Request(ChatRequestOptions):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     activity: str = Field(min_length=1, max_length=32)
     request_id: Identifier
@@ -43,7 +43,6 @@ class Request(TaskOptions):
     session_id: Identifier | None = None
     editions: dict[Identifier, Identifier] | None = Field(default=None, max_length=32)
     source: reading.Pointer | None = None
-    web_requested: bool | None = Field(default=None, strict=True)
     # A literal OpenAPI default makes this required in generated clients even for
     # non-chat requests, which must omit it. Keep the default on the server.
     memory: bool = Field(default_factory=lambda: True, strict=True, exclude_if=lambda value: value)
@@ -57,6 +56,10 @@ class Request(TaskOptions):
 
     @model_validator(mode="after")
     def chat_memory_only(self):
+        if self.auto_summary and (
+            self.activity != "chat" or "web" in self.tools or self.web_requested is not None
+        ):
+            raise ValueError("自动摘要不能替代显式的联网请求")
         if self.activity != "chat" and self.has_task_options:
             raise ValueError("只有聊天任务可以设置额度或许可")
         if self.activity != "chat" and "memory" in self.model_fields_set:

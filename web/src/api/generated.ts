@@ -2724,6 +2724,22 @@ export interface components {
              */
             state: "self_reported" | "deferred" | "continue";
         };
+        /** PreferencesUpdate */
+        PreferencesUpdate: {
+            /**
+             * Style
+             * @default standard
+             * @enum {string}
+             */
+            style: "standard" | "questions" | "examples";
+            /**
+             * Week Start
+             * @default 1
+             * @enum {integer}
+             */
+            week_start: 1 | 7;
+            previous?: components["schemas"]["Settings"] | null;
+        };
         /** ProgressStep */
         ProgressStep: {
             /** Text */
@@ -2882,6 +2898,10 @@ export interface components {
             selection?: components["schemas"]["TaskSelection"] | null;
             /** Recipient Revision */
             recipient_revision?: string | null;
+            /** Web Requested */
+            web_requested?: boolean | null;
+            /** Auto Summary */
+            auto_summary?: boolean;
             /** Activity */
             activity: string;
             /** Request Id */
@@ -2897,8 +2917,6 @@ export interface components {
                 [key: string]: string;
             } | null;
             source?: components["schemas"]["Pointer"] | null;
-            /** Web Requested */
-            web_requested?: boolean | null;
             /** Memory */
             memory?: boolean;
             /** Import Id */
@@ -6568,7 +6586,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Settings"];
+                "application/json": components["schemas"]["PreferencesUpdate"];
             };
         };
         responses: {

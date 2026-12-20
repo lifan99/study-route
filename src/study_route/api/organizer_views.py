@@ -1,12 +1,16 @@
 from contextlib import closing
 from typing import Literal
 
-from fastapi import APIRouter, Query, UploadFile
+from fastapi import APIRouter, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 
 from study_route.activities import memory, references
 from study_route.activities import organizer as org
 from study_route.turns import store
+
+
+class PreferencesUpdate(org.Settings):
+    previous: org.Settings | None = None
 
 
 class State(BaseModel):
@@ -87,13 +91,23 @@ def organizer_routes(open_db):
             memory.remove(db, project_id, rid, version, effect_id)
 
     @r.put("/settings")
-    def save(project_id: str, body: org.Settings):
+    def save(project_id: str, body: PreferencesUpdate):
         with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             store.get_project(db, project_id)
+            values = body.model_dump(exclude={"previous"})
+            if body.previous is not None:
+                current = org.settings(db, project_id)
+                for key, before in body.previous.model_dump().items():
+                    if values[key] == before:
+                        values[key] = current[key]
+                    elif current[key] not in (before, values[key]):
+                        raise HTTPException(409, "同一项偏好已在其他页面更改，请核对后再保存。")
+            saved = org.Settings.model_validate(values)
             db.execute(
                 "INSERT INTO teaching_preferences VALUES(?,?) ON CONFLICT(project_id) DO UPDATE SET spec=excluded.spec",
-                (project_id, body.model_dump_json()),
+                (project_id, saved.model_dump_json()),
             )
-            return body
+            return saved
 
     return r

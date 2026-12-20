@@ -26,6 +26,12 @@ function effectiveSelection(selection: LibrarySelection, list: LibraryList): Lib
   return ids.length ? { mode: 'selected', library_ids: ids } : { mode: 'none', library_ids: [] };
 }
 
+type SaveCheck = {
+  intended: LibrarySelection;
+  explicitClose: boolean;
+  written?: string | null;
+};
+
 export function ChatLibrarySelection({project, session, locked, onChange}: {
   project: string; session: string; locked: boolean; onChange: (scope: ChatLibraryScope) => void;
 }) {
@@ -37,6 +43,7 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const tag = useRef<string | null>(null);
+  const pendingCheck = useRef<SaveCheck | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const [open, setOpen] = useState(false);
@@ -55,14 +62,14 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
   }, []);
 
   // Read after saving as well: the server may already be newer than a delayed 200.
-  const refresh = useCallback(async (result?: {written?: string | null; conflict?: LibrarySelection}) => {
+  const refresh = useCallback(async (result: SaveCheck | null = pendingCheck.current) => {
+    pendingCheck.current = result;
     reading.current?.abort();
     const controller = new AbortController();
     reading.current = controller;
     const {signal} = controller;
-    // A visibility/storage event during conflict recovery cannot cancel the
-    // user's request to close and make a wider server choice sendable.
-    editing.current = result?.conflict?.mode === 'none';
+    // A visibility event must not interrupt the post-write scope check.
+    editing.current = !!result;
     setSaving(true);
     setError('');
     setNotice('');
@@ -76,14 +83,21 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
       tag.current = current;
       setList(available);
       setSaved(choice);
-      // Never silently drop a failed close and allow sending from a wider scope.
-      const retryClose = result?.conflict?.mode === 'none' && choice.mode !== 'none'
-        ? result.conflict : null;
-      editing.current = !!retryClose;
-      setDraft(retryClose ?? choice);
-      if (retryClose) {
-        setError('其他页面已更改选库。请确认是否仍要关闭资料库。');
+      // Compare effective IDs, including the defaults seen at the time of the click.
+      // A delayed 200 can be superseded just like a rejected conditional write.
+      const intended = result?.intended;
+      const resolved = effectiveSelection(choice, available);
+      const wider = intended && (result?.explicitClose ? choice.mode !== 'none'
+        : resolved?.library_ids.some(id => !intended.library_ids.includes(id)));
+      editing.current = !!wider;
+      if (wider) {
+        setDraft(intended);
+        setError(result?.explicitClose
+          ? '其他页面已更改选库。请确认是否仍要关闭资料库。'
+          : '其他页面已更改选库。已保留你的选择，请重新保存，或撤回更改以采用最新选库。');
       } else {
+        pendingCheck.current = null;
+        setDraft(choice);
         if (result) setNotice(result.written && result.written === current ? '已保存' : '已核对最新选库');
         publish(choice, available);
       }
@@ -100,7 +114,7 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
   }, [endpoint, project, publish]);
 
   useEffect(() => {
-    void refresh();
+    void refresh(null);
     const sync = () => {
       if (!writing.current && !editing.current) void refresh();
     };
@@ -176,6 +190,7 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
 
   function edit(value: LibrarySelection) {
     if (locked || saving) return;
+    pendingCheck.current = null;
     editing.current = true;
     setDraft(value);
     setError('');
@@ -187,6 +202,9 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
   async function commit(payload: LibrarySelection) {
     const signal = reading.current?.signal;
     if (locked || saving || writing.current || !signal || signal.aborted) return;
+    const intended = list && effectiveSelection(payload, list);
+    if (!intended) return;
+    const check = {intended, explicitClose:payload.mode === 'none'};
     writing.current = true;
     setSaving(true);
     setError('');
@@ -194,11 +212,11 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
     publish(null, null);
     try {
       const written = await saveChatSelection(endpoint, payload, tag.current);
-      if (!signal.aborted) void refresh({written});
+      if (!signal.aborted) void refresh({...check, written});
     } catch (err) {
       if (signal.aborted) return;
       if (err instanceof ApiError && err.status === 412) {
-        void refresh({conflict:payload});
+        void refresh(check);
       } else {
         setError(message(err));
         setSaving(false);
@@ -215,7 +233,7 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
     // An unsaved edit is purely local. Only a failed save with an older
     // in-flight grant from this same document needs to reaffirm a prior close.
     if (error && saved?.mode === 'none' && selectionPending(endpoint)) void commit(saved);
-    else void refresh();
+    else void refresh(null);
   }
   function close() {
     setOpen(false);

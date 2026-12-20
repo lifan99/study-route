@@ -400,3 +400,101 @@ def test_local_or_unclear_search_waits_before_public_send(tmp_path, prompt):
         ).raise_for_status()
         observed(c, run, "completed")
         assert sent == ["FastAPI"]
+
+
+def test_optional_summary_with_pinned_scope_can_continue_after_private_material(tmp_path):
+    from test_chat_tool_planning import setup
+
+    pid, doc, _ = setup(tmp_path)
+    url = "/api/projects/" + pid
+    queries = []
+    model = ModelScript(lambda *_: None)
+    with chat_client(
+        tmp_path, url, [doc["id"]], script=model, web=lambda q: queries.append(q)
+    ) as c:
+        mode(c, "summary")
+        first = spec(
+            "private",
+            "先记住这节课",
+            tools=["materials"],
+            material_ids=[doc["id"]],
+            editions={doc["id"]: doc["version"]},
+        )
+        observed(c, submit(c, url, first), "completed")
+        current = c.get(url + "/chat-recipient").raise_for_status().json()
+        selection = dict(mode="none", library_ids=[], memory=True, web_requested=True)
+        following = spec(
+            "new-topic",
+            "再给我讲一个新的故事",
+            tools=["materials"],
+            selection=selection,
+            recipient_revision=current["revision"],
+        )
+        # An explicit web request still cannot use summary search with private history.
+        denied = c.post(url + "/runs/activity", json=following)
+        assert denied.status_code == 403 and "不允许网页检索" in denied.json()["detail"]
+        following["auto_summary"] = True
+        following["request_id"] = "ordinary"
+        turn = submit(c, url, following)
+        observed(c, turn, "completed")
+        assert queries == []
+        assert all(
+            tool["function"]["name"] not in {"search_web_summaries", "web_fetch"}
+            for tool in model.requests[-1].get("tools", [])
+        )
+
+
+@pytest.mark.parametrize("setting", ["summary", "public", "off"])
+@pytest.mark.parametrize("pinned", [False, True])
+def test_automatic_summary_never_expands_after_a_settings_change(tmp_path, setting, pinned):
+    from test_chat_tool_planning import setup
+
+    pid, _, _ = setup(tmp_path)
+    url = "/api/projects/" + pid
+    sent = []
+    eligible = setting == "summary"
+    model = ModelScript(lambda p, _: web(WEB_QUERY) if eligible and not p["tool_results"] else None)
+    with chat_client(tmp_path, url, script=model, web=lambda q: sent.append(q) or [HIT]) as c:
+        mode(c, "summary")
+        body = spec("limited", WEB_PROMPT, tools=["materials"], auto_summary=True)
+        if pinned:
+            body["selection"] = dict(mode="none", memory=True, web_requested=True)
+            body["recipient_revision"] = c.get(url + "/chat-recipient").json()["revision"]
+        if not eligible:
+            mode(c, setting)
+        observed(c, submit(c, url, body), "completed")
+        tools = {
+            tool["function"]["name"]
+            for packet in model.requests
+            for tool in packet.get("tools", [])
+        }
+        assert ("search_web_summaries" in tools) == eligible
+        assert "web_fetch" not in tools
+        assert sent == ([WEB_QUERY] if eligible else [])
+        history = c.get(url + "/chats/private-chat").raise_for_status().json()
+        assert bool(history["messages"][-1]["web_sources"]) == eligible
+        # A retry under the same ID must not remove the ceiling.
+        del body["auto_summary"]
+        assert c.post(url + "/runs/activity", json=body).status_code == 409
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        {"activity": "book"},
+        {"tools": ["web"]},
+        {"web_requested": True},
+        {"web_requested": False},
+        {"selection": {"mode": "selected", "library_ids": ["a"], "web_requested": True}},
+        {"selection": {"mode": "none", "web_requested": False}},
+        {"auto_summary": 1},
+    ],
+)
+def test_automatic_summary_does_not_override_an_explicit_choice(conflict):
+    from pydantic import ValidationError
+
+    from study_route.activities.jobs import Request
+
+    body = spec("conflict", WEB_PROMPT, auto_summary=True)
+    with pytest.raises(ValidationError):
+        Request.model_validate({**body, **conflict})

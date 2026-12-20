@@ -32,14 +32,8 @@ export function TeachingPreferences({project, readOnly, active}: {project: strin
     setBusy(true);
     setError('');
     setNotice('');
-    // Merge the saved value of the other field when only one preference changed.
-    const body: Preferences = {
-      style: draft.style !== saved.style ? draft.style : saved.style,
-      week_start: draft.week_start !== saved.week_start ? draft.week_start : saved.week_start,
-    };
     try {
-      const next = await request<{settings?: Preferences}>(base + '/settings', jsonPut(body));
-      const settings = next.settings ?? body;
+      const settings = await request<Preferences>(base + '/settings', jsonPut({...draft, previous:saved}));
       setSaved(settings);
       setDraft(settings);
       setNotice('已保存');
@@ -48,7 +42,10 @@ export function TeachingPreferences({project, readOnly, active}: {project: strin
       try {
         const board = await request<{settings: Preferences}>(base);
         setSaved(board.settings);
-        setDraft(board.settings);
+        setDraft({
+          style:draft.style === saved.style ? board.settings.style : draft.style,
+          week_start:draft.week_start === saved.week_start ? board.settings.week_start : draft.week_start,
+        });
       } catch {
         // Keep the original write error visible; the next attempt re-reads again.
       }
@@ -64,7 +61,7 @@ export function TeachingPreferences({project, readOnly, active}: {project: strin
   </div>;
   const changed = draft.style !== saved.style || draft.week_start !== saved.week_start;
   return <div className="preferences-form">
-    <p className="muted small">此处只影响本工作区。选择教学风格与日历的每周首日，保存后会重新读取。</p>
+    <p className="muted small">此处只影响本工作区。选择教学风格与日历的每周首日，保存后显示本工作区的最新设置。</p>
     {error && <p role="alert">{error}</p>}
     <fieldset disabled={readOnly || busy} className="preferences-fields" aria-label="教学偏好">
       <label>教学风格

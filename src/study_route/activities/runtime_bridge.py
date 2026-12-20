@@ -43,6 +43,7 @@ def from_legacy(req: Request, *, structured: bool = False) -> Submission | Activ
             attachment_ids=req.attachment_ids,
             import_id=req.import_id,
             web_requested=True if "web" in req.tools else req.web_requested,
+            auto_summary=req.auto_summary,
             memory=req.memory,
             limits=req.limits,
             selection=req.selection,

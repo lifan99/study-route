@@ -305,7 +305,7 @@ test('F08 权限状态未知时教学偏好不可写，重新核对后可恢复'
   await style.selectOption('questions');
   await page.getByRole('button', {name:'保存', exact:true}).click();
   await expect.poll(() => writes.length).toBe(1);
-  expect(writes).toEqual([{method:'PUT', path:'/api/projects/p/organizer/settings', body:{style:'questions', week_start:1}}]);
+  expect(writes).toEqual([{method:'PUT', path:'/api/projects/p/organizer/settings', body:{style:'questions', week_start:1, previous:{style:'standard',week_start:1}}}]);
 });
 
 

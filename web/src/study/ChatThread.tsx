@@ -15,7 +15,7 @@ import type { RunPage } from './runProgress';
 import { Icon } from '../ui/Icon';
 import { useViewportPopover } from '../ui/useViewportPopover';
 import { ChatComposer } from './ChatComposer';
-import { WebAccess } from '../settings/WebAccess';
+import { useWebAccess, WebAccess } from '../settings/WebAccess';
 import { WorkspaceFiles } from './WorkspaceFiles';
 
 type History = {messages: SavedChat[]; before: number | null; modern: boolean; can_send: boolean; send_blocker?: string | null};
@@ -329,22 +329,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   // The server resolves library membership and checks the prior turn against the current scope.
   const serverScope = history?.modern && selected.length === 0;
   const linked = !serverScope && previous?.can_link && sameEditions && (history?.modern || previous.engine === 1);
-  async function webForPinnedScope(signal: AbortSignal) {
-    // Without a selection the server derives web availability from chat settings.
-    // A pinned TaskSelection carries web_requested explicitly, so mirror that
-    // auto-grant: public mode allows web even with library text; summary mode
-    // remains available only to non-library (non-mixed) ordinary chat.
-    try {
-      const settings = await request<{web_mode:'off'|'summary'|'public'; web_search_available?:boolean; web_fetch_available?:boolean}>(
-        '/api/chat-settings', {cache:'no-store', signal});
-      const available = settings.web_mode !== 'off' && (settings.web_search_available === true || settings.web_fetch_available === true);
-      if (!available) return false;
-      return settings.web_mode === 'public'
-        || (settings.web_mode === 'summary' && libraryScope.effective?.mode === 'none');
-    } catch {
-      return false;
-    }
-  }
+  const web = useWebAccess(!readOnly && !!history && tab !== 'workfiles');
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (sending.current || preparing.current || !canSend || !prompt.trim() || duplicate) return;
@@ -361,20 +346,24 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       // old snapshot or a concurrent tab can never silently widen what is read.
       const pinnedLibrary = !linked && selected.length === 0 && recipient?.enabled && recipient.task_limits
         && libraryScope.effective;
-      const webRequested = pinnedLibrary ? await webForPinnedScope(signal) : false;
+      const mode = await web.check(signal);
       // A new view owns this draft now. Nothing has been posted or assigned a
       // request id yet. A retry in that view must be the only submission.
       if (signal.aborted) {
         if (draftVersion.current !== submittedVersion) drafts.keepUnsent(submittedDraft);
         return;
       }
+      if (!mode) return;
+      const autoSummary = mode === 'summary' && selected.length === 0 && (!pinnedLibrary || pinnedLibrary.mode === 'none');
       const pinned = pinnedLibrary && libraryScope.effective
-        ? {selection: {...libraryScope.effective, memory, web_requested:webRequested}}
-        : {};
+        ? {selection: {...libraryScope.effective, memory, web_requested:mode === 'public' || autoSummary}}
+        : mode === 'off' || (mode === 'summary' && selected.length > 0)
+          ? {web_requested:false} : {};
       const body: ActivityDraft = {activity: 'chat', ...(memory ? {} : {memory:false}), session_id: session, prompt: prompt.trim(), tools: ['materials'],
         ...(limits && {limits}),
         ...(recipient?.enabled && recipient.task_limits && {recipient_revision:recipient.revision}),
         material_ids: selected, editions, ...(linked ? {parent_run_id: previous.id} : {}), ...pinned,
+        ...(autoSummary && {auto_summary:true}),
         ...(effort === 'auto' ? {} : {reasoning_effort: effort})};
       try {
         const sent = startChatSubmission(sessionStorage, project, body);
@@ -432,8 +421,9 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     composer.saved.length === 0 && queue.items.length === 0 && !active && !queue.error && !error &&
     !historyError && !capsError && !docsError && !hadMessages.current && !tasksExpanded;
   const previousUnlinked = !!previous && !linked && !(serverScope && previous.can_link);
-  const notice: ReactNode = (!history?.can_send || !scopeReady || native === false || unverified ||
+  const notice: ReactNode = (web.notice || !history?.can_send || !scopeReady || native === false || unverified ||
     recipientChanged || missingPrice || missingEdition || previousUnlinked || active || libraryNeedsRecipient) ? <>
+      {web.notice && <p role="status" className="chat-composer-note">{web.notice}</p>}
       {!history?.can_send && <p className="chat-composer-note chat-composer-blocker">
         {history?.send_blocker || '聊天模型尚未配置或此项目未启用聊天。可查看历史和学习内容。'}
       </p>}
@@ -524,7 +514,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
         notice={notice}
         tools={<>
           <ChatLibrarySelection project={project} session={session} locked={busy} onChange={setLibraryScope} />
-          <WebAccess returnHref={chatLink(project, session, anchor || undefined)} />
+          <WebAccess state={web.state} returnHref={chatLink(project, session, anchor || undefined)} />
           <div className="chat-options-wrap" ref={optionsWrap}>
             <button ref={optionsButton} type="button" className="chat-tool" aria-label="本轮选项"
               aria-expanded={optionsOpen} aria-controls={optionsPanelId}
@@ -575,7 +565,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
             </div>}
           </div>
         </>} />
-      {welcome && <div className="chat-quick" aria-label="快捷建议">
+      {welcome && !prompt && <div className="chat-quick" aria-label="快捷建议">
         {quickPrompts.map(item => <button key={item.text} type="button" onClick={() => {
           updateDraft({prompt:item.text, memory});
           requestAnimationFrame(() => document.getElementById('chat-composer')?.focus());

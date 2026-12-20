@@ -244,3 +244,19 @@ def test_task_moves_from_todo_to_doing_with_remark_and_restores(tmp_path):
         for state in ("active", "done", "archived", "todo"):
             seen = c.patch(url + "/" + task["id"], json={"state": state}).raise_for_status().json()
             assert seen["state"] == state and seen["note"] == "合成备注"
+
+
+def test_concurrent_preference_edits_merge_fields_and_reject_same_field_conflict(tmp_path):
+    with api(tmp_path) as c:
+        url, _ = setup_quiz(c)
+        base = url + "/organizer"
+        endpoint = base + "/settings"
+        original = c.get(base).raise_for_status().json()["settings"]
+        first = original | dict(style="questions", previous=original)
+        second = original | dict(week_start=7, previous=original)
+        c.put(endpoint, json=first).raise_for_status()
+        merged = c.put(endpoint, json=second).raise_for_status().json()
+        assert merged == {"style": "questions", "week_start": 7}
+        stale = original | dict(style="examples", previous=original)
+        assert c.put(endpoint, json=stale).status_code == 409
+        assert c.get(base).json()["settings"] == merged

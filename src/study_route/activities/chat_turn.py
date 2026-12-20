@@ -382,6 +382,7 @@ class ChatGateway(TurnGateway):
         explicit = super().pin(db, pid, req)
         if (
             req.web_requested
+            and not req.auto_summary
             and not chat_context.chat_settings.web_grant(
                 db, route=self.web_route, fetch=self.web_fetch_available
             ).available

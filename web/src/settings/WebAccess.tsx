@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ApiError, request } from '../api/client';
 import type { paths } from '../api/generated';
 import { settingsLink } from '../learning/navigation';
@@ -32,23 +32,61 @@ export function savedSettings(settings: ChatSettings): SavedWebSettings {
 
 export async function readSettings(signal: AbortSignal): Promise<'unsupported' | 'unreadable' | SavedWebSettings> {
   try {
-    return savedSettings(await request<ChatSettings>(chatSettingsEndpoint, { signal }));
+    return savedSettings(await request<ChatSettings>(chatSettingsEndpoint, {signal,cache:'no-store'}));
   } catch (error) {
     return error instanceof ApiError && error.status === 404 ? 'unsupported' : 'unreadable';
   }
 }
 
-export function WebAccess({ returnHref }: { returnHref: string }) {
+function availableMode(state: WebSettingsState) {
+  if (typeof state === 'string') return 'off';
+  if (state.mode === 'summary') return state.saved.web_search_available ? 'summary' : 'off';
+  return state.saved.web_search_available || state.saved.web_fetch_available ? state.mode : 'off';
+}
+
+export function useWebAccess(active: boolean) {
   const [state, setState] = useState<WebSettingsState>('loading');
-  const detailId = useId();
+  const [notice, setNotice] = useState('');
+  const generation = useRef(0);
+  const refresh = useCallback(async (signal: AbortSignal) => {
+    const ticket = ++generation.current;
+    const latest = await readSettings(signal);
+    if (signal.aborted || ticket !== generation.current) return null;
+    setState(latest);
+    return availableMode(latest);
+  }, []);
 
   useEffect(() => {
+    if (!active) return;
     const controller = new AbortController();
-    void readSettings(controller.signal).then(loaded => {
-      if (!controller.signal.aborted) setState(loaded);
-    });
-    return () => controller.abort();
-  }, []);
+    const visible = () => {
+      if (document.visibilityState === 'visible') void refresh(controller.signal);
+    };
+    void refresh(controller.signal);
+    document.addEventListener('visibilitychange', visible);
+    return () => {
+      controller.abort();
+      document.removeEventListener('visibilitychange', visible);
+    };
+  }, [active, refresh]);
+
+  async function check(signal: AbortSignal) {
+    const shown = availableMode(state);
+    const next = await refresh(signal);
+    if (!next || signal.aborted) return null;
+    // Do not send under a wider grant than the badge shown at click time.
+    if (next !== shown && (next === 'public' || shown === 'off')) {
+      setNotice('联网范围已扩大。请核对联网设置后再发送，草稿已保留。');
+      return null;
+    }
+    setNotice('');
+    return next;
+  }
+  return {state, check, notice};
+}
+
+export function WebAccess({ returnHref, state }: { returnHref: string; state: WebSettingsState }) {
+  const detailId = useId();
 
   let suffix = '';
   let detail = '正在读取联网设置';
@@ -61,14 +99,14 @@ export function WebAccess({ returnHref }: { returnHref: string }) {
   } else if (state === 'unreadable') {
     suffix = '待核对';
     detail = '联网权限状态未知，请到设置核对';
-  } else if (state.mode === 'public') {
+  } else if (availableMode(state) === 'public') {
     active = true;
     detail = '当前允许搜索并阅读公开网页';
-  } else if (state.mode === 'summary') {
+  } else if (availableMode(state) === 'summary') {
     active = true;
     suffix = '摘要';
     detail = '当前仅搜索摘要';
-  } else if (!state.saved.web_search_available && !state.saved.web_fetch_available) {
+  } else if (state.mode !== 'off' || (!state.saved.web_search_available && !state.saved.web_fetch_available)) {
     suffix = state.saved.web_search_configured ? '未开放' : '未配置';
     detail = state.saved.web_search_configured ? '服务器尚未为普通聊天开放网页搜索' : '服务器尚未配置网页搜索';
   } else {

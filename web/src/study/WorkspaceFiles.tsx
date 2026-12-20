@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from 'react';
 import { ApiError, checkedResponse, message, projectUrl, request, workspaceFileUrl } from '../api/client';
 import type { components } from '../api/generated';
 import { ChatRecipient } from '../settings/Settings';
@@ -11,6 +11,23 @@ type Page = Schemas['Files'];
 type Review = {file:Entry} & ({text:string} | {approval:string});
 type Directory = {folder:string; cursors:string[]};
 const root: Directory = {folder:'', cursors:[]};
+
+// The header and the full-page file manager live in different parts of the tree.
+// Only keep the user's unfinished upload in memory within the current workspace.
+function useFileDraft() {
+  const [directory, setDirectory] = useState(root);
+  const [filter, setFilter] = useState('');
+  const [path, setPath] = useState('');
+  const [file, setFile] = useState<File>();
+  return {directory, setDirectory, filter, setFilter, path, setPath, file, setFile};
+}
+
+const FileDraft = createContext<ReturnType<typeof useFileDraft> | null>(null);
+
+export function WorkspaceFileDraft({children}: {children:ReactNode}) {
+  const value = useFileDraft();
+  return <FileDraft.Provider value={value}>{children}</FileDraft.Provider>;
+}
 
 function checkAccess(value: Schemas['FileAccess']) {
   if (typeof value?.enabled !== 'boolean' || typeof value.available !== 'boolean' ||
@@ -50,8 +67,7 @@ function FileManager({project, onExpand, expanded = false}: {project:string; onE
   const endpoint = base + '/workspace-files';
   const view = useActivityView();
   const [page, setPage] = useState<Page>();
-  const [directory, setDirectory] = useState(root);
-  const [filter, setFilter] = useState('');
+  const {directory, setDirectory, filter, setFilter, path, setPath, file, setFile} = useContext(FileDraft)!;
   const [review, setReview] = useState<Review>();
   const activeRow = useRef<HTMLLIElement>(null);
   useEffect(() => {
@@ -61,8 +77,16 @@ function FileManager({project, onExpand, expanded = false}: {project:string; onE
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const chooser = useRef<HTMLInputElement>(null);
-  const [path, setPath] = useState('');
-  const [selected, setSelected] = useState('');
+  const selected = file?.name;
+  useEffect(() => {
+    // Both surfaces use the same user-selected File. Restore the native
+    // control too, so its accessible value matches the visible upload label.
+    const input = chooser.current;
+    if (!input || !file || input.files?.length || typeof DataTransfer === 'undefined') return;
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    input.files = transfer.files;
+  }, [file]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -144,18 +168,18 @@ function FileManager({project, onExpand, expanded = false}: {project:string; onE
 
   function upload(event:FormEvent) {
     event.preventDefault();
-    const file = chooser.current?.files?.[0];
     if (!file) return;
+    const uploadFile = file;
     void perform(async signal => {
-      if (file.size > 1024 * 1024) throw new Error('请选择不超过 1 MiB 的文本文件。');
+      if (uploadFile.size > 1024 * 1024) throw new Error('请选择不超过 1 MiB 的文本文件。');
       const body = new FormData();
-      body.append('file', file);
+      body.append('file', uploadFile);
       if (path.trim()) body.append('path', path.trim());
       const receipt = await request<Schemas['FileReceipt']>(endpoint, {method:'POST', body, signal});
       if (signal.aborted) return;
       completed(receipt);
       if (chooser.current) chooser.current.value = '';
-      setSelected('');
+      setFile(undefined);
       setPath('');
     });
   }
@@ -202,7 +226,7 @@ function FileManager({project, onExpand, expanded = false}: {project:string; onE
         <input aria-label="选择文本文件" type="file" ref={chooser} accept=".txt,.md,.csv,.json"
           disabled={page?.available === false} onChange={e => {
             const file = e.target.files?.[0];
-            setSelected(file?.name || '');
+            setFile(file);
             setPath(file ? (directory.folder ? directory.folder + '/' : '') + file.name : '');
           }} /></span></label>
       <label>保存路径<input value={path} disabled={!selected}
@@ -214,7 +238,7 @@ function FileManager({project, onExpand, expanded = false}: {project:string; onE
   const allowSummary = expanded && page?.enabled && page.available && !page.notice && !error;
   return <section className="file-manager" aria-label="管理工作区文件" aria-busy={busy}>
     {onExpand && <div className="workspace-files-expand-row">
-      <button type="button" className="quiet workspace-files-expand" onClick={onExpand}>
+      <button type="button" className="quiet workspace-files-expand" disabled={busy} onClick={onExpand}>
         展开文件管理 <Icon name="arrow" size={14} />
       </button>
     </div>}

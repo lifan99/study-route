@@ -9,7 +9,7 @@ import { StudyHome } from './study/StudyHome';
 import { ChatHome } from './study/ChatHome';
 import { useChatSessions, useNewChat, type ChatSessions } from './study/useChatSessions';
 import { Workspace } from './study/Workspace';
-import { WorkspaceFiles } from './study/WorkspaceFiles';
+import { WorkspaceFileDraft, WorkspaceFiles } from './study/WorkspaceFiles';
 import { LibraryPage } from './materials/LibraryPage';
 import { WorkspaceShell } from './shell/WorkspaceShell';
 import { Icon } from './ui/Icon';
@@ -287,7 +287,7 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
     if (route.view !== 'chat' || !session) return;
     window.location.hash = chatLink(project.id, session, anchor || undefined, value);
   }
-  return <WorkspaceShell
+  return <WorkspaceFileDraft><WorkspaceShell
     rail={<NavigationRail project={project} projects={projects} route={route} origin={here}
       status={status} statusFailed={false} settingsHref={settingsHref} readOnly={readOnly}
       onNewChat={() => void creator.newChat()} newChatBusy={creator.newChatBusy} newChatError={creator.newChatError}
@@ -320,7 +320,7 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
           origin={route.origin} newPath={route.create} tab={route.tab} />
       )}
     </main>
-  </WorkspaceShell>;
+  </WorkspaceShell></WorkspaceFileDraft>;
 }
 
 function SettingsRail({project, projects, route, status, statusFailed, settingsHref}: {

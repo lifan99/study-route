@@ -2322,3 +2322,191 @@ test('发布回归：提交准备期间继续写再切走，两份草稿都能�
   await expect(pending).toContainText('另一份新草稿');
   expect(api.posts).toHaveLength(0);
 });
+
+for (const intent of ['remove','swap','inherit'] as const) {
+  test('合并回归：选库冲突不能带回已排除的库 · '+intent, async ({page}) => {
+    const api = await scenario(page, []);
+    let saved = {mode:'selected', library_ids:intent === 'remove' ? ['a','b'] : ['b']};
+    let writes = 0;
+    await page.route('**/library-access', route => route.fulfill({json:{
+      libraries:[{id:'a',name:'甲库'},{id:'b',name:'乙库'}], default_library_ids:writes ? ['b'] : ['a'],
+    }}));
+    await page.route('**/chat-library-selection/s', route => {
+      if (route.request().method() === 'PUT') {
+        if (++writes === 1) {
+          if (intent === 'inherit') saved = {mode:'inherit',library_ids:[]};
+          return route.fulfill({status:412});
+        }
+        saved = route.request().postDataJSON();
+      }
+      return route.fulfill({json:saved,headers:{etag:JSON.stringify(String(writes))}});
+    });
+    await page.goto(chat);
+    const input = page.getByLabel('消息',{exact:true});
+    await input.fill('只用甲库');
+    await button(page,'会话资料库').click();
+    if (intent === 'inherit') await page.getByLabel('选库方式').selectOption('inherit');
+    else {
+      if (intent === 'swap') await page.getByLabel('甲库',{exact:true}).check();
+      await page.getByLabel('乙库',{exact:true}).uncheck();
+    }
+    await button(page,'保存会话选库').click();
+    await expect(page.locator('.chat-library-panel [role=alert]')).toContainText('其他页面');
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await expect(button(page,'发送')).toBeDisabled();
+    await expect(page.getByLabel('甲库',{exact:true})).toBeChecked();
+    await expect(page.getByLabel('乙库',{exact:true})).not.toBeChecked();
+    expect(api.posts).toHaveLength(0);
+    await button(page,'保存会话选库').click();
+    await expect(button(page,'发送')).toBeEnabled();
+    await page.keyboard.press('Escape');
+    await input.press('Enter');
+    await expect.poll(() => api.posts.length).toBe(1);
+    expect(api.posts[0].selection).toMatchObject({mode:'selected',library_ids:['a']});
+  });
+}
+
+test('合并回归：已有输入时隐藏快捷建议，刷新仍保留草稿', async ({page}) => {
+  const api=await scenario(page, []);
+  api.history=[];
+  await page.goto(chat);
+  const input = page.getByLabel('消息',{exact:true});
+  await expect(page.locator('.chat-quick')).toBeVisible();
+  await input.fill('这份有内容的草稿要保留');
+  await expect(page.locator('.chat-quick')).toHaveCount(0);
+  await page.reload();
+  await expect(input).toHaveValue('这份有内容的草稿要保留');
+  await input.clear();
+  await expect(page.locator('.chat-quick')).toBeVisible();
+});
+
+test('合并回归：联网范围扩大先更新提示，用户再次发送才使用新设置', async ({page}) => {
+  const api = await scenario(page, []);
+  let enabled = false;
+  await page.route('**/chat-settings', route => route.fulfill({json:{
+    web_search_enabled:enabled, web_search_available:true, web_fetch_available:true,
+    web_search_configured:true, revision:Number(enabled), web_mode:enabled?'public':'off',
+  }}));
+  await page.goto(chat);
+  const badge = page.locator('.chat-web-access');
+  await expect(badge).toHaveAttribute('title',/联网已关闭/);
+  const input=page.getByLabel('消息',{exact:true});
+  await input.fill('原来的问题');
+  enabled = true;
+  await button(page,'发送').click();
+  await expect(badge).toHaveAttribute('title',/允许搜索/);
+  await expect(input).toHaveValue('原来的问题');
+  expect(api.posts).toHaveLength(0);
+  await button(page,'发送').click();
+  await expect.poll(() => api.posts.length).toBe(1);
+  expect(api.posts[0].selection).toMatchObject({web_requested:true});
+  enabled = false;
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect(badge).toHaveAttribute('title',/联网已关闭/);
+});
+
+test('合并回归：从顶栏展开保留待上传的本地文件和自定义路径', async ({page}) => {
+  await scenario(page, []);
+  await page.route('**/workspace-files*', route => route.fulfill({json:{
+    available:true,enabled:true,revision:1,files:[],next_cursor:null,
+  }}));
+  await page.goto(chat);
+  await page.locator('.workspace-files > summary').click();
+  const form = page.locator('.file-upload');
+  const input = form.locator('input[type=file]');
+  await expect(input).toBeEnabled();
+  await input.setInputFiles({name:'课前.txt', mimeType:'text/plain', buffer:Buffer.from('旧草稿')});
+  const path=form.getByLabel('保存路径');
+  await path.fill('笔记/新名称.txt');
+  await button(page,'展开文件管理').click();
+  await page.locator('.file-add summary').click();
+  await expect(path).toHaveValue('笔记/新名称.txt');
+  await expect(form).toContainText('课前.txt');
+  expect(await input.evaluate(el => (el as HTMLInputElement).files?.[0]?.name)).toBe('课前.txt');
+  await expect(button(page,'上传')).toBeEnabled();
+  const posted=page.waitForRequest(r=>r.method()==='POST' && r.url().endsWith('/workspace-files'));
+  await button(page,'上传').click();
+  const body = (await posted).postDataBuffer()!.toString();
+  expect(body).toContain('旧草稿');
+  expect(body).toContain('笔记/新名称.txt');
+});
+
+test('合并回归：沿用空默认库保存成功仍能发送', async ({page}) => {
+  await scenario(page, []);
+  let mode='none';
+  await page.route('**/chat-library-selection/s', route=>{
+    if (route.request().method()==='PUT') mode=route.request().postDataJSON().mode;
+    return route.fulfill({json:{mode,library_ids:[]},headers:{etag:JSON.stringify(mode)}});
+  });
+  await page.goto(chat);
+  await page.getByLabel('消息',{exact:true}).fill('普通问答');
+  await button(page,'会话资料库').click();
+  await page.getByLabel('选库方式').selectOption('inherit');
+  await button(page,'保存会话选库').click();
+  await expect(page.locator('.chat-library-saved')).toHaveText('已保存');
+  await expect(page.getByLabel('选库方式')).toHaveValue('inherit');
+  await expect(button(page,'发送')).toBeEnabled();
+});
+
+test('合并回归：选库冲突后重读失败再重试，仍保留排除范围', async ({page})=>{
+  await scenario(page, []);
+  await page.route('**/library-access', route=>route.fulfill({json:{
+    libraries:[{id:'a',name:'甲库'},{id:'b',name:'乙库'}], default_library_ids:[],
+  }}));
+  let fail=false;
+  await page.route('**/chat-library-selection/s', route=>{
+    if (route.request().method()==='PUT') {
+      fail=true;
+      return route.fulfill({status:412});
+    }
+    if (fail) { fail=false; return route.fulfill({status:503,json:{detail:'连接暂时中断'}}); }
+    return route.fulfill({json:{mode:'selected',library_ids:['a','b']},headers:{etag:'"3"'}});
+  });
+  await page.goto(chat);
+  await page.getByLabel('消息',{exact:true}).fill('只用甲库');
+  await button(page,'会话资料库').click();
+  await page.getByLabel('乙库',{exact:true}).uncheck();
+  await button(page,'保存会话选库').click();
+  await button(page,'重新读取选库').click();
+  await expect(page.getByLabel('甲库',{exact:true})).toBeChecked();
+  await expect(page.getByLabel('乙库',{exact:true})).not.toBeChecked();
+  await expect(button(page,'发送')).toBeDisabled();
+  await button(page,'撤回更改').click();
+  await expect(page.getByLabel('乙库',{exact:true})).toBeChecked();
+  await expect(button(page,'发送')).toBeEnabled();
+});
+
+test('合并回归：不可用的摘要不点亮联网，已选材料的消息显式关闭搜索',async({page})=>{
+  const api=await scenario(page, []);
+  await page.route('**/materials',r=>r.fulfill({json:[{id:'doc',version:'v1',name:'课程材料'}]}));
+  await page.route('**/chat-settings',r=>r.fulfill({json:{web_mode:'summary',web_search_enabled:true,
+    web_search_available:false,web_fetch_available:true,web_search_configured:true,revision:3}}));
+  await page.goto(chat);
+  const badge=page.locator('.chat-web-access');
+  await expect(badge).toHaveAttribute('title',/尚未为普通聊天开放网页搜索/);
+  await expect(badge).toContainText('未开放');
+  await expect(badge).not.toHaveClass(/is-active/);
+  await openComposerOptions(page);
+  await page.getByRole('checkbox',{name:'课程材料',exact:true}).check();
+  await button(page,'关闭本轮选项').click();
+  await page.getByLabel('消息',{exact:true}).fill('只解释材料');
+  await button(page,'发送').click();
+  await expect.poll(()=>api.posts.length).toBe(1);
+  expect(api.posts[0]).toMatchObject({material_ids:['doc'],web_requested:false});
+});
+
+test('合并回归：未固定选库的普通聊天也限定为自动摘要', async ({page}) => {
+  const api = await scenario(page, []);
+  api.recipient.enabled = false;
+  await page.route('**/chat-settings', r => r.fulfill({json:{
+    web_mode:'summary', web_search_enabled:true, web_search_available:true,
+    web_fetch_available:true, web_search_configured:true, revision:1,
+  }}));
+  await page.goto(chat);
+  await expect(page.locator('.chat-web-access')).toHaveAttribute('title',/仅搜索摘要/);
+  await composer(page).fill('请帮我查一个公开话题');
+  await button(page,'发送').click();
+  await expect.poll(() => api.posts.length).toBe(1);
+  expect(api.posts[0]).not.toHaveProperty('selection');
+  expect(api.posts[0]).toMatchObject({auto_summary:true, material_ids:[]});
+});

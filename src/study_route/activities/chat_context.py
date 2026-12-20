@@ -420,9 +420,12 @@ def freeze(
             or ctx["source_required"]
             or private_history
         )
-        if web.available and (not mixed or (gateway and web.mode == "public")):
+        # Only the server sees private history. An optional summary grant
+        # can be dropped, but it cannot authorize a later switch to public.
+        allowed = not mixed or (gateway and web.mode == "public")
+        if web.available and allowed and (not req.auto_summary or web.mode == "summary"):
             ctx["web"] = asdict(web)
-    if req.web_requested and "web" not in ctx:
+    if req.web_requested and not req.auto_summary and "web" not in ctx:
         raise jobs.Denied("本轮来源或会话范围不允许网页检索")
     db.execute(
         "INSERT INTO runtime_chat_context VALUES(?,?,?,?,?)",

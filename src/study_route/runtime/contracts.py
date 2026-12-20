@@ -128,11 +128,30 @@ class TaskOptions(WireModel):
         )
 
 
-class Submission(ActivityIdentity, TaskOptions):
+class ChatRequestOptions(TaskOptions):
+    web_requested: bool | None = Field(default=None, strict=True)
+    # The ceiling belongs to this message, including chats without a pinned library.
+    auto_summary: bool = Field(
+        default_factory=lambda: False, strict=True, exclude_if=lambda v: not v
+    )
+
+    @model_validator(mode="after")
+    def summary_grant(self):
+        if self.auto_summary and (
+            self.web_requested is False
+            or (
+                self.selection
+                and (not self.selection.web_requested or self.selection.mode != "none")
+            )
+        ):
+            raise ValueError("自动摘要仅适用于不选库且已允许联网的聊天")
+        return self
+
+
+class Submission(ActivityIdentity, ChatRequestOptions):
     materials_requested: bool = Field(default=True, strict=True)
     attachment_ids: list[Identifier] = Field(default_factory=list, max_length=5)
     import_id: Identifier | None = None
-    web_requested: bool | None = Field(default=None, strict=True)
 
     session_id: Identifier | None = None
     parent_run_id: Identifier | None = None
@@ -161,6 +180,7 @@ class Submission(ActivityIdentity, TaskOptions):
             "attachment_ids",
             "import_id",
             "web_requested",
+            "auto_summary",
             "materials_requested",
             "source_required",
             "source",
