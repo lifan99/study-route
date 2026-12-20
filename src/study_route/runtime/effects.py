@@ -101,8 +101,9 @@ _COMPARISON = re.compile(
     r"(?=把(?:结果|结论|对比结果))"
 )
 _FILE_VERB = r"保存为|新建|创建|写入|追加到|追加至"
+_FILE_SUBJECT = r"(?:把(?:结果|结论|对比结果|内容|这段话))?"
 _FILE = re.compile(
-    r"(?:请)?(?:帮我)?(?:把(?:结果|结论|对比结果|内容|这段话))?"
+    rf"(?:请)?(?:帮我)?{_FILE_SUBJECT}"
     r"(?:(?P<generic>整理为文件，保存在这里|(?:整理|保存|写)成文件|保存为文件|保存在这里)"
     rf"|(?P<verb>{_FILE_VERB})\s*(?P<name>[^，。；]+))"
 )
@@ -206,10 +207,15 @@ def _requirement(text):
 
 # Split only delivery instructions. Quoted bodies and file names may themselves
 # contain separators or commands. Neither a list nor a clause grants a write.
-_JOIN = r"(?:并且|并|然后|再|同时|另外|接着)"
-_NEXT_FILE = re.compile(rf"\s*(?:{_JOIN}\s*)?(?:请)?(?:帮我)?(?:{_FILE_VERB})")
+_JOIN = r"(?:并且|并|然后|再|同时|另外|接着|随后|顺便|最后)"
+# Keep boundary detection and command parsing in sync, including "然后再".
+# Only strip leading connectors, never words inside a file name or quoted text.
+_LEAD = rf"(?:(?:请|先|只需|帮我|{_JOIN})\s*)*"
+_NEXT_FILE = re.compile(rf"\s*{_LEAD}{_FILE_SUBJECT}(?:{_FILE_VERB})")
+_COMMAND = re.compile(_LEAD)
 _BOUNDARY = re.compile(
-    r'《[^《》]*》|“[^”]*”|"[^"]*"|「[^」]*」|\u2018[^\u2019]*\u2019'
+    r'《[^《》]*》|“[^”]*”|"[^"]*"|「[^」]*」|『[^』]*』|\u2018[^\u2019]*\u2019'
+    r"|\x27[^\x27]*\x27|\x60[^\x60]*\x60"
     rf"|(?P<split>[，。；,;\n]|、(?!\s*《)|(?<=》)(?=\s*{_JOIN}))"
 )
 _NAME_LIST = re.compile(r"《[^《》]+》(?:\s*(?:和|与|以及|、)\s*《[^《》]+》)+")
@@ -230,7 +236,7 @@ def _requirements(prompt: str) -> list[dict]:
     """Delivery only. Never pass a clause, or its inferred target, to propose()."""
     result = []
     for quote in _clauses(prompt.rstrip("。！! ")):
-        command = re.sub(rf"^(?:请)?(?:先|只需|{_JOIN})?\s*", "", quote)
+        command = quote[_COMMAND.match(quote).end() :]
         keep = re.match(r"^(?:只)?保留", command)
         if keep:
             command = command[keep.end() :]
@@ -552,7 +558,7 @@ def decide(db, tid: str, wait_id: str, command: ToolResponse, *, ports=None) -> 
                     matches=[
                         i
                         for i, request in enumerate(_requirements(task["goal"]))
-                        if _satisfies(request, change, change, change.goal_revision, declined=True)
+                        if _satisfies(request, change, change, change.goal_revision)
                     ],
                 )
                 declined["digest"] = _decline_digest(
@@ -851,7 +857,7 @@ def applied(db, tid: str, *, tool: str):
             yield owner, receipt
 
 
-def _satisfies(request, proposed, change, revision, *, declined=False):
+def _satisfies(request, proposed, change, revision):
     """Match an actual decision, including an explicitly approved collision or copy."""
     if not change.goal_revision or change.goal_revision > revision:
         return False
@@ -866,11 +872,11 @@ def _satisfies(request, proposed, change, revision, *, declined=False):
             request["quote"],
         )
     if operation != change.operation and not (
-        # A clause may name a file exactly without authorizing an automatic
-        # write. Rejecting the collision closes only this named obligation.
+        # A confirmed collision or a rejection resolves only its named target.
+        # The caller verifies the decision. Matching never authorizes a write.
         operation == "create"
         and change.operation == "overwrite"
-        and (change.instruction_span or (declined and request["target"] == change.target))
+        and (change.instruction_span or request["target"] == change.target)
     ):
         return False
     return request["target"] in (None, proposed.target, change.target)

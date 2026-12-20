@@ -355,3 +355,46 @@ def test_every_requested_file_needs_its_own_receipt(tmp_path, joiner, copy, seco
         if not second and target != "晨读-2.md":
             assert "已核实保存 1 份文件" in text and "另有 1 份尚未确认保存" in text
         assert len(script.requests) == len(paths) + 1
+
+
+@pytest.mark.parametrize(
+    "prefix,count,collision",
+    [("然后再", 2, False), ("接着再请帮我", 2, False), ("然后再", 3, False), ("然后再", 3, True)],
+)
+def test_chained_file_requests_need_all_three_receipts(tmp_path, prefix, count, collision):
+    pid, _, _ = setup(tmp_path, None)
+    if collision:
+        seed(tmp_path, pid, "丙.md", "旧正文")
+    prompt = f"新建《甲.md》和《乙.md》，{prefix}新建《丙.md》。"
+    review = dict(revision=1, items=[dict(quote=prompt, status="done")], missing=[])
+    claim = "三份文件都已保存。"
+    paths = ["甲.md", "乙.md", "丙.md"][:count]
+    script = NativeScript(
+        [
+            *[
+                call(f"file-{i}", "write_file", operation="create", path=path, content=path)
+                for i, path in enumerate(paths)
+            ],
+            answer(dict(text=claim, citations=[], partial=False, review=review)),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("save-three", prompt))
+        for i, path in enumerate(paths):
+            card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+            assert card["preview"]["target"] == path
+            client.post(
+                run + "/tool-response", json=choice(card, "approve") | {"command_id": f"ok-{i}"}
+            ).raise_for_status()
+        result = observed(client, run, "completed")
+        receipts = result["chat_runtime"]["effects"]
+        assert [r["target"] for r in receipts] == paths
+        for receipt in receipts:
+            version = 2 if collision and receipt["target"] == "丙.md" else 1
+            assert receipt["version"] == version
+            assert client.get(item(pid, receipt["file_id"], version)).text == receipt["target"]
+        assert result.get("reason") == (None if count == 3 else "partial")
+        text = output(client, run)["text"]
+        assert (claim in text) is (count == 3)
+        if count == 2:
+            assert "已核实保存 2 份文件" in text and "另有 1 份尚未确认保存" in text
