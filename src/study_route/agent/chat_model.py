@@ -548,6 +548,12 @@ class ChatModelGateway(ModelGateway):
         if "repair_review" in packet:
             packet = packet.copy()
             error = packet.pop("repair_review")
+            if error == "verify_coverage" and any("file_id" in c for c in packet["citations"]):
+                instructions += (
+                    "核对文件时，单独区分用户所问和额外的读取过程说明。"
+                    "仅在删去整句不会遗漏任何所问、限制或反证时，才把无关过程说明标为 unrelated，"
+                    "sources 填空数组。所问内容有一项无法核实就保留 unknown 并标 partial。"
+                )
             instructions += (
                 (
                     "上次核验未完整覆盖断言、引用编号有误，或完整性判断相互矛盾。"

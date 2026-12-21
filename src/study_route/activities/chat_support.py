@@ -62,6 +62,25 @@ class SupportReview(BaseModel):
                 return False
         return True
 
+    def unresolved_basis(self) -> bool:
+        """A supposedly complete answer still has an unknown about the same excerpt."""
+        return (
+            self.answers_question
+            and "partial" in self.model_fields_set
+            and not self.partial
+            and bool(self.answer_basis)
+            and sorted(self.answer_basis)
+            == sorted(c.claim for c in self.checks if c.verdict == "supported")
+            and any(c.verdict == "unknown" for c in self.checks)
+            and all(
+                c.verdict in {"supported", "unknown"}
+                and c.sources == [0]
+                and not c.requires_full_scope
+                and not c.supplemental
+                for c in self.checks
+            )
+        )
+
     def covers(self, claim_count: int, source_count: int) -> bool:
         """Check coverage and references separately from the reviewer’s judgment."""
         return (

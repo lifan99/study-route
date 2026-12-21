@@ -1483,26 +1483,50 @@ def _finish(
         reasoning_effort=reasoning_effort,
     )
     decision, reviewed = check(review_step)
-    used_repair = 0
-    if "review_error" in decision:
-        key = corrections.key(goal["task_id"], goal["revision"], "verify", "", "invalid")
-        review_step += ".repair"
-        if key in execution.spent_corrections():
-            # A completed repair can be read again only from its own linked
-            # receipt. A key spent in another segment grants no further send.
-            if not execution.checkpoint(review_step, correction_key=key):
-                return unverified("verify")
-        decision, reviewed = check(review_step, repair=decision, correction_keys=(key,))
-        used_repair = 1
+    for used_repair in (0, 1):
         if "review_error" in decision:
-            return unverified("verify")
-    decision.pop("review_digest", None)
-    review = SupportReview.model_validate(decision)
-    if not review.covers(len(claims), len(citations)):
-        # An older checkpoint lacks a fingerprint. Never send a replacement
-        # review without proof that it would see precisely the original input.
-        execution.record_issue(review_step, "verify_coverage", "incomplete", used_repair)
-        return unverified("verify")
+            if used_repair:
+                return unverified("verify")
+            review = None
+            repair = decision
+        else:
+            digest = decision.pop("review_digest", None)
+            review = SupportReview.model_validate(decision)
+            if not review.covers(len(claims), len(citations)):
+                execution.record_issue(review_step, "verify_coverage", "incomplete", used_repair)
+                return unverified("verify")
+            # Revisit a disputed file excerpt only with the original inputs.
+            # A second unknown still removes the claim and leaves the gap.
+            if used_repair or not (
+                digest
+                and levels == {0: "file"}
+                and standalone_question(goal, draft)
+                and not draft.get("partial")
+                and review.unresolved_basis()
+            ):
+                break
+            repair = dict(review_error="verify_coverage", review_digest=digest)
+
+        key = corrections.key(goal["task_id"], goal["revision"], "verify", "", "invalid")
+        target = review_step + ".repair"
+        # A spent key only permits replay of this repair's own receipt.
+        if key in execution.spent_corrections() and not execution.checkpoint(
+            target, correction_key=key
+        ):
+            if review is None:
+                return unverified("verify")
+            break
+        try:
+            decision, reviewed = check(target, repair=repair, correction_keys=(key,))
+        except Failure as exc:
+            # Keep a valid first review if the gateway denies the optional call.
+            if review is None or exc.reason != "budget_exhausted":
+                raise
+            execution.require_settled()
+            break
+        if review is not None:
+            execution.record_issue(review_step, "verify_coverage", "incomplete", 0)
+        review_step = target
     if lookup_page is not None:
         page = next(s for s in checked.external_sources if s["citation_index"] == lookup_page)
         if not chat_web.whole_page(page, packet, reviewed):

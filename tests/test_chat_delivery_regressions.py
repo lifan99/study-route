@@ -679,3 +679,72 @@ def test_unverified_file_claim_does_not_imply_a_gap_in_the_file(tmp_path, verdic
     assert [c["quote"] for c in reply["file_sources"]] == ([first, second] if complete else [first])
     assert ("其余部分尚未核实" in reply["text"]) != complete
     assert "资料中缺少" not in reply["text"]
+
+
+@pytest.mark.parametrize(
+    "resolution", ["aside", "unresolved", "incomplete", "conflict", "last_call"]
+)
+def test_mixed_file_review_rechecks_coverage_without_repeating_actions(tmp_path, resolution):
+    from native_chat import NativeResponder
+
+    pid, _, _ = setup(tmp_path, None)
+    name = "练习.md"
+    body = "标题：数据练习\n主题：图遍历\n附录：图遍历补充题\n"
+    fid = seed(tmp_path, pid, name, body)
+    ref = dict(file_id=fid, version=1, offset=0, quote=body.rstrip("\n"))
+    prompt = (
+        "看看练习.md 的主题和附录是不是都提到了图遍历。我想一起换，先帮我确认现状。"
+        "下面贴的是和工作区原件完全一致的全文，末尾还有一个换行。\n" + ref["quote"]
+    )
+    preface = (
+        "已核对工作区《练习.md》原件，全文共三行，末尾带换行：[1]"
+        "其中主题为“图遍历”，附录为“图遍历补充题”。[1]"
+    )
+    conclusion = (
+        "因此，主题和附录两处都提到了“图遍历”，两处都是需要一并替换的位置；"
+        "本次仅确认现状，未修改文件。"
+    )
+    reviews = []
+
+    def respond(packet):
+        steps = packet["tool_results"]
+        if not steps:
+            return call("search", "search_files", query="没有匹配的原文")
+        if len(steps) == 1:
+            return call("list", "list_files")
+        if len(steps) == 2:
+            return call("read", "read_file", file_id=fid, version=1)
+        return dict(text=preface + conclusion, citations=[ref])
+
+    def verify(packet):
+        reviews.append(packet)
+        assert packet["citations"] == [ref] and packet["claims"] == [preface, conclusion]
+        assert packet["tool_results"][-1]["data"]["text"] == body
+        incomplete = resolution == "incomplete"
+        extra = dict(claim=0, verdict="unknown", sources=[0])
+        if len(reviews) == 2 and resolution == "aside":
+            extra = dict(claim=0, verdict="unrelated", sources=[])
+        if resolution == "conflict":
+            extra.update(verdict="contradicted", requires_full_scope=True)
+        return dict(
+            answers_question=True,
+            partial=incomplete,
+            answer_basis=[] if incomplete else [1],
+            checks=[extra, dict(claim=1, verdict="supported", sources=[0])],
+        )
+
+    script = NativeResponder(respond, verify=verify)
+    limits = dict(max_model_calls=5) if resolution == "last_call" else {}
+    with chat_client(tmp_path, base(pid), script=script, gateway_options=limits) as client:
+        run = submit(client, base(pid), spec("check-contents", prompt))
+        result = observed(client, run, "completed")
+        reply = output(client, run)
+        assert client.get(item(pid, fid)).raise_for_status().text == body
+    assert not result["chat_runtime"].get("effects")
+    assert conclusion in reply["text"] and preface not in reply["text"]
+    assert [s["quote"] for s in reply["file_sources"]] == [ref["quote"]]
+    repeat = resolution in ("aside", "unresolved")
+    assert script.stages == ["decide"] * 4 + ["verify"] * (2 if repeat else 1)
+    if repeat:
+        assert reviews[0] == reviews[1]
+    assert result.get("reason") == (None if resolution == "aside" else "partial")
