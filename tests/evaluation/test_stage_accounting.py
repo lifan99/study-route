@@ -89,6 +89,53 @@ def _stage(j, key, field):
     )
 
 
+def test_judge_wire_template_leaves_the_verdict_until_after_scoring(root, card):
+    import json
+
+    j, f = attempt(root, card)
+    with fixed_model(judge_reply) as model:
+        assert _seal(Judge(j, f.key, endpoint=model.endpoint), card, f).independent == "pass"
+        (request,) = model.requests
+    packet = json.loads(request["messages"][1]["content"])
+    criteria = json.loads(packet["criteria"])
+    # The model fills this template left to right. It needs both scores before
+    # declaring the verdict, regardless of the order of the six dimensions.
+    assert list(criteria["response_shape"]) == ["scores", "independent"]
+    fields = criteria["score_fields"]
+    assert {k: v["minimum"] for k, v in fields.items()} == {"content": 2, "planning": 1}
+    assert set(criteria["null_fields"]) == {"continuity", "recovery", "tools", "understanding"}
+
+
+@pytest.mark.parametrize(
+    "content,planning,reported,expected",
+    [
+        (2, 1, "pass", "pass"),
+        (1, 2, "fail", "fail"),
+        (2, 0, "fail", "fail"),
+        (2, 1, "fail", "pending"),
+        (1, 2, "pass", "pending"),
+        (2, 0, "pass", "pending"),
+    ],
+)
+def test_judge_thresholds_and_contradictions_are_sealed_once(
+    root, card, content, planning, reported, expected
+):
+    from evaluation.test_grading import scores
+
+    j, f = attempt(root, card)
+    with fixed_model(lambda _: scores(content, planning, outcome=reported)) as model:
+        judge = Judge(j, f.key, endpoint=model.endpoint)
+        decision = _seal(judge, card, f)
+        assert decision.independent == expected
+        assert _seal(judge, card, f) == decision
+        assert len(model.requests) == 1
+    if expected == "pending":
+        assert _stage(j, f.key, "detail") == {
+            "status": "judge_invalid",
+            "validation": "inconsistent_total",
+        }
+
+
 def test_freeze_before_branch_and_restart_without_second_call(root, card, monkeypatch):
     from evals.stages import saved_stage
 

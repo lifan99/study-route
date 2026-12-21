@@ -14,6 +14,7 @@ from study_route.runtime.gateway import Failure
 from study_route.workspace_files import store as file_store
 
 from . import chat_context, chat_web, tool_scope
+from .chat_support import names_one_file
 from .tool_scope import ToolScope
 
 
@@ -184,15 +185,55 @@ def align_insertion(packet: dict, prompt: str, arguments: dict) -> dict:
     return arguments | {"citations": matches} if len(matches) == 1 else arguments
 
 
-def align_comparison(packet: dict, citations: list[dict], text: str) -> list[dict]:
-    """Complete an excerpt only where the next line already appears on both sides.
+def _quoted_file_ref(packet: dict, passage: dict, text: str) -> dict | None:
+    """Bind a verbatim comparison only to one fully visible, named file.
 
-    This runs before review. The caller reopens the extended citation and the
-    reviewer sees its exact bytes. Never search for another file or occurrence.
+    A stated match isn't evidence. Let ordinary reference validation reopen
+    the exact slice before review, and never look for a match outside the turn.
     """
-    if len(citations) != 2 or not re.search(
-        r"比对|对比|对照|比较|核对|核查|校对|相比|跟.+比", packet.get("current", "")
+    files = [
+        (item, data)
+        for item in packet.get("tool_results", ())
+        if (data := item["data"]).get("kind") == "file"
+        and data.get("path")
+        and names_one_file(packet["current"], data["path"])
+    ]
+    if len(files) != 1:
+        return None
+    item, data = files[0]
+    body = data.get("text")
+    if (
+        not body
+        or not item.get("complete")
+        or item.get("truncated")
+        or data.get("offset") != 0
+        or data.get("next_offset") is not None
     ):
+        return None
+    quotes = {
+        quote
+        for quote in re.findall(r'[“「"]([^”」"\n]{2,1600})[”」"]', text)
+        if quote == quote.strip()
+        and passage["quote"].count(quote) == 1
+        and body.find(quote) >= 0
+        and body.find(quote) == body.rfind(quote)
+    }
+    if len(quotes) != 1:
+        return None
+    (quote,) = quotes
+    return dict(
+        file_id=data["file_id"], version=data["version"], offset=body.index(quote), quote=quote
+    )
+
+
+def align_comparison(packet: dict, citations: list[dict], text: str) -> list[dict]:
+    """Complete a comparison before review using only already visible evidence."""
+    if not re.search(r"比对|对比|对照|比较|核对|核查|校对|相比|跟.+比", packet.get("current", "")):
+        return citations
+    if len(citations) == 1 and "passage_id" in citations[0] and in_window(packet, citations):
+        if extra_ref := _quoted_file_ref(packet, citations[0], text):
+            return [*citations, extra_ref]
+    if len(citations) != 2:
         return citations
     file = next((c for c in citations if "file_id" in c), None)
     source = next((c for c in citations if "passage_id" in c), None)

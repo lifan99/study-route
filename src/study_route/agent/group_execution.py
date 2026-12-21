@@ -207,20 +207,36 @@ def has_budget(definition, state):
     return True
 
 
-def _last_local_search(run, call, host, window):
-    """A live hit from the immediately preceding decision proves this tool was offered."""
+def _listed_passages(run, window, previous):
+    """A directory can confirm the edition of an excerpt, never supply its text."""
+    listed = {
+        (file["id"], file["version"])
+        for entry in run.results
+        if entry.node == previous
+        and entry.revision == run.revision
+        and entry.bound.tool == "kb_files"
+        and entry.fact.status == "ok"
+        and entry.fact in window.facts
+        for file in entry.fact.data["files"]
+    }
+    if not listed:
+        return set()
+    return {
+        "passage:" + p["id"]
+        for p in run.ex.passages()
+        if (p["material_id"], p["version"]) in listed
+    }
+
+
+def _last_local_search(run, host, window, *, grouped):
+    """Only a recent, live hit can support an answer after local search disappears."""
     if (
-        call.name != "search_materials"
-        or len(run.calls) != 1
-        or run.denied != {0}
-        or call.name in run.offered
-        or call.name in run.reported_limits
-        or call.name in run.disabled
+        "search_materials" in run.disabled
         or run.repairs.unread
         or not window.packet["source_required"]
         or window.snapshot["required_effects"]
         or window.snapshot["effects"]
-        or window.snapshot.get("declined")
+        or window.snapshot.get("declined", {}) != {}
         or any(
             view.has_fixed_source or not view.material_count or view.remaining_searches
             for view in (window.host.view, host.view)
@@ -229,15 +245,43 @@ def _last_local_search(run, call, host, window):
         return False
     previous = task_inputs.key(run.ex.tid, f"plan.{run.number - 2}")
     visible = {"passage:" + p["id"] for p in window.packet["passages"] if p["text"]}
+    if grouped:
+        # Repeated hidden proposals alone cannot prove progress. Require the
+        # last lookup to corroborate a hit from the preceding search decision.
+        goal = window.snapshot
+        if (
+            previous not in window.parents
+            or goal["needs_input"]
+            or any(item["kind"] == "effect" for item in goal["items"])
+            or effects.may_request_change(goal["current"])
+        ):
+            return False
+        visible &= _listed_passages(run, window, previous)
+        previous = task_inputs.key(run.ex.tid, f"plan.{run.number - 3}")
     return previous in window.parents and any(
         entry.node == previous
         and entry.revision == run.revision
-        and entry.bound.tool == call.name
+        and entry.bound.tool == "search_materials"
         and entry.bound.channel == "local"
         and entry.fact.status == "found"
         and visible.intersection(entry.fact.refs)
         for entry in run.results
     )
+
+
+def _restore_search_group(run, node):
+    """Restore a whole rejected search group only from this turn's live receipts."""
+    step = f"plan.{run.number - 1}"
+    if node != task_inputs.key(run.ex.tid, step):
+        return False
+    items = (run.ex.checkpoint(step) or {}).get("items", ())
+    if len(items) < 2 or not all(
+        i.get("blocked") == "budget_exhausted" and i.get("tool") == "search_materials"
+        for i in items
+    ):
+        return False
+    window = run._window(run.ex.plan_state())
+    return _last_local_search(run, window.host, window, grouped=True)
 
 
 def _binding(run, call, item, state, host, after_read, window):
@@ -248,7 +292,20 @@ def _binding(run, call, item, state, host, after_read, window):
     if item["ordinal"] in run.denied or call.name not in run.offered:
         # Exhaustion hides the schema and the decoder scrubs the arguments.
         # Report only the limit, never infer a match or replay this proposal.
-        if _last_local_search(run, call, host, window):
+        if (
+            call.name == "search_materials"
+            and call.name not in run.offered
+            and run.denied == set(range(len(run.calls)))
+            and all(c.name == call.name for c in run.calls)
+            and (
+                run.answer_only
+                or (
+                    call.name not in run.reported_limits
+                    and _last_local_search(run, host, window, grouped=len(run.calls) > 1)
+                )
+            )
+        ):
+            run.answer_only = True
             return refused("budget_exhausted", tool=call.name)
         if (
             definition.channel == "external"
@@ -405,9 +462,15 @@ def blocked(run: _Run, node, item, *, step=None, single=False):
         # Replaying the blocked item rebuilds this guard without a correction debit.
         retry = item["tool"] not in run.reported_limits
         run.reported_limits.add(item["tool"])
-        # A sibling can exhaust a visible search in a batch. Only the lone,
-        # hidden proposal closes the turn, even after a worker takes over.
-        if single and item["tool"] == "search_materials":
+        # Live calls are fenced in _binding. A visible budget refusal, even
+        # at ordinal zero, is not proof that every proposed tool was hidden.
+        if (
+            step is None
+            and retry
+            and item["ordinal"] == 0
+            and item["tool"] == "search_materials"
+            and (single or _restore_search_group(run, node))
+        ):
             run.answer_only = True
     elif reason in {"needs_results", "budget_exhausted"}:
         retry = True

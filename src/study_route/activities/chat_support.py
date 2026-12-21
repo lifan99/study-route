@@ -23,6 +23,7 @@ class ClaimCheck(BaseModel):
     verdict: Literal["supported", "contradicted", "unrelated", "unknown"]
     sources: list[int] = Field(max_length=5)
     requires_full_scope: bool = False
+    supplemental: bool = False
 
 
 class SupportReview(BaseModel):
@@ -32,7 +33,7 @@ class SupportReview(BaseModel):
     checks: list[ClaimCheck] = Field(max_length=32)
     answer_basis: list[int] = Field(default_factory=list, max_length=32)
 
-    def retained_answer(self, supported: dict[int, list[int]]) -> bool:
+    def retained_answer(self, supported: dict[int, list[int]], *, single_request: bool) -> bool:
         """A positive review covers only its explicit, still-publishable answer."""
         basis = set(self.answer_basis)
         if not (
@@ -48,10 +49,11 @@ class SupportReview(BaseModel):
         for check in self.checks:
             if check.claim in supported:
                 continue
-            # The reviewer calls unknown claims relevant but unproven. A
-            # supported claim lost here failed a separate host check. The
-            # reviewer's own completeness judgment cannot undo either veto.
-            if check.requires_full_scope or check.verdict in {"supported", "unknown"}:
+            # Unknown is required by default. Dropping a separately marked,
+            # uncited aside cannot erase a verified, self-contained answer.
+            if check.requires_full_scope or check.verdict == "supported":
+                return False
+            if check.verdict == "unknown" and not (check.supplemental and single_request):
                 return False
             if check.verdict == "contradicted":
                 if not check.sources or not set(check.sources) <= evidence:
@@ -497,6 +499,33 @@ def requested_page(current: str) -> int | None:
             prefix == "check" and (not tail or re.match(r"for\b", tail, re.I))
         )
     return int(locator[1] or locator[2]) if direct else None
+
+
+def single_request(prompt: str) -> bool:
+    """Do not let a model's optional label waive a second explicit question."""
+    text = prompt.strip().rstrip("。！？?!")
+    return bool(text) and not re.search(
+        r"[,，。；;、：:？！?!\n&/]|以及|同时|并|和|与|及|还|分别|另外|再|顺便|各自|"
+        r"\b(?:and|also|then|plus|both|or)\b",
+        text,
+        re.I,
+    )
+
+
+def names_one_file(prompt: str, path: str) -> bool:
+    """Only auto-bind an unambiguous path named in the actual request."""
+    line = prompt.partition("\n")[0]
+    if not path or len(_DOCUMENT_SUFFIX.findall(line)) != 1:
+        return False
+    match = re.search(
+        r"(?:^|[《“「\x60\s，、]|记得|工作区的|比较|核对|对照|比对|请把|请将|核实|查看|拿)"
+        + re.escape(path)
+        + r"(?=$|[》”」\x60\s，。？！、,;；?！]|和|与|的|中|里|跟)",
+        line,
+    )
+    return bool(
+        match and not re.search(r"不要|禁止|别|勿|无需|不用|除外|排除", line[: match.end()])
+    )
 
 
 def shared_entry(question: str, body: str, file_quote: str, reference: str) -> str | None:

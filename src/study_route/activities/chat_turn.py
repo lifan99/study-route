@@ -71,6 +71,7 @@ from .chat_support import (
     definition_delta,
     extra_source_note,
     matches_evidence,
+    names_one_file,
     optional_comment,
     ordered_excerpt_list,
     page_followup,
@@ -78,6 +79,7 @@ from .chat_support import (
     quoted_terms,
     requested_page,
     shared_entry,
+    single_request,
     supplied_notes,
     supported_claims,
     supports_file_omission,
@@ -945,6 +947,19 @@ def _reviewed_passages(db, owner, source, page, shown) -> dict[str, str]:
     return contents
 
 
+def _same_comparison(packet, path):
+    # Previous quotes are pooled. Never use a different passage to settle
+    # a follow-up; only a page clarification can intervene after the file.
+    if len({ref["passage_id"] for ref in packet.get("previous_quotes", ())}) != 1:
+        return False
+    for row in reversed(packet.get("history", ())):
+        if not row.get("reply"):
+            return False
+        if not page_followup(row["prompt"]):
+            return names_one_file(row["prompt"], path)
+    return False
+
+
 def _presence_evidence(db, pinned, packet, checked):
     """Cross-check a positive lookup against an adopted, still visible passage."""
     if (
@@ -956,7 +971,7 @@ def _presence_evidence(db, pinned, packet, checked):
     ):
         return None
     (file,) = checked.file_sources
-    if not any(file["path"] in row["prompt"] for row in packet["history"]):
+    if not _same_comparison(packet, file["path"]):
         return None
     # The original file is checked locally, and only its already visible quote is published.
     body = _read_entire_file(db, pinned, packet, file["path"], file["file_id"], file["version"])
@@ -964,12 +979,19 @@ def _presence_evidence(db, pinned, packet, checked):
         return None
     file_citation = checked.citations[file["citation_index"]]
     choices = []
+    current = checked.citations[checked.sources[0]["citation_index"]] if checked.sources else None
     for ref in packet.get("previous_quotes", ()):
-        if checked.sources and ref not in checked.citations:
+        # A later question may cite just the definition within the original
+        # sentence. Never substitute a different passage or a different fact.
+        if current and (
+            ref["passage_id"] != current["passage_id"] or current["quote"] not in ref["quote"]
+        ):
             continue
         if not chat_evidence.in_window(packet, [ref]):
             continue
         if value := shared_entry(packet["current"], body, file["quote"], ref["quote"]):
+            if current and value not in current["quote"]:
+                continue
             choices.append((ref, value))
     if len(choices) != 1:
         return None
@@ -1005,11 +1027,15 @@ def _previous_page(db, execution, packet, pinned, checked, *, quote):
     ):
         return _gap(_UNSUPPORTED)
     previous = json.loads(jobs.load(db, execution.pid, parent)["output"] or "{}")
+    # One workspace text excerpt has no page of its own. Only the
+    # single material quotation can answer this page-only follow-up.
+    files = previous.get("file_sources", ())
     if (
         previous.get("text") != packet["history"][-1]["reply"]
         or len(previous.get("sources", ())) != 1
         or previous.get("external_sources")
-        or previous.get("file_sources")
+        or len(files) > 1
+        or any("page" in f or "locator" in f for f in files)
     ):
         return _gap(_UNSUPPORTED)
     # An excerpt may be shorter on a follow-up. Reopen the *entire*
@@ -1023,7 +1049,10 @@ def _previous_page(db, execution, packet, pinned, checked, *, quote):
         or not chat_evidence.in_window(packet, [original])
     ):
         return _gap(_UNSUPPORTED)
-    checked = chat_evidence.verify_refs(db, pinned, [original], action="send")
+    # Compare at the original position, then publish the sole citation at index zero.
+    checked = chat_evidence.verify_refs(
+        db, pinned, [original], action="send", indices=[old.get("citation_index")]
+    )
     if checked.sources != [old]:
         return _gap(_UNSUPPORTED)
     text = cited_page_reply(checked.sources[0], quote=quote)
@@ -1159,7 +1188,7 @@ def _finish(
             if answer_policy == "review_citations":
                 proposed = chat_evidence.normalize_file_quotes(packet, proposed)
             checked = chat_evidence.verify_refs(db, pinned, proposed, action="send")
-            if answer_policy == "review_citations" and checked.sources and checked.file_sources:
+            if answer_policy == "review_citations" and checked.sources and file_evidence:
                 aligned = chat_evidence.align_comparison(packet, checked.citations, text)
                 if aligned != checked.citations:
                     checked = chat_evidence.verify_refs(db, pinned, aligned, action="send")
@@ -1489,7 +1518,10 @@ def _finish(
     review_gap = narrowed_page or (review.partial and not verified_pair)
     if removed:
         review_gap |= len(used) != len(citations) or not (
-            review.retained_answer(supported)
+            review.retained_answer(
+                supported,
+                single_request=standalone_question(goal, draft) and single_request(goal["current"]),
+            )
             or (
                 confirmed_delta
                 and set(review.answer_basis) <= supported.keys()
@@ -1514,6 +1546,23 @@ def _finish(
                 for check in removed
             )
         )
+    # Keep the unsupported claim out of the answer. A fully quoted page
+    # can sometimes name the exact field we couldn't establish, without
+    # reclassifying the reviewer's rejected claim as a verified fact.
+    if (
+        len(claims) == 2
+        and len(removed) == 1
+        and removed[0].verdict == "unrelated"
+        and not removed[0].sources
+        and levels == {0: "page"}
+        and standalone_question(goal, draft)
+        and not (receipt or unread or web_gap)
+    ):
+        if notice := chat_web.requested_field_notice(
+            checked.external_sources[0], packet, reviewed, claims[removed[0].claim]
+        ):
+            limitation = notice
+            review_gap = True
     if review_gap:
         execution.record_issue(review_step, "verdict", "partial", used_repair)
     if removed:

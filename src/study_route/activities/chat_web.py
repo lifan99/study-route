@@ -596,14 +596,31 @@ def _page_field_notice(prompt: str, claim: str, quote: str, *, allow_separate: b
     return f"该页可读取的完整正文为「{quote}」\n{limitation}" if found else limitation
 
 
+def requested_field_notice(source, packet, reviewed, claim: str) -> str | None:
+    """Bind a separate limitation only to a field requested from this exact page."""
+    if not re.search(r"原文|正文|本页|该页|网页", packet["current"]):
+        return None
+    if not claims_absence(claim) or not _complete_quote(source, packet, reviewed):
+        return None
+    # With no affirmative scope review, another clause or labelled value
+    # could answer the question under a different name.
+    if re.search(r"[，,；;。！？\n：]|(?<!\d):(?!\d)", source["quote"].rstrip("。")):
+        return None
+    return _page_field_notice(packet["current"], claim, source["quote"], allow_separate=True)
+
+
+def _complete_quote(source, packet, reviewed) -> bool:
+    return whole_page(source, packet, reviewed) and (
+        hashlib.sha256(source["quote"].encode()).hexdigest() == source["version"]
+    )
+
+
 def scoped_page_claim(
     source, packet, reviewed, claim: str, *, allow_outline: bool
 ) -> tuple[str, bool] | None:
     """Return publishable page text and whether we dropped unverified wording."""
     quote = source["quote"]
-    if not whole_page(source, packet, reviewed) or (
-        hashlib.sha256(quote.encode()).hexdigest() != source["version"]
-    ):
+    if not _complete_quote(source, packet, reviewed):
         return None
     if not claims_absence(claim):
         # A scope flag can apply to a direct quotation. It proves nothing about

@@ -1416,3 +1416,127 @@ def test_last_local_search_rechecks_consent_before_answer(tmp_path, monkeypatch)
     assert len(script.requests) == 2
     assert "REV-TEXT" in str(script.requests[1])
     assert "PrivateMarker" not in str(plan(tmp_path, 1))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "answer",
+        "takeover",
+        "unrelated",
+        "web",
+        "write",
+        "pending",
+        "create",
+        "delete",
+        "remember",
+        "unknown",
+    ],
+)
+def test_hidden_group_after_library_lookup(tmp_path, monkeypatch, case):
+    from test_chat_support import _capture_services, _take_over
+    from test_chat_tool_planning import ModelScript
+
+    from study_route.materials.editions import put
+
+    pid, lid, _ = setup_library(tmp_path)
+    with closing(connect(tmp_path)) as db, db:
+        put(db, tmp_path, lid, "other.txt", b"Another document")
+    second = {"web": "search_web_summaries", "write": "write_file"}.get(case, "search_materials")
+    steps = iter(
+        [
+            batch(
+                call("one", "search_materials", query="quartzsignal"),
+                call("two", "search_materials", query="REV-TEXT"),
+            ),
+            call("list", "kb_files", name="other" if case == "unrelated" else ""),
+            batch(
+                call("hidden-one", "search_materials", query="PrivateMarker"),
+                call("hidden-two", second, query="UnpairedMarker"),
+            ),
+        ]
+    )
+    script = ModelScript(lambda *_: next(steps, None))
+    services = _capture_services(monkeypatch)
+    if case == "unknown":
+        from study_route.runtime import effects
+
+        monkeypatch.setattr(effects, "declined_files", lambda *_: None)
+    prompt = "根据资料查找暗号" + {
+        "pending": "并保存为结果.md",
+        "create": "并整理成文件",
+        "delete": "并删除文件旧.md",
+        "remember": "并记住我喜欢每次先看例子",
+    }.get(case, "")
+    bind = gateway.Execution.bind_item
+
+    def crash(self, step, ordinal, child):
+        bind(self, step, ordinal, child)
+        if step == "plan.2" and ordinal == 1:
+            raise PowerLoss
+
+    with chat_client(tmp_path, base(pid), script=script, start_worker=False) as client:
+        if case == "write":
+            set_access(client, pid, False)
+        run = submit(client, base(pid), spec("hidden-group", prompt))
+        (service,) = services
+        owner = service.claim()
+        if case == "takeover":
+            with monkeypatch.context() as patch:
+                patch.setattr(gateway.Execution, "bind_item", crash)
+                with pytest.raises(PowerLoss):
+                    service.execute(owner)
+            owner = _take_over(service, owner)
+        assert service.finish(owner, service.execute(owner))
+        before = script.packets[2]
+        assert before["passages"] and before["tool_results"][-1]["data"]["files"]
+        assert not {second, "search_materials"} & {t["name"] for t in before["tools"]}
+        if case in {"answer", "takeover"}:
+            observed(client, run, "completed")
+            assert output(client, run)["sources"][0]["quote"] == "quartzsignal REV-TEXT"
+            assert script.stages == ["decide"] * 4 + ["verify"]
+            final = script.requests[3]
+            assert not final.get("tools")
+            assert [m["role"] for m in final["messages"]] == ["system", "user"]
+            assert script.packets[3]["passages"] == before["passages"]
+            assert script.packets[3]["tool_results"] == before["tool_results"]
+            assert script.packets[3]["tool_feedback"] == [
+                dict(ordinal=i, status="not_executed", reason="budget_exhausted") for i in range(2)
+            ]
+            assert "hidden-one" not in str(script.requests[3:])
+            assert "hidden-two" not in str(script.requests[3:])
+        else:
+            assert observed(client, run, "failed")["reason"] == "model_output_invalid"
+            assert len(script.requests) == 3
+    for marker in ("PrivateMarker", "UnpairedMarker"):
+        assert marker not in str(script.requests) + str(plan(tmp_path, 2))
+    assert not rows(tmp_path, "SELECT effect_id FROM runtime_effects")
+    assert rows(
+        tmp_path, "SELECT step FROM runtime_call_attempts WHERE step GLOB 'search.*' ORDER BY step"
+    ) == [("search.1",), ("search.2",)]
+    assert reads(tmp_path) == [("read.1", None)] and not charges(tmp_path)
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_first_visible_search_limit_does_not_close_other_tools(replay):
+    from types import SimpleNamespace
+
+    from study_route.activities import task_inputs
+    from study_route.agent import group_execution
+
+    item = dict(ordinal=0, state="blocked", blocked="budget_exhausted", tool="search_materials")
+    sibling = dict(ordinal=1, state="bound", tool="kb_files")
+    node = task_inputs.key("turn", "plan.2")
+    run = SimpleNamespace(
+        ex=SimpleNamespace(tid="turn", checkpoint=lambda _: dict(items=[item, sibling])),
+        calls=[SimpleNamespace(name=x["tool"]) for x in (item, sibling)],
+        denied=frozenset(),
+        offered={"search_materials", "kb_files"},
+        number=3,
+        reported_limits=set(),
+        feedback=[],
+        answer_only=False,
+    )
+    outcome, feedback = group_execution.blocked(run, node, item, step=None if replay else "plan.2")
+    assert outcome is None and feedback["reason"] == "budget_exhausted"
+    assert not run.answer_only

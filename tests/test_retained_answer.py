@@ -19,6 +19,12 @@ from test_quiz_workflow import TEXT
         ([0], False, "supported", "partial"),
         ([0], False, "unknown", "partial"),
         ([0], True, "unknown", "partial"),
+        ([0], False, "optional", None),
+        ([0], True, "optional", "partial"),
+        ([0], False, "scoped", "partial"),
+        ([0], False, "unproven", "partial"),
+        ([0], False, "mislabelled", "partial"),
+        ([0, 1], False, "optional", "partial"),
         ([], False, "contradicted", "partial"),
         (None, False, "contradicted", "partial"),
     ],
@@ -29,12 +35,16 @@ def test_only_retained_evidence_can_settle_the_request(tmp_path, basis, partial,
     added = {
         "contradicted": "Page 1 was unreadable.",
         "unknown": "It was written by Li.",
+        "unproven": "It was written by Li.",
+        "mislabelled": "It was written by Li.",
+        "optional": "A printed example might also be on display.",
+        "scoped": "The rest of the book does not mention it.",
         "unrelated": "The document does not explain the history of navigation.",
         "supported": "According to the website, it appeared in 1820.",
     }[extra]
     prompt = (
         "How does an index help?"
-        if extra != "unknown"
+        if extra not in {"unknown", "unproven", "mislabelled"}
         else "What does an index do and who wrote it?"
     )
 
@@ -48,6 +58,12 @@ def test_only_retained_evidence_can_settle_the_request(tmp_path, basis, partial,
                 dict(claim=1, verdict=extra, sources=[] if extra == "unrelated" else [0]),
             ],
         )
+        if extra in {"optional", "scoped", "unproven", "mislabelled"}:
+            result["checks"][1] = dict(
+                claim=1, verdict="unknown", sources=[], requires_full_scope=extra == "scoped"
+            )
+            if extra != "unproven":
+                result["checks"][1]["supplemental"] = True
         if basis is not None:
             result["answer_basis"] = basis
         return result

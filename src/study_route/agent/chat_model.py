@@ -44,6 +44,8 @@ _VERIFY = (
     "只看保留的 supported 句子，逐项核对用户实际要求。若仍有任何一项漏答或未核实，"
     "在顶层填 partial 为 true，答全则填 false。删除与任务无关的附加说明不算漏答。"
     "用户要求的建议、理由或比较也是任务的一部分，不能当成无关说明跳过。"
+    "若已完整回答，仅多写了用户没问且删掉不影响任何结论的附带推测，可在该条无引文的 unknown "
+    "中标 supplemental 为 true。所问项目、条件、限制和反证不得标为附带推测。"
     "请同时给出 answer_basis，列出合在一起足以完整回答用户所有实质要求的最少一组 supported 句子编号，从零开始。"
     "核对时只看这些句子及所引原文，关键条件、限制或反证不能省略。若不能独立答全，填空数组并标 partial。"
     "只列入不依赖其余句子也能成立的结论。用户要求对照两份文字时，只核对所问的项目，"
@@ -58,7 +60,8 @@ _VERIFY = (
     "检索为空、仅有目录、摘要或片段均不足。原文明说的否定可由引句直接支持，无需此标记。"
     "用户限定按某份资料回答多项事实时，已据引句答出其中一项，另一项明确说明该范围未记载，"
     "核对原文无反证时，缺项声明标 supported 和 requires_full_scope，全部所问已处理则 partial 为 false。"
-    "未限定资料范围而要求实际事实时，仅说资料没有写须标 unrelated，不能据此令 answers_question 为 true。"
+    "要求查原文列出多项信息也属于限定来源，说明原文缺少所问的某项直接切题，不能标 unrelated。"
+    "仅当用户要求独立查明实际事实、未限定资料范围时，仅说资料没有写才标 unrelated。"
     "每个 claim 返回一项，claim 和 sources 均从零开始。supported 需列出实际支持的引句序号。"
     "切题但引句不足标 unknown，被同一适用范围内的原文反驳标 contradicted。"
     '返回一个 JSON 对象。例如仅有一条无关主张时：{"answers_question":false,"partial":true,"checks":[{"claim":0,"verdict":"unrelated","sources":[]}]}。'
@@ -467,7 +470,9 @@ class ChatModelGateway(ModelGateway):
                     else "上次核验返回的 JSON 结构不正确。"
                 )
                 + "仅重做本次核验，不改动断言和证据。answers_question 必须为布尔值。"
-                "checks 对每个 claim 恰好列一项，sources 只能填本次 citations 中从零开始的序号。"
+                f"checks 必须恰好覆盖编号 {list(range(len(packet['claims'])))}，每项一次。"
+                f"sources 只能从引文编号 {list(range(len(packet['citations'])))} 选择。"
+                "supported 至少要有一个引文编号。无法绑定引文时标 unknown 并给空数组。"
                 "不能确认就如实标注 unknown，不要为了通过检查改判为支持。"
             )
         return self.request_json(

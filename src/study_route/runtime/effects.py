@@ -296,6 +296,20 @@ def _requirements(prompt: str) -> list[dict]:
     return result
 
 
+def may_request_change(prompt: str) -> bool:
+    """Veto read-only fallback. This cannot prove a requirement or authorize a write."""
+    if _requirements(prompt) or _NEXT_FILE.search(prompt):
+        return True
+    # An unpunctuated connector can introduce a change even when it is
+    # ambiguous as a delivery boundary. Never use these fragments for binding.
+    for clause in _clauses(prompt.rstrip("。！! ")):
+        for part in re.split(_JOIN, clause):
+            text = part.strip()
+            if _requirement(text[_COMMAND.match(text).end() :]):
+                return True
+    return False
+
+
 def draft_target(prompt: str, path: str) -> str:
     """Only distinct names in the user's request can split a correction budget."""
     targets = [r["target"] for r in _requirements(prompt) if r["area"] == "file" and r["target"]]

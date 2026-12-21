@@ -1017,6 +1017,10 @@ def test_scoped_web_quote_is_checked_per_claim_not_per_answer(tmp_path, variant)
         "separate_other_source",
         "separate_counter",
         "separate_unknown",
+        "separate_unrelated",
+        "separate_unrelated_counter",
+        "separate_unrelated_alias",
+        "separate_unrelated_incomplete",
         "separate_listed",
         "separate_truncated",
         "separate_other_field",
@@ -1042,8 +1046,10 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
         field = "预约方式"
         prompt = f"请公开搜索{topic}，网页写明预约方式吗？也请告诉我借阅上限。"
         quote = "纸质图书最多可借 8 本。"
-    if case == "separate_counter":
+    if case in {"separate_counter", "separate_unrelated_counter"}:
         quote += "房 间 号为 B402。"
+    if case == "separate_unrelated_alias":
+        quote += "地点为 B402，房号 B402。"
     if case == "explicit":
         quote = "首场圆桌为 10:35 的图像检索，房间号为 B402。"
     body = quote
@@ -1077,6 +1083,8 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
                 "separate_scoped": "所查原文未注明会场房间号。",
                 "separate_counter": "原文未注明会场房间号。",
                 "separate_unknown": "所查原文未注明会场房间号。",
+                "separate_unrelated": "原文未给出会场房间号。",
+                "separate_unrelated_counter": "原文未给出会场房间号。",
                 "separate_negation": "所查原文并非未注明会场房间号。",
                 "separate_extra": "免费且所查原文未注明会场房间号。",
                 "separate_other_source": "所查另一页原文未注明会场房间号。",
@@ -1108,6 +1116,15 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
         )
 
     def verify(packet):
+        if case.startswith("separate_unrelated"):
+            return dict(
+                answers_question=True,
+                **({} if case.endswith("incomplete") else dict(partial=True, answer_basis=[])),
+                checks=[
+                    dict(claim=0, verdict="supported", sources=[0]),
+                    dict(claim=1, verdict="unrelated", sources=[]),
+                ],
+            )
         if separate:
             assert len(packet["claims"]) == 2
             return dict(
@@ -1156,7 +1173,14 @@ def test_one_page_claim_can_include_a_fact_and_a_requested_gap(tmp_path, case):
             assert state.get("reason") == (None if case == "separate_scoped" else "partial")
             assert ("8 本" if library else "10:35") in output["text"]
             assert [ref["quote"] for ref in output["external_sources"]] == [quote]
-            if case in {"separate", "separate_library", "separate_scoped", "separate_no_subject"}:
+            if case in {
+                "separate",
+                "separate_library",
+                "separate_scoped",
+                "separate_no_subject",
+                "separate_unrelated",
+                "separate_unrelated_incomplete",
+            }:
                 assert f"仅凭该页正文无法核实{field}" in output["text"]
                 assert "未注明" not in output["text"]
             else:
