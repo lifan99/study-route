@@ -515,7 +515,15 @@ def test_exhausted_web_search_reports_only_a_verified_failed_read(tmp_path, case
 
 
 @pytest.mark.parametrize(
-    "case", ["confirmed", "unrelated_question", "different_terms", "attachment", "pending_write"]
+    "case",
+    [
+        "confirmed",
+        "denied_retry",
+        "unrelated_question",
+        "different_terms",
+        "attachment",
+        "pending_write",
+    ],
 )
 def test_public_terms_then_duplicate_fetch_keeps_only_confirmed_summary(tmp_path, case):
     base, _ = prepare_chat(tmp_path)
@@ -532,7 +540,11 @@ def test_public_terms_then_duplicate_fetch_keeps_only_confirmed_summary(tmp_path
             first,
             call("query", "search_web_summaries", query=query),
             call("read", "web_fetch", link_id="web-1"),
-            answer(dict(kind="insufficient")),
+            (
+                call("denied_retry", "search_web_summaries", query="替代场馆每日安排")
+                if case == "denied_retry"
+                else answer(dict(kind="insufficient"))
+            ),
             call("duplicate", "web_fetch", link_id="web-1"),
         ]
     )
@@ -570,7 +582,8 @@ def test_public_terms_then_duplicate_fetch_keeps_only_confirmed_summary(tmp_path
         assert len(script.requests) == 5 and searches == [query]
         assert transport.sent == [(OFFICIAL, IP)]
         response = output(client, run)
-        if case == "confirmed":
+        if case in {"confirmed", "denied_retry"}:
+            assert "替代场馆" not in response["text"]
             assert "未能读取网页正文" in response["text"] and "无法核实" in response["text"]
             assert result["reason"] == "missing_evidence" and summary in response["text"]
             (ref,) = response["external_sources"]
@@ -1233,3 +1246,118 @@ def test_verified_summary_cannot_turn_a_prior_number_into_a_current_one(tmp_path
         assert "今年名额为 27" not in reply["text"]
         assert ("有待公示" if pending else "今年名额为 30") in reply["text"]
         assert reply["external_sources"][0]["quote"] == summary
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "repeated",
+        "review_gap",
+        "aside",
+        "joint",
+        "inverted",
+        "untagged",
+        "extra",
+        "truncated",
+        "another_field",
+        "space_fields",
+        "summary_aside",
+        "summary_gap",
+        "disputed",
+        "declared_gap",
+        "joint_extra",
+        "joint_gap",
+    ],
+)
+def test_public_lookup_separates_page_result_from_search_commentary(tmp_path, case):
+    url, _ = prepare_chat(tmp_path)
+    topic = {"another_field": "青石展会安排和会场", "space_fields": "青石展会时间 地点"}.get(
+        case, "BlueRock 青石展会安排"
+    )
+    title, summary = "青石展会", "安排已更新。"
+    quote = "首场讲座为 14:15 的海洋生态。"
+    text = quote
+    if case in {"extra", "joint_extra"}:
+        text += "这场讲座已取消。"
+    if case == "truncated":
+        text += "续" * 7000
+    transport = Fake(page(text.encode(), "text/plain; charset=utf-8"))
+    queries = []
+    joint = case.startswith("joint") or case == "inverted"
+    index = int(case != "inverted")
+
+    def search(query):
+        queries.append(query)
+        return [dict(title=title, text=summary, url=OFFICIAL)]
+
+    def plan(packet, _):
+        if not packet["tool_results"]:
+            return web(topic)
+        if len(packet["tool_results"]) == 1:
+            return request_tool("web_fetch", link_id="web-1")
+
+    def draft(_):
+        ref = dict(web_id="page-2", quote=quote)
+        if joint:
+            citations = [dict(web_id="web-1", quote=summary), ref]
+            return dict(
+                text="检索摘要显示安排已更新，页面正文写明首场讲座是 14:15 的海洋生态。页面未给出其余场次的安排。",
+                citations=citations if index else citations[::-1],
+            )
+        return dict(
+            text="青石展会的首场讲座安排在 14:15，主题为海洋生态。"
+            + (
+                "摘要只说安排已更新，未列出完整内容。"
+                if case.startswith("summary_")
+                else "目前检索到的信息中，只有这一条最具体。"
+            ),
+            citations=[ref],
+            partial=case == "declared_gap",
+        )
+
+    def verify(packet):
+        assert len(packet["claims"]) == 2
+        recheck = "仅重做本次核验" in model.systems[-1]
+        corrected = recheck and case not in {"repeated", "review_gap", "summary_gap"}
+        return dict(
+            answers_question=True,
+            partial=not (joint or corrected) or case == "joint_gap",
+            answer_basis=[0, 1] if joint else [0] if corrected else [],
+            checks=[
+                dict(claim=0, verdict="supported", sources=[0, 1] if joint else [0]),
+                dict(claim=1, verdict="supported", sources=[index], requires_full_scope=True)
+                if joint
+                else dict(
+                    claim=1,
+                    verdict="contradicted" if case == "disputed" else "unknown",
+                    sources=[],
+                    supplemental=case != "untagged"
+                    and not (case == "review_gap" and recheck)
+                    and (not case.startswith("summary_") or corrected),
+                ),
+            ],
+        )
+
+    model = ModelScript(plan, answer=draft, verify=verify)
+    prompt = f"公开搜索词：{topic}，标明出处。"
+    with chat_client(
+        tmp_path, url, script=model, web=search, chat_web_transport=transport
+    ) as client:
+        mode(client, "public")
+        run = submit(client, url, spec("event", prompt))
+        state = observed(client, run, "completed")
+        result = output(client, run)
+        assert queries == [topic] and transport.sent == [(OFFICIAL, IP)]
+        retry = not joint and case not in {"untagged", "disputed"}
+        assert model.stages.count("verify") == 1 + int(retry)
+        assert "只有这一条" not in result["text"]
+        assert "摘要只说" not in result["text"]
+        if case in {"aside", "joint", "inverted", "summary_aside"}:
+            assert not state.get("reason"), result
+            assert "14:15" in result["text"] and "尚未核实" not in result["text"]
+            assert any(
+                s["quote"] == quote and s["kind"] == "page" and s["url"] == OFFICIAL
+                for s in result["external_sources"]
+            )
+        else:
+            assert state.get("reason") == "partial", result

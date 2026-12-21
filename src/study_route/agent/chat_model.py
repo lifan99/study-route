@@ -510,7 +510,10 @@ class ChatModelGateway(ModelGateway):
             error = packet.pop("repair_review")
             instructions += (
                 (
-                    "上次核验未完整覆盖断言或引用编号有误。"
+                    "上次核验未完整覆盖断言、引用编号有误，或完整性判断相互矛盾。"
+                    "只按 supported 句子判断是否答全。区分用户要求的事实与未要求的检索过程说明。"
+                    "若没答全，保留 partial=true，不能标 supplemental。"
+                    "若已答全，列出独立答全的 answer_basis 并填 partial=false。"
                     if error == "verify_coverage"
                     else "上次核验返回的 JSON 结构不正确。"
                 )

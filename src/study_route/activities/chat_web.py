@@ -17,7 +17,7 @@ from study_route.runtime.gateway import Failure
 from study_route.tools.catalog import PublicSources
 
 from . import chat_settings, research
-from .chat_support import claims_absence
+from .chat_support import claims_absence, single_request
 
 STEP = "external.1"
 _MORE_THAN_PUBLIC = re.compile(
@@ -133,10 +133,11 @@ _PRIVATE_TOPIC = re.compile(
 
 # Only well-defined output instructions may follow a public topic. Validate
 # each clause so that a filename or a trailing local qualifier cannot be lost.
+_CITE_OUTPUT = r"(?:附上|给出|标明|列出|注明)(?:出处|来源|引用)"
 _OUTPUT_CLAUSE = re.compile(
     r"(?:看看|说明|比较|总结|列出)?(?:两边|两者|二者|双方)"
     r"(?:关于[\w +.#-]{1,40})?(?:的)?(?:建议|做法|说法|观点)?(?:有)?(?:什么|哪些)?(?:差别|区别|差异|不同)|"
-    r"(?:附上|给出|标明|列出|注明)(?:出处|来源|引用)|"
+    rf"{_CITE_OUTPUT}|"
     r"(?:把|将)?(?:结果|比较结果|对比结果)?保存(?:到|为)(?:工作区里?的?)?"
     r"(?:文件|《[^《》，。；\n]{1,100}》)"
 )
@@ -613,6 +614,42 @@ def _complete_quote(source, packet, reviewed) -> bool:
     return whole_page(source, packet, reviewed) and (
         hashlib.sha256(source["quote"].encode()).hexdigest() == source["version"]
     )
+
+
+def single_lookup_page(sources, packet, reviewed, prior) -> int | None:
+    """Identify a complete, sole search result when the only output clause is attribution."""
+    if [b.tool for b in prior] != ["search_web_summaries", "web_fetch"]:
+        return None
+    search, fetch = prior
+    topic = search.arguments["query"]
+    before, term, after = packet["current"].partition(topic)
+    if not (
+        term
+        and _PUBLIC_LEAD.fullmatch(before)
+        and single_request(topic)
+        # Adjacent field names separated only by whitespace can still
+        # request two independent facts. Allow a leading Latin name.
+        and not re.search(r"[\u3400-\u9fff]\s", topic.strip())
+        and re.fullmatch(rf"\s*[,，。；;]\s*{_CITE_OUTPUT}[。.!！]?\s*", after)
+    ):
+        return None
+    hits = list(observations(packet))
+    if len(hits) != 2 or hits[0]["id"] != fetch.plan_arguments.get("origin"):
+        return None
+    by_id = {s["web_id"]: s for s in sources}
+    page = by_id.get(hits[1]["id"])
+    if not page or len(by_id) != len(sources) or not _complete_quote(page, packet, reviewed):
+        return None
+    if len(sources) > 1:
+        summary = by_id.get(hits[0]["id"])
+        if (
+            not summary
+            or summary["kind"] != "summary"
+            or summary["url"] != page["url"]
+            or len(sources) != 2
+        ):
+            return None
+    return page["citation_index"]
 
 
 def scoped_page_claim(

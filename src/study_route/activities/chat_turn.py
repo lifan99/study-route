@@ -785,6 +785,32 @@ def _stage(
         review = SupportReview.model_validate(result)
         if not review.covers(len(packet["claims"]), len(packet["citations"])):
             return invalid("verify_coverage", "incomplete")
+        # An aside can obscure whether the retained facts answer the
+        # request (e.g. an unsupported description of the search summary
+        # next to a cited page). Recheck coverage once, never infer success
+        # from an optional label. A second partial review remains partial.
+        if (
+            repair is None
+            and review.answers_question
+            and review.partial
+            and not review.answer_basis
+            and any(c.verdict == "supported" for c in review.checks)
+            and any(
+                c.verdict == "unknown"
+                and (
+                    c.supplemental
+                    or (
+                        packet.get("citation_kinds") == ["page"]
+                        and "摘要" in packet["claims"][c.claim]
+                        and "摘要" not in packet["current"]
+                    )
+                )
+                and not c.sources
+                and not c.requires_full_scope
+                for c in review.checks
+            )
+        ):
+            return invalid("verify_coverage", "incomplete")
         return result | {"review_digest": sent_digest}
 
     result = execution.model(
@@ -1408,6 +1434,23 @@ def _finish(
             )
         )
     }
+    # A citation instruction isn't a second question. Bind it to the
+    # original search receipt and the exact page supplied to both stages.
+    lookup_page = None
+    if (
+        "page" in levels.values()
+        and not (
+            receipt
+            or unread
+            or material_required
+            or file_evidence
+            or passages
+            or web_gap
+            or draft["partial"]
+        )
+        and standalone_question(goal, draft)
+    ):
+        lookup_page = chat_web.single_lookup_page(checked.external_sources, packet, reviewed, prior)
     confirmed_delta = False
     narrowed_page = False
     field_answered = False
@@ -1544,7 +1587,14 @@ def _finish(
                     packet,
                     reviewed,
                     claims[i],
-                    allow_outline=len(citations) == 1 and any(j not in scoped for j in supported),
+                    allow_outline=any(
+                        j not in scoped
+                        and (
+                            len(citations) == 1
+                            or (ids[0] == lookup_page and set(refs) == set(levels))
+                        )
+                        for j, refs in supported.items()
+                    ),
                 )
                 if not checked_page:
                     del supported[i]
@@ -1650,7 +1700,10 @@ def _finish(
         review_gap |= len(used) != len(citations) or not (
             review.retained_answer(
                 supported,
-                single_request=standalone_question(goal, draft) and single_request(goal["current"]),
+                single_request=(
+                    standalone_question(goal, draft) and single_request(goal["current"])
+                )
+                or (lookup_page is not None and levels == {0: "page"}),
             )
             or (
                 confirmed_delta
@@ -1777,7 +1830,13 @@ def exhausted_search(window: NativeWindow) -> Outcome | None:
         or any(
             packet.get(k) for k in ("missing", "passages", "attachments", "external_conversation")
         )
-        or any(item.get("reason") != "duplicate_read" for item in window.permitted_feedback)
+        # Neither an unexecuted rewording nor a duplicate fetch changes the
+        # one authorized result. Never cite the rejected proposal itself.
+        or any(
+            item.get("status") != "not_executed"
+            or item.get("reason") not in {"duplicate_read", "web_search_not_allowed"}
+            for item in window.permitted_feedback
+        )
         or not chat_web.only_public_lookup(packet, window.host.prior)
     ):
         return None
