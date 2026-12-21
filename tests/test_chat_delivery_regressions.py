@@ -633,3 +633,49 @@ def test_saved_source_survives_only_as_attributed_evidence(tmp_path, case):
                 assert not status.get("reason")
         else:
             assert status.get("reason") and not reply.get("sources")
+
+
+@pytest.mark.parametrize("verdict", ["supported", "unknown", "contradicted"])
+def test_unverified_file_claim_does_not_imply_a_gap_in_the_file(tmp_path, verdict):
+    from native_chat import NativeResponder
+
+    pid, _, _ = setup(tmp_path, None)
+    path = "日程.md"
+    first, second = "上午：讨论", "下午：讨论与汇报"
+    body = f"{first}\n{second}\n"
+    fid = seed(tmp_path, pid, path, body)
+    refs = [dict(file_id=fid, version=1, offset=body.index(q), quote=q) for q in (first, second)]
+    left = "上午安排了讨论。"
+    right = "下午没有讨论。" if verdict == "contradicted" else "下午也安排了讨论。"
+
+    def respond(packet):
+        if not packet["tool_results"]:
+            return call("read", "read_file", file_id=fid, version=1)
+        return dict(text=left + right, citations=refs)
+
+    def verify(packet):
+        assert packet["claims"] == [left, right] and packet["citations"] == refs
+        assert packet["tool_results"][0]["data"]["text"] == body
+        return dict(
+            answers_question=True,
+            checks=[
+                dict(claim=0, verdict="supported", sources=[0]),
+                dict(claim=1, verdict=verdict, sources=[] if verdict == "unknown" else [1]),
+            ],
+        )
+
+    script = NativeResponder(respond, verify=verify)
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        prompt = "请核对日程.md，上午和下午是否都安排了讨论？"
+        run = submit(client, base(pid), spec("check-schedule", prompt))
+        result = observed(client, run, "completed")
+        reply = output(client, run)
+        assert client.get(item(pid, fid)).raise_for_status().text == body
+    assert script.stages == ["decide", "decide", "verify"]
+    assert left in reply["text"] and not result["chat_runtime"].get("effects")
+    complete = verdict == "supported"
+    assert result.get("reason") == (None if complete else "partial")
+    assert (right in reply["text"]) == complete
+    assert [c["quote"] for c in reply["file_sources"]] == ([first, second] if complete else [first])
+    assert ("其余部分尚未核实" in reply["text"]) != complete
+    assert "资料中缺少" not in reply["text"]
