@@ -232,10 +232,27 @@ def test_own_read_then_overwrite_preserves_receipt_no_reuse(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "invalid", ["wrong_quote", "invented_link", "swapped", "summary_as_page", "none", None]
+    "case",
+    [
+        "wrong_quote",
+        "invented_link",
+        "swapped",
+        "summary_as_page",
+        "no_sources",
+        "footer_only",
+        "comparison",
+        "ordinary_note",
+    ],
 )
-def test_commit_rechecks_material_and_web_then_revalidates_offline(tmp_path, invalid):
+def test_commit_rechecks_material_and_web_then_revalidates_offline(tmp_path, case):
     pid, lid, _ = setup_library(tmp_path)
+    comparison = "# PRIVATE-RESULT\n教材建议使用连接池[1]。官网正文也建议使用连接池[2]。"
+    # An ordinary note still inherits the material scope even without footnotes.
+    prompt = (
+        "请查阅 FastAPI 官方文档，把结果保存为工作区里的《连接管理.md》。"
+        if case == "ordinary_note"
+        else PROMPT
+    )
     with closing(connect(tmp_path)) as db, db:
         doc = editions.put(db, tmp_path, lid, "pool.pdf", pdf_bytes(*(["Neighbor"] * 41 + [QUOTE])))
 
@@ -250,19 +267,20 @@ def test_commit_rechecks_material_and_web_then_revalidates_offline(tmp_path, inv
         if n == 3:
             refs = [
                 {"passage_id": p["passages"][0]["id"], "quote": QUOTE},
-                {"web_id": "page-2", "quote": "wrong" if invalid == "wrong_quote" else QUOTE},
+                {"web_id": "page-2", "quote": "wrong" if case == "wrong_quote" else QUOTE},
             ]
-            if invalid == "summary_as_page":
+            if case == "summary_as_page":
                 refs[1]["web_id"] = "web-1"
             content = {
                 "invented_link": "PRIVATE-RESULT https://unverified.example/link",
                 "swapped": "教材建议使用连接池[2]。官网正文也建议使用连接池[1]。",
                 "summary_as_page": "教材建议使用连接池[1]。官网正文也建议使用连接池[2]。",
-            }.get(invalid, "PRIVATE-RESULT")
+                "comparison": comparison,
+            }.get(case, "PRIVATE-RESULT")
             return write(
                 path="连接管理.md",
                 content=content,
-                citations=[] if invalid == "none" else refs,
+                citations=[] if case in ("no_sources", "ordinary_note") else refs,
             )
         return answer_plan(p, s)
 
@@ -275,24 +293,36 @@ def test_commit_rechecks_material_and_web_then_revalidates_offline(tmp_path, inv
         chat_web_transport=Fake(page(b"<p>Use a connection pool.</p>")),
     ) as c:
         mode(c, "public")
-        run = submit(c, base(pid), spec("mixed", PROMPT, web_requested=True))
-        if invalid in ("wrong_quote", "invented_link", "swapped", "summary_as_page"):
-            if invalid in ("wrong_quote", "invented_link"):
+        run = submit(c, base(pid), spec("mixed", prompt, web_requested=True))
+        if case not in ("comparison", "ordinary_note"):
+            if case in ("wrong_quote", "invented_link"):
                 observed(c, run, "failed")
                 assert script.plan_calls == 4
             else:
                 assert observed(c, run, "completed")["reason"] == "partial"
                 assert script.plan_calls == 5
                 (feedback,) = script.packets[-1]["tool_feedback"]
-                assert feedback["issues"][0]["reason"] == "wrong_source"
+                reason = (
+                    "wrong_source" if case in ("swapped", "summary_as_page") else "missing_source"
+                )
+                assert feedback["issues"][0]["reason"] == reason
                 assert "PRIVATE-RESULT" not in str(feedback)
             assert c.get(endpoint(pid)).json()["files"] == []
             return
+        if case == "ordinary_note":
+            card = observed(c, run, "waiting")["chat_runtime"]["pending"]
+            assert card["preview"]["operation"] == "create"
+            assert card["preview"]["content"] == "PRIVATE-RESULT"
+            assert c.get(endpoint(pid)).json()["files"] == []
+            c.post(run + "/tool-response", json=choice(card, "approve")).raise_for_status()
         receipt = get_effect(c, run)
         fid = receipt["file_id"]
         doc_text = c.get(item(pid, fid) + "?download=true").raise_for_status().text
         assert "PRIVATE-RESULT" in doc_text
-        if not invalid:
+        if case == "ordinary_note":
+            assert doc_text == "PRIVATE-RESULT"
+        else:
+            assert doc_text.startswith(comparison)
             with closing(connect(tmp_path)) as db:
                 row = db.execute(
                     "SELECT sources FROM workspace_file_intents WHERE effect_id=?",
