@@ -1374,6 +1374,15 @@ def test_public_lookup_separates_page_result_from_search_commentary(tmp_path, ca
         "wrong_marker",
         "search_intro",
         "scoped_paraphrase",
+        "scope_suffix",
+        "summary_then_page",
+        "page_then_summary",
+        "wrong_page_marker",
+        "wrong_summary_marker",
+        "both_markers",
+        "right_page_marker",
+        "extra_tail",
+        "front_assertion",
         "other_event",
         "changed_time",
         "changed_topic",
@@ -1447,13 +1456,51 @@ def test_public_lookup_preserves_the_fact_inside_a_scope_claim(tmp_path, case):
     if case == "wrong_marker":
         claims[0] = claims[0].replace("[1]", "[2]")
 
+    citations = [dict(web_id="page-2", quote=quote)]
+    if case in {"scope_suffix", "extra_tail", "front_assertion"}:
+        claims = [
+            f"公开检索“{topic}”后，页面正文只给出一项安排：{event}将于 {time} 进行{subject}；"
+            "其他时段的日程，页面正文未列出。"
+        ]
+        if case == "extra_tail":
+            claims[0] = claims[0].replace("未列出。", "未列出，所有场次均免费。")
+        if case == "front_assertion":
+            claims[0] = claims[0].replace("其他时段的日程", "其他场次均免费")
+    if case in {
+        "summary_then_page",
+        "page_then_summary",
+        "wrong_page_marker",
+        "right_page_marker",
+        "both_markers",
+        "wrong_summary_marker",
+    }:
+        claims = [
+            f"按公开搜索词「{topic}」检索，摘要仅显示日程已更新，未列出具体安排。",
+            f"打开对应页面（标题为「{result['title']}」）后，正文只提到{quote[:-1]}，"
+            "其余日程项未在该页正文中记载。",
+        ]
+        citations.insert(0, dict(web_id="web-1", quote=result["text"]))
+        if case == "page_then_summary":
+            citations.reverse()
+        if case == "wrong_page_marker":
+            claims[1] += "[1]"
+        if case in {"both_markers", "wrong_summary_marker"}:
+            claims[0] += "[1]" if case == "both_markers" else "[2]"
+        if case in {"right_page_marker", "both_markers", "wrong_summary_marker"}:
+            claims[1] += "[2]"
+
     def draft(_):
-        return dict(text="".join(claims), citations=[dict(web_id="page-2", quote=quote)])
+        return dict(text="".join(claims), citations=citations)
 
     positive = {
         "search_intro",
         "scoped_paraphrase",
         "other_event",
+        "scope_suffix",
+        "summary_then_page",
+        "page_then_summary",
+        "right_page_marker",
+        "both_markers",
         "merged_review",
         "separate_review",
     }
@@ -1469,6 +1516,8 @@ def test_public_lookup_preserves_the_fact_inside_a_scope_claim(tmp_path, case):
         # The new candidate must be verified, never promoted from the original verdict.
         if packet["claims"] == [quote]:
             assert reduced
+            assert packet["citation_kinds"] == ["page"]
+            assert packet["citations"] == [dict(web_id="page-2", quote=quote)]
             verdict = {"conflict": "contradicted", "review_unknown": "unknown"}.get(
                 case, "supported"
             )
@@ -1496,7 +1545,30 @@ def test_public_lookup_preserves_the_fact_inside_a_scope_claim(tmp_path, case):
                     dict(claim=1, verdict="supported", sources=[0], requires_full_scope=True),
                 ],
             )
+        if case in {"scope_suffix", "summary_then_page", "page_then_summary"}:
+            page_index = int(case == "summary_then_page")
+            return dict(
+                answers_question=True,
+                partial=False,
+                answer_basis=[len(claims) - 1],
+                checks=[
+                    dict(
+                        claim=i,
+                        verdict="supported",
+                        sources=[page_index if i == len(claims) - 1 else 1 - page_index],
+                        requires_full_scope=i == len(claims) - 1,
+                    )
+                    for i in range(len(claims))
+                ],
+            )
         assert not reduced
+        if case in {"wrong_page_marker", "wrong_summary_marker"}:
+            return dict(
+                answers_question=False,
+                partial=True,
+                answer_basis=[],
+                checks=[dict(claim=i, verdict="unknown", sources=[]) for i in range(len(claims))],
+            )
         return dict(
             answers_question=True,
             partial=False,
@@ -1525,5 +1597,6 @@ def test_public_lookup_preserves_the_fact_inside_a_scope_claim(tmp_path, case):
         assert quote in reply["text"]
         assert not any(s in reply["text"] for s in ("只有", "只写明", "其他场次", "未列出", "更新"))
         (ref,) = reply["external_sources"]
+        assert "[2]" not in reply["text"]
         assert (ref["url"], ref["kind"], ref["quote"]) == (OFFICIAL, "page", quote)
         assert not ref["truncated"] and ref["citation_index"] == 0

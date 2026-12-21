@@ -1400,9 +1400,25 @@ def _finish(
         and standalone_question(goal, draft)
     ):
         lookup_page = chat_web.single_lookup_page(checked.external_sources, packet, prior)
-        if join_citations and lookup_page == 0 and levels == {0: "page"}:
-            excerpt = chat_web.lookup_quote(checked.external_sources[0], packet, prior, claims)
+        if (
+            join_citations
+            and lookup_page is not None
+            and set(levels.values()) <= {"page", "summary"}
+        ):
+            page = next(s for s in checked.external_sources if s["citation_index"] == lookup_page)
+            excerpt = chat_web.lookup_quote(page, packet, prior, claims, levels=levels)
             if excerpt:
+                # Number the retained page once for review, publication and
+                # replay. Keep the full search/fetch receipts in the packet.
+                checked = chat_evidence.CheckedRefs(
+                    citations=[citations[lookup_page]],
+                    sources=[],
+                    file_sources=[],
+                    external_sources=[page | {"citation_index": 0}],
+                )
+                citations = checked.citations
+                levels = checked.levels()
+                lookup_page = 0
                 text = excerpt
                 claims = [excerpt]
     context = packet | {"claims": claims, "citations": citations}

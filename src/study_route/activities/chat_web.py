@@ -661,6 +661,26 @@ def single_lookup_page(sources, packet, prior) -> int | None:
     return page["citation_index"]
 
 
+def _scope_note(text, topic):
+    """A missing-items qualifier can have a fronted object or a trailing consequence."""
+    if not re.search(r"其余|其他|其它|更多", text) or re.search(_FIGURE, text):
+        return False
+    parts = re.split(r"[，,]", text)
+    if len(parts) > 1 and parts[-1].startswith("因此无法提供完整"):
+        parts.pop()
+    if len(parts) == 2 and re.match(r"^(?:其余|其他|其它|更多)", parts[0]):
+        # A fronted object must name a field in the actual query; do not
+        # consume a separate assertion just because the next clause is negative.
+        _, link, field = parts[0].rpartition("的")
+        if not link or len(field) < 2 or field not in topic:
+            return False
+        parts = [parts[1]]
+    if len(parts) != 1:
+        return False
+    note = re.sub(r"未在(?:所读|该|此|本)?(?:页(?:面)?|网页)(?:正文)?中?", "未", parts[0])
+    return claims_absence(note)
+
+
 def _lookup_narration(text, topic, summary):
     # An uncited introductory sentence may repeat the search and its summary.
     # Only discard it when both parts can be tied to this exact lookup.
@@ -668,18 +688,23 @@ def _lookup_narration(text, topic, summary):
         return value.rstrip("。").replace("已有", "已")
 
     lead, found, result = text.partition(topic)
+    # Keep the snippet bound to its own receipt. An appended observation
+    # about missing detail is never a fact from the fetched page.
+    main, comma, rest = result.rpartition("，")
+    if comma and "摘要" in main and claims_absence(rest) and not re.search(_FIGURE, rest):
+        result = main
     return bool(
         found
         and re.fullmatch(r"(?:按|根据)?(?:公开)?(?:搜索词|关键词)?[“「]?", lead)
         and re.fullmatch(
-            r"[”」]?(?:检索|搜索)[，,](?:结果)?(?:页面|摘要)(?:显示|写明)"
+            r"[”」]?(?:检索|搜索)[，,](?:结果)?(?:页面|摘要)仅?(?:显示|写明)"
             + re.escape(normalized(summary)),
             normalized(result),
         )
     )
 
 
-def lookup_quote(source, packet, prior, claims) -> str | None:
+def lookup_quote(source, packet, prior, claims, *, levels) -> str | None:
     """Separate one page fact from search narration before asking for a verdict.
 
     Only consider the complete page selected by single_lookup_page. The
@@ -692,27 +717,38 @@ def lookup_quote(source, packet, prior, claims) -> str | None:
     subject, value, qualifier = fact.groups()
     hit = next(observations(packet))
     grounded = False
+    topic = prior[0].arguments["query"]
+    markers = {f"[{i + 1}]": kind for i, kind in levels.items()}
     for part in re.split(r"[;；\n]", "\n".join(claims)):
-        text = part.strip().removesuffix("[1]").rstrip("。")
-        if _lookup_narration(text, prior[0].arguments["query"], hit["text"]):
+        # Resolve the original footnotes before discarding narration and
+        # numbering the retained page. An ambiguous marker needs full review.
+        text, bracket, suffix = part.strip().rstrip("。").partition("[")
+        text = text.rstrip("。")
+        narration = _lookup_narration(text, topic, hit["text"])
+        if bracket and markers.get(bracket + suffix) != ("summary" if narration else "page"):
+            return None
+        if narration:
             continue
         # A sentence can begin with a search snippet and end with a page
         # statement. Do not bind the snippet's assertions to the page.
         lead, comma, rest = text.partition("，")
         if comma and hit["title"] in lead and hit["text"].rstrip("。") in lead:
             text = rest
-        if re.fullmatch(
-            r"[^，,；;。0-9]{0,16}(?:其余|其他|其它|更多)[^，,；;。0-9]{1,30}"
-            r"(?:，因此无法提供完整[^，。0-9]{1,8})?",
-            text,
-        ) and re.search(r"未(?:在|给出|列出|注明|提供|说明)|没有", text):
+        if _scope_note(text, topic):
             continue
         before, _, after = text.partition(value)
+        # Locate the end of the grounded fact first. Only a scope note may
+        # follow it, regardless of sentence segmentation by the writer.
+        _, end, tail = after.partition(qualifier)
+        if not end:
+            return None
+        tail = tail.lstrip("”」")
+        if tail and (tail[0] not in "，," or not _scope_note(tail[1:], topic)):
+            return None
         if (
             grounded
             or not re.search(r"只|仅|部分", before)
             or subject not in before
-            or not after.rstrip("”」").endswith(qualifier)
             or re.findall(_FIGURE, text) != [value]
             or re.search(r"取消|改为|否认|不是|并非|不再|禁止", text)
         ):
