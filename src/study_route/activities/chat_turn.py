@@ -2130,7 +2130,7 @@ class NativeHost:
             raise Failure("egress_denied")
         packet.update(original)
         # Fit after adding the same capped originals the gateway reads at send time.
-        passages = _eligible_passages(ex.passages(), packet)
+        passages = _eligible_passages(ex.passages(for_model=True), packet)
         eligible = {
             ref.removeprefix("passage:")
             for result in results
@@ -2193,11 +2193,7 @@ class NativeHost:
             if repair:
                 live = [_model_passage(p) for p in _eligible_passages(passages, window.packet)]
                 expected = window.packet["passages"]
-                # A library dispatch may additionally resolve model-only locators.
-                if len(live) != len(expected) or any(
-                    not original.items() <= current.items()
-                    for original, current in zip(expected, live, strict=True)
-                ):
+                if live != expected:
                     raise Failure("scope_changed")
 
             def record(db):

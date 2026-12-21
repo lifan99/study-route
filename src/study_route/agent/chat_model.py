@@ -142,7 +142,8 @@ _NATIVE_ANSWER = (
     "每条引文只选一种结构，不混用字段。示例值均须替换。\n"
     '{"text":"有据结论","citations":[{"passage_id":"段落标识","quote":"段落原句"},'
     '{"web_id":"网页标识","quote":"网页原句"},{"file_id":"文件标识","version":1,"offset":0,"quote":"文件原句"}]}\n'
-    "只用本次收到的标识，quote 逐字取自对应 text。段落用 passages[].id。"
+    "资料检索或读页回执只列段数、页码等信息，原文另列在顶层 passages[].text。"
+    "有 material_id 和 page 时用它们定位原文。只用本次收到的标识，quote 逐字取自对应 text。段落用 passages[].id。"
     "在 tool_results 中，网页正文用 data.kind=page 的 data.id，摘要用 data.hits[].id，摘要不能当正文。"
     "聊天出处由系统按 citations 展示。除非用户另有要求，text 直接回答问题，无需复述来源标题、域名或链接。"
     "文件用 data.kind=file 的 data.file_id 和整数 data.version，整数 offset 为 data.offset 加引句在切片内从零起的字符位置。"
@@ -258,9 +259,19 @@ class ChatModelGateway(ModelGateway):
                     "把比较、附出处等内容要求归入 answer，文件操作登记为 effect，"
                     "逐字引用含文件名的操作要求，按对应操作填写 check。"
                 )
+            if {"list_files", "read_file"} <= names and (
+                "kb_files" in names
+                or "search_materials" in names
+                or packet["facts"].get("passages")
+            ):
+                instructions += (
+                    "工作区文件和资料库分开查。核对用户点名的笔记与教材时，先用 list_files 查工作区，"
+                    "可同时查教材。用匹配的 file_id 和 version 调 read_file 读笔记正文。"
+                    "资料库目录查不到笔记不能说明工作区没有。两边分别取到原文再比较，各引对应原句。"
+                )
             if "search_materials" in names:
                 instructions += (
-                    "按主题查资料，先用 search_materials 检索正文。已命中相关原文时直接用 passages，"
+                    "按主题查资料库，先用 search_materials 检索正文。已命中相关原文时直接用 passages，"
                     "仅在用户指定页码或需要补充上下文时读页，避免从首页逐页扫描。"
                 )
             if "search_web_summaries" in names and packet["facts"].get("public_web"):

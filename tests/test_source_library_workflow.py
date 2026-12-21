@@ -306,6 +306,14 @@ def test_v3_from_workspace_to_page_two(tmp_path, model):
             secret not in exposed for secret in (hidden["id"], "private-33.txt", "PRIVATE-33")
         )
         assert plan["selected_materials"] == 33
+        # Inspect the actual HTTP requests before the evaluator can enrich a hit.
+        windows = [p for p in packets[prior:] if p.get("passages")]
+        planned = next(p for p in windows if "stage" not in p)
+        verified = next(p for p in windows if p.get("stage") == "verify")
+        assert planned["passages"] == verified["passages"]
+        hit = next(p for p in planned["passages"] if p["id"] == ref["passage_id"])
+        assert (hit["material_id"], hit["version"], hit["page"]) == (mid, target["version"], 2)
+        assert ref["quote"] in hit["text"]
         files = plan["tool_results"][0]["data"]["files"]
         assert [(row["id"], row["name"]) for row in files] == [(mid, "note-33.pdf")]
         assert c.get(base + "/runs/activity/receipts/find").json()["run_id"] == tid

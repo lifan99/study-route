@@ -67,6 +67,18 @@ def test_answer_evidence_after_comparison(tmp_path, case):
     with chat_client(tmp_path, url, script=script) as client:
         run = submit(client, url, spec("initial", first))
         state = observed(client, run, "completed")
+        initial = script.requests[0]["messages"][0]["content"]
+        assert "list_files" in initial and "read_file" in initial and "kb_files" in initial
+        writer, reviewer = script.packets[2:4]
+        assert writer["passages"] == reviewer["passages"]
+        lecture = writer["passages"][-1]
+        assert (lecture["material_id"], lecture["version"], lecture["page"]) == (
+            doc.material_id,
+            doc.version,
+            2,
+        )
+        assert lecture["text"] == LECTURE
+        assert writer["tool_results"][0]["data"]["text"] == NOTES
         if case != "missing_file_ref":
             assert not state.get("reason")
             run = submit(client, url, spec("again", follow))

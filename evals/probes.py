@@ -213,12 +213,6 @@ def search_pair(instance: Instance, case: Case, facts: Facts) -> Obj:
         return dict(status="skipped", reason="unavailable_scope_or_query")
 
 
-def _passage(source):
-    # NativeHost uses Execution.passages(). This separate authorized model
-    # read also supplies a library locator which that original view omitted.
-    return _model_passage({k: v for k, v in source.items() if k != "library_location"})
-
-
 def _rebuild(app, f, db, gateway, editions):
     """Recreate a single first decision or the answer after one material search."""
     case = app.case
@@ -320,7 +314,7 @@ def _rebuild(app, f, db, gateway, editions):
             searches=[query],
             tool_results=[result],
             verified=[dict(kind="passages", status="found", complete=True, data={})],
-            passages=[_passage(p) for p in passages],
+            passages=[_model_passage(p) for p in passages],
         )
     return (
         dict(
@@ -444,7 +438,7 @@ class ProbeSender:
             _, _, original = _standard(app, target, db, gateway, editions)
             if len(original) != 1:
                 raise _Skip("ambiguous_passage" if original else "missing_passage")
-            passage = _passage(original[0])
+            passage = _model_passage(original[0])
             if target.quote not in passage["text"]:
                 raise _Skip("truncated_target")
             packet, s, cap = _rebuild(app, f, db, gateway, editions)
