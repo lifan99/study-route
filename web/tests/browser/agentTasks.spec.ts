@@ -2510,3 +2510,48 @@ test('合并回归：未固定选库的普通聊天也限定为自动摘要', as
   expect(api.posts[0]).not.toHaveProperty('selection');
   expect(api.posts[0]).toMatchObject({auto_summary:true, material_ids:[]});
 });
+
+test('会话切换：消息回执刷新列表时仍完成正在新建的对话', async ({page}) => {
+  const api = await scenario(page, []);
+  let send!: Route, create!: Route, creates = 0;
+  await page.route('**/projects/p/runs/activity', route => { send = route; });
+  await page.route('**/projects/p/chats', route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    creates++;
+    create = route;
+  });
+  await page.goto(chat);
+  await expect(page.getByText('本周进度', {exact:true})).toBeVisible();
+  await composer(page).fill('先发送，再新建');
+  await button(page,'发送').click();
+  await expect.poll(() => !!send).toBe(true);
+  await button(page,'新对话').click();
+  await expect.poll(() => !!create).toBe(true);
+  const refreshed = page.waitForResponse(r =>
+    r.url().endsWith('/projects/p/chats') && r.request().method() === 'GET');
+  api.history.push({...saved('sent'), request_id:send.request().postDataJSON().request_id});
+  await send.fulfill({json:{run_id:'sent'}});
+  await refreshed;
+  await create.fulfill({json:{session_id:'fresh'}});
+  await expect(page).toHaveURL(/chat\?session=fresh$/);
+  expect(creates).toBe(1);
+});
+
+test('会话切换：从文件管理返回长对话仍在原先阅读位置', async ({page}) => {
+  await scenario(page, []);
+  await page.route('**/workspace-files*', route => route.fulfill({json:{
+    available:true, enabled:true, revision:1, files:[], next_cursor:null,
+  }}));
+  await page.goto(chat);
+  await expect(page.getByText('答复 m29', {exact:true})).toBeVisible();
+  const scroll = page.locator('.chat-scroll');
+  const position = await scroll.evaluate(box => {
+    box.scrollTop = Math.floor((box.scrollHeight - box.clientHeight) / 2);
+    return box.scrollTop;
+  });
+  expect(position).toBeGreaterThan(100);
+  await page.locator('.workspace-files > summary').click();
+  await button(page,'展开文件管理').click();
+  await button(page,'返回对话').click();
+  await expect.poll(() => scroll.evaluate(box => box.scrollTop)).toBe(position);
+});

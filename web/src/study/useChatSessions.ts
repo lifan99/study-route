@@ -36,10 +36,13 @@ export function useChatSessions(project: string, readOnly: boolean): ChatSession
   });
   const scope = useRef<AbortController | null>(null);
   const alive = useRef(true);
-  const creating = useRef(false);
+  const creating = useRef<AbortController | null>(null);
   const moreBusy = useRef(false);
   const currentProject = useRef(project);
   currentProject.current = project;
+
+  // A send receipt refreshes the list. Only leaving this workspace cancels a create.
+  useEffect(() => () => { creating.current?.abort(); }, [endpoint]);
 
   useEffect(() => {
     alive.current = true;
@@ -94,9 +97,10 @@ export function useChatSessions(project: string, readOnly: boolean): ChatSession
   }, [endpoint, project, state.before]);
 
   const create = useCallback(async (tab?: string | null, options?: {replace?: boolean}) => {
-    const signal = scope.current?.signal;
-    if (!signal || signal.aborted || readOnly || creating.current) return;
-    creating.current = true;
+    if (!alive.current || readOnly || creating.current) return;
+    const controller = new AbortController();
+    creating.current = controller;
+    const {signal} = controller;
     const address = window.location.hash;
     const owner = project;
     try {
@@ -123,7 +127,7 @@ export function useChatSessions(project: string, readOnly: boolean): ChatSession
       }
       throw err;
     } finally {
-      creating.current = false;
+      creating.current = null;
     }
   }, [endpoint, project, readOnly]);
 

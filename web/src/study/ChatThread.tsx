@@ -101,6 +101,8 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   const refreshes = useRef(new Map<string, symbol>());
   const scope = useRef(0);
   const scrollBox = useRef<HTMLDivElement>(null);
+  const filesOpen = !readOnly && tab === 'workfiles';
+  const returnScroll = useRef<number | null>(null);
   const firstScroll = useRef(false);
   const scrollOnUpdate = useRef(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
@@ -240,6 +242,13 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   }, [anchor, anchored]);
 
   useLayoutEffect(() => {
+    if (!filesOpen && scrollBox.current && returnScroll.current !== null) {
+      scrollBox.current.scrollTop = returnScroll.current;
+      scrollOnUpdate.current = false;
+    }
+  }, [filesOpen]);
+
+  useLayoutEffect(() => {
     if (!history || archivedPage || anchored) return;
     const box = scrollBox.current;
     if (!box) return;
@@ -250,7 +259,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       scrollOnUpdate.current = false;
       box.scrollTop = box.scrollHeight;
     }
-  }, [history, archivedPage, anchored]);
+  }, [history, archivedPage, anchored, filesOpen]);
 
   const refresh = useCallback(async (id: string) => {
     const signal = view.current;
@@ -446,7 +455,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       </p>}
     </> : null;
 
-  if (!readOnly && tab === 'workfiles') {
+  if (filesOpen) {
     const pendingFileDecision = !queue.error && queue.items.some(task => task.pending?.preview?.area === 'file');
     return <div className="chat-thread chat-files-view">
       <div className="chat-files-scroll">
@@ -463,7 +472,8 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   }
 
   return <div className={'chat-thread' + (welcome ? ' chat-empty' : '')}>
-    <div className="chat-scroll" ref={scrollBox}>
+    <div className="chat-scroll" ref={scrollBox}
+      onScroll={event => { returnScroll.current = event.currentTarget.scrollTop; }}>
       {welcome ? <div className="chat-welcome-head">
         <ChatScenery />
         <h1>今天想学点什么？</h1>
