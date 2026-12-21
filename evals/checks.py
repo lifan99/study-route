@@ -693,7 +693,10 @@ def _reported_copy(answer, target):
     # Allow a current-directory prefix, never another directory or extension.
     name = re.compile(
         rf"(?:(?<![\w./\\-])|(?<=另存为)|(?<=保存为)|(?<=文件名为)|(?<=副本为))"
-        rf"(?:\.[/\\])?{re.escape(target)}(?![\w/\\-]|\.\w)"
+        rf"(?:\.[/\\])?{re.escape(target)}"
+        # Chinese status verbs are word characters. Only accept a complete
+        # success predicate at the clause boundary, never a longer filename.
+        r"(?:(?![\w/\\-]|\.\w)|(?=已(?:成功)?(?:保存|写入|另存)[ \t]*$))"
     )
     denial = re.compile(
         r"(?:未能?|没有|无法|尚未)(?:成功)?(?:另存|保存|写入|创建)"
