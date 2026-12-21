@@ -2384,6 +2384,46 @@ test('合并回归：已有输入时隐藏快捷建议，刷新仍保留草稿',
   await expect(page.locator('.chat-quick')).toBeVisible();
 });
 
+for (const refreshed of [false, true]) {
+  const reason = refreshed ? '切回标签页刷新设置' : '范围扩大';
+  test(`合并回归：等待联网核对时改写草稿，${reason}后两份均保留且不提交`, async ({page}) => {
+    const api = await scenario(page, []);
+    api.history = [];
+    const settings = {web_search_enabled:false, web_search_available:true, web_fetch_available:true,
+      web_search_configured:true, revision:1, web_mode:'off'};
+    await page.route('**/api/chat-settings', route => route.fulfill({json:settings}));
+    await page.goto(chat);
+    await expect(page.locator('.chat-web-access')).toHaveAttribute('title',/联网已关闭/);
+    const input = composer(page);
+    await input.fill('待核对的原消息');
+    let hold!: (route: Route) => void;
+    const check = new Promise<Route>(resolve => { hold = resolve; });
+    await page.route('**/api/chat-settings', hold, {times:1});
+    await button(page,'发送').click();
+    const held = await check;
+    await input.fill('还在编辑的下一条');
+    if (refreshed) {
+      const latest = page.waitForResponse('**/api/chat-settings');
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      await latest;
+      await held.fulfill({json:settings});
+    } else {
+      await held.fulfill({json:{...settings,web_search_enabled:true,web_mode:'public',revision:2}});
+      await expect(page.getByText(/联网范围已扩大/)).toBeVisible();
+    }
+    await expect(input).toHaveValue('还在编辑的下一条');
+    expect(api.posts).toHaveLength(0);
+    const pending = page.locator('aside.task-pending');
+    await expect(pending.locator('.verbatim')).toHaveText('待核对的原消息');
+    await page.reload();
+    await expect(input).toHaveValue('还在编辑的下一条');
+    await pending.getByRole('button',{name:'编辑这条草稿'}).click();
+    await expect(input).toHaveValue('待核对的原消息');
+    await expect(pending.locator('.verbatim')).toHaveText('还在编辑的下一条');
+    expect(api.posts).toHaveLength(0);
+  });
+}
+
 test('合并回归：联网范围扩大先更新提示，用户再次发送才使用新设置', async ({page}) => {
   const api = await scenario(page, []);
   let enabled = false;
@@ -2400,6 +2440,7 @@ test('合并回归：联网范围扩大先更新提示，用户再次发送才�
   await button(page,'发送').click();
   await expect(badge).toHaveAttribute('title',/允许搜索/);
   await expect(input).toHaveValue('原来的问题');
+  await expect(page.locator('aside.task-pending')).toHaveCount(0);
   expect(api.posts).toHaveLength(0);
   await button(page,'发送').click();
   await expect.poll(() => api.posts.length).toBe(1);

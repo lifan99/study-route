@@ -356,13 +356,12 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       const pinnedLibrary = !linked && selected.length === 0 && recipient?.enabled && recipient.task_limits
         && libraryScope.effective;
       const mode = await web.check(signal);
-      // A new view owns this draft now. Nothing has been posted or assigned a
-      // request id yet. A retry in that view must be the only submission.
-      if (signal.aborted) {
+      // Navigation or a wider web grant can stop the send before it has a
+      // request id. Keep the original if the user edited the draft meanwhile.
+      if (signal.aborted || !mode) {
         if (draftVersion.current !== submittedVersion) drafts.keepUnsent(submittedDraft);
         return;
       }
-      if (!mode) return;
       const autoSummary = mode === 'summary' && selected.length === 0 && (!pinnedLibrary || pinnedLibrary.mode === 'none');
       const pinned = pinnedLibrary && libraryScope.effective
         ? {selection: {...libraryScope.effective, memory, web_requested:mode === 'public' || autoSummary}}

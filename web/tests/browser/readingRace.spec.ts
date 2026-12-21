@@ -14,7 +14,7 @@ test('F02 笔记回源不会改动另一工作区的页面，直接开笔记本�
     project, objective: { id: 'goal', goal: project.goal }, study_state: 'awaiting_answer',
     stage: 'initial', prompt: project.goal, turns: [], in_reply_to: null,
   });
-  await page.route(/^http:\/\/127\.0\.0\.1:4183\/api\//, async route => {
+  await page.route('/api/**', async route => {
     const req = route.request(), url = new URL(req.url()), path = url.pathname, method = req.method();
     const json = (value: unknown) => route.fulfill({ json: value });
     const write = () => { if (method !== 'GET') writes.push({ method, path }); };
@@ -96,7 +96,7 @@ test('F02 阅读位置已保存但回包迟到时，切回阅读页仍恢复材�
   let holdPut = false, releasePut!: () => void, putSeen!: () => void;
   const gate = new Promise<void>(resolve => { releasePut = resolve; });
   const started = new Promise<void>(resolve => { putSeen = resolve; });
-  await page.route(/^http:\/\/127\.0\.0\.1:4183\/api\//, async route => {
+  await page.route('/api/**', async route => {
     const req = route.request(), url = new URL(req.url()), path = url.pathname, method = req.method();
     const json = (value: unknown) => route.fulfill({ json: value });
     const write = () => { if (method !== 'GET') writes.push({ method, path }); };
@@ -167,7 +167,7 @@ test('F02 返回阅读页时旧位置补读不能覆盖用户随后选择的材�
   let holdPut = false, releasePut!: () => void, putSeen!: () => void;
   const putGate = new Promise<void>(resolve => { releasePut = resolve; });
   const putStarted = new Promise<void>(resolve => { putSeen = resolve; });
-  await page.route(/^http:\/\/127\.0\.0\.1:4183\/api\//, async route => {
+  await page.route('/api/**', async route => {
     const req = route.request(), url = new URL(req.url()), path = url.pathname, method = req.method();
     const json = (value: unknown) => route.fulfill({ json: value });
     if (path === '/api/status') return json({ model_configured: true, chat_model_configured: false });
@@ -236,7 +236,7 @@ test('R3-04 初始阅读位置回包迟到不能覆盖用户已保存的新材�
   const gate = new Promise<void>(resolve => { releaseReading = resolve; });
   const started = new Promise<void>(resolve => { readingStarted = resolve; });
   let readingGets = 0;
-  await page.route(/^http:\/\/127\.0\.0\.1:4183\/api\//, async route => {
+  await page.route('/api/**', async route => {
     const req = route.request(), url = new URL(req.url()), path = url.pathname, method = req.method();
     const json = (value: unknown) => route.fulfill({ json: value });
     if (path === '/api/status') return json({ model_configured: true, chat_model_configured: false });
@@ -308,3 +308,62 @@ test('R3-04 初始阅读位置回包迟到不能覆盖用户已保存的新材�
   await expect(page.getByLabel('就此选段提问')).toBeVisible();
   expect(puts).toEqual([{ material_id: 'm2', version: 'v1', unit: 1, passage_id: 'passage-m2' }]);
 });
+
+for (const superseded of [false, true]) {
+  test(superseded ? '刷新恢复的原文加载失败不能覆盖新选择' : '刷新恢复的原文加载失败时显示原因', async ({ page }) => {
+    const project = { id: 'p', title: '甲区', goal: '核对原文' };
+    const materials = [
+      { id: 'm1', version: 'v1', name: '甲材料.txt', format: 'txt', pages: 1 },
+      { id: 'm2', version: 'v1', name: '乙材料.txt', format: 'txt', pages: 1 },
+    ];
+    const original = '/api/projects/p/materials/m1/versions/v1/units/1';
+    let failRestore = false, release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route('/api/**', async route => {
+      const req = route.request(), path = new URL(req.url()).pathname;
+      const json = (value: unknown) => route.fulfill({ json: value });
+      if (path === '/api/status') return json({ model_configured: true, chat_model_configured: false });
+      if (path === '/api/projects') return json([project]);
+      if (path === '/api/projects/p') return json({ project, objective: { id: 'goal', goal: project.goal },
+        study_state: 'awaiting_answer', stage: 'initial', prompt: project.goal, turns: [], in_reply_to: null });
+      if (path === '/api/projects/p/materials') return json(materials);
+      if (path.endsWith('/chats')) return json({ sessions: [], before: null });
+      if (path === '/api/projects/p/reading') return json(req.method() === 'PUT' ? req.postDataJSON()
+        : { material_id: 'm1', version: 'v1', unit: 1, passage_id: 'a' });
+      if (path === '/api/projects/p/reading/display') return json({ id: null });
+      if (['/api/projects/p/reading/extensions', '/api/projects/p/annotations', '/api/projects/p/notes'].includes(path)) return json([]);
+      if (path === original) {
+        if (!failRestore) return json({ id: 'u1', blocks: [{ id: 'a', text: '甲材料正文。' }] });
+        await gate;
+        return route.fulfill({ status: 404, json: { detail: '甲材料原文已失效。' } });
+      }
+      if (path === '/api/projects/p/materials/m2/versions/v1/units/1') {
+        return json({ id: 'u2', blocks: [{ id: 'b', text: '乙材料正文。' }] });
+      }
+      return route.fulfill({ status: 404 });
+    });
+    await page.goto('/#/projects/p/library');
+    await expect(page.getByText('甲材料正文。', { exact: true })).toBeVisible();
+    failRestore = true;
+    const started = page.waitForRequest(req => new URL(req.url()).pathname === original);
+    await page.reload();
+    const request = await started;
+    const select = page.getByRole('combobox', { name: '阅读材料', exact: true });
+    const alert = page.locator('.reading-desk').getByRole('alert');
+    if (superseded) {
+      await select.selectOption('m2.v1');
+      await expect(page.getByText('乙材料正文。', { exact: true })).toBeVisible();
+    }
+    release();
+    await (await request.response())!.finished();
+    if (superseded) {
+      await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      await expect(select).toHaveValue('m2.v1');
+      await expect(page.getByText('乙材料正文。', { exact: true })).toBeVisible();
+      await expect(alert).toHaveCount(0);
+    } else {
+      await expect(alert).toHaveText('甲材料原文已失效。');
+      await expect(select).toHaveValue('');
+    }
+  });
+}

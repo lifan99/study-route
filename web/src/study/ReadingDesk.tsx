@@ -180,9 +180,9 @@ export function ReadingDesk({
     // it is in flight advances interaction/openTicket and owns the page; the
     // late auto-restore must not start a newer open() and write its old place.
     const launchedInteraction = interaction.current;
-    const launchedTicket = openTicket.current;
+    let recoveryTicket = openTicket.current;
     const stillOwnsRecovery = () =>
-      live && interaction.current === launchedInteraction && openTicket.current === launchedTicket;
+      live && interaction.current === launchedInteraction && openTicket.current === recoveryTicket;
     // Refresh the notebook independently of the reading position. A late
     // list from before a successful save must never downgrade that revision.
     const writes = noteWrites.current;
@@ -203,7 +203,13 @@ export function ReadingDesk({
       loaded.current = true;
       if (!p) return;
       if (tabRef.current === 'notebook') setDeferredPlace({pointer: p, persist: false});
-      else await open(p, false);
+      else {
+        // open() claims a new ticket before its first await. Its own failure
+        // belongs to this recovery until another open supersedes it.
+        const opening = open(p, false);
+        recoveryTicket = openTicket.current;
+        await opening;
+      }
     }).catch(e => {
       if (!stillOwnsRecovery()) return;
       setPlace(null);
