@@ -8,6 +8,7 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from functools import partial
+from itertools import pairwise
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -976,6 +977,50 @@ def _reviewed_passages(db, owner, source, page, shown) -> dict[str, str]:
     return contents
 
 
+def _comparison_excerpts(packet, reviewed, materials, files, basis):
+    """Reopen the original paragraph and consecutive file rows, never join unrelated fragments."""
+    # split_pair has already checked the source identities.
+    if any(not f.get("body") for f in files):
+        return None
+    source = materials[0]
+    full = next((p["text"] for p in reviewed["passages"] if p["id"] == source["passage_id"]), None)
+    if not full or len(full) > 1600:
+        return None
+    rows = sorted(files, key=lambda f: f["offset"])
+    first = rows[0]
+    body = first["body"]
+    for left, right in pairwise(rows):
+        end = left["offset"] + len(left["quote"])
+        if body[end : right["offset"]] != "\n":
+            return None
+    last = rows[-1]
+    excerpt = body[first["offset"] : last["offset"] + len(last["quote"])]
+    if len(excerpt) > 1600:
+        return None
+    refs = [
+        dict(passage_id=source["passage_id"], quote=full),
+        dict(
+            file_id=first["file_id"],
+            version=first["version"],
+            offset=first["offset"],
+            quote=excerpt,
+        ),
+    ]
+    if not all(chat_evidence.in_window(p, refs) for p in (packet, reviewed)):
+        return None
+    text = literal_comparison(
+        reviewed["current"],
+        source | {"quote": full},
+        first | {"quote": excerpt},
+        basis,
+        reviewed["passages"],
+        adopted=[s["quote"] for s in materials],
+    )
+    if text:
+        return text, refs
+    return None
+
+
 def _comparison_proof(packet, materials, file, claims, core, supported):
     """Find one complete passage that proves the comparison without any side notes."""
     matches = []
@@ -1464,6 +1509,11 @@ def _finish(
         and all_cited
         and any(c.verdict == "unknown" for c in review.checks)
     )
+    split_pair = (
+        len(checked.file_sources) > 1
+        and len({s["passage_id"] for s in checked.sources}) == 1
+        and len({(s["file_id"], s["version"]) for s in checked.file_sources}) == 1
+    )
     literal_candidate = (
         reviewed
         and review.answers_question
@@ -1472,7 +1522,7 @@ def _finish(
         and not review.partial
         and not (draft["partial"] or receipt or unread or web_gap or public_hits)
         and len({(s["material_id"], s["version"]) for s in checked.sources}) == 1
-        and len(checked.file_sources) <= 1
+        and (split_pair or len(checked.file_sources) <= 1)
         and not checked.external_sources
         and (
             checked.file_sources
@@ -1480,9 +1530,12 @@ def _finish(
         )
         and len(set(review.answer_basis)) >= 2
         and not any(check.verdict == "contradicted" for check in review.checks)
-        and all(
-            originals.get(s["passage_id"], "").strip() == s["quote"].strip()
-            for s in checked.sources
+        and (
+            split_pair
+            or all(
+                originals.get(s["passage_id"], "").strip() == s["quote"].strip()
+                for s in checked.sources
+            )
         )
     )
     comparative = False
@@ -1526,10 +1579,21 @@ def _finish(
                 and (core := set(review.answer_basis)) <= supported.keys()
                 and {n for i in core for n in supported[i]} == set(levels)
             ):
-                file = comparison[-1] if checked.file_sources else None
-                proof = _comparison_proof(reviewed, checked.sources, file, claims, core, supported)
-                if proof:
-                    return deliver(*proof)
+                if split_pair:
+                    basis = "\n".join(claims[i] for i in sorted(core))
+                    pair = _comparison_excerpts(
+                        packet, reviewed, checked.sources, comparison[len(checked.sources) :], basis
+                    )
+                    if pair:
+                        answer, citations = pair
+                        return deliver(answer, {0, 1})
+                else:
+                    file = comparison[-1] if checked.file_sources else None
+                    proof = _comparison_proof(
+                        reviewed, checked.sources, file, claims, core, supported
+                    )
+                    if proof:
+                        return deliver(*proof)
             passage = next(
                 (
                     p["text"]

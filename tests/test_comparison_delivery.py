@@ -634,3 +634,116 @@ def test_comparison_needs_a_self_contained_pair_of_originals(tmp_path, mode):
             assert [f["file_id"] for f in result["file_sources"]] == [fid]
         else:
             assert state.get("reason") and "没有遗漏" not in result["text"], result
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "separate",
+        "reversed",
+        "partial",
+        "counter",
+        "incomplete",
+        "wrong_entry",
+        "separated",
+        "extra_request",
+    ],
+)
+def test_compare_fragments_from_the_same_two_originals(tmp_path, mode):
+    expr = "P = U * I / n"
+    formula = f"功率公式为 {expr}。"
+    entry = "U 是电压"
+    legend = "P 是功率，U 是电压，I 是电流。"
+    line = "P 是功率，I 是电流。"
+    notes = "# 电学\n" + expr + ("\n另有说明。\n" if mode == "separated" else "\n") + line + "\n"
+    if mode == "counter":
+        notes += "补充说明 U 是电压。\n"
+    url, _, doc = _notice(tmp_path, formula + legend)
+    with chat_client(tmp_path, url) as client:
+        fid = (
+            upload(client, url.split("/")[-1], "电学.md", notes.encode())
+            .raise_for_status()
+            .json()["file_id"]
+        )
+    reverse = mode == "reversed"
+    follow = "上轮引文出自第几页？请给出原句。"
+
+    def respond(packet):
+        if packet["prompt"] == follow:
+            if not packet["tool_results"]:
+                return call("again", "read_material_page", material_id=doc.material_id, page=2)
+            original = dict(passage_id=packet["passages"][-1]["id"], quote=entry)
+            return dict(text="草稿中的页码不可靠。", citations=[original])
+        step = len(packet["tool_results"])
+        if not step:
+            return call("source", "read_material_page", material_id=doc.material_id, page=2)
+        if step == 1:
+            return call(
+                "notes",
+                "read_file",
+                file_id=fid,
+                version=1,
+                limit=len(notes) - int(mode == "incomplete"),
+            )
+        page = packet["passages"][0]["id"]
+        refs = [
+            dict(passage_id=page, quote=formula),
+            dict(
+                file_id=fid,
+                version=1,
+                offset=notes.index(expr) if mode == "incomplete" else 0,
+                quote=expr,
+            ),
+            dict(passage_id=page, quote="I 是电流" if mode == "wrong_entry" else entry),
+            dict(
+                file_id=fid,
+                version=1,
+                offset=notes.index(line) if mode == "incomplete" else 0,
+                quote=line,
+            ),
+        ]
+        return dict(
+            text="公式一致。符号说明遗漏了 U 是电压。讲义其他地方也没有解释 n。未改动文件。",
+            citations=refs[::-1] if reverse else refs,
+        )
+
+    def verify(packet):
+        assert len(packet["claims"]) == 4
+        first, second, aside = ([3, 2], [1, 0], [3, 1]) if reverse else ([0, 1], [2, 3], [0, 2])
+        return dict(
+            answers_question=True,
+            partial=mode == "partial",
+            answer_basis=[0, 1, 2],
+            checks=[
+                dict(claim=0, verdict="supported", sources=first),
+                dict(claim=1, verdict="supported", sources=second, requires_full_scope=True),
+                dict(claim=2, verdict="supported", sources=aside, requires_full_scope=True),
+                dict(claim=3, verdict="unrelated", sources=[]),
+            ],
+        )
+
+    script = NativeResponder(respond, verify=verify)
+    question = "核对电学.md 的公式和符号说明，跟讲义比有遗漏吗？给个出处。"
+    if mode == "extra_request":
+        question += "还请解释单位。"
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("compare", question))
+        state = observed(client, run, "completed")
+        result = output(client, run)
+        assert script.stages == ["decide", "decide", "decide", "verify"]
+        if mode in {"separate", "reversed"}:
+            assert not state.get("reason"), result
+            assert expr in result["text"] and entry in result["text"]
+            assert "其他地方" not in result["text"]
+            (page,) = result["sources"]
+            (file,) = result["file_sources"]
+            assert page["page"] == 2 and page["quote"] == formula + legend
+            assert file["quote"] == expr + "\n" + line
+            assert file["offset"] == notes.index(expr)
+            again = submit(client, url, spec("ask-page", follow))
+            assert not observed(client, again, "completed").get("reason")
+            answer = output(client, again)
+            assert "第2页" in answer["text"] and formula + legend in answer["text"]
+            assert answer["sources"][0]["passage_id"] == page["passage_id"]
+        else:
+            assert state.get("reason") == "partial", result

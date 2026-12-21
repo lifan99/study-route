@@ -840,7 +840,13 @@ def comparison_heading(text: str, body: str) -> bool:
 
 
 def literal_comparison(
-    current: str, source: dict, file: dict | None, basis: str, visible: list[dict]
+    current: str,
+    source: dict,
+    file: dict | None,
+    basis: str,
+    visible: list[dict],
+    *,
+    adopted: list[str] | None = None,
 ) -> str | None:
     """Verify the expression and every listed definition before replacing a partial draft."""
     clauses = comparison_clauses(current)
@@ -909,6 +915,13 @@ def literal_comparison(
     if set(_SYMBOL.findall(remaining + "\n" + other)) & operands:
         return None
     missing = [e for e in expected if e not in present]
+    # The entire passage provides context, not new assertions. Each fact
+    # we report must already be present in a single adopted quotation.
+    if adopted is not None and any(
+        not any(fact in excerpt for excerpt in adopted)
+        for fact in [expr, *(entry for _, _, entry in (missing or expected))]
+    ):
+        return None
     summary = f"{label}与引文中的公式一致，均为 {expr}。"
     if not missing:
         return summary + f"引文列出的符号说明在笔记里都有，没有遗漏。两处均写明“{glossary}”。"
