@@ -224,14 +224,22 @@ def _operation(request):
     return "append" if request["verb"] in {"追加到", "追加至"} else "create"
 
 
+_NAME_LIST = re.compile(r"《[^《》]+》(?:\s*(?:和|与|以及|、)\s*《[^《》]+》)+")
+
+
+def _listed_names(target: str) -> list[str]:
+    return re.findall(r"《[^《》]+》", target) if _NAME_LIST.fullmatch(target) else []
+
+
 def _requirement(text):
     if _INDIRECT.search(text):
-        # A direct output name can contain words such as 摘录. Only count the
-        # whole, explicitly named file here. _instruction still requires preview.
+        # Words like 摘录 may occur inside a file name. Require the entire
+        # target to be one or more named outputs. _instruction still requires preview.
         direct = _FILE.fullmatch(text)
-        if not direct or not re.fullmatch(
-            r"《[^《》\n]+\.(?:md|txt|csv|json)》", direct["name"] or "", re.I
-        ):
+        if not direct or not (target := direct["name"]):
+            return None
+        names = _listed_names(target) or [target]
+        if not all(re.fullmatch(r"《[^《》\n]+\.(?:md|txt|csv|json)》", n, re.I) for n in names):
             return None
     if deletion := _DELETE.fullmatch(text):
         return _delete_area(deletion), "delete", _name(deletion["name"])
@@ -263,9 +271,9 @@ _COMMAND = re.compile(_DELIVERY_LEAD)
 _BOUNDARY = re.compile(
     r'《[^《》]*》|“[^”]*”|"[^"]*"|「[^」]*」|『[^』]*』|\u2018[^\u2019]*\u2019'
     r"|\x27[^\x27]*\x27|\x60[^\x60]*\x60"
+    r"|(?P<disclaimed>(?<=》)[ \t]*并非要求(?=$|[，。；,;\n]))"
     rf"|(?P<split>[，。；,;\n]|、(?!\s*《)|(?<=》)(?=\s*{_JOIN}))"
 )
-_NAME_LIST = re.compile(r"《[^《》]+》(?:\s*(?:和|与|以及|、)\s*《[^《》]+》)+")
 
 
 def _clauses(text):
@@ -273,7 +281,11 @@ def _clauses(text):
     whole = _requirement(text)
     start = 0
     for part in _BOUNDARY.finditer(text):
-        if part.lastgroup == "split" and (not whole or _NEXT_FILE.match(text, part.end())):
+        if part.lastgroup == "disclaimed":
+            # This qualifier retracts the preceding clause. A separate "并不要…"
+            # instead leaves the earlier request intact.
+            start = part.end()
+        elif part.lastgroup == "split" and (not whole or _NEXT_FILE.match(text, part.end())):
             yield text[start : part.start()].strip()
             start = part.end()
     yield text[start:].strip()
@@ -305,11 +317,11 @@ def _requirements(prompt: str) -> list[dict]:
         if area == "file" and (intro := _COMPARISON.match(command)):
             quote = command[intro.end() :]
         item = dict(quote=quote, area=area, operation=operation, target=target, retained=bool(keep))
-        if area == "file" and target and _NAME_LIST.fullmatch(target):
+        if area == "file" and target and (names := _listed_names(target)):
             # Keep each span verbatim for declarations and missing-work review.
-            for i, name in enumerate(re.finditer(r"《([^《》]+)》", target)):
-                span = name[0] if i else quote.removesuffix(target) + name[0]
-                result.append(item | dict(quote=span, target=name[1]))
+            for i, name in enumerate(names):
+                span = name if i else quote.removesuffix(target) + name
+                result.append(item | dict(quote=span, target=_name(name)))
         else:
             result.append(item)
     return result

@@ -461,3 +461,76 @@ def test_chained_file_requests_need_all_three_receipts(tmp_path, last_command, c
             assert "没有保存" in text or "未保存" in text, text
         if count == 2:
             assert "已核实保存 2 份文件" in text and "另有 1 份尚未确认保存" in text
+
+
+@pytest.mark.parametrize(
+    "prompt,targets",
+    [
+        ("新建《摘录.md》。", ["摘录.md"]),
+        ("保存为《摘录.md》，并不要保存为《乙.md》。", ["摘录.md"]),
+        ("新建《摘录.md》并不要新建《乙.md》。", ["摘录.md"]),
+        ("新建《甲.md》和《摘录.md》。", ["甲.md", "摘录.md"]),
+        ("新建《摘录.md》和《乙.md》，然后再新建《丙.md》。", ["摘录.md", "乙.md", "丙.md"]),
+        ("新建《甲.md》、《引用原文.txt》以及《例子.md》。", ["甲.md", "引用原文.txt", "例子.md"]),
+    ],
+)
+@pytest.mark.parametrize("complete", [False, True])
+def test_delivery_names_containing_indirect_words_need_individual_receipts(
+    tmp_path, prompt, targets, complete
+):
+    pid, _, _ = setup(tmp_path, None)
+    paths = targets if complete else targets[2:]
+    claim = "所有文件都已保存。"
+    review = dict(revision=1, items=[dict(quote=prompt, status="done")], missing=[])
+    script = NativeScript(
+        [
+            *[
+                call(f"save-{i}", "write_file", operation="create", path=path, content=path)
+                for i, path in enumerate(paths)
+            ],
+            answer(dict(text=claim, citations=[], partial=False, review=review)),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("named-outputs", prompt))
+        for i, path in enumerate(paths):
+            card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+            assert card["preview"]["target"] == path
+            client.post(
+                run + "/tool-response", json=choice(card, "approve") | {"command_id": f"ok-{i}"}
+            ).raise_for_status()
+        result = observed(client, run, "completed")
+        receipts = result["chat_runtime"].get("effects", [])
+        assert [r["target"] for r in receipts] == paths
+        for receipt in receipts:
+            saved = client.get(item(pid, receipt["file_id"], 1)).raise_for_status()
+            assert saved.text == receipt["target"]
+        assert result.get("reason") == (None if complete else "partial")
+        text = output(client, run)["text"]
+        assert (claim in text) is complete
+        if not complete:
+            if paths:
+                assert "已核实保存 1 份文件" in text and "另有 2 份尚未确认保存" in text
+            else:
+                assert "没有保存" in text or "未保存" in text
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "新建《摘录.md》并非要求。",
+        "新建《摘录.md》和《乙.md》并非要求。",
+        "新建《甲.md》 并非要求。",
+    ],
+)
+def test_disclaimed_file_names_do_not_create_a_save_obligation(tmp_path, prompt):
+    pid, _, _ = setup(tmp_path, None)
+    reply = "好的，无需创建文件。"
+    review = dict(revision=1, items=[dict(quote=prompt, status="done")], missing=[])
+    script = NativeScript([answer(dict(text=reply, citations=[], review=review))])
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("disclaimed-outputs", prompt))
+        result = observed(client, run, "completed")
+        assert not result.get("reason")
+        assert not result["chat_runtime"].get("effects")
+        assert output(client, run)["text"] == reply
