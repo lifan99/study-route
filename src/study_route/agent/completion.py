@@ -360,6 +360,31 @@ def verify_edit(
     return Delivery("文件已保存，内容已核对。")
 
 
+def confirmed_files(goal, facts) -> tuple[str, ...]:
+    """Return distinct published file names, never a count of tool calls."""
+    requests = goal.get("required_effects", ())
+    effects = goal.get("effects", ())
+    if (
+        len(requests) < 2
+        or len(effects) != len(requests)
+        or not _available(goal)
+        or goal.get("declined")
+        or goal.get("needs_input")
+        or any(f.kind == "wait" for f in facts)
+        or any(r["area"] != "file" or r["operation"] != "create" for r in requests)
+        or any(
+            e["area"] != "file"
+            or e["revision"] != goal["revision"]
+            or e["operation"] not in ("create", "overwrite")
+            for e in effects
+        )
+        or len({e["target"] for e in effects}) != len(effects)
+        or pending_effects(goal, facts) != ()
+    ):
+        return ()
+    return tuple(e["target"] for e in effects)
+
+
 def file_gap(goal, facts, *, invalid_draft: bool) -> Delivery | None:
     """Report reconciled writes only. Unknown and refused operations are not failures."""
     if not goal.get("original_allowed") or goal.get("declined") != {}:

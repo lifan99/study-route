@@ -258,7 +258,7 @@ def _requirement(text):
 
 # Split only delivery instructions. Quoted bodies and file names may themselves
 # contain separators or commands. Neither a list nor a clause grants a write.
-_JOIN = r"(?:并且|并|然后|再|同时|另外|接着|随后|顺便|最后)"
+_JOIN = r"(?:并且|并|然后|再|同时|另外|接着|随后|顺便|最后|[还也](?:需要|要|请))"
 # Keep boundary detection and command parsing in sync, including "然后再".
 # Only strip leading connectors, never words inside a file name or quoted text.
 _LEAD = rf"(?:(?:请|先|只需|帮我|{_JOIN})\s*)*"

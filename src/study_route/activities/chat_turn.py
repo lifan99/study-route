@@ -19,6 +19,7 @@ from study_route.agent.completion import (
     Review,
     _file_complete,
     applied_file,
+    confirmed_files,
     created_file,
     declined_delivery,
     receipt_text,
@@ -2052,34 +2053,62 @@ def exhausted_search(window: NativeWindow) -> Outcome | None:
     )
 
 
-# Following a refusal, only the host may report the result of the file operation.
+# For a refusal or a batch of files, use the reconciled outcome of the writes.
 # Keep independent prose, including a plan the user chose not to save.
 _FILE_REPORT = re.compile(
-    r"(?:已|未|没|取消|拒绝|无法|成功)[^。！？\n]{0,16}(?:另存|保存|覆盖|写入|追加|创建|新建)"
+    r"(?:已|未|没|取消|拒绝|无法|成功)[^。！？\n]{0,16}"
+    r"(?:另存|保存|写入|追加|创建|新建|覆盖(?=\s*(?:$|[，。！？；,;《]|原件|原文件|文件|旧版|"
+    r"[^。！？\n]{1,100}\.(?:md|txt|csv|json)\b)))"
     r"|(?:另存|保存|覆盖|写入|追加|创建|新建)(?:成功|完成|失败|了)"
+    r"|(?:文件|文档|副本|》)[^。！？\n]{0,12}(?:(?:已|未|没|成功)生成|生成(?:成功|完成|失败|了))"
+    r"|(?:已|未|没有|没能|成功)生成[^。！？\n]{0,12}(?:文件|文档|副本|《)"
     r"|(?:原件|原文件)(?:未变|没变|不变)|\b(?:saved|overwritten|written)\b",
     re.I,
 )
 
 
-def _content_only(draft, target, *, declined=False):
+def _confirmed_summary(text: str, count: int) -> bool:
+    # A bare successful count has no other path, content or operation to verify.
+    numbers = [str(count)]
+    if count < 10:
+        numbers.append("零一两三四五六七八九"[count])
+    quantity = "|".join(numbers)
+    return bool(re.fullmatch(rf"(?:全部|所有|(?:{quantity})[份个])文件[都均]?已保存[。！]?", text))
+
+
+def _file_report(clause: str, confirmed: tuple[str, ...]) -> bool:
+    if _FILE_REPORT.search(clause):
+        return True
+    # The second clause can omit the verb, e.g. "A saved, B failed".
+    # A failed exercise or review is not a failed write.
+    status = re.fullmatch(r"《?([^《》]+?)》?(?:成功|失败)了?[，。！？；,;]?", clause.strip())
+    return bool(status and any(status[1] in (path, path.rsplit(".", 1)[0]) for path in confirmed))
+
+
+def _content_only(draft, target, *, declined=False, confirmed=()):
     """Let the verified receipt speak for the operation, preserving independent content."""
-    if not (target or declined) or draft.get("kind") != "answer":
+    if not (target or declined or confirmed) or draft.get("kind") != "answer":
         return draft
     text = draft["text"]
-    if declined:
+    if confirmed and _confirmed_summary(text, len(confirmed)):
+        return draft
+    if declined or confirmed:
         claims = answer_claims(text, join_items=True)
         retained = []
         for claim in claims:
             clauses = re.split(r"(?<=[，,；;])", claim)
-            body = "".join(c for c in clauses if not _FILE_REPORT.search(c)).strip()
+            body = "".join(c for c in clauses if not _file_report(c, confirmed)).strip()
             if body.endswith(("，", ",", "；", ";")):
                 body = body[:-1] + "。"
             if body:
                 retained.append(body)
+        if retained == claims:
+            return draft
+        if confirmed:
+            retained.insert(0, f"已核实保存 {len(confirmed)} 份文件。")
         if not retained:
             return {"kind": "insufficient"}
-        return draft if retained == claims else draft | {"text": "\n".join(retained)}
+        return draft | {"text": "\n".join(retained)}
     # Other filenames, qualifiers and additional claims still require verification.
     phrases = ["文件已保存", "已保存"]
     if target:
@@ -2827,9 +2856,12 @@ class NativeHost:
     def finish(self, window, draft, step, *, unread=False):
         saved = window.saved_target
         refusal = declined_delivery(window.snapshot, window.facts)
-        # A refusal settles only the save. Both ordinary prose and cited
+        # The host settles only the write status. Independent prose and cited
         # answers still go through the normal publication checks.
-        body = _content_only(draft, saved, declined=bool(refusal))
+        confirmed = (
+            () if window.verify or refusal else confirmed_files(window.snapshot, window.facts)
+        )
+        body = _content_only(draft, saved, declined=bool(refusal), confirmed=confirmed)
         if refusal and body["kind"] == "insufficient":
             return replace(
                 delivery_outcome(refusal), answer_step=step, declined=window.snapshot["declined"]

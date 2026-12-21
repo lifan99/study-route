@@ -414,12 +414,70 @@ def test_every_requested_file_needs_its_own_receipt(tmp_path, joiner, copy, seco
     ],
 )
 def test_chained_file_requests_need_all_three_receipts(tmp_path, last_command, count, collision):
+    claim = "三份文件都已保存。"
+    text = _three_files(tmp_path, last_command, count, collision, claim)
+    assert (claim in text) is (count == 3 and collision != "reject")
+
+
+@pytest.mark.parametrize(
+    "last_command,count,collision,claim",
+    [
+        ("还要新建", 2, False, "三份文件都已保存。"),
+        ("并且还要新建", 2, False, "三份文件都已保存。"),
+        ("还需要新建", 3, False, "三份文件均未保存。"),
+        ("然后再新建", 3, False, "三份文件均未保存。"),
+        ("然后再新建", 3, "reject", "三份文件都已生成。"),
+        ("然后再新建", 3, "reject", "已生成三份文件。"),
+        ("另外也要新建", 2, False, "三个文件都已保存。"),
+        ("然后再新建", 3, False, "四份文件都已保存。"),
+    ],
+    ids=[
+        "additional",
+        "compound",
+        "need",
+        "false-denial",
+        "false-generation",
+        "prefix",
+        "also",
+        "wrong-number",
+    ],
+)
+def test_multiple_file_report_follows_receipts(tmp_path, last_command, count, collision, claim):
+    text = _three_files(tmp_path, last_command, count, collision, claim)
+    assert claim not in text
+    if count == 3 and not collision:
+        assert "已核实保存 3 份文件" in text
+
+
+@pytest.mark.parametrize("collision", [False, "reject"])
+def test_multi_file_report_keeps_independent_content(tmp_path, collision):
+    content = "建议先读前两篇。"
+    report = "文件已生成。" if collision else "没能保存文件。"
+    text = _three_files(tmp_path, "还要新建", 3, collision, report + content)
+    assert content in text and report not in text
+    if not collision:
+        assert "已核实保存 3 份文件" in text
+
+
+@pytest.mark.parametrize(
+    "claim,keep",
+    [
+        ("文件已保存。复习范围尚未覆盖第三章。", "复习范围尚未覆盖第三章。"),
+        ("甲乙已保存，丙失败了。", ""),
+    ],
+    ids=["chapter", "separate-status"],
+)
+def test_receipt_summary_distinguishes_content_from_file_status(tmp_path, claim, keep):
+    text = _three_files(tmp_path, "还要新建", 3, False, claim)
+    assert text == "已核实保存 3 份文件。" + ("\n" + keep if keep else "")
+
+
+def _three_files(tmp_path, last_command, count, collision, claim):
     pid, _, _ = setup(tmp_path, None)
     if collision:
         seed(tmp_path, pid, "丙.md", "旧正文")
     prompt = f"新建《甲.md》和《乙.md》，{last_command}《丙.md》。"
     review = dict(revision=1, items=[dict(quote=prompt, status="done")], missing=[])
-    claim = "三份文件都已保存。"
     paths = ["甲.md", "乙.md", "丙.md"][:count]
     script = NativeScript(
         [
@@ -452,7 +510,6 @@ def test_chained_file_requests_need_all_three_receipts(tmp_path, last_command, c
         complete = count == 3 and not rejected
         assert result.get("reason") == (None if complete else "partial")
         text = output(client, run)["text"]
-        assert (claim in text) is complete
         if rejected:
             last = next(f for f in files if f["path"] == "丙.md")
             assert client.get(item(pid, last["file_id"], 1)).raise_for_status().text == "旧正文"
@@ -461,6 +518,7 @@ def test_chained_file_requests_need_all_three_receipts(tmp_path, last_command, c
             assert "没有保存" in text or "未保存" in text, text
         if count == 2:
             assert "已核实保存 2 份文件" in text and "另有 1 份尚未确认保存" in text
+        return text
 
 
 @pytest.mark.parametrize(
