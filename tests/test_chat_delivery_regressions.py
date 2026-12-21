@@ -393,21 +393,23 @@ def test_every_requested_file_needs_its_own_receipt(tmp_path, joiner, copy, seco
 
 
 @pytest.mark.parametrize(
-    "prefix,count,collision",
+    "last_command,count,collision",
     [
-        ("然后再", 0, False),
-        ("然后再", 2, False),
-        ("接着再请帮我", 2, False),
-        ("然后再", 3, False),
-        ("然后再", 3, True),
-        ("然后再", 3, "reject"),
+        ("然后再新建", 0, False),
+        ("然后再新建", 2, False),
+        ("接着再请帮我新建", 2, False),
+        ("然后再新建", 3, False),
+        ("然后再将结果保存为", 2, False),
+        ("然后再将结果保存为", 3, False),
+        ("然后再新建", 3, True),
+        ("然后再新建", 3, "reject"),
     ],
 )
-def test_chained_file_requests_need_all_three_receipts(tmp_path, prefix, count, collision):
+def test_chained_file_requests_need_all_three_receipts(tmp_path, last_command, count, collision):
     pid, _, _ = setup(tmp_path, None)
     if collision:
         seed(tmp_path, pid, "丙.md", "旧正文")
-    prompt = f"新建《甲.md》和《乙.md》，{prefix}新建《丙.md》。"
+    prompt = f"新建《甲.md》和《乙.md》，{last_command}《丙.md》。"
     review = dict(revision=1, items=[dict(quote=prompt, status="done")], missing=[])
     claim = "三份文件都已保存。"
     paths = ["甲.md", "乙.md", "丙.md"][:count]

@@ -106,9 +106,9 @@ _COMPARISON = re.compile(
     r"(?=把(?:结果|结论|对比结果))"
 )
 _FILE_VERB = r"保存为|新建|创建|写入|追加到|追加至"
-_FILE_SUBJECT = r"(?:把(?:结果|结论|对比结果|内容|这段话))?"
+_FILE_OBJECT = r"(?:结果|结论|对比结果|内容|这段话)"
 _FILE = re.compile(
-    rf"(?:请)?(?:帮我)?{_FILE_SUBJECT}"
+    rf"(?:请)?(?:帮我)?(?:把{_FILE_OBJECT})?"
     r"(?:(?P<generic>整理为文件，保存在这里|(?:整理|保存|写)成文件|保存为文件|保存在这里)"
     rf"|(?P<verb>{_FILE_VERB})\s*(?P<name>[^，。；]+))"
 )
@@ -239,8 +239,11 @@ _JOIN = r"(?:并且|并|然后|再|同时|另外|接着|随后|顺便|最后)"
 # Keep boundary detection and command parsing in sync, including "然后再".
 # Only strip leading connectors, never words inside a file name or quoted text.
 _LEAD = rf"(?:(?:请|先|只需|帮我|{_JOIN})\s*)*"
-_NEXT_FILE = re.compile(rf"\s*{_LEAD}{_FILE_SUBJECT}(?:{_FILE_VERB})")
-_COMMAND = re.compile(_LEAD)
+# Count both ways of naming an output, without extending the exact
+# instruction grammar used to authorize a write. Keep the original span.
+_DELIVERY_LEAD = rf"{_LEAD}(?:[把将]{_FILE_OBJECT}(?=(?:{_FILE_VERB})))?"
+_NEXT_FILE = re.compile(rf"\s*{_DELIVERY_LEAD}(?:{_FILE_VERB})")
+_COMMAND = re.compile(_DELIVERY_LEAD)
 _BOUNDARY = re.compile(
     r'《[^《》]*》|“[^”]*”|"[^"]*"|「[^」]*」|『[^』]*』|\u2018[^\u2019]*\u2019'
     r"|\x27[^\x27]*\x27|\x60[^\x60]*\x60"

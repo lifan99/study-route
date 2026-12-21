@@ -944,6 +944,9 @@ def test_independent_answer_review_requires_exact_live_creation():
         ("新建《甲.md》并新建《乙.md》", ["甲.md", "乙.md"]),
         ("新建《甲.md》和《乙.md》，然后帮我再新建《丙.md》。", ["甲.md", "乙.md", "丙.md"]),
         ("新建《甲.md》和《乙.md》然后再把结果保存为《丙.md》。", ["甲.md", "乙.md", "丙.md"]),
+        ("新建《甲.md》和《乙.md》然后再将结果保存为《丙.md》。", ["甲.md", "乙.md", "丙.md"]),
+        ("新建《甲.md》和《乙.md》，请勿将结果保存为《丙.md》。", ["甲.md", "乙.md"]),
+        ("新建《甲.md》，正文写“将结果保存为《乙.md》”。", ["甲.md"]),
         ("新建《甲.md》和《乙.md》，内容是『例子，然后再新建《丙.md》，谢谢』", ["甲.md", "乙.md"]),
         ("新建《甲.md》和《乙.md》，写入'例子，然后再新建《丙.md》，谢谢'", ["甲.md", "乙.md"]),
         ("新建《甲.md》和《乙.md》，包含`例子，然后再新建《丙.md》，谢谢`", ["甲.md", "乙.md"]),
@@ -966,3 +969,13 @@ def test_file_obligations_use_only_named_outputs(prompt, targets):
     requests = _requirements(prompt)
     assert [r["target"] for r in requests] == targets
     assert all(r["quote"] in prompt and r["target"] in r["quote"] for r in requests)
+
+
+def test_delivery_preamble_does_not_bypass_preview():
+    from study_route.runtime.effects import Change, _instruction, _requirements
+
+    change = Change(area="file", operation="create", target="记录.md", content="记录")
+    request = "将结果保存为《记录.md》。"
+    assert [item["target"] for item in _requirements(request)] == [change.target]
+    assert _instruction(request, change) is None
+    assert _instruction(request.replace("将", "把"), change) is not None
