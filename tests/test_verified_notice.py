@@ -213,6 +213,36 @@ def test_identifier_omission_cannot_resolve_another_gap(
                 assert any(s["quote"] == tail and s["page"] == 2 for s in reply["sources"])
 
 
+def _review_partial_pair(tmp_path, text, tail, question, quote, verify):
+    pid, doc, _ = setup(tmp_path, _HEAD + tail)
+
+    def plan(packet, _):
+        if not packet["tool_results"]:
+            return dict(tool="search_materials", arguments=dict(query="冬令营"))
+
+    def draft(packet):
+        hit = next(p for p in packet["passages"] if _HEAD in p["text"])
+        return dict(text=text, citations=[dict(passage_id=hit["id"], quote=quote)], partial=True)
+
+    script = ModelScript(plan, answer=draft, verify=verify)
+    mid = doc["id"]
+    with chat_client(tmp_path, base(pid), [mid], script=script) as client:
+        run = submit(
+            client,
+            base(pid),
+            spec(
+                "notice",
+                question,
+                tools=["materials"],
+                material_ids=[mid],
+                editions={mid: doc["version"]},
+            ),
+        )
+        page = observed(client, run, "completed")
+        result = output(client, run)
+        return page, result
+
+
 _LIVE = (
     "通知里只找到集合时间：冬令营集合时间为 08:15，地点在北门，并注明去程大巴编号为 A4。"
     "通知中没有给出返程车次信息，因此无法提供返程车次，建议另行查看返程安排通知。"
@@ -263,16 +293,6 @@ _REPEAT = (
     ],
 )
 def test_scoped_pair_requires_two_independent_facts(tmp_path, text, tail, question, reason):
-    pid, doc, _ = setup(tmp_path, _HEAD + tail)
-
-    def plan(packet, _):
-        if not packet["tool_results"]:
-            return dict(tool="search_materials", arguments=dict(query="冬令营"))
-
-    def draft(packet):
-        hit = next(p for p in packet["passages"] if _HEAD in p["text"])
-        return dict(text=text, citations=[dict(passage_id=hit["id"], quote=_HEAD)], partial=True)
-
     def verify(packet):
         checks = [dict(claim=i, verdict="supported", sources=[0]) for i in (0, 1)]
         if len(packet["claims"]) == 3:
@@ -280,33 +300,80 @@ def test_scoped_pair_requires_two_independent_facts(tmp_path, text, tail, questi
             checks.append(dict(claim=2, verdict=verdict, sources=[]))
         return dict(answers_question=True, partial=True, checks=checks)
 
-    script = ModelScript(plan, answer=draft, verify=verify)
-    mid = doc["id"]
-    with chat_client(tmp_path, base(pid), [mid], script=script) as client:
-        run = submit(
-            client,
-            base(pid),
-            spec(
-                "notice",
-                question,
-                tools=["materials"],
-                material_ids=[mid],
-                editions={mid: doc["version"]},
-            ),
+    page, result = _review_partial_pair(tmp_path, text, tail, question, _HEAD, verify)
+    assert page.get("reason") == reason
+    if reason:
+        if "取消" in tail:
+            assert "G931" not in result["text"] and "没有给出" not in result["text"]
+        return
+    assert "建议另行确认" not in result["text"]
+    assert "08:15" in result["text"] and "其余部分" not in result["text"]
+    assert result["sources"][0]["quote"] == _HEAD
+    if tail:
+        assert "G931" in result["text"]
+        assert result["sources"][1]["quote"] == tail
+        assert not any(s in result["text"] for s in ("无法", "没有", "只找到", "建议"))
+    else:
+        assert "返程车次" in result["text"] and "A4" not in result["text"].split("返程车次")[-1]
+
+
+_NOTICE_GAP = "现有检索结果没有提供可核验的返程车次信息，因此暂时无法说明返程车次。"
+
+
+@pytest.mark.parametrize(
+    "gap,tail,question,expected",
+    [
+        pytest.param(_NOTICE_GAP, "", _PROMPT, "未注明返程车次", id="absent"),
+        pytest.param(_NOTICE_GAP, "回程车次为 K726。", _PROMPT, "K726", id="counterevidence"),
+        pytest.param(_NOTICE_GAP, "返程车次为 K726。K726 已取消。", _PROMPT, None, id="withdrawn"),
+        pytest.param(_NOTICE_GAP, "未读", _PROMPT, None, id="incomplete-scope"),
+        pytest.param(_NOTICE_GAP, "", "请查清实际集合时间和返程车次。", None, id="unbounded"),
+        pytest.param(
+            _NOTICE_GAP.replace("说明返程车次", "说明签到编号"),
+            "",
+            _PROMPT,
+            None,
+            id="different-field",
+        ),
+        pytest.param(
+            _NOTICE_GAP.replace("说明返程车次", "说明返程车次，可能是 A4"),
+            "",
+            _PROMPT,
+            None,
+            id="extra-claim",
+        ),
+    ],
+)
+def test_repeated_gap_requires_a_verified_pair(tmp_path, gap, tail, question, expected):
+    truncated = tail == "未读"
+    if truncated:
+        filler = "\n\n".join(f"第{i}条：" + "请按规定备好装备。" * 32 for i in range(28))
+        tail = "\n\n" + filler + "\n\n回程车次为 K726。"
+    quote = "冬令营集合时间 08:15，地点北门。"
+    text = "根据找到的通知，冬令营集合时间为 08:15，集合地点在北门。" + gap
+
+    def verify(packet):
+        assert [p["text"] for p in packet["passages"]] == [_HEAD if truncated else _HEAD + tail]
+        return dict(
+            answers_question=True,
+            partial=False,
+            answer_basis=[0, 1],
+            checks=[
+                dict(claim=0, verdict="supported", sources=[0]),
+                dict(claim=1, verdict="supported", sources=[0], requires_full_scope=True),
+            ],
         )
-        page = observed(client, run, "completed")
-        result = output(client, run)
-        assert page.get("reason") == reason
-        if reason:
-            if "取消" in tail:
-                assert "G931" not in result["text"] and "没有给出" not in result["text"]
-            return
-        assert "建议另行确认" not in result["text"]
-        assert "08:15" in result["text"] and "其余部分" not in result["text"]
-        assert result["sources"][0]["quote"] == _HEAD
-        if tail:
-            assert "G931" in result["text"]
-            assert result["sources"][1]["quote"] == tail
-            assert not any(s in result["text"] for s in ("无法", "没有", "只找到", "建议"))
-        else:
-            assert "返程车次" in result["text"] and "A4" not in result["text"].split("返程车次")[-1]
+
+    page, result = _review_partial_pair(tmp_path, text, tail, question, quote, verify)
+    assert "08:15" in result["text"] and "A4" not in result["text"]
+    assert result["sources"][0]["quote"] == quote
+    if expected is None:
+        assert page.get("reason") == "partial"
+        assert "返程车次" not in result["text"] and "K726" not in result["text"]
+        assert len(result["sources"]) == 1
+        return
+    assert not page.get("reason") and expected in result["text"]
+    assert "无法说明" not in result["text"]
+    assert [s["quote"] for s in result["sources"]] == ([quote, tail] if tail else [quote])
+    if tail:
+        assert "未注明" not in result["text"]

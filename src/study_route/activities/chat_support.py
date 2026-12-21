@@ -314,6 +314,13 @@ _IDENTIFIER = re.compile(r"[\u4e00-\u9fff]{0,10}?(?:编号|代码|单号|号码|
 _DIRECTION = r"(?:返程|回程|返途|返回)"
 _TRAIN = r"(?:的)?(?:火车|列车)?(?:车次|班次)"
 _VALUE = r"\s*(?:为|是|[:：])?\s*(?P<value>[A-Za-z]{0,5}\d{1,12})"
+# A dependent restatement is one omission only when the second clause
+# names the identical field and contributes no other assertion.
+_REPEATED_GAP = re.compile(
+    r"(?:现有|当前|已有)?(?:检索结果|通知|资料)(?:未|没有)提供(?:可核验的)?"
+    rf"(?P<label>{_DIRECTION}{_TRAIN})(?:的)?信息[，,；;]\s*"
+    r"(?:因此|所以)(?:暂时)?无法说明(?P=label)[。.]?"
+)
 
 
 def _other_field(request: re.Match) -> str | None:
@@ -383,17 +390,22 @@ def check_missing_field(
     ]
     if not clauses:
         return FieldEvidence(claim)
-    if len(clauses) != 1:
-        return FieldEvidence(None)
-    ((part, missing),) = clauses
-    clause = part[0].rstrip(" 。.")
-    sibling = (claim[: part.start()] + claim[part.end() :]).strip(" ，,；;。.")
-    label = re.sub(r"^(?:及|到|明|出|了|有|关于)+", "", clause[missing.end() :].strip())
-    if not label:
-        label = clause[: missing.start()].strip()
-    label = label.removesuffix("信息").removesuffix("的")
-    if not _IDENTIFIER.fullmatch(label):
-        return FieldEvidence(claim)
+    repeated = len(clauses) > 1
+    if repeated:
+        if not (part := _REPEATED_GAP.fullmatch(claim)):
+            return FieldEvidence(None)
+        label = part["label"]
+        sibling = ""
+    else:
+        ((part, missing),) = clauses
+        clause = part[0].rstrip(" 。.")
+        sibling = (claim[: part.start()] + claim[part.end() :]).strip(" ，,；;。.")
+        label = re.sub(r"^(?:及|到|明|出|了|有|关于)+", "", clause[missing.end() :].strip())
+        if not label:
+            label = clause[: missing.start()].strip()
+        label = label.removesuffix("信息").removesuffix("的")
+        if not _IDENTIFIER.fullmatch(label):
+            return FieldEvidence(claim)
 
     field = re.escape(label)
     candidate = field
@@ -422,6 +434,10 @@ def check_missing_field(
         if requested and other
         else None
     )
+    # A search result alone cannot prove absence. Only the bounded,
+    # independently quoted pair may replace this qualified statement.
+    if repeated and not verified:
+        return FieldEvidence(None)
     values = {}
     withdrawn = []
     for pid, paragraph in passages.items():
