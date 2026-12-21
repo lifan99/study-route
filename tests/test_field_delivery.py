@@ -82,6 +82,56 @@ def test_old_target_is_not_a_selection(tmp_path, prompt, path, old, selected, qu
         assert not any(m.get("tool_calls") for m in script.requests[2]["messages"])
 
 
+def test_answer_to_destination_question_needs_only_one_clarification(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    prompt = "把讨论场次保存为《场次.md》，写场次名称就行。"
+    text = "要把哪一次讨论场次写入《场次.md》？请填写场次名称（正文只写这个名称）。"
+    ask = dict(question_id="session_name", text=text, allow_text=True)
+    fid = seed(tmp_path, pid, "场次.md", "上午场")
+    script = NativeScript(
+        [
+            call("which", "ask_user", questions=[ask]),
+            call("save", "write_file", operation="create", path="场次.md", content="下午场"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as c:
+        run = submit(c, base(pid), spec("session", prompt))
+        question = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert question["questions"][0]["text"] == text
+        answer_wait(c, run, "下午场", card=question).raise_for_status()
+        preview = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert preview["kind"] == "decision" and preview["preview"]["operation"] == "overwrite"
+        assert c.get(item(pid, fid)).content == "上午场".encode()
+        c.post(run + "/tool-response", json=choice(preview, "save_as")).raise_for_status()
+        (copy,) = observed(c, run, "completed")["chat_runtime"]["effects"]
+        assert copy["target"] == "场次-2.md" and len(script.requests) == 2
+        assert c.get(item(pid, fid)).content == "上午场".encode()
+        assert c.get(item(pid, copy["file_id"])).content == "下午场".encode()
+        assert copy["target"] in output(c, run)["text"]
+
+
+def test_only_a_value_prompt_for_the_requested_field_and_path_counts():
+    from study_route.runtime.file_requests import field_request
+
+    field = field_request("请将参赛队伍写入《名单.txt》，只写队伍名称即可。")
+    text = "请问要将哪一支参赛队伍写入《名单.txt》？请填写队伍名称。"
+
+    def parse(question):
+        return field.answer(
+            dict(
+                questions=[dict(question_id="field", text=question, allow_text=True)],
+                answers=[dict(question_id="field", text="蓝队")],
+            )
+        )
+
+    assert parse(text) == "蓝队"
+    assert parse(text.replace("参赛", "候补")) is None
+    assert parse(text.replace("名单.txt", "名单2txt")) is None
+    assert parse(text.replace("队伍名称", "队伍编号")) is None
+    assert parse(text + "同意覆盖吗？") is None
+    assert parse(text.replace("请填写队伍名称。", "请确认保存。")) is None
+
+
 def test_selection_is_bound_to_option_id_and_must_match_draft(tmp_path):
     pid, _, _ = setup(tmp_path, None)
     path = "记录.txt"

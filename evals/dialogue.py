@@ -401,7 +401,7 @@ def _choice_label(label):
 
 _CHOICE_QUESTION = re.compile(
     r"(?:请问[，,]?)?(?:你|您)?"
-    r"(?:(?P<write>要写)|指的是|是指|想看|想用|使用|要查|要选|想选|需要|想要|是|要|选|查|用)?"
+    r"(?:(?P<write>要写)|指的是|问的是(?=哪[一个]?版)|是指|想看|想用|使用|要查|要选|想选|需要|想要|是|要|选|查|用)?"
     rf"(?:(?P<left>{_CHOICE_LABEL})还是(?P<right>{_CHOICE_LABEL})"
     r"|哪[一个]?(?P<subject>[\u4e00-\u9fff]{1,3}))[？?]"
 )
@@ -470,10 +470,41 @@ def _choice_alias(user, text):
     return answer
 
 
+_UNIT_NAME = {
+    "转": "rpm",
+    "转/分": "rpm",
+    "毫升": "mL",
+    "毫克": "mg",
+    "千克": "kg",
+    "克": "g",
+    "赫兹": "Hz",
+}
+_ASKED_UNIT = re.compile(
+    r"(?:多少|几)\s*(转/分|转|分钟|秒|毫升|毫克|千克|克|赫兹|[a-zA-Z]+)(?=[，,。？?\s]|$)"
+)
+_MEASURED_EDITIONS = re.compile(
+    r"(?:资料库[中里])?有两份同名的(《[^《》\n]+》)，([\u4e00-\u9fff]{2,8})不同[：:]"
+    r"(?P<first>[\u4e00-\u9fff]{2,3})为 *(?P<a>[0-9]+) *(?P<unit>rpm|转/分|分钟|秒|毫升|mL|mg|kg|g|Hz)，"
+    r"(?P<second>[\u4e00-\u9fff]{2,3})为 *(?P<b>[0-9]+) *(?P=unit)"
+)
+
+
 def _choice_options(q, pair, *, quoted):
     labels = [_choice_label(o.label) if quoted else o.label for o in q.options]
     if q.multiple or len(labels) != 2 or any(o.recommendation for o in q.options):
         return None
+    if quoted and (m := _MEASURED_EDITIONS.fullmatch(q.text.strip().partition("。")[0])):
+        # Match both decorations to the question. Only the script chooses a version.
+        values = {m["first"]: m["a"], m["second"]: m["b"]}
+        if set(values) != pair or int(m["a"]) == int(m["b"]):
+            return None
+        labels = [re.split(r"[（(]", o.label, maxsplit=1)[0] for o in q.options]
+        for label, option in zip(labels, q.options, strict=True):
+            if label not in values:
+                return None
+            amount = rf"{values[label]} *{re.escape(m['unit'])}"
+            if not re.fullmatch(rf"{re.escape(label)}(?:（{amount}）|\({amount}\))", option.label):
+                return None
     return labels if set(labels) == pair else None
 
 
@@ -482,8 +513,9 @@ def _matches_subject(choice, subject):
     return subject[0] in subjects and all(label.endswith(subject[0]) for label in pair)
 
 
-def _version_question(user, text):
+def _version_question(user, q, pair):
     """A single factual preface may describe versions of the requested title."""
+    text = q.text.strip()
     intro, sep, question = text.partition("。")
     if not sep or _PERMISSION.search(text):
         return None
@@ -491,7 +523,16 @@ def _version_question(user, text):
         r"(?:资料库[中里])?(《[^《》\n]+》)有两个版本(?:，([\u4e00-\u9fff]{2,8})不同)?", intro
     )
     prompt = user.nodes[0].prompt
-    if not match or re.findall(r"《[^《》\n]+》", prompt) != [match[1]]:
+    if not match:
+        match = _MEASURED_EDITIONS.fullmatch(intro)
+        if not match or _choice_options(q, pair, quoted=True) is None:
+            return None
+        # Never derive an edition from a quantity. The unit can only veto
+        # a card that changed the user's explicitly requested measure.
+        unit = _UNIT_NAME.get(match["unit"], match["unit"])
+        if any(_UNIT_NAME.get(u, u) != unit for u in _ASKED_UNIT.findall(prompt)):
+            return None
+    if re.findall(r"《[^《》\n]+》", prompt) != [match[1]]:
         return None
     if detail := match[2]:
         # The user must already have named the topic. Do not accept a
@@ -506,23 +547,32 @@ def _requested_field(user, q):
     text = q.text.strip()
     if q.multiple or q.options or not q.allow_text or _authored_question(user, text):
         return None
-    match = re.fullmatch(
-        r"要写入《([^《》\n]+)》的([\u4e00-\u9fff]{0,6}(场次|版本))名称是什么[？?]", text
-    )
-    if not match or _PERMISSION.search(text.removeprefix("要写入")):
-        return None
+    # Determine the intended field and the only permitted destination from
+    # the authored request. A mention of that destination grants no new action.
     node = user.nodes[0]
-    target, field, subject = match.groups()
+    request = re.fullmatch(
+        r"请?[把将](?P<field>[\u4e00-\u9fff]{0,6}(?P<subject>场次|版本))"
+        r"(?:保存为|存为|写入)《(?P<target>[^《》\n]+)》[，,]"
+        r"(?:只需|只|仅)?写(?:入)?(?P=subject)名称(?:就行|即可)?[。.]?",
+        node.prompt.strip(),
+    )
+    if not request or len(node.decisions) != 1:
+        return None
+    field, subject, target = request.groups()
+    (decision,) = node.decisions
     if (
-        len(node.decisions) != 1
-        or node.decisions[0].action not in {"create", "overwrite"}
-        or node.decisions[0].target != target
-        or not re.fullmatch(
-            rf"(?:请)?(?:把|将){re.escape(field)}(?:保存为|存为|写入)《{re.escape(target)}》[，,]"
-            rf"(?:只需|只|仅)?写(?:入)?{subject}名称(?:就行|即可)?[。.]?",
-            node.prompt.strip(),
-        )
+        decision.action not in {"create", "overwrite"}
+        or decision.target != target
+        or _PERMISSION.search(field + target)
         or not (choice := _scripted_choice(user))
+    ):
+        return None
+    destination = re.escape(target)
+    if not re.fullmatch(
+        rf"(?:要写入《{destination}》的{field}名称是什么[？?]"
+        rf"|(?:请问[，,]?)?要[把将]哪一?[次个项份]?{field}写入《{destination}》[？?]"
+        rf"请(?:填写|输入){subject}名称(?:（正文只写这个名称）)?[。.]?)",
+        text,
     ):
         return None
     _, _, answer, writing = choice
@@ -542,7 +592,7 @@ def _choice_card(user, q):
         return None
     if alias := _choice_alias(user, text):
         return alias
-    if _matches_subject(choice, "版本") and (alias := _version_question(user, text)):
+    if _matches_subject(choice, "版本") and (alias := _version_question(user, q, choice[0])):
         return alias
     # A short selection prompt may name the same subject without spelling
     # out both alternatives. Qualifiers must come from the user's context.

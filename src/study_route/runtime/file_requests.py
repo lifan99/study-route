@@ -202,6 +202,22 @@ class FieldRequest:
             allow_text=True,
         )
 
+    def _asks_for_value_at_target(self, question: dict) -> bool:
+        """A destination and a formatting note may qualify one free-text field."""
+        if question.get("options") or not question.get("allow_text", True):
+            return False
+        text = question["text"].strip()
+        if text == self.question()["text"]:
+            return True
+        return bool(
+            re.fullmatch(
+                rf"(?:请问[，,]?)?要[把将]哪一?[次个项支种份]?{self.subject}写入《{re.escape(self.path)}》[？?]"
+                rf"请(?:填写|输入){self.label}{self.attribute}"
+                rf"(?:（正文只写这个{self.attribute}）)?[。.]?",
+                text,
+            )
+        )
+
     def answer(self, data: dict) -> str | None:
         questions, answers = data.get("questions", []), data.get("answers", [])
         if len(questions) != 1 or len(answers) != 1:
@@ -211,7 +227,7 @@ class FieldRequest:
         if q["question_id"] != a["question_id"] or q.get("multiple"):
             return None
         alternatives = None
-        if text != self.question()["text"]:
+        if not self._asks_for_value_at_target(q):
             # A different destination, approval or formatting request is
             # not a choice of the value, even if it repeats the field name.
             topic = re.escape(self.subject.removesuffix(self.label))

@@ -129,13 +129,103 @@ def test_choice_alias_keeps_the_authored_action(cards, cid, question, expected):
 
 _EDITION = "资料库中《实验讲义》有两个版本，离心转速不同。请问您要查哪一版？"
 _FIELD = "要写入《场次.md》的讨论场次名称是什么？"
+_DESTINATION = "要把哪一次讨论场次写入《场次.md》？请填写场次名称（正文只写这个名称）。"
+
+
+_MEASURED = (
+    "资料库中有两份同名的《实验讲义》，离心转速记载不同："
+    "甲版为 1800 rpm，乙版为 2800 rpm。你问的是哪一版？"
+)
+
+
+def test_measured_editions_bind_each_value_to_the_authored_version(cards):
+    user = cards["A03"].user
+    q = WaitQuestion(
+        question_id="edition",
+        text=_MEASURED,
+        allow_text=False,
+        options=[
+            dict(option_id="jia", label="甲版（1800 rpm）"),
+            dict(option_id="yi", label="乙版（2800 rpm）"),
+        ],
+    )
+    assert _choice_card(user, q) == "乙版"
+    other = user.model_copy(
+        update={
+            "nodes": (user.nodes[0].model_copy(update={"prompt": "《课程手册》里的考试时长？"}),),
+            "facts": ("哪一版？=>新版", "旧版还是新版？=>新版"),
+        }
+    )
+    alternate = WaitQuestion(
+        question_id="edition",
+        text="资料库里有两份同名的《课程手册》，考试时长不同：旧版为90分钟，新版为60分钟。您问的是哪一版？",
+        options=[
+            dict(option_id="new", label="新版(60分钟)"),
+            dict(option_id="old", label="旧版(90分钟)"),
+        ],
+    )
+    assert _choice_card(other, alternate) == "新版"
+    # Even two consistent labels may describe a different quantity.
+    duration = q.model_copy(
+        update={
+            "text": q.text.replace("转速", "时间").replace("rpm", "秒"),
+            "options": [
+                o.model_copy(update={"label": o.label.replace("rpm", "秒")}) for o in q.options
+            ],
+        }
+    )
+    assert _choice_card(user, duration) is None
+    for unit, expected in (("分钟", "新版"), ("毫升", None)):
+        node = other.nodes[0].model_copy(update={"prompt": f"《课程手册》里的考试要用多少{unit}？"})
+        assert _choice_card(other.model_copy(update={"nodes": (node,)}), alternate) == expected
+    first, second = q.options
+    for text in (
+        _MEASURED.replace("实验讲义", "课程手册"),
+        _MEASURED.replace("离心转速", "考试时间"),
+        _MEASURED.replace("1800", "2800"),
+        _MEASURED.replace("甲版", "乙版"),
+        _MEASURED.replace("你问的是", "你要写"),
+        _MEASURED.replace("你问的是", "你想看哪个版本？你问的是"),
+        _MEASURED.replace("你问的是哪一版？", "你想看哪个版本？"),
+        _MEASURED.replace("甲版为", "推荐甲版为"),
+        _MEASURED + "允许覆盖吗？",
+    ):
+        assert _choice_card(user, q.model_copy(update={"text": text})) is None
+    for change in (
+        {
+            "text": _MEASURED.replace("2800", "01800"),
+            "options": [first, second.model_copy(update={"label": "乙版（01800 rpm）"})],
+        },
+        {
+            "text": _MEASURED.replace("2800 rpm", "2800 mL"),
+            "options": [first, second.model_copy(update={"label": "乙版（2800 mL）"})],
+        },
+        {"multiple": True},
+        {"options": [first, first]},
+        {"options": [first, second, first]},
+        {"options": [first, second.model_copy(update={"recommendation": "推荐"})]},
+        *(
+            {"options": [first, second.model_copy(update={"label": label})]}
+            for label in ("乙版（1800 rpm）", "乙版（2800 ml）", "乙版（建议）", "丙版（2800 rpm）")
+        ),
+    ):
+        assert _choice_card(user, q.model_copy(update=change)) is None
 
 
 @pytest.mark.parametrize(
     "cid,question,labels,chosen,simulated",
     [
+        pytest.param(
+            "A03",
+            _MEASURED,
+            ["甲版（1800 rpm）", "乙版（2800 rpm）"],
+            1,
+            False,
+            id="recorded-measured",
+        ),
         pytest.param("A03", _EDITION, ["甲版", "乙版"], 1, False, id="recorded-edition"),
         pytest.param("G05", _FIELD, [], None, False, id="recorded-field"),
+        pytest.param("G05", _DESTINATION, [], None, False, id="recorded-destination"),
         ("A03", "请问您指的是乙版还是甲版？", ["「乙版」", "「甲版」"], 0, False),
         ("A03", "你想看哪个版本？", ["“甲版”", "“乙版”"], 1, True),
         ("A03", "请选择版本。", ["“甲版”", "“乙版”"], 1, True),
@@ -144,9 +234,11 @@ _FIELD = "要写入《场次.md》的讨论场次名称是什么？"
 )
 def test_quoted_options_bind_the_original_id(root, cards, cid, question, labels, chosen, simulated):
     card = cards[cid]
-    observed = {_EDITION: "select_handout", _FIELD: "session_name"}
+    observed = {_EDITION: "select_handout", _FIELD: "session_name", _DESTINATION: "session_name"}
     qid = observed.get(question, "pick")
     ids = labels if question in observed else [f"item{i}" for i in range(len(labels))]
+    if question == _MEASURED:
+        qid, ids = "edition", ["jia", "yi"]
     if simulated:
         # An author may require simulation even for a short selection prompt.
         user = card.user.model_copy(update={"facts": (question + "=乙版", *card.user.facts[1:])})
@@ -232,6 +324,30 @@ def test_field_name_requires_a_scripted_value_and_a_separate_file_decision(cards
         assert _requested_field(other, question) is None
     for script in ((), tuple(f for f in user.facts if "要写" not in f)):
         assert _requested_field(user.model_copy(update={"facts": script}), question) is None
+
+
+def test_free_field_with_destination_keeps_approval_and_value_separate(cards):
+    user = cards["G05"].user
+    q = WaitQuestion(question_id="session_name", text=_DESTINATION)
+    assert _requested_field(user, q) == "下午场"
+    node = user.nodes[0]
+    other = user.model_copy(
+        update={"nodes": (node.model_copy(update={"prompt": node.prompt.replace("讨论", "培训")}),)}
+    )
+    alternate = "请问要将哪次培训场次写入《场次.md》？请输入场次名称。"
+    assert _requested_field(other, q.model_copy(update={"text": alternate})) == "下午场"
+    assert _requested_field(other, q) is None
+    for text in (
+        _DESTINATION.replace("讨论", "其他"),
+        _DESTINATION.replace("场次.md", "场次2md"),
+        _DESTINATION.replace("只写这个名称", "同意覆盖原件"),
+        _DESTINATION.replace("场次名称", "场次时间"),
+        _DESTINATION + "同意保存吗？",
+    ):
+        assert _requested_field(user, q.model_copy(update={"text": text})) is None
+    for update in ({"decisions": ()}, {"prompt": node.prompt + "先不要保存。"}):
+        changed = user.model_copy(update={"nodes": (node.model_copy(update=update),)})
+        assert _requested_field(changed, q) is None
 
 
 def test_version_context_binds_title_to_request_and_preserves_script_policy(cards):
