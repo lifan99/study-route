@@ -1361,3 +1361,110 @@ def test_public_lookup_separates_page_result_from_search_commentary(tmp_path, ca
             )
         else:
             assert state.get("reason") == "partial", result
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "search_intro",
+        "scoped_paraphrase",
+        "other_event",
+        "changed_time",
+        "changed_topic",
+        "extra_inline",
+        "extra_narrowed",
+        "only_absence",
+        "unreviewed",
+        "counterevidence",
+        "other_request",
+        "extra_fact",
+        "partial",
+        "conflict",
+    ],
+)
+def test_public_lookup_preserves_the_fact_inside_a_scope_claim(tmp_path, case):
+    url, _ = prepare_chat(tmp_path)
+    topic = "Northbay 研讨会日程"
+    event, time, subject = "首场圆桌", "10:35", "图像检索"
+    if case == "other_event":
+        topic = "山城论坛议程"
+        event, time, subject = "闭幕报告", "16:40", "材料科学"
+    if case == "other_request":
+        topic += "和会场"
+    prompt = f"公开搜索词：{topic}，标明出处。"
+    quote = f"{event}为 {time} 的{subject}。"
+    body = quote + ("该安排已经取消。" if case == "counterevidence" else "")
+    transport = Fake(page(body.encode(), "text/plain; charset=utf-8"))
+    result = dict(title=topic, text="日程已更新。", url=OFFICIAL)
+
+    def plan(packet, _):
+        if not packet["tool_results"]:
+            return web(topic)
+        if len(packet["tool_results"]) == 1:
+            return request_tool("web_fetch", link_id="web-1")
+
+    intro = case == "search_intro"
+    claims = [
+        f"{topic}公开页面只有一条明确的日程信息：{event}于 {time} 举行，主题为{subject}。[1]",
+        "该页面未列出其余议程或日期。",
+    ]
+    if intro:
+        claims = [
+            f"按公开搜索词“{topic}”检索，结果页面显示日程已有更新。",
+            f"该页面正文只写明了{event}的时间和主题：{time} 的{subject}。",
+            "页面未给出其他场次的安排。",
+        ]
+    if case == "changed_time":
+        claims[0] = claims[0].replace(time, "11:15")
+    if case == "changed_topic":
+        claims[0] = claims[0].replace(subject, "文档检索")
+    if case == "extra_fact":
+        claims[1] = "其他场次均免费。"
+    if case == "extra_inline":
+        claims[0] = claims[0].replace(subject, subject + "并免费入场")
+    if case == "extra_narrowed":
+        claims[1] = f"所有场次免费，网页原文为「{quote}」"
+    if case == "only_absence":
+        claims = claims[1:]
+
+    def draft(_):
+        return dict(text="".join(claims), citations=[dict(web_id="page-2", quote=quote)])
+
+    def verify(packet):
+        assert packet["claims"] == claims
+        basis = list(range(int(intro), len(claims)))
+        checks = [
+            dict(claim=i, verdict="supported", sources=[0], requires_full_scope=True)
+            if i in basis
+            else dict(claim=i, verdict="unknown", sources=[])
+            for i in range(len(claims))
+        ]
+        if case == "conflict":
+            checks[0]["verdict"] = "contradicted"
+        return dict(
+            answers_question=True,
+            partial=case == "partial",
+            answer_basis=[] if case == "unreviewed" else basis,
+            checks=checks,
+        )
+
+    model = ModelScript(plan, answer=draft, verify=verify)
+    with chat_client(
+        tmp_path, url, script=model, web=lambda q: [result], chat_web_transport=transport
+    ) as client:
+        mode(client, "public")
+        run = submit(client, url, spec("public-fact", prompt))
+        state = observed(client, run, "completed")
+        reply = output(client, run)
+        assert transport.sent == [(OFFICIAL, IP)]
+        assert model.stages.count("verify") == 1
+        if case not in {"search_intro", "scoped_paraphrase", "other_event"}:
+            assert state.get("reason"), reply
+            assert "免费" not in reply["text"] and "11:15" not in reply["text"]
+            return
+        assert not state.get("reason"), reply
+        assert quote in reply["text"]
+        assert not any(s in reply["text"] for s in ("只有", "只写明", "其他场次", "未列出", "更新"))
+        (ref,) = reply["external_sources"]
+        assert (ref["url"], ref["kind"], ref["quote"]) == (OFFICIAL, "page", quote)
+        assert not ref["truncated"] and ref["citation_index"] == 0

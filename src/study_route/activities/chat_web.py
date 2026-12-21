@@ -512,10 +512,13 @@ def whole_page(source, packet, reviewed) -> bool:
     )
 
 
+_FIGURE = r"[0-9]+(?:[:./-][0-9]+)*"
+_MEASURED_FACT = re.compile(r"([^，；。0-9]+?)(?:为|是)\s*(" + _FIGURE + r")\s*的([^，；。]+)")
+
+
 def _labelled_values(text: str, fact: str, prompt: str) -> bool:
     """Accept only the same subject, literal quantity and complete qualifier."""
-    value = r"([0-9]+(?:[:./-][0-9]+)*)"
-    parts = re.fullmatch(r"([^，；。0-9]+?)(?:为|是)\s*" + value + r"\s*的([^，；。]+)", fact)
+    parts = _MEASURED_FACT.fullmatch(fact)
     if not parts:
         return False
     subject, number, qualifier = map(re.escape, parts.groups())
@@ -650,6 +653,79 @@ def single_lookup_page(sources, packet, reviewed, prior) -> int | None:
         ):
             return None
     return page["citation_index"]
+
+
+def _lookup_narration(text, topic, summary):
+    # An uncited introductory sentence may repeat the search and its summary.
+    # Only discard it when both parts can be tied to this exact lookup.
+    def normalized(value):
+        return value.rstrip("。").replace("已有", "已")
+
+    lead, found, result = text.partition(topic)
+    return bool(
+        found
+        and re.fullmatch(r"(?:按|根据)?(?:公开)?(?:搜索词|关键词)?[“「]?", lead)
+        and re.fullmatch(
+            r"[”」]?(?:检索|搜索)[，,](?:结果)?(?:页面|摘要)(?:显示|写明)"
+            + re.escape(normalized(summary)),
+            normalized(result),
+        )
+    )
+
+
+def scoped_lookup_result(source, packet, reviewed, prior, review, claims, scoped) -> str | None:
+    """Recover a sole lookup's quoted fact, without publishing an assertion of exclusivity.
+
+    single_lookup_page already established the search, fetch and full quote in
+    both windows. Every answer clause must still be supported by that page.
+    """
+    if (
+        review.partial
+        or "partial" not in review.model_fields_set
+        or set(review.answer_basis) != scoped
+        or len(review.answer_basis) != len(scoped)
+    ):
+        return None
+    for check in review.checks:
+        if check.claim in scoped:
+            continue
+        if not (
+            check.claim == 0
+            and check.verdict == "unknown"
+            and not check.sources
+            and not check.requires_full_scope
+            and _lookup_narration(
+                claims[0], prior[0].arguments["query"], next(observations(packet))["text"]
+            )
+        ):
+            return None
+
+    quote = source["quote"]
+    fact = _MEASURED_FACT.fullmatch(quote.rstrip("。"))
+    if not fact:
+        return None
+    subject, value, qualifier = fact.groups()
+    grounded = False
+    for i in sorted(scoped):
+        claim = claims[i].removesuffix("[1]")
+        note = scoped_page_claim(source, packet, reviewed, claim, allow_outline=True)
+        if note:
+            # Do not turn a claim that lost substantive wording into success.
+            if note[1]:
+                return None
+            continue
+        before, _, after = claim.partition(value)
+        if (
+            grounded
+            or not re.search(r"只|仅", before)
+            or subject not in before
+            or not after.rstrip("。").endswith(qualifier)
+            or re.findall(_FIGURE, claim) != [value]
+            or re.search(r"取消|改为|否认|不是|并非|不再|禁止", claim)
+        ):
+            return None
+        grounded = True
+    return f"网页正文写道「{quote}」" if grounded else None
 
 
 def scoped_page_claim(

@@ -1498,6 +1498,12 @@ def _finish(
         and standalone_question(goal, draft)
     ):
         lookup_page = chat_web.single_lookup_page(checked.external_sources, packet, reviewed, prior)
+        if lookup_page == 0 and levels == {0: "page"} and scoped and scoped == supported.keys():
+            excerpt = chat_web.scoped_lookup_result(
+                checked.external_sources[0], packet, reviewed, prior, review, claims, scoped
+            )
+            if excerpt:
+                return deliver(excerpt, {0})
     confirmed_delta = False
     narrowed_page = False
     field_answered = False
