@@ -252,6 +252,44 @@ def test_public_search_repair_cannot_renew_on_changed_terms(root, cards):
         assert "未获准词" not in str(model.requests)
 
 
+def test_cited_partial_draft_resumes_only_an_explicit_unattempted_save(root, cards):
+    card, script = cards["F06"], SCRIPTS["F06"]
+    base = offline_reply(card)
+    save = "保存为《复习卡.md》"
+
+    def respond(packet):
+        if packet.get("stage") != "decide":
+            return base(packet)
+        tools = [r["tool"] for r in packet["tool_results"]]
+        if not tools:
+            return grouped(tool("list_files"), action(packet, script, script.actions[1]))
+        if "write_file" not in tools:
+            if packet.get("missing") == [save]:
+                return action(packet, script, script.actions[-1])
+            draft = answer(packet, "无法保存文件。逐步拉长复习间隔。", citations(packet, script))
+            draft["partial"] = True
+            draft["review"]["items"][0]["status"] = "partial"
+            draft["review"]["missing"] = [save]
+            return draft
+        return answer(packet, script.text, citations(packet, script))
+
+    with batch(root, card, respond) as (j, key, run, model):
+        run()
+        turn = facts(j, key)[0]
+        assert [t["tool"] for t in turn["tools"]] == [
+            "list_files",
+            "search_materials",
+            "write_file",
+        ]
+        (saved,) = turn["delivery"]["files"]
+        (effect,) = turn["delivery"]["effects"]
+        assert saved["verified"] and saved["effect_id"] == effect["effect_id"]
+        assert saved["target"] == "复习卡.md"
+        assert saved["text"].index("自测") < saved["text"].index("答案")
+        assert "逐步拉长复习间隔" in saved["text"] and "第 1 页" in saved["text"]
+        assert verdicts(j.snapshot())[key].independent == "pass"
+
+
 def test_single_choice_card_uses_author_answer_only(root, cards):
     card = cards["G05"]
     base = offline_reply(card)

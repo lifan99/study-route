@@ -430,6 +430,33 @@ def named_effect(prompt, operation):
     return goal, fact
 
 
+def test_partial_answer_only_continues_for_the_exact_unattempted_save():
+    from study_route.agent.completion import assess
+
+    save = "保存为《笔记.md》"
+    prompt = f"整理要点，{save}。"
+    required = dict(quote=save, operation="create", area="file", candidates=[])
+    goal = dict(original=prompt, current=prompt, required_effects=[required], partial=True)
+    review = done(prompt) | {"missing": [save]}
+    review["items"][0]["status"] = "partial"
+    retry = assess(goal, (), review)
+    assert (retry.state, retry.missing) == ("continue", (save,))
+    for missing in ([], ["笔记.md"], [save, "整理要点"]):
+        assert assess(goal, (), review | {"missing": missing}).state == "partial"
+    for change in (dict(operation="append"), dict(area="workspace_memory"), dict(candidates=["x"])):
+        assert (
+            assess(goal | {"required_effects": [required | change]}, (), review).state == "partial"
+        )
+    for flag in ("corrected", "exhausted"):
+        assert assess(goal | {flag: True}, (), review).state == "partial"
+    saved, fact = named_effect(save, "create")
+    saved.update(original=prompt, current=prompt, partial=True)
+    assert assess(saved, (fact,), review).state == "partial"
+    assert assess(saved, (), review).reason == "effect_unproven"
+    denied = replace(fact, status="rejected", refs=("declined:x",), data={}, complete=False)
+    assert assess(goal | {"declined": {"x": [0]}}, (denied,), review).state == "partial"
+
+
 def test_only_an_unattempted_write_can_be_missing():
     from study_route.agent.completion import assess
 

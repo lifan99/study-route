@@ -586,7 +586,21 @@ def assess(goal: dict, facts: tuple[ToolFact, ...], review: dict | None) -> Deci
         if "wait" in conclusions.values():
             return Decision("wait")
         if "partial" in conclusions.values():
-            return partial
+            # A cited draft may describe the work done while explicitly naming
+            # an unattempted save. Only that exact open clause may continue.
+            # A missing receipt, a refusal or a general "partial" is not a retry.
+            open_saves = {
+                r["quote"].rstrip("。！! ").strip()
+                for r in pending or ()
+                if r.get("area") == "file" and r["operation"] == "create"
+            }
+            if (
+                not pending
+                or len(open_saves) != len(pending)
+                or {q.rstrip("。！! ").strip() for q in checked.missing} != open_saves
+                or "missing" in conclusions.values()
+            ):
+                return partial
         missing.extend(q for q, status in conclusions.items() if status == "missing")
         missing.extend(checked.missing)
     # Never infer permission to retry from a missing receipt. The model must
