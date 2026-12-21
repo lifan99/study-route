@@ -217,6 +217,10 @@ def _draft_repair(feedback, *, insertion: bool) -> str:
 
 def _library_version_guidance(facts: dict) -> str:
     """Only a library passage carries the paired locator supplied by ChatGateway.read."""
+    # Match the material scope used by chat_turn._eligible_passages.
+    # A passage alone cannot establish that this turn uses library evidence.
+    if not facts.get("material_required", facts.get("source_required", False)):
+        return ""
     if not any(p.get("material_id") and p.get("version") for p in facts.get("passages", ())):
         return ""
     return (

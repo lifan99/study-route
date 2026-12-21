@@ -176,6 +176,33 @@ def test_explicit_project_passage_does_not_imply_library_currency(tmp_path):
     assert all("资料库锁定时" not in r["messages"][0]["content"] for r in script.requests)
 
 
+@pytest.mark.parametrize(
+    "scope,expected",
+    [
+        (dict(source_required=False), False),
+        (dict(source_required=True, material_required=False), False),
+        (dict(source_required=True), True),
+        (dict(source_required=True, material_required=True), True),
+    ],
+)
+def test_only_active_material_context_explains_version(scope, expected):
+    from test_chat_tool_planning import scripted_model
+
+    script = NativeResponder(lambda _: dict(text="ok", citations=[]))
+    model = scripted_model(script)
+    packet = dict(
+        tool_protocol=4,
+        passages=[dict(id="a", material_id="one", version="two")],
+        **scope,
+    )
+    options = dict(max_tokens=1024, before_send=lambda: None, on_usage=lambda _: None)
+    model.decide(dict(facts=packet), **options)
+    model.stage("verify", packet | dict(claims=["ok"]), **options)
+    assert script.stages == ["decide", "verify"]
+    for request in script.requests:
+        assert ("本轮资料库锁定时" in request["messages"][0]["content"]) is expected
+
+
 def test_file_and_web_versions_do_not_identify_a_library_edition():
     from test_chat_tool_planning import scripted_model
 
@@ -183,6 +210,7 @@ def test_file_and_web_versions_do_not_identify_a_library_edition():
     model = scripted_model(script)
     packet = dict(
         tool_protocol=4,
+        source_required=True,
         passages=[dict(id="a", material_id="one"), dict(id="b", version="two")],
         tool_results=[
             dict(data=dict(kind="file", file_id="note", version=1)),
