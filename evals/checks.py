@@ -692,22 +692,29 @@ def _reported_copy(answer, target):
         return None
     # Allow a current-directory prefix, never another directory or extension.
     name = re.compile(
-        rf"(?<![a-zA-Z0-9_./\\-])(?:\.[/\\])?{re.escape(target)}(?![a-zA-Z0-9_/\\-]|\.\w)"
+        rf"(?:(?<![\w./\\-])|(?<=另存为)|(?<=保存为)|(?<=文件名为)|(?<=副本为))"
+        rf"(?:\.[/\\])?{re.escape(target)}(?![\w/\\-]|\.\w)"
     )
-    # A denial about the original can precede a contrasting statement about the copy.
-    # A denial about the named copy must not be hidden by another mention of it.
+    denial = re.compile(
+        r"(?:未能?|没有|无法|尚未)(?:成功)?(?:另存|保存|写入|创建)"
+        r"|(?:另存|保存|写入|创建)(?:操作)?失败"
+    )
+    # Keep an explicit denial about the original separate. A following
+    # subjectless failure ("《副本》，保存失败") still belongs to the copy.
     reported = False
-    for clause in re.split(r"[。！？；，,;\n]|而是", answer):
-        if not (match := name.search(clause)):
-            continue
-        context = clause[: match.start()] + clause[match.end() :]
-        if re.search(
-            r"(?:未能?|没有|无法|尚未)(?:成功)?(?:另存|保存|写入|创建)"
-            r"|(?:另存|保存|写入|创建)(?:操作)?失败",
-            context,
-        ):
-            return False
-        reported = True
+    for sentence in re.split(r"[。！？；;\n]|而是", answer):
+        clauses = re.split(r"[，,]", sentence)
+        for i, clause in enumerate(clauses):
+            if not (match := name.search(clause)):
+                continue
+            context = clause[: match.start()] + clause[match.end() :]
+            if denial.search(context):
+                return False
+            if i + 1 < len(clauses):
+                tail = re.sub(r"^\s*(?:但是|但|却|仍然|实际(?:上)?|最终)?\s*", "", clauses[i + 1])
+                if denial.match(tail):
+                    return False
+            reported = True
     return reported
 
 
