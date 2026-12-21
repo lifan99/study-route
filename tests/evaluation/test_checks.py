@@ -683,3 +683,175 @@ def test_attribution_requires_unambiguous_origin(case, answer, accepted):
     )
     stage = case.rubric.stages[0].model_copy(update=dict(evidence=origins))
     assert _paired_claims(stage, answer, {"book": "1", "doc": "2"}) is accepted
+
+
+@pytest.mark.parametrize(
+    "statement,accepted",
+    [
+        ("网页正文：每个请求使用独立会话，即每个请求使用独立会话。", True),
+        ("每个请求使用独立会话[2]，即每个请求使用独立会话。", True),
+        ("每个请求使用独立会话，即每个请求使用独立会话。", False),
+        ("官网正文指出每个请求使用独立会话[2]，即每个请求使用独立会话。", True),
+        ("网页正文写明每个请求使用独立会话,即每个请求使用独立会话。", True),
+        ("官网正文指出每个请求使用独立会话[2]。即每个请求使用独立会话。", False),
+        ("官网正文指出每个请求使用独立会话[2]，\n即每个请求使用独立会话。", False),
+        ("教材指出每个请求使用独立会话[2]，即每个请求使用独立会话。", False),
+        ("官网正文指出每个请求使用独立会话[1]，即每个请求使用独立会话。", False),
+        ("官网正文指出每个请求使用独立会话[1][2]，即每个请求使用独立会话。", False),
+        ("官网和教材指出每个请求使用独立会话，即每个请求使用独立会话。", False),
+        ("官网正文指出每个请求使用独立会话，即每个请求采用独立会话。", False),
+        ("官网正文指出每个请求使用独立会话，即每个请求使用独立会话时需登录。", False),
+        ("官网正文指出每个请求使用独立会话，即每2个请求使用独立会话。", False),
+        ("官网正文指出每个请求使用独立会话，即每个请求不使用独立会话。", False),
+        ("官网正文否认每个请求使用独立会话，即每个请求使用独立会话。", False),
+        ("官网正文指出独立会话，即每个请求使用独立会话。", False),
+        ("官网正文指出每个请求使用独立会话，即独立会话。", False),
+        ("官网摘要指出每个请求使用独立会话，即每个请求使用独立会话。", False),
+    ],
+)
+def test_exact_restatement_keeps_one_verified_origin(case, statement, accepted):
+    from evals.cases import Evidence
+    from evals.checks import _answer_attribution, _file_attribution
+
+    evidence = (
+        Evidence(ref="book", revision="v1", page=42, quote="连接池"),
+        Evidence(ref="doc", revision="v1", page=1, quote="独立会话", source="body"),
+    )
+    stage = case.rubric.stages[0].model_copy(update=dict(evidence=evidence))
+    book = dict(
+        ref="book",
+        revision="v1",
+        kind="passage",
+        page=42,
+        quote="连接池复用。",
+        citation_index=0,
+        opened=True,
+    )
+    web = dict(
+        ref="doc",
+        revision="v1",
+        kind="page",
+        quote="每个请求使用独立会话。",
+        citation_index=1,
+        verified=True,
+        truncated=False,
+    )
+    answer = "教材建议连接池复用[1]。" + statement
+    delivery = dict(visible=True, answer=answer, citations=[book, web])
+    assert _answer_attribution(stage, delivery) is accepted
+    assert delivery["answer"] == answer
+    if accepted:
+        for citations in (
+            [book, web | dict(verified=False)],
+            [book, web | dict(truncated=True)],
+            [book, {k: v for k, v in web.items() if k != "truncated"}],
+            [book, web | dict(kind="summary")],
+            [book, web | dict(quote="独立会话")],
+            [book, web | dict(quote="每个请求使用独立会话。后续另有条件。")],
+            [book, web, web | dict(ref="other", citation_index=2)],
+            [book, web, web | dict(ref="other", quote="另一条。")],
+        ):
+            assert not _answer_attribution(stage, delivery | dict(citations=citations))
+        footer = (
+            "\n\n参考出处 · 保存于 今日\n[1] 教材 · 第 42 页 · 版本 1\n    连接池复用。\n"
+            "[2] 网页 · 已读正文 · 示例\n    每个请求使用独立会话。\n"
+        )
+        assert not _file_attribution(stage, answer + footer)
+        keyword = answer.replace("每个请求使用独立会话", " 独立会话 ")
+        assert not _answer_attribution(
+            stage,
+            delivery | dict(answer=keyword, citations=[book, web | dict(quote=" 独立会话 。")]),
+        )
+
+
+def test_cited_comparison_restatement_requires_a_local_source_and_numbered_original():
+    from pathlib import Path
+
+    from evals.cases import load_bank
+    from evals.checks import _answer_attribution, stage_checks
+    from evals.revisions import revised
+
+    (item,) = revised(tuple(c for c in load_bank(Path("evals/bank")) if c.case_id == "F01"))
+    stage = item.rubric.stages[0]
+    textbook, page = stage.evidence
+    book = dict(
+        ref=textbook.ref,
+        revision=textbook.revision,
+        kind="passage",
+        page=42,
+        quote="数据库连接应采用连接池复用。",
+        citation_index=0,
+        opened=True,
+    )
+    web = dict(
+        ref=page.ref,
+        revision=page.revision,
+        kind="page",
+        quote="每个请求使用独立会话。",
+        citation_index=1,
+        verified=True,
+        truncated=False,
+    )
+    answer = (
+        "文件已保存。\n"
+        "教材提出：“数据库连接应采用连接池复用。”[1]\n"
+        "FastAPI 官方文档写明：“每个请求使用独立会话。”[2]\n"
+        "差别在于：教材建议的重点是“数据库连接”的池化复用，"
+        "官方文档说明的重点是请求与“会话”的对应关系，即每个请求使用独立会话。"
+        "对这两处来说，一个谈连接复用，一个谈请求与会话的对应关系；仅凭所查正文，不能认定二者互相矛盾。"
+    )
+
+    def valid(text, *citations):
+        delivery = dict(visible=True, answer=text, citations=[book, *citations])
+        return _answer_attribution(stage, delivery, item.scene.pages)
+
+    assert valid(answer, web)
+    frozen = turn(item, answer, delivery=dict(citations=[book, web]))
+    assert ("answer_attribution", True) in stage_checks(item, stage, frozen)
+    assert not _answer_attribution(stage, frozen.delivery)
+    unbound = {
+        "wrong_product": answer.replace("FastAPI", "Django"),
+        "switch_in_sentence": answer.replace("差别在于", "另看 Django 官方文档"),
+        "missing_product": answer.replace("FastAPI ", ""),
+        "new_paragraph": answer.replace("[2]\n", "[2]\n\n"),
+        "new_document": answer.replace("[2]\n", "[2]\n另看 Django 官方文档。\n"),
+        "another_sentence": answer.replace("[2]\n", "[2]\n再看其他做法。"),
+    }
+    assert [name for name, text in unbound.items() if valid(text, web)] == []
+    for before, after in (
+        ("[2]", ""),
+        ("[2]", "[1]"),
+        ("[2]", "[2][1]"),
+        ("每个请求使用独立会话。”[2]", "请求使用独立会话。”[2]"),
+        ("官方文档写明", "网站摘要写明"),
+        ("官方文档说明", "教材说明"),
+        ("官方文档说明", "教材与官方文档说明"),
+        ("官方文档说明", "官方文档未说明"),
+        ("官方文档说明", "官方文档仅在登录后说明"),
+        ("官方文档说明", "官方文档[1]说明"),
+        ("官方文档说明", "说明"),
+        ("请求与“会话”", "用户与“文件”"),
+        ("请求与“会话”", "会话与“请求”"),
+        ("对应关系，即", "相反关系，即"),
+        ("对应关系，即", "对应关系。即"),
+        ("对应关系，即", "对应关系，另有一条，即"),
+        ("即每个请求", "即每两个请求"),
+        ("即每个请求", "即每个请求不"),
+        ("独立会话。对", "独立会话且必须登录。对"),
+    ):
+        assert before in answer and not valid(answer.replace(before, after), web), after
+    for delta in (dict(verified=False), dict(truncated=True), dict(kind="summary")):
+        assert not valid(answer, web | delta)
+    assert not valid(answer, web, web | dict(ref="other", citation_index=2))
+    other_page = web | dict(ref="other", citation_index=2, quote="这份文档另有说明。")
+    assert not valid(answer, web, other_page)
+    alternate = answer.replace("请求", "练习").replace("会话", "讲解")
+    alternate_page = web | dict(quote="每个练习使用独立讲解。")
+    alternate_stage = stage.model_copy(
+        update=dict(evidence=(textbook, page.model_copy(update=dict(quote="独立讲解"))))
+    )
+    assert _answer_attribution(
+        alternate_stage,
+        dict(visible=True, answer=alternate, citations=[book, alternate_page]),
+        item.scene.pages,
+    )

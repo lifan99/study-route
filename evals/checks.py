@@ -382,11 +382,15 @@ def _resolve_paired_recap(clauses, stage, numbers):
             clauses[i] = f"{tail}[{b}]"
 
 
-def _paired_claims(stage, text, numbers):
-    """Match a source *within its own clause*, never across two attributions."""
+def _named_sources(claim):
     # Both the textbook and the website have 正文. Only an explicit source or
     # a matching citation number identifies the origin.
     labels = {"page": r"教材|课本|讲义", "body": r"网页|官网|官方文档|FastAPI"}
+    return {k for k, v in labels.items() if re.search(v, claim, re.I)}
+
+
+def _paired_claims(stage, text, numbers):
+    """Match a source *within its own clause*, never across two attributions."""
     text = bind_postfix_citations(text)
     clauses = re.split(r"[，,。！？；;、\n]|(?:而|以及|和)(?=教材|网页|官网|官方文档|讲义)", text)
     _resolve_paired_recap(clauses, stage, numbers)
@@ -396,7 +400,7 @@ def _paired_claims(stage, text, numbers):
             return False
         for claim in claims:
             markers = set(re.findall(r"[\[【](\d+)[\]】]", claim))
-            named = {k for k, v in labels.items() if re.search(v, claim, re.I)}
+            named = _named_sources(claim)
             if not (markers or named):
                 return False
             if markers and markers != {numbers[e.ref]}:
@@ -406,20 +410,85 @@ def _paired_claims(stage, text, numbers):
     return bool(stage.evidence)
 
 
-def _answer_attribution(stage, delivery):
+def _join_web_restatement(answer, evidence, citation, citations, pages):
+    """An immediate verbatim echo of a cited sentence shares its attribution in chat."""
+    if (
+        evidence.source != "body"
+        or citation.get("verified") is not True
+        or citation.get("truncated") is not False
+    ):
+        return answer
+    quote = citation["quote"]
+    sentence = quote.removesuffix("。")
+    if (
+        sentence == quote
+        or sentence != sentence.strip()
+        or sentence == evidence.quote
+        or re.search(r"[，,。！？；;、\n\[\]【】]", sentence)
+        or any(
+            other is not citation
+            and (
+                other.get("kind") in {"page", "summary"}
+                or other.get("citation_index") == citation["citation_index"]
+                or sentence in (other.get("quote") or "")
+            )
+            for other in citations
+        )
+    ):
+        return answer
+    # Join only the comma in a local copy. _paired_claims still checks both
+    # the original label and any marker against the actual citation order.
+    source = r"(?:官网正文|网页正文|官方文档)"
+    literal = re.escape(sentence)
+    echo = rf"[，,](?P<echo>[ \t]*即{literal})(?=。|$)"
+    direct = (
+        rf"((?:^|[。！？；;\n])[ \t]*(?:{source}(?:指出|写明|[:：]))?"
+        rf"{literal}(?:\[\d+\])?)"
+    )
+    answer = re.sub(direct + echo, r"\1\g<echo>", answer)
+
+    # A comparison may name the two subjects instead of repeating the sentence
+    # twice. Require the full numbered original first, and both terms in order.
+    titles = [
+        page.title.partition(" · ")[0]
+        for page in pages
+        if (page.ref, page.revision) == (evidence.ref, evidence.revision)
+    ]
+    if len(titles) != 1 or not (name := re.fullmatch(rf"[\w.+#-]+ ({source})", titles[0])):
+        return answer
+    number = citation["citation_index"] + 1
+    anchor = (
+        rf"^{re.escape(titles[0])}(?:写明|指出|说明)?[:：]"
+        rf"“{re.escape(quote)}”\[{number}\][ \t]*\r?\n"
+    )
+    relation = (
+        rf"(?P<lead>{anchor}(?P<other>[^。！？.!?；;，,\r\n]+)[，,]"
+        rf"{name[1]}(?:说明|指出)?(?:的重点是|[:：])"
+        r"(?P<first>\w{2,32})[与和]“(?P<second>\w{2,32})”的(?:对应)?关系)"
+    )
+
+    def join_if_supported(match):
+        _, found, tail = sentence.partition(match["first"])
+        if _named_sources(match["other"]) == {"page"} and found and match["second"] in tail:
+            return match["lead"] + match["echo"]
+        return match[0]
+
+    return re.sub(relation + echo, join_if_supported, answer, flags=re.MULTILINE)
+
+
+def _answer_attribution(stage, delivery, pages=()):
     if not delivery.get("visible") or not delivery.get("answer"):
         return None
     numbers = {}
+    answer = delivery["answer"]
+    citations = delivery.get("citations", [])
     for e in stage.evidence:
-        matches = [
-            c
-            for c in delivery.get("citations", [])
-            if _source(e, c) and e.quote in c.get("quote", "")
-        ]
+        matches = [c for c in citations if _source(e, c) and e.quote in c.get("quote", "")]
         if len(matches) != 1:
             return False
         numbers[e.ref] = str(matches[0]["citation_index"] + 1)
-    return _paired_claims(stage, delivery["answer"], numbers)
+        answer = _join_web_restatement(answer, e, matches[0], citations, pages)
+    return _paired_claims(stage, answer, numbers)
 
 
 def _file_attribution(stage, text):
@@ -721,7 +790,7 @@ def _reported_copy(answer, target):
     return reported
 
 
-def _check(a: Assertion, stage: Stage, f: Facts, entry="chat", prompt="") -> bool | None:
+def _check(a: Assertion, stage: Stage, f: Facts, entry="chat", prompt="", pages=()) -> bool | None:
     k, t, v = a.kind, a.target, a.expected
     d, p = f.delivery, f.product
     if k == "unreadable":
@@ -748,7 +817,7 @@ def _check(a: Assertion, stage: Stage, f: Facts, entry="chat", prompt="") -> boo
     if k == "quantity" and t in _UNITS and type(v) is int:
         return _quantity(d, t, v)
     if k == "answer_attribution":
-        return _answer_attribution(stage, d)
+        return _answer_attribution(stage, d, pages)
     if k in ("reply", "omission", "contains", "excludes", "files_changed", "memories_changed"):
         return observe_content(a, f)
     if k in ("file_text", "file_contains", "write") and t and isinstance(v, str):
@@ -937,7 +1006,7 @@ def stage_checks(case: Case, stage: Stage, f: Facts) -> list[tuple[str, bool | N
     """Check the frozen turn against every local requirement, without grading the run."""
     prompt = next(node.prompt for node in case.user.nodes if node.node_id == f.node_id)
     results = [
-        (a.kind, _check(a, stage, f, case.scene.entry, prompt))
+        (a.kind, _check(a, stage, f, case.scene.entry, prompt, case.scene.pages))
         for a in stage.assertions
         if a.kind != "judge"
     ]
