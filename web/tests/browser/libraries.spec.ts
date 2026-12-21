@@ -389,3 +389,42 @@ test('T02 新对话双击只提交一次，失败保留当前会话和草稿', a
   await expect(input).toHaveValue('编辑中的草稿');
   expect(createPosts).toBe(1);
 });
+
+for (const existing of [false, true]) {
+  test(`已打开资料库时，晚到的会话列表不能${existing ? '恢复旧对话' : '创建新对话'}`, async ({page}) => {
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { release = resolve; });
+    let creates = 0;
+    await page.route('/api/**', async route => {
+      const path = new URL(route.request().url()).pathname;
+      const json = (value:unknown) => route.fulfill({json:value});
+      if (path === '/api/status') return json({model_configured:false});
+      if (path === '/api/projects') return json([{id:'p', title:'测试课', goal:'学习'}]);
+      if (path.endsWith('/chats')) {
+        if (route.request().method() === 'POST') {
+          creates++;
+          return json({session_id:'auto'});
+        }
+        await ready;
+        return json({sessions:existing ? [{session_id:'old', title:'旧对话'}] : [], before:null});
+      }
+      if (path.endsWith('/library-access')) return json({libraries:[], default_library_ids:[], library_ids:[]});
+      if (path === '/api/source-libraries') return json([]);
+      return route.fulfill({status:404});
+    });
+    await page.goto('/#/projects/p/chat');
+    const reading = page.getByText('正在读取最近对话…');
+    await expect(reading).toBeVisible();
+    const link = page.getByRole('navigation', {name:'学习导航'}).getByRole('link', {name:'资料库'});
+    // Deliver the list in the gap between the URL changing and hashchange.
+    await link.evaluate(a => history.pushState(null, '', (a as HTMLAnchorElement).href));
+    release();
+    await expect(reading).toHaveCount(0);
+    await page.evaluate(() => window.dispatchEvent(new HashChangeEvent('hashchange')));
+    expect(creates).toBe(0);
+    expect(new URL(page.url()).hash).toBe('#/projects/p/libraries');
+    const name = page.getByLabel('新建个人资料库');
+    await name.fill('共享教材');
+    await expect(page.getByRole('button', {name:'创建资料库'})).toBeEnabled();
+  });
+}

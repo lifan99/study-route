@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { chatLink, projectLink, type ChatOrigin } from '../learning/navigation';
+import { chatLink, projectLink, projectRoute, type ChatOrigin } from '../learning/navigation';
 import { ChatThread } from './ChatThread';
 import type { ChatSessions } from './useChatSessions';
 
@@ -34,10 +34,12 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
     if (sessionsLoading || sessionsError) return;
     const address = window.location.hash;
     if (addressed.current === address) return;
+    // The address can change before hashchange unmounts this chat.
+    const route = projectRoute(address);
+    if (route?.view !== 'chat' || route.id !== project.id || route.session) return;
     const first = list.find(item => item.session_id || item.legacy_id);
     if (first) {
       addressed.current = address;
-      if (window.location.hash !== address) return;
       if (first.session_id) {
         window.location.replace(chatLink(project.id, first.session_id, undefined, tab));
       } else if (first.legacy_id) {
