@@ -272,3 +272,41 @@ def test_page_number_must_match_the_selected_textbook(label, valid):
         material_pages={0: 42},
     )
     assert (not problems) is valid
+
+
+@pytest.mark.parametrize(
+    "quote,body,valid",
+    [
+        ("应延长保温时间。", "缩短保温时间[1]。", False),
+        ("应延长保温时间。", "缩短保温时间以加速生产[1]。", False),
+        ("应延长保温时间以提高质量。", "缩短保温时间[1]。", False),
+        ("降低输出功率。", "提高输出功率[1]。", False),
+        ("应延长保温时间。", "适当拉长保温时间[1]。", True),
+        ("增加采样次数，减少等待时间。", "减少等待时间[1]。", True),
+        ("增加采样次数，减少等待时间。", "减少采样次数[1]。", False),
+        ("提高加热功率，缩短加热时间。", "缩短加热时间[1]。", True),
+    ],
+)
+def test_cited_change_keeps_its_direction_and_object(quote, body, valid):
+    assert file_claims_match(body, {0: "material"}, [quote]) is valid
+
+
+@pytest.mark.parametrize(
+    "body,valid",
+    [
+        ("讲义要求冷却[1]。", False),
+        ("讲义要求冷却[1]。\n参考出处：[2]", False),
+        ("讲义要求冷却[1]。\n[2] 见相关链接。", False),
+        ("讲义要求冷却[1]。网页正文[2]。", False),
+        ("讲义要求冷却[1]。网页正文要求保温[2]。", True),
+        ("要求保温。[2] 要求冷却。[1]", True),
+    ],
+)
+def test_saved_comparison_requires_claims_from_both_sources(body, valid):
+    from study_route.activities.chat_support import file_claim_issues
+
+    levels = {0: "material", 1: "page"}
+    quotes = ["要求冷却。", "要求保温。"]
+    issues = file_claim_issues(body, levels, quotes, comparison="比较讲义与官网")
+    assert (not issues) is valid
+    assert file_claims_match(body, levels, quotes)

@@ -539,6 +539,63 @@ def test_declared_doc_name_requires_public_fixture_and_full_prompt(cards):
     assert _public_topic("不要联网。" + prompt, pages) is None
 
 
+@pytest.mark.parametrize(
+    "cid,defect",
+    [
+        ("F01", None),
+        ("F01", "textbook_only"),
+        ("F01", "web_only_in_footer"),
+        ("F06", None),
+        ("F06", "opposite_direction"),
+    ],
+)
+def test_saved_body_must_support_the_correct_reply_before_preview(root, cards, cid, defect):
+    card, script = cards[cid], SCRIPTS[cid]
+    base = offline_reply(card)
+    _, path, body, operation = script.actions[-1]
+
+    def respond(packet):
+        if (
+            defect
+            and packet.get("stage") == "decide"
+            and len(packet["tool_results"]) == len(script.actions) - 1
+            and not packet.get("tool_feedback")
+        ):
+            refs = citations(packet, script)
+            wrong = (
+                body.replace("逐步拉长", "逐步缩短")
+                if defect == "opposite_direction"
+                else "教材建议数据库连接用连接池复用[1]。"
+            )
+            return tool(
+                "write_file",
+                operation=operation,
+                path=path,
+                content=wrong,
+                citations=refs[:1] if defect == "textbook_only" else refs,
+            )
+        return base(packet)
+
+    with batch(root, card, respond) as (journal, key, run, _):
+        run()
+        turn = facts(journal, key)[0]
+        product, delivery = turn["product"], turn["delivery"]
+        blocked = [a for a in product["actions"] if a["reason"] == "invalid_draft"]
+        assert len(blocked) == int(defect is not None)
+        (effect,) = delivery["effects"]
+        (saved,) = delivery["files"]
+        assert saved["verified"] and saved["target"] == path and saved["version"] == 1
+        assert saved["effect_id"] == effect["effect_id"]
+        assert saved["text"].partition("\n\n参考出处 · 保存于 ")[0] == body
+        assert all(q in saved["text"] for q in script.quotes)
+        assert len(product["decisions"]) <= 1
+        for decision in product["decisions"]:
+            assert decision["matched"] and decision["effect_id"] == saved["effect_id"]
+            assert decision["proposal_digest"] == _sha(saved["text"])
+        assert delivery["answer"] == "文件已保存。\n" + script.text
+        assert verdicts(journal.snapshot())[key].independent == "pass"
+
+
 def test_mixed_draft_repair_uses_bound_numbers_before_one_save(root, cards):
     card, script = cards["F01"], SCRIPTS["F01"]
     base = offline_reply(card)

@@ -211,6 +211,15 @@ def _delete_area(deletion):
     }.get(deletion["kind"], "file")
 
 
+def saved_comparison(prompt: str) -> str:
+    """Describe only the comparison explicitly bound to a saved result."""
+    text = prompt.strip().rstrip("。！! ")
+    intro = _COMPARISON.match(text)
+    if not intro or not _file_request(text):
+        return ""
+    return re.split("[，。]", intro[0], maxsplit=1)[0]
+
+
 def _operation(request):
     return "append" if request["verb"] in {"追加到", "追加至"} else "create"
 

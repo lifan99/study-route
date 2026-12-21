@@ -1292,12 +1292,38 @@ def _draft_claims(text: str) -> Iterable[str]:
     yield from _draft_sentences("\n".join(lines[cursor:]))
 
 
+# Only compare an explicit change of the same object. A single source can
+# recommend increasing one quantity while decreasing another.
+_CHANGE = re.compile(
+    r"(?:(?P<up>增加|增大|提高|调高|提升|扩大|延长|拉长)|减少|减小|降低|调低|缩小|缩短)"
+    r"\s*(?P<subject>[\u4e00-\u9fff]{2,32})"
+)
+
+
+def _changes(text: str) -> set[tuple[str, bool]]:
+    # Keep purpose and result clauses out of the object on either side.
+    clauses = re.split(r"以便?|从而|并且|为了", text)
+    return {(m["subject"], bool(m["up"])) for part in clauses for m in _CHANGE.finditer(part)}
+
+
+def _comparison_content(claim: str) -> bool:
+    """An isolated label or a referral to a source states no comparison fact."""
+    text = claim.strip(" #*：:。.!！？?\t")
+    if not text or text in _TABLE_LABELS:
+        return False
+    return not re.fullmatch(
+        r"(?:详见|参见|见|查阅|参考|相关|链接|文献|来源|出处|原文|资料|网页|正文|引用|\s|[：:、])+",
+        text,
+    )
+
+
 def file_claim_issues(
     body: str,
     levels: dict[int, str],
     quotes: list[str],
     *,
     material_pages: dict[int, int] | None = None,
+    comparison: str = "",
 ) -> list[dict]:
     """Check the numbered body only. Never include draft text in feedback."""
     text = _ORDERED_ITEM.sub("- ", body)
@@ -1305,7 +1331,15 @@ def file_claim_issues(
     numbers = {str(i + 1): i for i in levels}
     excerpts = [q.rstrip("。.!?！？").casefold() for q in quotes]
     quantities = [_quantities(q) for q in quotes]
+    changes = [_changes(q) for q in quotes]
+    mixed = bool(
+        re.search(r"教材|课本|讲义|资料|附件", comparison)
+        and re.search(r"官网|官方文档|官方说明|公开文档|网页|网站", comparison)
+    )
+    covered = set()
 
+    # Count evidence in the body, not the generated bibliography. Keep the
+    # source's own wording as an anchor when one line cites multiple sources.
     def problem(index, line):
         # Only host-known positions may leave a rejected draft. Never echo
         # untrusted marker strings, excerpts, paths, or model-generated IDs.
@@ -1350,6 +1384,10 @@ def file_claim_issues(
             return issue("wrong_source")
         if bool(_NEGATION.search(claim)) != any(_NEGATION.search(quotes[i]) for i in selected):
             return issue("negation_changed")
+        for subject, up in _changes(claim):
+            directions = {d for i in selected for obj, d in changes[i] if obj == subject}
+            if directions == {not up}:
+                return issue("negation_changed")
         if material_pages and selected & material_pages.keys() and _PAGE_NUMBER.search(claim):
             locator = _single_locator(claim)
             if not locator or {material_pages.get(i) for i in selected} != {
@@ -1360,6 +1398,12 @@ def file_claim_issues(
             claim = claim[: locator.start()] + " " + claim[locator.end() :]
         if _quantities(claim) - set().union(*(quantities[i] for i in selected)):
             return issue("unsupported_quantity")
+        if mixed and _comparison_content(claim):
+            kinds = {levels[i] for i in selected}
+            if len(kinds) == 1:
+                covered.update(kinds)
+            else:
+                covered.update(levels[i] for i in selected & actual)
         return None
 
     issues = []
@@ -1368,6 +1412,8 @@ def file_claim_issues(
             issues.append(found)
             if len(issues) == MAX_DRAFT_ISSUES:
                 break
+    if mixed and not issues and not {"material", "page"} <= covered:
+        issues.append(dict(claim=1, reason="missing_source"))
     return issues
 
 

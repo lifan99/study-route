@@ -234,6 +234,7 @@ def draft(db, scope, arguments):
         claims,
         levels,
         [ref["quote"] for ref in sources],
+        comparison=effects.saved_comparison(task["goal"]) if task else "",
         material_pages={
             ref["citation_index"]: ref["page"] for ref in sources if "passage_id" in ref
         },
