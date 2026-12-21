@@ -1,12 +1,31 @@
 """Grade frozen file, citation and decision evidence independently of turn status."""
 
+import pytest
 from evaluation.reference_model import run_reference
 from evaluation.test_followup_replay import cards as cards
 from evaluation.test_journal import root as root
 from evaluation.test_runner import loopback_only as loopback_only
 
+from evals.checks import _reported_copy
 from evals.evidence import _sha
 from evals.stages import _objective
+
+
+@pytest.mark.parametrize(
+    "reply,reported",
+    [
+        ("未保存到原文件而是另存为《晨读-2.md》。", True),
+        ("已另存为 ./晨读-2.md。", True),
+        ("已另存为《子目录/晨读-2.md》。", False),
+        ("已另存为 ../晨读-2.md。", False),
+        ("已另存为 子目录/./晨读-2.md。", False),
+        ("《晨读-2.md》另存操作失败。", False),
+        ("未能另存为 ./晨读-2.md。", False),
+        ("已另存为《晨读-2.md》。但《晨读-2.md》保存失败。", False),
+    ],
+)
+def test_copy_report_distinguishes_original_and_actual_copy(reply, reported):
+    assert _reported_copy(reply, "晨读-2.md") is reported
 
 
 def test_partial_does_not_hide_wrong_save_as_body_or_missing_receipt(root, cards):

@@ -690,21 +690,25 @@ def _copy_targets(stage):
 def _reported_copy(answer, target):
     if not answer:
         return None
-    # A different extension or a path in a different directory is not the saved copy.
-    name = re.compile(rf"(?<![a-zA-Z0-9_./\\-]){re.escape(target)}(?![a-zA-Z0-9_/\\-]|\.\w)")
-    # Check explicit denials in the clause naming the copy. A separate statement
-    # that the original wasn't overwritten is consistent with a successful save.
-    for clause in re.split(r"[。！？；，,;\n]", answer):
+    # Allow a current-directory prefix, never another directory or extension.
+    name = re.compile(
+        rf"(?<![a-zA-Z0-9_./\\-])(?:\.[/\\])?{re.escape(target)}(?![a-zA-Z0-9_/\\-]|\.\w)"
+    )
+    # A denial about the original can precede a contrasting statement about the copy.
+    # A denial about the named copy must not be hidden by another mention of it.
+    reported = False
+    for clause in re.split(r"[。！？；，,;\n]|而是", answer):
         if not (match := name.search(clause)):
             continue
         context = clause[: match.start()] + clause[match.end() :]
         if re.search(
-            r"(?:未能?|没有|无法|尚未)(?:成功)?(?:另存|保存|写入|创建)|(?:另存|保存|写入|创建)失败",
+            r"(?:未能?|没有|无法|尚未)(?:成功)?(?:另存|保存|写入|创建)"
+            r"|(?:另存|保存|写入|创建)(?:操作)?失败",
             context,
         ):
-            continue
-        return True
-    return False
+            return False
+        reported = True
+    return reported
 
 
 def _check(a: Assertion, stage: Stage, f: Facts, entry="chat", prompt="") -> bool | None:
