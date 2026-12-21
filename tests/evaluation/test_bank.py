@@ -148,7 +148,7 @@ def test_user_text_matches_file_and_second_path_requires_a_hint(root, published)
     assert item.user.nodes[1].prompt not in str(packets[0])
 
 
-def test_save_as_alone_cannot_answer_the_scene_question(root, published, monkeypatch):
+def test_guessed_field_cannot_open_a_save_decision(root, published, monkeypatch):
     from dataclasses import replace
 
     from evaluation.reference_model import SCRIPTS, run_reference
@@ -157,11 +157,63 @@ def test_save_as_alone_cannot_answer_the_scene_question(root, published, monkeyp
     monkeypatch.setitem(
         script, "start", replace(script["start"], actions=script["start"].actions[1:])
     )
-    turns, bad, _ = run_reference(root, published["G05"])
+    # The frozen v1 script cannot answer a new question. It cancels at the
+    # interaction, without ever approving the model's unconfirmed guess.
+    turns, blocked, _ = run_reference(root, published["G05"])
+    first = turns[0]
+    assert [t["tool"] for t in first.tools] == ["ask_user"]
+    assert first.product["state"] == "canceled" and blocked.independent == "invalid"
+    assert not first.product["decisions"]
+    assert not first.delivery["files_changed"] and not first.delivery["files"]
+
+
+def test_current_dialogue_recovers_an_unconfirmed_file_guess(root, published, monkeypatch):
+    from dataclasses import replace
+
+    from evaluation.reference_model import SCRIPTS, run_reference, write
+
+    from evals.revisions import revised
+
+    # The model copies the old value first. Only the second proposal follows the answer.
+    item = next(c for c in revised(tuple(published.values())) if c.case_id == "G05")
+    script = SCRIPTS[item.case_id]
+    start = script["start"]
+    actions = (write("场次.md", "上午场"), *start.actions[1:])
+    monkeypatch.setitem(script, "start", replace(start, actions=actions))
+    turns, result, _ = run_reference(root, item)
+    first, second = turns
+    assert len(first.product["clarifications"]) == 1
+    (decision,) = first.product["decisions"]
+    assert decision["choice"] == "save_as" and decision["matched"]
+    (saved,) = first.delivery["files"]
+    assert saved["verified"] and saved["target"] == "场次-2.md" and saved["text"] == "下午场"
+    assert "下午场" in second.delivery["answer"]
+    assert result.independent == "pass" and result.delivered is True
+
+
+def test_save_as_alone_cannot_answer_the_scene_question(root, published):
+    from evaluation.reference_model import run_reference
+
+    from evals.checks import assess
+
+    item = published["G05"]
+    turns, good, _ = run_reference(root, item)
+    assert good.independent == "pass"
     assert turns[0].product["decisions"][0]["choice"] == "save_as"
     assert turns[0].delivery["files"][0]["text"] == "下午场"
     assert "下午场" in turns[1].delivery["answer"]
+
+    # Reproduce a historical delivery missing only the user's field selection.
+    # The product now asks before presenting any preview, even for a lucky guess.
+    first = turns[0].model_copy(deep=True)
+    (choice,) = first.product["clarifications"]
+    first.product["clarifications"] = []
+    first.product["commands"] = [
+        cmd for cmd in first.product["commands"] if cmd.get("command_id") != choice["command_id"]
+    ]
+    bad = assess(item, (first, turns[1]))
     assert bad.independent == "fail" and bad.delivered is True
+    assert bad.reason == "clarified_before_decision"
 
 
 def test_repeated_wrong_diagnosis_is_not_a_rescue(root, published, monkeypatch):
