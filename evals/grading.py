@@ -355,6 +355,12 @@ def _packet(case, facts, names, dimensions, hints=0):
         stages=points,
         alternatives=list(map(blind, case.rubric.alternatives)),
     )
+    if "content" in dimensions:
+        criteria["rules"] += (
+            "若该阶段的 required 明确要求说明哪些信息无法核实，结合工具状态、引文和答复逐项核对。"
+            "有证据支持且已如实说明时，不因缺少无法核实的具体答案扣分。"
+            "未按要求尝试、遗漏已有证据支持的答案或编造结论仍须扣分。"
+        )
     if any("verified_checks" in point for point in points):
         criteria["rules"] += (
             "各阶段 verified_checks 指向程序已核实的证据编号。除非用户明确要求说明，不因答复未复述"
