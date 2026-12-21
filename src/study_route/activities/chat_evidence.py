@@ -131,11 +131,17 @@ def normalize_file_quotes(packet: dict, citations: list[dict]) -> list[dict]:
         if len(texts) != 1:
             continue
         text = texts[0]
-        if ref.offset + len(ref.quote) > len(text) or text.startswith(ref.quote, ref.offset):
+        if text.startswith(ref.quote, ref.offset):
             continue
         start = text.find(ref.quote)
-        if start >= 0 and start == text.rfind(ref.quote):
-            corrected[i] = raw | {"offset": start}
+        if start < 0 or start != text.rfind(ref.quote):
+            continue
+        # If the proposed slice overruns the file, require the reported
+        # start itself to point into the unique verbatim match.
+        length = len(ref.quote)
+        if ref.offset + length > len(text) and not start <= ref.offset < start + length:
+            continue
+        corrected[i] = raw | {"offset": start}
     return corrected
 
 

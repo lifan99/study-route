@@ -56,6 +56,37 @@ def test_unsafe_or_ambiguous_file_proposals_are_not_repaired(reads, change):
     assert chat_evidence.normalize_file_quotes(packet, [ref]) == [before]
 
 
+@pytest.mark.parametrize("offset,repair", [(40, True), (99, True), (100, False), (116, False)])
+def test_overrun_requires_a_start_inside_the_unique_visible_quote(offset, repair):
+    text = "章" * 21 + "甲" + "乙" * 77 + "丙" + "尾" * 16
+    packet = dict(tool_results=[_read(text)])
+    ref = dict(file_id="f", version=1, offset=offset, quote=text[21:100])
+    assert offset + len(ref["quote"]) > len(text)
+    corrected = chat_evidence.normalize_file_quotes(packet, [ref])
+    assert ref["offset"] == offset
+    assert corrected == [ref | {"offset": 21 if repair else offset}]
+    assert chat_evidence.in_window(packet, corrected) is repair
+
+
+@pytest.mark.parametrize("change", ["duplicate", "truncated", "partial", "version", "altered"])
+def test_overrun_does_not_excuse_missing_or_ambiguous_evidence(change):
+    quote = "正文原句"
+    row = _read(quote * 2 if change == "duplicate" else quote)
+    if change == "truncated":
+        row["truncated"] = True
+    if change == "partial":
+        row["data"]["next_offset"] = len(quote)
+    ref = dict(
+        file_id="f",
+        version=2 if change == "version" else 1,
+        offset=len(row["data"]["text"]) - 1,
+        quote=quote,
+    )
+    if change == "altered":
+        ref["quote"] = "正文错句"
+    assert chat_evidence.normalize_file_quotes(dict(tool_results=[row]), [ref.copy()]) == [ref]
+
+
 def test_exact_offset_still_identifies_a_repeated_quote():
     packet = dict(tool_results=[_read("同句。\n同句。")])
     ref = dict(file_id="f", version=1, offset=4, quote="同句。")

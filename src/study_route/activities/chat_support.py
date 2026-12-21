@@ -554,7 +554,7 @@ def presence_query(question: str) -> re.Match | None:
     )
 
 
-_RETRACTION = re.compile("作废|勘误|有误|错误|更正|修正为|并非|不是|反例|不为|无效|已撤回")
+_RETRACTION = re.compile("作废|废止|勘误|有误|错误|更正|修正为|并非|不是|反例|不为|无效|已撤回")
 
 
 def _unique_definition(text: str, symbol: str, value: str) -> bool:
@@ -824,6 +824,18 @@ def _glossary_request(clauses: list[str], title: str, path: str, body: str) -> b
         r"核对|核查|一下|有的话|有|遗漏|漏掉|漏|缺少|少了|吗|什么|就|告诉我|点出|符号名?|并引讲义原文",
         "",
         rest,
+    )
+
+
+def comparison_heading(text: str, body: str) -> bool:
+    """Only set aside a heading anchored to a named section in the complete notes."""
+    title = re.fullmatch(
+        r"(\w+?)[ \t]*(?:(?:课后|扩展|拓展|复习)?(?:练习|习题))?[。.]?", text.strip()
+    )
+    if not title:
+        return False
+    return bool(
+        re.search(r"(?m)^#+[ \t]+(?:[0-9]+[ \t]+)?" + re.escape(title[1]) + r"[ \t]*$", body)
     )
 
 

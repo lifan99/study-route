@@ -65,6 +65,7 @@ from .chat_support import (
     cited_page_reply,
     claims_absence,
     claims_file_content,
+    comparison_heading,
     comparison_location,
     comparison_prompt,
     conflicts_with_scope,
@@ -949,6 +950,32 @@ def _reviewed_passages(db, owner, source, page, shown) -> dict[str, str]:
     return contents
 
 
+def _comparison_proof(packet, materials, file, claims, core, supported):
+    """Find one complete passage that proves the comparison without any side notes."""
+    matches = []
+    body = (file or {}).get("body") or ""
+    for source in materials:
+        refs = {source["citation_index"]}
+        if file:
+            refs.add(file["citation_index"])
+        direct = [i for i in sorted(core) if set(supported[i]) <= refs]
+        if len(direct) < 2 or {n for i in direct for n in supported[i]} != refs:
+            continue
+        # Never discard substantive evidence, even when the model says it is
+        # only context. All visible passages still enter the contradiction check.
+        if any(
+            not comparison_heading(other["quote"], body)
+            for other in materials
+            if other is not source
+        ):
+            continue
+        basis = "\n".join(claims[i] for i in direct)
+        result = literal_comparison(packet["current"], source, file, basis, packet["passages"])
+        if result:
+            matches.append((result, refs))
+    return matches[0] if len(matches) == 1 else None
+
+
 def _same_comparison(packet, path):
     # Previous quotes are pooled. Never use a different passage to settle
     # a follow-up; only a page clarification can intervene after the file.
@@ -1401,14 +1428,19 @@ def _finish(
         and "partial" in review.model_fields_set
         and not review.partial
         and not (draft["partial"] or receipt or unread or web_gap or public_hits)
-        and len(checked.sources) == 1
+        and len({(s["material_id"], s["version"]) for s in checked.sources}) == 1
         and len(checked.file_sources) <= 1
         and not checked.external_sources
-        and (checked.file_sources or supplied_notes(reviewed["current"]))
+        and (
+            checked.file_sources
+            or (len(checked.sources) == 1 and supplied_notes(reviewed["current"]))
+        )
         and len(set(review.answer_basis)) >= 2
         and not any(check.verdict == "contradicted" for check in review.checks)
-        and originals.get(checked.sources[0]["passage_id"], "").strip()
-        == checked.sources[0]["quote"].strip()
+        and all(
+            originals.get(s["passage_id"], "").strip() == s["quote"].strip()
+            for s in checked.sources
+        )
     )
     comparative = False
     if scoped or direct_comparison or literal_candidate:
@@ -1451,13 +1483,10 @@ def _finish(
                 and (core := set(review.answer_basis)) <= supported.keys()
                 and {n for i in core for n in supported[i]} == set(levels)
             ):
-                basis = "\n".join(claims[i] for i in sorted(core))
-                file = comparison[1] if checked.file_sources else None
-                result = literal_comparison(
-                    reviewed["current"], comparison[0], file, basis, reviewed["passages"]
-                )
-                if result:
-                    return deliver(result, set(levels))
+                file = comparison[-1] if checked.file_sources else None
+                proof = _comparison_proof(reviewed, checked.sources, file, claims, core, supported)
+                if proof:
+                    return deliver(*proof)
             passage = next(
                 (
                     p["text"]

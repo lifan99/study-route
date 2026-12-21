@@ -436,7 +436,17 @@ def test_followup_identifies_file_by_version_not_citation_count(tmp_path, case):
 
 @pytest.mark.parametrize(
     "case",
-    ["both", "legend", "incomplete", "wrong", "conflict", "broader", "partial", "extra"],
+    [
+        "both",
+        "legend",
+        "misplaced",
+        "incomplete",
+        "wrong",
+        "conflict",
+        "broader",
+        "partial",
+        "extra",
+    ],
 )
 def test_compare_quoted_legend_with_complete_notes(tmp_path, case):
     expr = "P = U * I"
@@ -480,7 +490,7 @@ def test_compare_quoted_legend_with_complete_notes(tmp_path, case):
                 dict(
                     file_id=fid,
                     version=1,
-                    offset=notes.index(expr),
+                    offset=notes.index(legend) if case == "misplaced" else notes.index(expr),
                     quote=notes[notes.index(expr) :].split("。")[0],
                 ),
             ],
@@ -510,7 +520,10 @@ def test_compare_quoted_legend_with_complete_notes(tmp_path, case):
         result = output(client, run)
         assert script.stages == ["decide", "decide", "decide", "verify"]
         assert "省略了公式名称" not in result["text"] and "未修改" not in result["text"]
-        if case in {"both", "legend"}:
+        if case == "misplaced":
+            assert script.packets[-1]["citations"][1]["offset"] == notes.index(expr)
+            assert result["file_sources"][0]["offset"] == notes.index(expr)
+        if case in {"both", "legend", "misplaced"}:
             assert not state.get("reason"), result
             assert expr in result["text"] and legend.rstrip("。") in result["text"]
             assert "引文" in result["text"] and "没有遗漏" in result["text"]
@@ -519,3 +532,105 @@ def test_compare_quoted_legend_with_complete_notes(tmp_path, case):
         else:
             assert state.get("reason"), result
             assert "没有遗漏" not in result["text"]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "aside",
+        "reversed",
+        "heading",
+        "correction",
+        "withdrawn",
+        "qualification",
+        "unmatched",
+        "operand",
+        "depends",
+        "other",
+    ],
+)
+def test_comparison_needs_a_self_contained_pair_of_originals(tmp_path, mode):
+    from contextlib import closing
+
+    from test_materials import pdf_bytes
+
+    from study_route.db import connect
+    from study_route.materials import editions
+
+    expr = "P = U * I"
+    legend = "P 是功率，U 是电压，I 是电流。"
+    source = f"功率公式为 {expr}。{legend}"
+    extra = {
+        "heading": "电学",
+        "correction": "勘误，之前的定义已经作废。",
+        "withdrawn": "本讲义中的功率公式已废止。",
+        "qualification": "本式仅限恒定电流条件下使用。",
+        "unmatched": "磁学扩展练习。",
+        "operand": "I 是电阻。",
+    }.get(mode, "电学扩展练习。")
+    notes = f"# 电学\n{expr}\n{legend}\n"
+    url, lid, doc = _notice(tmp_path, source, first=extra)
+    other = doc
+    if mode == "other":
+        with closing(connect(tmp_path)) as db, db:
+            other = editions.put(db, tmp_path, lid, "补充讲义.pdf", pdf_bytes(extra))
+    with chat_client(tmp_path, url) as client:
+        fid = (
+            upload(client, url.split("/")[-1], "电学.md", notes.encode())
+            .raise_for_status()
+            .json()["file_id"]
+        )
+
+    def respond(packet):
+        count = len(packet["tool_results"])
+        if count == 0:
+            return call("extra", "read_material_page", material_id=other.material_id, page=1)
+        if count == 1:
+            return call("source", "read_material_page", material_id=doc.material_id, page=2)
+        if count == 2:
+            return call("file", "read_file", file_id=fid, version=1)
+        refs = [dict(passage_id=p["id"], quote=p["text"]) for p in packet["passages"]]
+        assert [r["quote"] for r in refs] == [extra, source]
+        if mode != "reversed":
+            refs.reverse()
+        return dict(
+            text="公式一致。符号说明没有遗漏。另页还有一道练习。",
+            citations=[
+                dict(file_id=fid, version=1, offset=notes.index(expr), quote=expr + "\n" + legend),
+                *refs,
+            ],
+        )
+
+    def verify(packet):
+        pair = [0, 2 if mode == "reversed" else 1]
+        return dict(
+            answers_question=True,
+            partial=False,
+            answer_basis=[0, 1, 2],
+            checks=[
+                dict(claim=0, verdict="supported", sources=pair),
+                dict(
+                    claim=1,
+                    verdict="supported",
+                    sources=[0, 1, 2] if mode == "depends" else pair,
+                    requires_full_scope=True,
+                ),
+                dict(claim=2, verdict="supported", sources=[1, 2], requires_full_scope=True),
+            ],
+        )
+
+    script = NativeResponder(respond, verify=verify)
+    question = "核对电学.md 的公式和符号说明，跟讲义比有遗漏吗？给个出处。"
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("compare", question))
+        state = observed(client, run, "completed")
+        result = output(client, run)
+        assert script.stages[-1] == "verify"
+        if mode in {"aside", "reversed", "heading"}:
+            assert not state.get("reason"), result
+            assert expr in result["text"] and "I 是电流" in result["text"]
+            assert "练习" not in result["text"] and "没有遗漏" in result["text"]
+            assert [s["page"] for s in result["sources"]] == [2]
+            assert [f["file_id"] for f in result["file_sources"]] == [fid]
+        else:
+            assert state.get("reason") and "没有遗漏" not in result["text"], result
