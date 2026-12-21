@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { editionUrl, message, post, request, unitViewUrl } from '../api/client';
 import type { Citation, Material } from '../api/client';
-import { rememberPaper, rememberSelection } from './activitySession';
+import { rememberPaper, rememberSelection, useActivityView } from './activitySession';
 import { DeliveryMark, Sources } from './Feedback';
 import { useVisibleReceipt } from './useVisibleReceipt';
 
@@ -154,6 +154,9 @@ export function LearningPaths({
   newPath?: boolean;
   onStudy: (s: StudySelection, v?: 'study' | 'practice') => void;
 }) {
+  const address = window.location.hash;
+  const view = useActivityView(address);
+  const stillHere = (signal: AbortSignal) => !signal.aborted && window.location.hash === address;
   const [paths, setPaths] = useState<{ id: string; name: string }[]>([]);
   const [path, setPath] = useState<Path | null>(null);
   const [queue, setQueue] = useState<Queue | null>(null);
@@ -267,7 +270,8 @@ export function LearningPaths({
     setEditing(false);
     await reload();
   }
-  function showLesson(id: string, data: Lesson) {
+  function showLesson(id: string, data: Lesson, signal: AbortSignal) {
+    if (!stillHere(signal)) return;
     if (path)
       rememberSelection(projectId, {
         pathId: path.id,
@@ -278,13 +282,15 @@ export function LearningPaths({
     setLesson({ objective: id, data });
   }
   async function teach(id: string) {
+    const signal = view.current;
     const data = await post<Lesson>(endpoint + '/lessons', {
       path_id: path?.id,
       objective_id: id,
       material_ids: selected,
     });
+    if (!stillHere(signal)) return;
     await post(endpoint + '/lessons/' + data.id + '/display', { delivery: 'uncertain' });
-    showLesson(id, data);
+    showLesson(id, data, signal);
   }
   function study(id: string) {
     if (path)
@@ -306,9 +312,11 @@ export function LearningPaths({
       sessionId: item.session_id || (lesson?.objective === id ? lesson.data.session_id : undefined),
     };
     if (item.question_id || item.reason === 'review') {
+      const signal = view.current;
       const papers = await request<
         { id: string; objective_id: string; questions: { question_id: string }[] }[]
       >(endpoint + '/quizzes');
+      if (!stillHere(signal)) return;
       const paper = papers.find(
         (p) =>
           p.objective_id === id &&
@@ -559,11 +567,12 @@ export function LearningPaths({
                             disabled={busy}
                             onClick={() =>
                               void run(async () => {
+                                const signal = view.current;
                                 const data = await post<Lesson>(
                                   endpoint + '/lessons/' + p.last_lesson_id + '/reopen',
                                   {},
                                 );
-                                showLesson(id, data);
+                                showLesson(id, data, signal);
                               })
                             }
                           >

@@ -331,3 +331,72 @@ for (const action of ['按选段练习', '本章检查题']) {
     });
   }
 }
+
+for (const reason of ['review', 'answer_pending', 'teach', 'reopen'] as const) {
+  for (const leave of [false, true]) {
+    test('路径下一项 · ' + reason + (leave ? ' · 离开后保留当前选择' : ' · 留在原页'), async ({page}) => {
+      await fixture(page);
+      const seen = barrier(), hold = barrier();
+      const path = {id:'path', name:'复习路径', modules:[{name:'模块', objectives:[{
+        objective_id:'goal', kind:'concept', prerequisites:[], required_visual_tasks:[],
+      }]}], progress:{goal:{last_lesson_id:'lesson', evidence_ids:[]}}};
+      const pending = reason === 'answer_pending';
+      const lesson = reason === 'teach' || reason === 'reopen';
+      const next = reason === 'reopen' ? null : {reason, objective_id:'goal', ...(pending && {question_id:'q', session_id:'session'})};
+      const paper = {id:'paper', objective_id:'goal', material_ids:[], questions:[
+        {question_id:'q', objective_id:'goal', question_type:'choice', prompt:'练习问题', options:{A:'甲', B:'乙'}},
+      ]};
+      const route = '/api/projects/a/' + (reason === 'reopen' ? 'lessons/lesson/reopen' : lesson ? 'lessons' : 'quizzes');
+      await page.route('**/b/chats', r => r.fulfill({json:{sessions:[{session_id:'b',title:'乙的对话'}],before:null}}));
+      await page.route('**/a/paths', r => r.fulfill({json:{active_path_id:'path',paths:[path]}}));
+      await page.route('**/a/paths/path', r => r.fulfill({json:path}));
+      await page.route('**/a/paths/path/queue', r => r.fulfill({json:{next, reviews:[]}}));
+      await page.route('**/a/objectives', r => r.fulfill({json:[{id:'goal', goal:'阅读'}]}));
+      await page.route('**/a/lessons/lesson/display', r => r.fulfill({json:{}}));
+      await page.route('**/a/practice/mistakes', r => r.fulfill({json:[]}));
+      await page.route('**/a/quizzes', r => r.fulfill({json:[paper]}));
+      await page.route(route, async r => {
+        seen.release();
+        await hold.ready;
+        await r.fulfill({json:lesson
+          ? {id:'lesson', session_id:'lesson-session', text:'讲解正文', coverage:'full', sources:[]}
+          : [paper]});
+      }, {times:1});
+      await page.goto('/#/projects/a/path');
+      const label = {review:'到期复习 · 阅读', answer_pending:'继续待答题 · 阅读',
+        teach:'先听讲 · 阅读', reopen:'重开上次讲解'}[reason];
+      await page.getByRole('button', {name:label, exact:true}).click();
+      await seen.ready;
+      const received = page.waitForResponse(route);
+      const selection = () => page.evaluate(() => ({
+        hash:location.hash, selection:sessionStorage.getItem('studyroute.selection.a'),
+        paper:sessionStorage.getItem('studyroute.quiz.open./api/projects/a'),
+        question:sessionStorage.getItem('studyroute.quiz.question./api/projects/a'),
+      }));
+      try {
+        if (leave) {
+          await page.locator('.workspace-switch').click();
+          await page.getByRole('menuitem', {name:'乙区', exact:true}).click();
+          await expect(page).toHaveURL(/projects\/b\/chat\?session=b$/);
+        }
+        await page.evaluate(() => {
+          sessionStorage.setItem('studyroute.quiz.open./api/projects/a','other');
+          sessionStorage.setItem('studyroute.quiz.question./api/projects/a','other-q');
+        });
+      } finally {
+        hold.release();
+      }
+      await (await received).finished();
+      if (leave) {
+        await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+        expect(await selection()).toEqual({hash:'#/projects/b/chat?session=b', selection:null, paper:'other', question:'other-q'});
+      } else if (lesson) {
+        await expect(page.getByText('讲解正文')).toBeVisible();
+        expect(JSON.parse((await selection()).selection!)).toMatchObject({pathId:'path', sessionId:'lesson-session'});
+      } else {
+        await expect(page.getByLabel('已保存题组')).toHaveValue('paper');
+        expect(await selection()).toMatchObject({hash:'#/projects/a/practice', paper:'paper', question:pending?'q':null});
+      }
+    });
+  }
+}
