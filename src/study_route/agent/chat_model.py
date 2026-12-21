@@ -215,6 +215,18 @@ def _draft_repair(feedback, *, insertion: bool) -> str:
     return instructions
 
 
+def _library_version_guidance(facts: dict) -> str:
+    """Only a library passage carries the paired locator supplied by ChatGateway.read."""
+    if not any(p.get("material_id") and p.get("version") for p in facts.get("passages", ())):
+        return ""
+    return (
+        "passages 中同一段同时带有 material_id 和 version 时，这两个字段可证明"
+        "该段来自本轮资料库锁定时这份资料的当前有效版本。用户问这份资料的最新依据时，"
+        "可据此核实版本，具体事实仍须由原文支持。不得按版本标识排序，"
+        "不能据此断言全局最新或推断锁定后的变更。"
+    )
+
+
 @dataclass(frozen=True, kw_only=True)
 class ChatModelGateway(ModelGateway):
     """Pin the multi-stage chat protocol separately from the single-answer acceptance protocol."""
@@ -285,7 +297,7 @@ class ChatModelGateway(ModelGateway):
             return {"state": "waiting_model"}
 
         features = NATIVE_COMPATIBILITY.get(key, ())
-        instructions = _NATIVE_INSTRUCTIONS
+        instructions = _NATIVE_INSTRUCTIONS + _library_version_guidance(packet["facts"])
         repair = ""
         if packet.get("completion"):
             instructions += (
@@ -501,6 +513,7 @@ class ChatModelGateway(ModelGateway):
             "同一句话可能来自不同来源，每个断言按实际来源和证据等级独立核验。"
             "引用按 citations 数组从零开始编号，核验期间不改变顺序或编号。"
         )
+        instructions += _library_version_guidance(packet)
         if "citation_kinds" in packet:
             instructions += (
                 "citation_kinds 与 citations 一一对应。page 代表已读网页正文，summary 只代表搜索摘要。"

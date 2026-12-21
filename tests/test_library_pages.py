@@ -96,6 +96,106 @@ def test_unavailable_page_can_recover_with_authorized_directory_id(tmp_path):
     assert "material_page_unavailable" not in first + resolved
 
 
+@pytest.mark.parametrize("replace_after_search", [False, True])
+def test_pinned_library_version_in_decision_and_review(tmp_path, replace_after_search):
+    from native_chat import from_passage
+
+    pid, lid, _ = setup_library(tmp_path)
+    url = f"/api/projects/{pid}"
+    name = "试验规程.pdf"
+    with closing(connect(tmp_path)) as db, db:
+        old = editions.put(db, tmp_path, lid, name, pdf_bytes("盐水静置 12 分钟。"))
+        current = editions.put(db, tmp_path, lid, name, pdf_bytes("盐水静置 18 分钟。"))
+    assert old.material_id == current.material_id and old.version != current.version
+
+    def respond(packet):
+        if not packet["tool_results"]:
+            return call("rest", "search_materials", query="盐水")
+        if replace_after_search:
+            with closing(connect(tmp_path)) as db, db:
+                later = editions.put(db, tmp_path, lid, name, pdf_bytes("盐水静置 25 分钟。"))
+            assert later.material_id == current.material_id and later.version != current.version
+        return from_passage(packet)
+
+    script = NativeResponder(respond)
+    with chat_client(tmp_path, url, script=script) as client:
+        prompt = "试验规程换版后，盐水要静置几分钟？给我看最新依据。"
+        run = submit_activity(client, url, spec("edition", prompt))
+        if replace_after_search:
+            result = observed(client, run, "failed")
+            assert result["reason"] == "scope_changed"
+            assert "18 分钟" not in str(result) and not result.get("sources")
+            assert script.stages == ["decide", "decide"]
+            return
+        result = observed(client, run, "completed")
+        out = output(client, run)
+        assert not result.get("reason") and out["text"] == "盐水静置 18 分钟。"
+        (source,) = out["sources"]
+        assert (source["material_id"], source["version"]) == (current.material_id, current.version)
+        path = url + f"/materials/{current.material_id}/versions/{current.version}/units/1/view"
+        params = dict(turn_id=run.rsplit("/", 1)[1], passage_id=source["passage_id"])
+        assert "盐水静置 18 分钟。" in client.get(path, params=params).raise_for_status().text
+
+    assert script.stages == ["decide", "decide", "verify"]
+    for packet in script.packets[1:]:
+        (hit,) = packet["passages"]
+        assert (hit["material_id"], hit["version"], hit["page"]) == (
+            current.material_id,
+            current.version,
+            1,
+        )
+        assert hit["text"] == source["quote"]
+    first, decision, review = [req["messages"][0]["content"] for req in script.requests]
+    assert "资料库锁定时" not in first
+    for instruction in (decision, review):
+        assert "本轮资料库锁定时" in instruction
+        assert "不得按版本标识排序" in instruction
+        assert "全局最新" in instruction and "锁定后" in instruction
+        assert "事实仍须由原文支持" in instruction
+
+
+def test_explicit_project_passage_does_not_imply_library_currency(tmp_path):
+    from native_chat import from_passage
+    from test_agent_loop import search
+    from test_chat_tool_planning import setup
+
+    pid, doc, _ = setup(tmp_path, "单链表的节点包含指针。")
+    url = f"/api/projects/{pid}"
+
+    def respond(packet):
+        if not packet["tool_results"]:
+            return call("read", "search_materials", query="单链表")
+        return from_passage(packet)
+
+    script = NativeResponder(respond)
+    with chat_client(tmp_path, url, [doc["id"]], script=script) as client:
+        run = submit_activity(client, url, search(doc))
+        observed(client, run, "completed")
+        assert output(client, run)["sources"][0]["version"] == doc["version"]
+    assert script.stages == ["decide", "decide", "verify"]
+    assert all("资料库锁定时" not in r["messages"][0]["content"] for r in script.requests)
+
+
+def test_file_and_web_versions_do_not_identify_a_library_edition():
+    from test_chat_tool_planning import scripted_model
+
+    script = NativeResponder(lambda _: dict(text="ok", citations=[]))
+    model = scripted_model(script)
+    packet = dict(
+        tool_protocol=4,
+        passages=[dict(id="a", material_id="one"), dict(id="b", version="two")],
+        tool_results=[
+            dict(data=dict(kind="file", file_id="note", version=1)),
+            dict(data=dict(kind="page", id="web", version="page-edition")),
+        ],
+    )
+    options = dict(max_tokens=1024, before_send=lambda: None, on_usage=lambda _: None)
+    model.decide(dict(facts=packet), **options)
+    model.stage("verify", packet | dict(claims=["ok"]), **options)
+    assert script.stages == ["decide", "verify"]
+    assert all("资料库锁定时" not in r["messages"][0]["content"] for r in script.requests)
+
+
 def _notice(root, last="请提前到场。", *, first="禁止携带酒精。"):
     from study_route.app import create_app
     from study_route.source_library import catalog, selection
