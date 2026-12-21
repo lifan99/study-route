@@ -640,6 +640,8 @@ def test_comparison_needs_a_self_contained_pair_of_originals(tmp_path, mode):
     "mode",
     [
         "separate",
+        "adjacent_reads",
+        "gapped_reads",
         "reversed",
         "partial",
         "counter",
@@ -665,6 +667,8 @@ def test_compare_fragments_from_the_same_two_originals(tmp_path, mode):
             .raise_for_status()
             .json()["file_id"]
         )
+    split = mode in {"adjacent_reads", "gapped_reads"}
+    exact_offsets = split or mode == "incomplete"
     reverse = mode == "reversed"
     follow = "上轮引文出自第几页？请给出原句。"
 
@@ -683,22 +687,26 @@ def test_compare_fragments_from_the_same_two_originals(tmp_path, mode):
                 "read_file",
                 file_id=fid,
                 version=1,
-                limit=len(notes) - int(mode == "incomplete"),
+                limit=notes.index(line) - int(mode == "gapped_reads")
+                if split
+                else len(notes) - int(mode == "incomplete"),
             )
+        if step == 2 and split:
+            return call("tail", "read_file", file_id=fid, version=1, offset=notes.index(line))
         page = packet["passages"][0]["id"]
         refs = [
             dict(passage_id=page, quote=formula),
             dict(
                 file_id=fid,
                 version=1,
-                offset=notes.index(expr) if mode == "incomplete" else 0,
+                offset=notes.index(expr) if exact_offsets else 0,
                 quote=expr,
             ),
             dict(passage_id=page, quote="I 是电流" if mode == "wrong_entry" else entry),
             dict(
                 file_id=fid,
                 version=1,
-                offset=notes.index(line) if mode == "incomplete" else 0,
+                offset=notes.index(line) if exact_offsets else 0,
                 quote=line,
             ),
         ]
@@ -730,16 +738,18 @@ def test_compare_fragments_from_the_same_two_originals(tmp_path, mode):
         run = submit(client, url, spec("compare", question))
         state = observed(client, run, "completed")
         result = output(client, run)
-        assert script.stages == ["decide", "decide", "decide", "verify"]
-        if mode in {"separate", "reversed"}:
+        assert script.stages == ["decide"] * (4 if split else 3) + ["verify"]
+        if mode in {"separate", "adjacent_reads", "reversed"}:
             assert not state.get("reason"), result
             assert expr in result["text"] and entry in result["text"]
             assert "其他地方" not in result["text"]
             (page,) = result["sources"]
-            (file,) = result["file_sources"]
             assert page["page"] == 2 and page["quote"] == formula + legend
-            assert file["quote"] == expr + "\n" + line
-            assert file["offset"] == notes.index(expr)
+            expected = [expr, line] if split else [expr + "\n" + line]
+            assert [
+                (f["file_id"], f["version"], f["offset"], f["quote"])
+                for f in result["file_sources"]
+            ] == [(fid, 1, notes.index(quote), quote) for quote in expected]
             again = submit(client, url, spec("ask-page", follow))
             assert not observed(client, again, "completed").get("reason")
             answer = output(client, again)

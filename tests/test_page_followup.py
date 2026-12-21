@@ -105,21 +105,37 @@ def test_page_followup_uses_published_location(tmp_path, prompt, quote, page):
         assert QUOTE in opened.text
 
 
-@pytest.mark.parametrize("case", ["file_first", "page_first", "different", "revoked_file"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "file_first",
+        "page_first",
+        "different",
+        "revoked_file",
+        "split",
+        "two_files",
+        "replaced_split",
+    ],
+)
 def test_page_followup_after_comparing_one_file_with_one_page(tmp_path, case):
     from test_workspace_files import seed, set_access
 
     full = QUOTE + OTHER
     url, _, doc = _notice(tmp_path, full + "请出示证件。")
     pid = url.rsplit("/", 1)[1]
+    split = case in {"split", "two_files", "replaced_split"}
     note = "早点到场。"
-    fid = seed(tmp_path, pid, "笔记.md", note)
+    body = note + "\n请带门票。" if split else note
+    fid = seed(tmp_path, pid, "笔记.md", body)
+    second_id = seed(tmp_path, pid, "其他.md", body) if case == "two_files" else fid
     prompt = "请对照笔记和通知核对到场要求。"
 
     def respond(packet):
         first = packet["prompt"] == prompt
         if first and not packet["tool_results"]:
             return call("notes", "read_file", file_id=fid, version=1)
+        if first and case == "two_files" and len(packet["tool_results"]) == 1:
+            return call("other", "read_file", file_id=second_id, version=1)
         if not any(row["tool"] == "read_material_page" for row in packet["tool_results"]):
             return call("page", "read_material_page", material_id=doc.material_id, page=2)
         hit = packet["passages"][-1]["id"]
@@ -129,11 +145,16 @@ def test_page_followup_after_comparing_one_file_with_one_page(tmp_path, case):
         file = dict(file_id=fid, version=1, offset=0, quote=note)
         page = dict(passage_id=hit, quote=full)
         refs = [page, file] if case == "page_first" else [file, page]
+        if split:
+            refs.append(
+                dict(file_id=second_id, version=1, offset=len(note) + 1, quote="请带门票。")
+            )
+            return dict(text="笔记和通知都要求提前到场并带门票。", citations=refs)
         return dict(text="笔记和通知都要求提前到场。", citations=refs)
 
     def verify(packet):
         # An approving reviewer must not turn an unrelated quote into a page answer.
-        sources = [0, 1] if packet["prompt"] == prompt else [0]
+        sources = list(range(len(packet["citations"])))
         return dict(
             answers_question=True,
             checks=[dict(claim=0, verdict="supported", sources=sources)],
@@ -146,12 +167,16 @@ def test_page_followup_after_comparing_one_file_with_one_page(tmp_path, case):
         (source,) = previous["sources"]
         assert source["citation_index"] == (0 if case == "page_first" else 1)
         assert previous["file_sources"][0]["file_id"] == fid
+        if split:
+            assert [f["file_id"] for f in previous["file_sources"]] == [fid, second_id]
+        if case == "replaced_split":
+            seed(tmp_path, pid, "笔记.md", body, version=2, file_id=fid)
         if case == "revoked_file":
             set_access(client, pid, False)
         second = submit(client, url, spec("page", FOLLOWUP))
         status = observed(client, second, "completed")
         result = output(client, second)
-        if case in ("different", "revoked_file"):
+        if case in ("different", "revoked_file", "two_files", "replaced_split"):
             assert status.get("reason") and not result.get("sources"), result
             assert "页" not in result["text"] and full not in result["text"]
             return

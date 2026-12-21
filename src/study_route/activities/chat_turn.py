@@ -989,25 +989,27 @@ def _comparison_excerpts(packet, reviewed, materials, files, basis):
     rows = sorted(files, key=lambda f: f["offset"])
     first = rows[0]
     body = first["body"]
+    file = dict(file_id=first["file_id"], version=first["version"])
+    separators = []
     for left, right in pairwise(rows):
         end = left["offset"] + len(left["quote"])
         if body[end : right["offset"]] != "\n":
             return None
+        separators.append(file | dict(offset=end, quote="\n"))
     last = rows[-1]
     excerpt = body[first["offset"] : last["offset"] + len(last["quote"])]
     if len(excerpt) > 1600:
         return None
     refs = [
         dict(passage_id=source["passage_id"], quote=full),
-        dict(
-            file_id=first["file_id"],
-            version=first["version"],
-            offset=first["offset"],
-            quote=excerpt,
-        ),
+        file | dict(offset=first["offset"], quote=excerpt),
     ]
     if not all(chat_evidence.in_window(p, refs) for p in (packet, reviewed)):
-        return None
+        # Each published quote needs its own read receipt. Compare across reads
+        # only if both windows also show every intervening newline.
+        refs[1:] = [file | dict(offset=r["offset"], quote=r["quote"]) for r in rows]
+        if not all(chat_evidence.in_window(p, refs + separators) for p in (packet, reviewed)):
+            return None
     text = literal_comparison(
         reviewed["current"],
         source | {"quote": full},
@@ -1143,14 +1145,14 @@ def _previous_page(db, execution, packet, pinned, checked, *, quote):
     ):
         return _gap(_UNSUPPORTED)
     previous = json.loads(jobs.load(db, execution.pid, parent)["output"] or "{}")
-    # One workspace text excerpt has no page of its own. Only the
-    # single material quotation can answer this page-only follow-up.
+    # Multiple excerpts from one workspace file version still leave
+    # only the single material quotation with a page of its own.
     files = previous.get("file_sources", ())
     if (
         previous.get("text") != packet["history"][-1]["reply"]
         or len(previous.get("sources", ())) != 1
         or previous.get("external_sources")
-        or len(files) > 1
+        or len({(f["file_id"], f["version"], f["path"]) for f in files}) > 1
         or any("page" in f or "locator" in f for f in files)
     ):
         return _gap(_UNSUPPORTED)
@@ -1586,7 +1588,7 @@ def _finish(
                     )
                     if pair:
                         answer, citations = pair
-                        return deliver(answer, {0, 1})
+                        return deliver(answer, set(range(len(citations))))
                 else:
                     file = comparison[-1] if checked.file_sources else None
                     proof = _comparison_proof(
