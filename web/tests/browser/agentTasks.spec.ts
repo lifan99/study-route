@@ -1646,15 +1646,19 @@ test('F06 资料库经设置进入本区文件保留分区，并处理空会话�
   await expect(page).toHaveURL(/chat\?session=s&tab=workfiles/);
   await expect(page.locator('.workspace-files-page')).toBeVisible();
   await expect(page.locator('#chat-composer')).toHaveCount(0);
+  // Reload the bare link against the new fixture. A hash-only navigation
+  // lets the previous session list select its first chat before reload.
+  const reloadFiles = async () => {
+    await page.evaluate(() => history.replaceState(null, '', '#/projects/p/chat?tab=workfiles'));
+    await page.reload();
+  };
   mode = 'empty';
-  await page.goto('/#/projects/p/chat?tab=workfiles');
-  await page.reload();
+  await reloadFiles();
   await expect(page).toHaveURL(/chat\?session=fresh1&tab=workfiles/);
   await expect(page.locator('.workspace-files-page')).toBeVisible();
   expect(creates).toBe(1);
   mode = 'legacy';
-  await page.goto('/#/projects/p/chat?tab=workfiles');
-  await page.reload();
+  await reloadFiles();
   await expect(page).toHaveURL(/activities\?run=old-activity/);
   expect(creates).toBe(1);
   expect(api.posts).toEqual([]);
