@@ -363,6 +363,8 @@ def _binding(run, call, item, state, host, after_read, window, node):
             **({"page_target": page_target} if page_target else {}),
         )
     except ToolRejected as exc:
+        bound = interaction_tools.clarification(run.catalog, context, exc.question)
+        can_ask = bound is not None and bound.tool in run.offered
         if (
             call.name == "search_web_summaries"
             and exc.reason == "web_search_not_allowed"
@@ -381,13 +383,12 @@ def _binding(run, call, item, state, host, after_read, window, node):
             packet = window.packet
             if hits:
                 packet = packet | {"tool_results": [*packet["tool_results"], *hits]}
-            if chat_web.can_correct_search(
+            if (hits or not can_ask) and chat_web.can_correct_search(
                 packet, context.public_sources, fetch="web_fetch" in run.offered
             ):
                 # Persist only the tool name. The next decision must bind afresh.
                 return refused(exc.reason, tool=call.name)
-        bound = interaction_tools.clarification(run.catalog, context, exc.question)
-        if bound is None or bound.tool not in run.offered:
+        if not can_ask:
             return refused(exc.reason)
         item = item | {"rejected": exc.reason}
     if (
