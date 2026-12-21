@@ -317,3 +317,84 @@ def test_field_guidance_reaches_native_request_only_when_a_value_is_missing():
 
     assert "同名旧文件" in guide("把参赛队伍保存为《队伍.md》，只写队伍名称。")
     assert "同名旧文件" not in guide("把“蓝队”保存为《队伍.md》。")
+
+
+def test_team_selection_does_not_answer_a_number_request(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    path = "队伍.txt"
+    prompt = "把参赛队伍保存为《队伍.txt》，只写队伍编号。"
+    question = dict(
+        question_id="team",
+        text="请选择参赛队伍。",
+        allow_text=False,
+        options=[dict(option_id="Blue", label="蓝队"), dict(option_id="Red", label="红队")],
+    )
+    script = NativeScript(
+        [
+            call("pick", "ask_user", questions=[question]),
+            call("guess", "write_file", operation="create", path=path, content="蓝队"),
+            call("number", "write_file", operation="create", path=path, content="B-12"),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as c:
+        run = submit(c, base(pid), spec("number", prompt))
+        team = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        c.post(run + "/tool-response", json=reply(team, "team", ("Blue",), "")).raise_for_status()
+        number = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert number["kind"] == "answer" and "队伍编号" in number["questions"][0]["text"]
+        assert not c.get(endpoint(pid)).json()["files"]
+        answer_wait(c, run, "B-12", card=number).raise_for_status()
+        preview = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert preview["kind"] == "decision"
+        c.post(run + "/tool-response", json=choice(preview)).raise_for_status()
+        (saved,) = observed(c, run, "completed")["chat_runtime"]["effects"]
+        assert c.get(item(pid, saved["file_id"])).content == b"B-12"
+        assert "已核对" in output(c, run)["text"]
+
+
+def test_name_request_with_no_repeated_label_needs_the_value(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    prompt = "把参赛队伍保存为《名单.md》，只写名称。"
+    guess = call("guess", "write_file", operation="create", path="名单.md", content="蓝队")
+    with chat_client(tmp_path, base(pid), script=NativeScript([guess])) as c:
+        run = submit(c, base(pid), spec("name", prompt))
+        wait = observed(c, run, "waiting")["chat_runtime"]["pending"]
+        assert wait["kind"] == "answer" and "参赛队伍名称" in wait["questions"][0]["text"]
+        assert not c.get(endpoint(pid)).json()["files"]
+
+
+def test_named_value_in_request_is_not_an_empty_field():
+    from study_route.runtime.file_requests import field_request
+
+    assert field_request("把蓝队作为参赛队伍保存为《记录.txt》，只写队伍名称。") is None
+
+
+@pytest.mark.parametrize("attribute", ["编号", "号码", "时间", "日期", "地址", "地点", "姓名"])
+def test_attribute_is_required_for_a_non_name_value(attribute):
+    from study_route.runtime.file_requests import field_request
+
+    req = field_request(f"把项目联系人保存为《联系人.md》，只写联系人{attribute}。")
+
+    def parse(text):
+        return req.answer(
+            dict(
+                questions=[dict(question_id="p", text=text, allow_text=True)],
+                answers=[dict(question_id="p", text="用户填写的内容")],
+            )
+        )
+
+    assert parse("请选择项目联系人。") is None
+    assert parse("联系人是什么？") is None
+    assert parse(f"请填写项目联系人{attribute}。") == "用户填写的内容"
+    assert parse(f"请输入联系人{attribute}。") == "用户填写的内容"
+
+
+def test_free_text_prompt_already_identifies_the_full_field():
+    from study_route.runtime.file_requests import field_request
+
+    req = field_request("把参赛队伍保存为《队伍.txt》，只写队伍名称。")
+    data = dict(
+        questions=[dict(question_id="name", text="请填写参赛队伍名称。", allow_text=True)],
+        answers=[dict(question_id="name", text="蓝队")],
+    )
+    assert req.answer(data) == "蓝队"

@@ -227,16 +227,22 @@ class FieldRequest:
         if q["question_id"] != a["question_id"] or q.get("multiple"):
             return None
         alternatives = None
-        if not self._asks_for_value_at_target(q):
-            # A different destination, approval or formatting request is
-            # not a choice of the value, even if it repeats the field name.
-            topic = re.escape(self.subject.removesuffix(self.label))
+        topic = re.escape(self.subject.removesuffix(self.label))
+        if not self._asks_for_value_at_target(q) and not re.fullmatch(
+            rf"(?:请问[，,]?)?请?(?:您|你)?(?:指的是|是指|选择|选取|想选|要选|选|要|是|填写|输入)?"
+            rf"(?:{topic}的?)?{self.label}{self.attribute}(?:是什么|是哪[个一项]*)?[。？?]?",
+            text.strip(),
+        ):
+            # Selecting an entity supplies its name, never another attribute
+            # such as its number, address, time or contact person.
+            if self.attribute != "名称":
+                return None
             unit = self.label[0]
             # Without an explicit topic, accept only ordinal or time slots.
             slot = rf"(?:第[一二三四五六七八九十百0-9]+|[上中下]午|早晨?|晚[上间]?|夜间?){unit}"
             match = re.fullmatch(
                 rf"(?:请问[，,]?)?请?(?:您|你)?(?:指的是|是指|选择|选取|想选|要选|选|要|是)?"
-                rf"(?:(?:{topic}的?)?{self.label}(?:{self.attribute})?(?:是什么|是哪[个一项]*)?"
+                rf"(?:(?:{topic}的?)?{self.label}(?:是什么|是哪[个一项]*)?"
                 rf"|哪一?{unit}(?:{topic})?|({slot})还是({slot}))[。？?]?",
                 text.strip(),
             )
@@ -263,25 +269,29 @@ class FieldRequest:
 
 
 def field_request(prompt: str) -> FieldRequest | None:
-    """Recognize a repeated field description, not quoted content or an edit."""
+    """Identify a missing field without inferring a value from a file or tool call."""
     match = re.fullmatch(
         rf"{_REQUEST}[把将](?P<subject>[\u4e00-\u9fff]{{2,24}}?)(?:保存为|存为|写入)\s*{_TARGET}"
-        r"\s*[，,]\s*(?:只需|只|仅)?写(?:入)?(?P<label>[\u4e00-\u9fff]{2,12}?)"
+        r"\s*[，,]\s*(?P<only>只需|只|仅)?写(?:入)?(?P<label>[\u4e00-\u9fff]{2,12}?)?"
         r"(?P<attribute>名称|姓名|编号|号码|日期|地址|时间|地点)(?:就行|即可)?[。！!]?",
         prompt.strip(),
     )
-    if not match or not match["subject"].endswith(match["label"]):
+    if not match or not (match["label"] or match["only"]):
         return None
-    topic = match["subject"].removesuffix(match["label"]).removesuffix("的")
-    subject = topic + match["label"]
+    label = match["label"] or match["subject"]
+    if not match["subject"].endswith(label):
+        return None
+    topic = match["subject"].removesuffix(label).removesuffix("的")
+    subject = topic + label
     if re.search(
-        r"的|沿用|原有|之前|已选|复制|当前|上次|旧|原来|刚才|文件|已有|上述|读取", subject
+        r"的|作为|名为|叫做|沿用|原有|之前|已选|复制|当前|上次|旧|原来|刚才|文件|已有|上述|读取",
+        subject,
     ):
         return None
     path = match["wrapped"] or match["bare"]
     if not re.fullmatch(r"[^《》\n，,。；;]+\.(?:md|txt)", path, re.I):
         return None
-    return FieldRequest(path, subject, match["label"], match["attribute"])
+    return FieldRequest(path, subject, label, match["attribute"])
 
 
 def literal_edit(prompt: str) -> LiteralEdit | FieldReplacement | DefinitionInsertion | None:
