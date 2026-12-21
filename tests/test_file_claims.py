@@ -285,10 +285,48 @@ def test_page_number_must_match_the_selected_textbook(label, valid):
         ("增加采样次数，减少等待时间。", "减少等待时间[1]。", True),
         ("增加采样次数，减少等待时间。", "减少采样次数[1]。", False),
         ("提高加热功率，缩短加热时间。", "缩短加热时间[1]。", True),
+        ("应延长保温时间。", "保温时间应逐步缩短[1]。", False),
+        ("保温时间应逐步延长。", "缩短保温时间[1]。", False),
+        ("保温时间应延长。", "保温时间缩短[1]。", False),
+        ("保温时间应延长。", "保温时间逐步拉长[1]。", True),
+        ("提高输出功率，降低散热损耗。", "输出功率提高，散热损耗降低[1]。", True),
+        ("提高输出功率，降低散热损耗。", "输出功率提高，散热损耗增加[1]。", False),
+        ("提高输出功率，降低备用输出功率。", "备用输出功率降低[1]。", True),
+        ("延长保温时间。", "保温时间是否应缩短？[1]", True),
     ],
 )
 def test_cited_change_keeps_its_direction_and_object(quote, body, valid):
     assert file_claims_match(body, {0: "material"}, [quote]) is valid
+
+
+def test_sentence_final_reversal_is_corrected_before_preview(tmp_path):
+    pid, _, _ = setup(tmp_path, None)
+    quote = "间隔复习时逐步拉长复习间隔。"
+    fid = seed(tmp_path, pid, "原文.md", quote)
+    ref = dict(file_id=fid, version=1, offset=0, quote=quote)
+    body = "自测：间隔复习时，如何调整复习间隔？\n答案：复习间隔应逐步拉长[1]。"
+
+    def save(name, text):
+        return call(
+            name, "write_file", operation="create", path="复习卡.md", content=text, citations=[ref]
+        )
+
+    script = NativeScript(
+        [
+            call("read", "read_file", file_id=fid, version=1),
+            save("wrong", body.replace("拉长", "缩短")),
+            save("correct", body),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        prompt = "根据原文.md 整理一张带出处的复习卡，保存为复习卡.md。"
+        run = submit(client, base(pid), spec("direction", prompt))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["content"].startswith(body)
+        (feedback,) = facts(script.requests[2])["tool_feedback"]
+        assert feedback["reason"] == "invalid_draft"
+        assert feedback["issues"] == [dict(claim=2, reason="negation_changed", markers=[1])]
+        assert not rows(tmp_path, "SELECT effect_id FROM workspace_file_commits")
 
 
 @pytest.mark.parametrize(

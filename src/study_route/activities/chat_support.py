@@ -1294,16 +1294,22 @@ def _draft_claims(text: str) -> Iterable[str]:
 
 # Only compare an explicit change of the same object. A single source can
 # recommend increasing one quantity while decreasing another.
-_CHANGE = re.compile(
-    r"(?:(?P<up>增加|增大|提高|调高|提升|扩大|延长|拉长)|减少|减小|降低|调低|缩小|缩短)"
-    r"\s*(?P<subject>[\u4e00-\u9fff]{2,32})"
+_CHANGE_VERB = r"(?:(?P<up>增加|增大|提高|调高|提升|扩大|延长|拉长)|减少|减小|降低|调低|缩小|缩短)"
+_CHANGE = re.compile(_CHANGE_VERB + r"\s*(?P<subject>[\u4e00-\u9fff]{2,32})")
+# For a clause-final verb require the entire subject, never a suffix shared
+# by two different quantities. A question does not assert a direction.
+_FINAL_CHANGE = re.compile(
+    r"(?:^|[，,：:；;。\n])\s*(?P<subject>[\u4e00-\u9fff]{2,32}?)"
+    r"(?:应当?|需要|必须|须)?(?:逐步|逐渐|适当)?" + _CHANGE_VERB + r"(?=\s*(?:$|[，,；;。.!！\n]))"
 )
 
 
 def _changes(text: str) -> set[tuple[str, bool]]:
     # Keep purpose and result clauses out of the object on either side.
     clauses = re.split(r"以便?|从而|并且|为了", text)
-    return {(m["subject"], bool(m["up"])) for part in clauses for m in _CHANGE.finditer(part)}
+    changes = {(m["subject"], bool(m["up"])) for part in clauses for m in _CHANGE.finditer(part)}
+    changes.update((m["subject"], bool(m["up"])) for m in _FINAL_CHANGE.finditer(text))
+    return changes
 
 
 def _comparison_content(claim: str) -> bool:
