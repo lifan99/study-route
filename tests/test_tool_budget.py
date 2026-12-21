@@ -47,6 +47,10 @@ def test_reserve_final_stages():
     assert stage_cap(limits, 5, 45000, "plan") == 1000
     assert stage_cap(limits, 6, 46000, "answer") == 1000
     assert stage_cap(limits, 7, 47000, "verify") == 1000
+    assert stage_cap(limits, 7, 32000, "verify") == 16000
+    assert stage_cap(limits, 6, 24000, "vision", verify=False) == 1024
+    assert stage_cap(replace(limits, stage_output_tokens=8000), 7, 32000, "verify") == 8000
+    assert stage_cap(replace(limits, stage_output_tokens=12000), 3, 12000, "verify") == 12000
 
 
 @pytest.fixture
@@ -93,7 +97,7 @@ def test_limits_survive_recovery(tmp_path, material, legacy):
             answer_wait(api, run, "雨天").raise_for_status()
             result = observed(api, url, "completed")
             assert result["sources"], (sent, result["reason"])
-            assert sent == [("decide", 4000)] * 3 + [("verify", 8000)]
+            assert sent == [("decide", 4000)] * 3 + [("verify", 16000)]
     with closing(connect(tmp_path)) as db:
         effective = ledger.pinned_limits(ledger.scope(db, tid)).restricted_by(live.limits)
         assert (effective.max_external, effective.max_actions) == (1 if legacy else 2, 9)

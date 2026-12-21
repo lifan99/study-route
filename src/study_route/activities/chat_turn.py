@@ -186,7 +186,7 @@ class ChatGateway(TurnGateway):
     vision: page_vision.Vision | None = field(default=None, repr=False)
     stage_output_tokens: int = CHAT_STAGE_OUTPUT_TOKENS
     # Aggregate output ceiling applies even if a task uses all eight calls.
-    turn_output_tokens: int = 6 * CHAT_STAGE_OUTPUT_TOKENS
+    turn_output_tokens: int = CHAT_LIMITS.turn_output_tokens
     max_model_calls: int = 8
     max_searches: int = 2
     open_admission: bool = False
@@ -960,7 +960,8 @@ def _same_comparison(packet, path):
 
 def _presence_evidence(db, pinned, packet, checked):
     """Cross-check a positive lookup against an adopted, still visible passage."""
-    if len(checked.file_sources) > 1 or len(checked.sources) > 1 or checked.external_sources:
+    editions = {(s["file_id"], s["version"], s["path"]) for s in checked.file_sources}
+    if len(editions) > 1 or len(checked.sources) > 1 or checked.external_sources:
         return None
     if len({q["passage_id"] for q in packet.get("previous_quotes", ())}) != 1:
         return None
@@ -968,21 +969,24 @@ def _presence_evidence(db, pinned, packet, checked):
     if not prior:
         return None
     pasted = supplied_notes(prior)
-    refs = []
-    if checked.file_sources:
-        (file,) = checked.file_sources
-        if not _same_comparison(packet, file["path"]):
+    if editions:
+        ((fid, version, path),) = editions
+        if not _same_comparison(packet, path):
             return None
-        body = _read_entire_file(db, pinned, packet, file["path"], file["file_id"], file["version"])
+        body = _read_entire_file(db, pinned, packet, path, fid, version)
         if not body or (pasted and pasted != body.rstrip("\n")):
             return None
-        quote = file["quote"]
-        label = f"《{file['path']}》"
-        refs.append(checked.citations[file["citation_index"]])
+        label = f"《{path}》"
+        # A formula and its legend can be separate citations to one file.
+        # Match whole entries within each slice, never across their boundaries.
+        slices = [
+            (f["quote"], checked.citations[f["citation_index"]]) for f in checked.file_sources
+        ]
     elif pasted and checked.sources and not _file_evidence(packet):
         # The user's own text can establish presence in the supplied copy,
         # never a claim about the contents or version of a workspace file.
-        body = quote = pasted
+        body = pasted
+        slices = [(pasted, None)]
         label = "你提供的原文"
     else:
         return None
@@ -997,16 +1001,16 @@ def _presence_evidence(db, pinned, packet, checked):
             continue
         if not chat_evidence.in_window(packet, [ref]):
             continue
-        if value := shared_entry(
-            packet["current"], body, quote, ref["quote"], visible=packet["passages"]
-        ):
-            if current and value not in current["quote"]:
-                continue
-            choices.setdefault(value, ref)
+        for quote, file_ref in slices:
+            value = shared_entry(
+                packet["current"], body, quote, ref["quote"], visible=packet["passages"]
+            )
+            if value and (not current or value in current["quote"]):
+                choices.setdefault(value, [file_ref, ref] if file_ref else [ref])
     if len(choices) != 1:
         return None
-    ((value, ref),) = choices.items()
-    evidence = chat_evidence.verify_refs(db, pinned, [*refs, ref], action="send")
+    ((value, refs),) = choices.items()
+    evidence = chat_evidence.verify_refs(db, pinned, refs, action="send")
     return _entry_answer(label, value, evidence.citations)
 
 

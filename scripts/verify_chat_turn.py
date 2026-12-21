@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from study_route.activities.chat_turn import CHAT_STAGE_OUTPUT_TOKENS, ChatGateway
 from study_route.agent.chat_model import ChatModelGateway
+from study_route.runtime.tool_budget import ANSWER_OUTPUT_TOKENS
 
 if __package__:
     from .verify_turn_gateway import (
@@ -244,6 +245,7 @@ class AuditTransport(httpx.BaseTransport):
         passages = packet.get("passages", [])
         if (
             stage not in {"decide", "verify"}
+            or (stage == "decide" and body["max_tokens"] > ANSWER_OUTPUT_TOKENS)
             or packet.get("tool_protocol") != 4
             or packet["prompt"] != case.prompt
             or any(

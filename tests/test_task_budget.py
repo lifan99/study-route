@@ -37,7 +37,7 @@ def test_reserve_final_and_verify(tmp_path):
         limits.max_actions,
         limits.stage_output_tokens,
         limits.turn_output_tokens,
-    ) == (8, 2, 4, 12, 8000, 48000)
+    ) == (8, 2, 4, 12, 16000, 48000)
 
 
 def configured(root, *, calls=8, money=None, quote=None, script=None, **limits):
@@ -406,12 +406,38 @@ def test_old_unknown_result_blocks_even_with_known_usage(tmp_path):
         assert not b.release(db, task_id, "second", progress="subgoal", receipt="receipt")
 
 
+@pytest.mark.parametrize(
+    "ceiling, stage_cap, allowed",
+    [(84599, 16000, False), (84600, 16000, True), (60600, 8000, True)],
+)
+def test_separate_answer_and_verification_reservations(tmp_path, ceiling, stage_cap, allowed):
+    from study_route.runtime.task_budget import Quote
+
+    _, _, execution = configured(
+        tmp_path, money=ceiling, quote=Quote(100, 2, 3), stage_output_tokens=stage_cap
+    )
+    dispatched = []
+
+    def send(*args, max_tokens, **kwargs):
+        result = success(*args, **kwargs)
+        dispatched.append(max_tokens)
+        return result
+
+    if not allowed:
+        with pytest.raises(Failure, match="budget_exhausted"):
+            execution.model("decide.1", send)
+    else:
+        for step in ("decide.1", "answer", "verify.answer"):
+            execution.model(step, send)
+    assert dispatched == ([4000, 8000, stage_cap] if allowed else [])
+
+
 def test_external_flat_rate_and_definite_non_dispatch(tmp_path):
     from dataclasses import replace
 
     from study_route.runtime import task_budget as b
 
-    service, task_id, execution = configured(tmp_path, quote=b.Quote(100, 2, 3), money=48413)
+    service, task_id, execution = configured(tmp_path, quote=b.Quote(100, 2, 3), money=72413)
 
     def invoke():
         return {}

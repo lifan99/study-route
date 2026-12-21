@@ -354,3 +354,69 @@ def test_verifiable_comparison_with_rejected_extras(tmp_path, case):
         if case in {"complete", "omitted"}:
             assert "公式" in result["text"] and "a 是加速度" in result["text"]
             assert result["sources"][0]["page"] == 2
+
+
+@pytest.mark.parametrize("case", ["formula_first", "definition_first", "different_file", "split"])
+def test_followup_identifies_file_by_version_not_citation_count(tmp_path, case):
+    expr = "F = m * a"
+    definitions = "F 是力，m 是质量，a 是加速度。"
+    notes = "# 运动\n" + expr + "\n" + definitions + "\n"
+    lecture = "关系式为 " + expr + "。" + definitions
+    url, _, doc = _notice(tmp_path, lecture)
+    pid = url.split("/")[-1]
+    with chat_client(tmp_path, url) as client:
+
+        def add(name):
+            return upload(client, pid, name, notes.encode()).raise_for_status().json()["file_id"]
+
+        fid = add("运动.md")
+        other = add("另册.md") if case == "different_file" else None
+    first = "帮我核查运动.md 的公式和符号说明，跟讲义比有遗漏吗？"
+    follow = "是不是根本没写质量？你再看一下。"
+
+    def respond(packet):
+        initial = packet["prompt"] == first
+        step = len(packet["tool_results"])
+        if step == 0:
+            return call("read" if initial else "check", "read_file", file_id=fid, version=1)
+        if initial and step == 1:
+            return call("page", "read_material_page", material_id=doc.material_id, page=2)
+        if other and not initial and step == 1:
+            return call("read-other", "read_file", file_id=other, version=1)
+
+        def cite(text, file_id=fid):
+            return dict(file_id=file_id, version=1, offset=notes.index(text), quote=text)
+
+        if initial:
+            ref = dict(passage_id=packet["passages"][-1]["id"], quote=lecture)
+            return dict(text="公式和符号说明一致。", citations=[cite(notes.strip()), ref])
+        refs = [cite(expr, other or fid), cite(definitions)]
+        if case == "definition_first":
+            refs.reverse()
+        if case == "split":
+            refs = [cite("m 是"), cite("质量")]
+        return dict(text="笔记里的公式在第一行 [1]，符号说明写明了质量 [2]。", citations=refs)
+
+    def verify(packet):
+        return dict(
+            answers_question=True,
+            partial=False,
+            answer_basis=[0],
+            checks=[dict(claim=0, verdict="supported", sources=[0, 1])],
+        )
+
+    script = NativeResponder(respond, verify=verify)
+    with chat_client(tmp_path, url, script=script) as client:
+        start = submit(client, url, spec("compare", first))
+        assert not observed(client, start, "completed").get("reason")
+        run = submit(client, url, spec("look-again", follow))
+        state = observed(client, run, "completed")
+        reply = output(client, run)
+        if case in {"different_file", "split"}:
+            assert state.get("reason") and "m 是质量" not in reply["text"], reply
+            return
+        assert not state.get("reason") and "m 是质量" in reply["text"], reply
+        (file,) = reply["file_sources"]
+        (source,) = reply["sources"]
+        assert (file["file_id"], file["version"], file["quote"]) == (fid, 1, definitions)
+        assert source["page"] == 2 and source["quote"] == lecture

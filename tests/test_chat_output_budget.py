@@ -27,7 +27,7 @@ def scope(tmp_path):
         return pid, upload(c, pid, "月标规程禁止雨天启动。", "规程.txt")
 
 
-def gateway(scope, actions, sent, *, truncated=False, **limits):
+def gateway(scope, actions, sent, *, truncated=False, verify_tokens=0, **limits):
     """A local provider records only stage and max_tokens from the actual outgoing JSON."""
     pid, doc = scope
     plans = iter(actions)
@@ -36,7 +36,8 @@ def gateway(scope, actions, sent, *, truncated=False, **limits):
         body = json.loads(request.content)
         packet = json.loads(body["messages"][1]["content"])
         sent.append((packet.get("stage", "decide"), body["max_tokens"]))
-        if truncated:
+        verify = packet.get("stage") == "verify"
+        if truncated or (verify and verify_tokens > body["max_tokens"]):
             cap = body["max_tokens"]
             return httpx.Response(
                 200,
@@ -46,7 +47,16 @@ def gateway(scope, actions, sent, *, truncated=False, **limits):
                 },
             )
         action = next(plans) if packet.get("stage", "decide") == "decide" else "answer"
-        return fixed_response(fixed_body(packet, action))
+        response = fixed_response(fixed_body(packet, action))
+        if verify and verify_tokens:
+            data = response.json()
+            data["usage"] = {
+                "prompt_tokens": 10,
+                "completion_tokens": verify_tokens,
+                "total_tokens": verify_tokens + 10,
+            }
+            return httpx.Response(200, json=data)
+        return response
 
     model = ChatModelGateway(
         enabled=True, base_url=OFFLINE, model="fixed-chat", transport=httpx.MockTransport(provider)
@@ -70,11 +80,37 @@ def test_chat_reserves_output_for_answer_and_review(tmp_path, scope):
         observed(api, url, "waiting_input")
         answer_wait(api, urls(pid)[0] + "/runs/activity/" + tid, "雨天启动").raise_for_status()
         assert observed(api, url, "completed")["sources"][0]["version"] == doc["version"]
-        assert sent == [("decide", 4000)] * 4 + [("verify", 8000)]
+        assert sent == [("decide", 4000)] * 4 + [("verify", 16000)]
         calls = api.get(url + "/calls").raise_for_status().json()["calls"]
-        assert sum(r["max_tokens"] for r in calls) == 24000
+        assert sum(r["max_tokens"] for r in calls) == 32000
         assert gate.turn_output_tokens == 48000
         assert gate.max_model_calls == 8 and gate.max_searches == 2
+
+
+@pytest.mark.parametrize(
+    "cap, needed, success", [(8000, 8001, False), (16000, 8001, True), (16000, 16001, False)]
+)
+def test_long_verification_respects_frozen_limit_and_records_usage(
+    tmp_path, scope, cap, needed, success
+):
+    pid, doc = scope
+    sent = []
+    gate = gateway(
+        scope, ["search:月标", "answer"], sent, stage_output_tokens=cap, verify_tokens=needed
+    )
+    with local_api(tmp_path, chat_gateway=gate) as api:
+        tid = submit(api, pid, doc)
+        url = urls(pid)[1] + "/turns/" + tid
+        view = observed(api, url, "completed" if success else "failed")
+        assert sent == [("decide", 4000), ("decide", 4000), ("verify", cap)]
+        receipts = api.get(url + "/calls").raise_for_status().json()["calls"]
+        (check,) = [r for r in receipts if r["step"].startswith("verify.")]
+        assert check["max_tokens"] == cap
+        assert check["usage"]["completion_tokens"] == min(cap, needed)
+        if success:
+            assert view["sources"][0]["version"] == doc["version"]
+        else:
+            assert view["reason"] == "model_output_truncated" and not view["text"]
 
 
 def test_operator_stage_and_remaining_turn_budget_restrict_chat(tmp_path, scope):

@@ -34,6 +34,7 @@ from study_route.app import create_app
 from study_route.db import DATABASE, default_data_dir
 from study_route.legacy_names import LEGACY_ENV_PREFIX
 from study_route.runtime import effects
+from study_route.runtime.tool_budget import CHAT_LIMITS
 from study_route.tracing.calls import CallKey
 
 from . import fixtures, product_reader, web_snapshot
@@ -515,6 +516,9 @@ def _application(root, journal, key, case, data, endpoint, owner_fd):
     )
     gateway = ChatGateway(
         model=model,
+        stage_output_tokens=min(CHAT_LIMITS.stage_output_tokens, route.bounds.output)
+        if route.bounds
+        else CHAT_LIMITS.stage_output_tokens,
         allowed_projects=frozenset({pid}),
         model_materials={pid: frozenset(editions)},
         vision=Vision(root, False, None),

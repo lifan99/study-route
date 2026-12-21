@@ -50,7 +50,10 @@ def configure(db, task_id: str, limits: Limits, *, max_microunits: int | None = 
     task = _task(db, task_id)
     if task["state"] not in ("queued", "waiting_input", "interrupted") or task["pending"]:
         raise Conflict("请先暂停任务")
-    if limits.stage_output_tokens > 8000 or limits.turn_output_tokens > 48000:
+    if (
+        limits.stage_output_tokens > CHAT_LIMITS.stage_output_tokens
+        or limits.turn_output_tokens > CHAT_LIMITS.turn_output_tokens
+    ):
         raise Conflict("超出单回合上限")
     used = _used(db, task_id)
     if any(getattr(limits, k) < v for k, v in used.items()):
@@ -210,6 +213,24 @@ def stage(step):
     return name if name in {"answer", "verify", "vision", "plan"} else "decide"
 
 
+def _closing_cost(quote, limits, calls, reserved, *, answer, verify):
+    """Price each remaining request at its own admissible cap, including its input."""
+    cost = 0
+    if answer:
+        cap = stage_cap(limits, calls, reserved, "answer", verify=verify)
+        if not cap:
+            return None
+        cost += quote.cost(cap)
+        calls += 1
+        reserved += cap
+    if verify:
+        cap = stage_cap(limits, calls, reserved, "verify")
+        if not cap:
+            return None
+        cost += quote.cost(cap)
+    return cost
+
+
 def reserve(db, tid: str, step: str, attempt: int, units: dict) -> bool:
     """Reserve after ownership checks, inside the same writer as the runtime_calls slot."""
     if not db.in_transaction:
@@ -251,8 +272,14 @@ def reserve(db, tid: str, step: str, attempt: int, units: dict) -> bool:
             if not isinstance(quote, Quote):
                 return False
             cost = quote.cost(cap)
-            protected = 0 if kind == "verify" else int(verify) + (kind != "answer")
-            closing = protected * quote.cost(limits.stage_output_tokens)
+            closing = _closing_cost(
+                quote,
+                limits,
+                calls + 1,
+                tokens + cap,
+                answer=kind not in {"answer", "verify"},
+                verify=verify and kind != "verify",
+            )
     else:
         if (
             cap
@@ -264,7 +291,7 @@ def reserve(db, tid: str, step: str, attempt: int, units: dict) -> bool:
         if remote:
             cost = units.get("external_microunits")
             if isinstance(quote, Quote):
-                closing = 2 * quote.cost(limits.stage_output_tokens)
+                closing = _closing_cost(quote, limits, calls, tokens, answer=True, verify=True)
     if remote:
         charged, held, pending = billing(db, task["id"])
         ceiling = task["max_microunits"]

@@ -642,7 +642,7 @@ def test_independent_verifier_offline_frozen_cases_and_denied_scope(tmp_path):
         assert [(d["stage"], d["output_cap"]) for d in cases_by_id["cited"]["dispatch"]] == [
             ("decide", 4000),
             ("decide", 4000),
-            ("verify", 8000),
+            ("verify", 16000),
         ]
         assert cases_by_id["cited"]["citations"][0]["original_verified"]
         assert len(cases_by_id["two_sources"]["citations"]) == 2

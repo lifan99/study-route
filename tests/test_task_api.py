@@ -108,6 +108,7 @@ def test_strict_limits_and_scope_for_both_transports(tmp_path):
             {"limits": {"max_model_calls": True}},
             {"limits": {"max_model_calls": -1}},
             {"limits": {"turn_output_tokens": 48001}},
+            {"limits": {"stage_output_tokens": 16001}},
             {"limits": {"max_actions": "9"}},
             {"selection": {"api_key": "not-real"}},
             {"selection": {"route": "other"}},

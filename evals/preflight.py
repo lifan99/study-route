@@ -8,7 +8,7 @@ from pathlib import Path
 from study_route.activities.durable import Inputs
 from study_route.agent.model import endpoint_identity
 from study_route.legacy_names import LEGACY_ENV_PREFIX
-from study_route.runtime.tool_budget import CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
+from study_route.runtime.tool_budget import ANSWER_OUTPUT_TOKENS, CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
 
 from .capabilities import native_issues
 from .cases import RESILIENCE, Case, Key, Obj, load_bank, regression_id
@@ -68,7 +68,7 @@ def issues(item: Case, profile: Profile, role: str, *, fixed: bool) -> list[str]
         or name not in frozenset(os.environ)
     ):
         out.append("credential")
-    required = (Inputs.limits if workflow else CHAT_LIMITS).stage_output_tokens
+    required = Inputs.limits.stage_output_tokens if workflow else ANSWER_OUTPUT_TOKENS
     if not route.bounds or (role not in ("simulator", "judge") and route.bounds.output < required):
         out.append("bounds")
     if route.price and differential_rates(route.price):

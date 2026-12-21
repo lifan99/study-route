@@ -74,8 +74,8 @@ def test_production_chat_roundtrip(tmp_path):
         assert "file_id" in plan and "version" in plan and "offset" in plan
         url = f"/api/v2/projects/{pid}/turns/{tid}/calls"
         calls = c.get(url).raise_for_status().json()["calls"]
-        assert [r["max_tokens"] for r in calls if r["max_tokens"]] == [4000] * 6 + [8000, 8000]
-        assert sum(r["max_tokens"] for r in calls) == 40000
+        assert [r["max_tokens"] for r in calls if r["max_tokens"]] == [4000] * 6 + [8000, 16000]
+        assert sum(r["max_tokens"] for r in calls) == 48000
         assert queries == ["FastAPI"] and transport.sent == [(OFFICIAL, IP), (RELATED, IP)]
         assert [r["tool"] for r in script.packets[6]["tool_results"]] == [
             "update_plan",

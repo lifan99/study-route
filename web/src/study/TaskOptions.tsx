@@ -6,7 +6,7 @@ import { librariesUrl, type Library, type LibraryList, type LibrarySelection } f
 type Limits = components['schemas']['TaskLimits'];
 const counters = {max_model_calls:'模型调用', max_searches:'本地搜索', max_external:'外部调用', max_actions:'工具行动'};
 const labels = {...counters, stage_output_tokens:'单阶段输出 token', turn_output_tokens:'单回合输出 token', max_microunits:'费用（微单位）'};
-const maxima: Limits = {stage_output_tokens:8000, turn_output_tokens:48000, max_microunits:Number.MAX_SAFE_INTEGER};
+const maxima: Limits = {stage_output_tokens:16000, turn_output_tokens:48000, max_microunits:Number.MAX_SAFE_INTEGER};
 const limitKeys = Object.keys(labels) as (keyof Limits)[];
 
 function amounts(value: unknown): Limits {

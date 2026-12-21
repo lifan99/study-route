@@ -19,7 +19,7 @@ from study_route.agent.model import ModelUnavailable, complete
 from study_route.agent.model_transport import ModelTransport, timeout_phase
 from study_route.agent.native import NativeBatch, decode, tool_options
 from study_route.agent.turn_gateway import ModelFailure
-from study_route.runtime.tool_budget import CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
+from study_route.runtime.tool_budget import ANSWER_OUTPUT_TOKENS, CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
 
 from .capabilities import (
     NATIVE_CATALOG,
@@ -237,7 +237,7 @@ def _native(body: _Body, packet: Obj, editions) -> None:
         or "tools" in packet
         or "stage" in packet
         or body.max_tokens != scope.max_tokens
-        or body.max_tokens > CHAT_LIMITS.stage_output_tokens
+        or body.max_tokens > ANSWER_OUTPUT_TOKENS
     ):
         raise ValueError("missing or stale native scope")
     features = NATIVE_COMPATIBILITY.get(scope.route)
@@ -303,6 +303,7 @@ def _decode(request: httpx.Request, route: Route, entry: str, editions) -> tuple
         and (
             entry != "chat"
             or packet.get("stage") != "verify"
+            or body.max_tokens > CHAT_LIMITS.stage_output_tokens
             or packet.get("tool_protocol") != NATIVE_TOOL_PROTOCOL
         )
     ):

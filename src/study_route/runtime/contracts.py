@@ -75,6 +75,7 @@ class ActivityIdentity(WireModel):
     editions: dict[Identifier, Identifier] | None = Field(default=None, max_length=32)
 
 
+MAX_CHAT_STAGE_TOKENS = 16_000
 TaskCount = Annotated[int, Field(ge=0, le=65536, strict=True)]
 
 
@@ -83,7 +84,9 @@ class TaskLimits(WireModel):
     max_searches: TaskCount | None = None
     max_external: TaskCount | None = None
     max_actions: TaskCount | None = None
-    stage_output_tokens: int | None = Field(default=None, ge=1, le=8000, strict=True)
+    stage_output_tokens: int | None = Field(
+        default=None, ge=1, le=MAX_CHAT_STAGE_TOKENS, strict=True
+    )
     turn_output_tokens: int | None = Field(default=None, ge=1, le=48000, strict=True)
     max_microunits: int | None = Field(default=None, ge=0, le=2**53 - 1, strict=True)
 

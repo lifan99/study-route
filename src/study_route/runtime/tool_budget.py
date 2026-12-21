@@ -1,9 +1,11 @@
 """Reservations for ordinary chat using the general tool protocol."""
 
+from .contracts import MAX_CHAT_STAGE_TOKENS
 from .ledger import Limits
 
 NATIVE_TOOL_PROTOCOL = 4
-CHAT_LIMITS = Limits(8000, 48000, 8, 2)
+ANSWER_OUTPUT_TOKENS = 8_000
+CHAT_LIMITS = Limits(MAX_CHAT_STAGE_TOKENS, 48_000, 8, 2)
 
 
 def _required(stage: str, verify: bool) -> int:
@@ -29,7 +31,12 @@ def stage_cap(limits: Limits, calls: int, reserved: int, stage: str, *, verify: 
     needed = _required(stage, verify)
     if limits.max_model_calls - calls < needed or remaining < needed:
         return 0
-    cap = min(8000, limits.stage_output_tokens)
+    # Only the separate citation verifier can use the larger ceiling. A
+    # frozen task, configured route or smaller turn can still cap it further.
+    cap = min(
+        limits.stage_output_tokens,
+        MAX_CHAT_STAGE_TOKENS if stage == "verify" else ANSWER_OUTPUT_TOKENS,
+    )
     if stage in ("decide", "plan", "vision"):
         # Give the final stages full space when possible. With a small allowance
         # share the remaining tokens rather than starving the current decision.

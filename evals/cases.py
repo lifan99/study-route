@@ -10,7 +10,7 @@ from typing import Annotated, Any, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 from pydantic.dataclasses import dataclass
 
-from study_route.runtime.tool_budget import CHAT_LIMITS
+from study_route.runtime.tool_budget import ANSWER_OUTPUT_TOKENS, CHAT_LIMITS
 
 Obj = dict[str, Any]
 Text = Annotated[str, Field(pattern=r"\S")]
@@ -208,7 +208,9 @@ class ReferencePath(_Frozen):
             self.actions.count("search_materials") > CHAT_LIMITS.max_searches
             or external > CHAT_LIMITS.max_external
             or len(self.actions) + 1 > self.model_calls
-            or self.reserved_tokens > self.model_calls * CHAT_LIMITS.stage_output_tokens
+            # The reference path uses the original per-call allowance. A
+            # longer verifier must not make an infeasible baseline valid.
+            or self.reserved_tokens > self.model_calls * ANSWER_OUTPUT_TOKENS
         ):
             raise ValueError("infeasible reference path")
         return self
