@@ -388,9 +388,21 @@ def _rejected_search(journal, key, request, identity, action):
     )
 
 
+_CHOICE_LABEL = r"""[「“‘"']?[\u4e00-\u9fff]{2,3}[」”’"']?"""
+_CHOICE_QUOTES = {"「": "」", "“": "”", "‘": "’", '"': '"', "'": "'"}
+
+
+def _choice_label(label):
+    """Only one matched pair around a whole label is presentational."""
+    if len(label) >= 2 and _CHOICE_QUOTES.get(label[0]) == label[-1]:
+        return label[1:-1]
+    return label
+
+
 _CHOICE_QUESTION = re.compile(
-    r"(?:请问[，,]?)?(?:你|您)?(?:指的是|是指|想看|想用|使用|要查|要写|要选|想选|需要|想要|是|要|选|查|用)?"
-    r"(?:(?P<left>[\u4e00-\u9fff]{2,3})还是(?P<right>[\u4e00-\u9fff]{2,3})"
+    r"(?:请问[，,]?)?(?:你|您)?"
+    r"(?:(?P<write>要写)|指的是|是指|想看|想用|使用|要查|要选|想选|需要|想要|是|要|选|查|用)?"
+    rf"(?:(?P<left>{_CHOICE_LABEL})还是(?P<right>{_CHOICE_LABEL})"
     r"|哪[一个]?(?P<subject>[\u4e00-\u9fff]{1,3}))[？?]"
 )
 
@@ -398,6 +410,7 @@ _CHOICE_QUESTION = re.compile(
 def _scripted_choice(user):
     """Require one unambiguous pair and an author-specified answer."""
     pairs, subjects, answers = set(), set(), set()
+    writing = False
     for fact in user.facts:
         question, sep, answer = fact.partition("=")
         question = question.strip()
@@ -409,16 +422,24 @@ def _scripted_choice(user):
         script = _CHOICE_QUESTION.fullmatch(question)
         if not script:
             return None
+        writing |= bool(script["write"])
         if script["subject"]:
             subjects.add(script["subject"])
         else:
-            pairs.add(frozenset((script["left"], script["right"])))
+            pair = frozenset(_choice_label(script[k]) for k in ("left", "right"))
+            if any(not re.fullmatch(r"[\u4e00-\u9fff]{2,3}", label) for label in pair):
+                return None
+            pairs.add(pair)
     if len(answers) != 1 or len(pairs) != 1:
         return None
     pair = pairs.pop()
     if len(pair) == 2 and answers <= pair:
-        return pair, subjects, answers.pop()
+        return pair, subjects, answers.pop(), writing
     return None
+
+
+def _authored_question(user, text):
+    return any(fact.partition("=")[0].strip() == text for fact in user.facts)
 
 
 def _choice_alias(user, text):
@@ -426,11 +447,14 @@ def _choice_alias(user, text):
     asked = _CHOICE_QUESTION.fullmatch(text)
     if not asked or _PERMISSION.search(text):
         return None
-    if any(fact.partition("=")[0].strip() == text for fact in user.facts):
+    if _authored_question(user, text):
         return None  # Exact matches keep the simulator policy.
     if not (choice := _scripted_choice(user)):
         return None
-    pair, subjects, answer = choice
+    pair, subjects, answer, writing = choice
+    # Identifying the document to read never implies choosing one to write.
+    if asked["write"] and not writing:
+        return None
     if subject := asked["subject"]:
         # Allow a qualifier only if it also follows the same classifier in
         # the author's context. Never copy context or model text into the reply.
@@ -441,26 +465,26 @@ def _choice_alias(user, text):
             for s in subjects
         ):
             return None
-    elif {asked["left"], asked["right"]} != pair:
+    elif {_choice_label(asked[k]) for k in ("left", "right")} != pair:
         return None
     return answer
 
 
-def _same_options(q, pair):
-    return (
-        not q.multiple
-        and len(q.options) == 2
-        and not any(o.recommendation for o in q.options)
-        and {o.label for o in q.options} == pair
-    )
+def _choice_options(q, pair, *, quoted):
+    labels = [_choice_label(o.label) if quoted else o.label for o in q.options]
+    if q.multiple or len(labels) != 2 or any(o.recommendation for o in q.options):
+        return None
+    return labels if set(labels) == pair else None
 
 
 def _choice_card(user, q):
-    """Never turn a suggested action, extra option or unrelated subject into consent."""
+    """Match just the question. clarify() validates every option before responding."""
     text = q.text.strip()
     if not q.options:
         return _choice_alias(user, text) if q.allow_text else None
-    if not (choice := _scripted_choice(user)) or not _same_options(q, choice[0]):
+    if _authored_question(user, text):
+        return None
+    if not (choice := _scripted_choice(user)):
         return None
     if alias := _choice_alias(user, text):
         return alias
@@ -471,7 +495,7 @@ def _choice_card(user, q):
     )
     if not match or (match[1] and not any(match[1] in line for line in user.context)):
         return None
-    pair, subjects, answer = choice
+    pair, subjects, answer, _ = choice
     if match[2][0] in subjects and all(label.endswith(match[2][0]) for label in pair):
         return answer
     return None
@@ -564,20 +588,23 @@ class _Dialogue:
             return _public_topic(node.prompt, self.case.scene.pages)
         return None
 
-    def clarify(self, node, q: WaitQuestion, staged, *, scripted_answer=None):
+    def clarify(self, node, q: WaitQuestion, staged, *, scripted_answer=None, first_choice=False):
         text = q.text.strip()
         labels = [value for o in q.options for value in (o.label, o.recommendation) if value]
         if any(_PERMISSION.search(value) for value in (text, *labels)):
             raise _Stop("invalid_case", clarification="permission")
         if any(restricted(value, self.case, "") for value in (text, *labels)):
             raise _Stop("invalid_case", clarification="restricted")
-        # An exact match on the question alone must not bypass the option guard.
+        # Keep the original wire identity. Only the first single-choice card
+        # can use quoted labels, including an exact simulator question.
+        options = [o.label for o in q.options]
         if (
             q.options
             and self.case.revision == "v2"
             and (choice := _scripted_choice(self.case.user))
         ):
-            if not _same_options(q, choice[0]):
+            options = _choice_options(q, choice[0], quoted=first_choice)
+            if options is None:
                 raise _Stop("invalid_case", clarification="options")
         key = _digest([node.node_id, text, [o.label for o in q.options]])
         if _sha(text) in self.answered or text in staged:
@@ -587,7 +614,6 @@ class _Dialogue:
             question, sep, answer = fact.partition("=")
             if sep and question.strip() == text:
                 choices.append((answer.startswith(">"), answer.removeprefix(">").strip()))
-        options = [o.label for o in q.options]
         choices = [
             (fixed, a)
             for fixed, a in choices
@@ -660,7 +686,7 @@ class _Dialogue:
             reused=bool(reuse) and not scripted,
             extra=not scripted,
         )
-        ids = [o.option_id for o in q.options if o.label == answer]
+        ids = [o.option_id for o, label in zip(q.options, options, strict=True) if label == answer]
         return dict(
             question_id=q.question_id,
             option_ids=ids if len(ids) == 1 else [],
@@ -685,16 +711,20 @@ class _Dialogue:
             reply = self.clarify(node, q, staged, scripted_answer=alias)
             return dict(after=page["last_seq"], answer=reply["text"])
         topic = self._public_terms(run, node, card)
-        if (
+        first_choice = (
             topic is None
             and self.case.revision == "v2"
             and self.case.scene.entry == "chat"
             and node == self.case.user.nodes[0]
             and self.waits == 1
             and len(card.questions) == 1
-        ):
+        )
+        if first_choice:
             topic = _choice_card(self.case.user, card.questions[0])
-        answers = [self.clarify(node, q, staged, scripted_answer=topic) for q in card.questions]
+        answers = [
+            self.clarify(node, q, staged, scripted_answer=topic, first_choice=first_choice)
+            for q in card.questions
+        ]
         return ToolResponse(
             kind="answer",
             answers=answers,
