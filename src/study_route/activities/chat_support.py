@@ -457,8 +457,14 @@ def check_missing_field(
     if len(values) != 1:
         return FieldEvidence(None)
     ((value, citation),) = values.items()
-    if any(re.search(rf"(?<![A-Za-z0-9]){value}(?![A-Za-z0-9])", line) for line in withdrawn):
-        return FieldEvidence(None)
+    # A withdrawal can refer back to the service without repeating its code.
+    # Do not turn an ambiguous notice into a positive answer.
+    reference = r"(?:该|此|本|上述|这(?:一)?(?:趟|班)?)(?:车次|列车|班次|航班|编号|车)"
+    for line in withdrawn:
+        if re.search(rf"(?<![A-Za-z0-9]){value}(?![A-Za-z0-9])", line) or re.search(
+            reference, line
+        ):
+            return FieldEvidence(None)
     quote = citation["quote"]
     if part.end() < len(claim):
         quote = quote.rstrip("。；;.")

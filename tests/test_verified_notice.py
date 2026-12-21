@@ -326,6 +326,13 @@ _NOTICE_GAP = "现有检索结果没有提供可核验的返程车次信息，�
         pytest.param(_NOTICE_GAP, "", _PROMPT, "未注明返程车次", id="absent"),
         pytest.param(_NOTICE_GAP, "回程车次为 K726。", _PROMPT, "K726", id="counterevidence"),
         pytest.param(_NOTICE_GAP, "返程车次为 K726。K726 已取消。", _PROMPT, None, id="withdrawn"),
+        pytest.param(_NOTICE_GAP, "返程车次为 K726。该车次已停运。", _PROMPT, None, id="suspended"),
+        pytest.param(
+            _NOTICE_GAP, "返程车次为 K726。此列车停开。", _PROMPT, None, id="train-stopped"
+        ),
+        pytest.param(
+            _NOTICE_GAP, "返程车次为 K726。K7260 已停运。", _PROMPT, "K726", id="other-train"
+        ),
         pytest.param(_NOTICE_GAP, "未读", _PROMPT, None, id="incomplete-scope"),
         pytest.param(_NOTICE_GAP, "", "请查清实际集合时间和返程车次。", None, id="unbounded"),
         pytest.param(
@@ -374,6 +381,8 @@ def test_repeated_gap_requires_a_verified_pair(tmp_path, gap, tail, question, ex
         return
     assert not page.get("reason") and expected in result["text"]
     assert "无法说明" not in result["text"]
-    assert [s["quote"] for s in result["sources"]] == ([quote, tail] if tail else [quote])
+    # Only the sentence establishing the value can serve as its citation.
+    citation = tail.partition("。")[0] + "。"
+    assert [s["quote"] for s in result["sources"]] == ([quote, citation] if tail else [quote])
     if tail:
         assert "未注明" not in result["text"]

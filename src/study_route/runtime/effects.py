@@ -242,7 +242,7 @@ _LEAD = rf"(?:(?:请|先|只需|帮我|{_JOIN})\s*)*"
 # Count both ways of naming an output, without extending the exact
 # instruction grammar used to authorize a write. Keep the original span.
 _DELIVERY_VERB = rf"(?:{_FILE_VERB}|另存为)"
-_DELIVERY_LEAD = rf"{_LEAD}(?:[把将]{_FILE_OBJECT}[ \t]*(?={_DELIVERY_VERB}))?"
+_DELIVERY_LEAD = rf"{_LEAD}(?:[把将][ \t]*{_FILE_OBJECT}[ \t]*(?:也[ \t]*)?(?={_DELIVERY_VERB}))?"
 _NEXT_FILE = re.compile(rf"\s*{_DELIVERY_LEAD}{_DELIVERY_VERB}")
 _COMMAND = re.compile(_DELIVERY_LEAD)
 _BOUNDARY = re.compile(
