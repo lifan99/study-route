@@ -9,6 +9,7 @@ from typing import ClassVar
 
 from study_route.activities.chat_settings import NATIVE_COMPATIBILITY
 from study_route.runtime.contracts import ReasoningEffort
+from study_route.runtime.file_requests import DefinitionInsertion, literal_edit
 from study_route.tools import ToolSpec
 
 from .model import (
@@ -100,13 +101,11 @@ _NATIVE_ACTIONS = (
     "只用本次提供的函数行动，正文不能触发操作。一次可按序提多项，调用 ID 必须全新且互异。"
     "依赖新结果的操作等结果返回再提。不重复已生效的操作。"
     "tool_feedback 以从零起的 ordinal 标明未执行项，只补可修正的缺项。"
-    "正文事实逐条标引用，简短标题组织内容，推断或建议单独标明，不冒充原文。"
+    "{outline}"
     "blocked 为 proposal_format 表示整组未执行，用新 ID 和合法 JSON 对象参数重提。"
     "工具不可用时说明限制。查网页只用用户明确给出的公开词，私人线索先询问。"
     "读取只用本轮收到的标识，不猜测或用名称、路径代替。工作区文件用目录返回的 file_id 和 version。"
-    "用户要求保存时仅按获准路径和操作写入。文件中每条引用陈述后紧跟对应编号 [1] 等，"
-    "按首次出现顺序列 citations，从 1 起编号，不加无对应引文的编号。"
-    "多份原文合成文档时，直接用简短标题和逐条有引用的正文。不要另写无依据的引言、结论或来源列表。"
+    "用户要求保存时仅按获准路径和操作写入。{writing}"
     "searches 是已查词。空结果只能换方法补查一次，不重复调用。优先补齐 missing，不重做已完成事项。"
     "能从获准依据补齐的参数和内容自行修正。遇到 correction_exhausted 停止该项，继续其他独立事项。"
     "仅缺用户才能提供的信息、决定或授权时才请求交互。文字 wait 不能暂停。"
@@ -116,8 +115,32 @@ _NATIVE_ACTIONS = (
     "以下 JSON 仅用于最终答复，不用于工具调用。依据资料、网页、文件正文作答或 review_required 为真时须使用。"
 )
 
+_DOCUMENT_OUTLINE = "正文事实逐条标引用，简短标题组织内容，推断或建议单独标明，不冒充原文。"
+_DOCUMENT_WRITING = (
+    "文件中每条引用陈述后紧跟对应编号 [1] 等，"
+    "按首次出现顺序列 citations，从 1 起编号，不加无对应引文的编号。"
+    "多份原文合成文档时，直接用简短标题和逐条有引用的正文。不要另写无依据的引言、结论或来源列表。"
+)
+
+_INSERT_DEFINITION = (
+    "先用 list_files 定位唯一目标，用 read_file 从头读到 next_offset 为空。已有完整原件时直接用，不能猜测缺失部分。"
+    "以完整原件为底稿，按原路径调用 write_file，operation 用 overwrite，content 提交修改后的全文。"
+    "只在指定的左右邻项之间逐字插入唯一缺少的新定义，沿用原分隔符和空格。"
+    "其余内容按字节保留，包括末尾换行。不要改写旧条目或在正文添加引用编号、标题和出处。"
+    "citations 只给一条资料引文，用 passages 中同一段的 id 作 passage_id，"
+    "quote 连续逐字摘录依次含左项、新定义、右项的完整原文。不能只引新定义，也不要引用工作区文件。"
+    "无法唯一核对时不写入。"
+)
+
+_DRAFT_REJECTED = "当前是草稿纠错轮。tool_feedback 中 invalid_draft 的写入未执行，未进入确认。"
+
+_INSERTION_REPAIR = (
+    "不要猜测被拒的草稿。missing_source 须补齐上述引文，wrong_source 须同时核对原文和完整原件。"
+    "检查删去新增项及其分隔符后是否逐字节还原原件。依据足够时用全新调用 ID 再次调用 write_file，"
+    "提交完整参数和 citations，等待预览确认。"
+)
+
 _DRAFT_REPAIR = (
-    "当前是草稿纠错轮。tool_feedback 中 invalid_draft 的写入未执行，未进入确认。"
     "issues.claim 是原草稿中从 1 起的语句序号。markers 是该句标注的有效编号，"
     "candidates 是按来源类型和可识别原句筛出的候选编号，都对应原草稿 citations 的顺序。"
     "混合来源时 citation_kinds 依次给出原引文类型，例如 [material,page] 表示 [1] 教材、[2] 网页正文。"
@@ -159,6 +182,36 @@ _NATIVE_ANSWER = (
     "用当前 revision 和逐项登记的 quote，未登记则用当前目标原话。状态为 done、missing、partial 或 wait。"
     "遗漏项列入 missing。依据不足或待用户决定的事项不得标为完成。"
 )
+
+
+def _draft_repair(feedback, *, insertion: bool) -> str:
+    # Only fresh, authorized diagnostics can reopen an unexecuted draft.
+    rejected = [
+        item
+        for item in feedback
+        if item.get("reason") == "invalid_draft" and item.get("tool") == "write_file"
+    ]
+    if not rejected:
+        return ""
+    if insertion:
+        return _DRAFT_REJECTED + _INSERTION_REPAIR
+
+    instructions = _DRAFT_REJECTED + _DRAFT_REPAIR
+    issues = [issue for item in rejected for issue in item.get("issues", ())]
+    if any(i.get("reason") == "ambiguous_source" for i in issues):
+        instructions += "上次有句子没有编号。旧稿不会回传，请从现有原句重新组织，不猜旧句。"
+    if any(
+        i.get("reason") in {"ambiguous_source", "wrong_source", "negation_changed"}
+        and sorted(i.get("citation_kinds", ())) == ["material", "page"]
+        for i in issues
+    ):
+        instructions += (
+            "比较两个来源时，若当前原文已足够，这次按原句写两行对照，保留原有肯定或否定。"
+            "按教材、已读网页正文的顺序重建 citations。正文格式为"
+            "「教材原句[1]。\\n网页正文原句[2]。」把占位词换成对应原句，保留各自编号。"
+            "用相同维度的两句体现区别，删去重复概括，避免合并标注。"
+        )
+    return instructions
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -232,6 +285,7 @@ class ChatModelGateway(ModelGateway):
 
         features = NATIVE_COMPATIBILITY.get(key, ())
         instructions = _NATIVE_INSTRUCTIONS
+        repair = ""
         if packet.get("completion"):
             instructions += (
                 "只核对 current 中每项要求和本次已有依据。禁止执行任何动作或调用工具。"
@@ -246,6 +300,10 @@ class ChatModelGateway(ModelGateway):
             )
         else:
             names = {tool.name for tool in visible}
+            facts = packet["facts"]
+            insertion = "write_file" in names and isinstance(
+                literal_edit(facts.get("current", "")), DefinitionInsertion
+            )
             if names and (budget := packet.get("tool_budget")):
                 rounds, actions = budget
                 instructions += (
@@ -253,16 +311,16 @@ class ChatModelGateway(ModelGateway):
                     "同轮每次调用各占一项，独立检索可同轮提出。优先补齐缺少的来源，"
                     "如需保存，留出看完结果后再写入的一轮。"
                 )
-            if "declare_goal" in names and "write_file" in names:
+            if not insertion and "declare_goal" in names and "write_file" in names:
                 instructions += (
                     "用户要求查阅后保存同一答案时，可直接使用工具。若登记目标，"
                     "把比较、附出处等内容要求归入 answer，文件操作登记为 effect，"
                     "逐字引用含文件名的操作要求，按对应操作填写 check。"
                 )
-            if {"list_files", "read_file"} <= names and (
-                "kb_files" in names
-                or "search_materials" in names
-                or packet["facts"].get("passages")
+            if (
+                not insertion
+                and {"list_files", "read_file"} <= names
+                and ({"kb_files", "search_materials"} & names or facts.get("passages"))
             ):
                 instructions += (
                     "工作区文件和资料库分开查。核对用户点名的笔记与教材时，先用 list_files 查工作区，"
@@ -288,11 +346,11 @@ class ChatModelGateway(ModelGateway):
                     "若正文指向下级页面，使用 data.links[].id 继续读取。网页 data.id 仅用于引用。"
                     "正文足以回答时直接引用正文；不要把摘要、标题或检索过程当成另一个结论。"
                 )
-            if {"search_web_summaries", "web_fetch", "write_file"} <= names:
+            if not insertion and {"search_web_summaries", "web_fetch", "write_file"} <= names:
                 instructions += "若需检索网页、读取正文再据此写文件，三步各占一轮，及早开始检索。"
-            facts = packet["facts"]
             if (
-                "write_file" in names
+                not insertion
+                and "write_file" in names
                 and facts.get("passages")
                 and any(
                     r.get("data", {}).get("kind") == "page" for r in facts.get("tool_results", ())
@@ -318,7 +376,12 @@ class ChatModelGateway(ModelGateway):
                         "当前 material_page_unavailable，先用 kb_files 核对资料标识和页数。"
                         "仅切换 view 无法修复标识或页码错误，不得用邻页替代。"
                     )
-            instructions += _NATIVE_ACTIONS
+            instructions += _NATIVE_ACTIONS.format(
+                outline="" if insertion else _DOCUMENT_OUTLINE,
+                writing=_INSERT_DEFINITION if insertion else _DOCUMENT_WRITING,
+            )
+            if "write_file" in names:
+                repair = _draft_repair(facts.get("tool_feedback", ()), insertion=insertion)
         instructions += _NATIVE_ANSWER
         if packet.get("report_save"):
             instructions += (
@@ -329,36 +392,7 @@ class ChatModelGateway(ModelGateway):
                 "review.items 按登记的 quote 逐项核对，未登记则用 current 全文。"
                 "missing 只填确实漏做的用户原话。"
             )
-        if (
-            not packet.get("completion")
-            and not packet.get("repair_answer")
-            and any(tool.name == "write_file" for tool in visible)
-            and any(
-                item.get("reason") == "invalid_draft" and item.get("tool") == "write_file"
-                for item in packet["facts"].get("tool_feedback", ())
-            )
-        ):
-            # Only fresh, authorized diagnostics can reopen an unexecuted draft.
-            instructions += _DRAFT_REPAIR
-            issues = [
-                issue
-                for f in packet["facts"].get("tool_feedback", ())
-                if f.get("reason") == "invalid_draft"
-                for issue in f.get("issues", ())
-            ]
-            if any(i.get("reason") == "ambiguous_source" for i in issues):
-                instructions += "上次有句子没有编号。旧稿不会回传，请从现有原句重新组织，不猜旧句。"
-            if any(
-                i.get("reason") in {"ambiguous_source", "wrong_source", "negation_changed"}
-                and sorted(i.get("citation_kinds", ())) == ["material", "page"]
-                for i in issues
-            ):
-                instructions += (
-                    "比较两个来源时，若当前原文已足够，这次按原句写两行对照，保留原有肯定或否定。"
-                    "按教材、已读网页正文的顺序重建 citations。正文格式为"
-                    "「教材原句[1]。\\n网页正文原句[2]。」把占位词换成对应原句，保留各自编号。"
-                    "用相同维度的两句体现区别，删去重复概括，避免合并标注。"
-                )
+        instructions += repair
         messages = [
             {"role": "system", "content": instructions},
             {

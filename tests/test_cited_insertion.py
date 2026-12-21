@@ -91,6 +91,75 @@ def test_cited_insert_after_reading_v1(tmp_path, prompt, third):
             assert json.loads(sources)[0]["quote"] == FIXED
 
 
+@pytest.mark.parametrize("error", ["missing_source", "wrong_source"])
+def test_insertion_proposal_and_retry_keep_citations_out_of_the_original(tmp_path, error):
+    url, _, doc = _notice(tmp_path, FIXED)
+    pid = url.split("/")[-1]
+
+    def reply(packet):
+        tools = [row["tool"] for row in packet["tool_results"]]
+        if not tools:
+            return call("read", "read_file", file_id=fid, version=1)
+        if "read_material_page" not in tools:
+            return call("lookup", "read_material_page", material_id=doc.material_id, page=2)
+        ref = dict(passage_id=packet["passages"][0]["id"], quote=FIXED)
+        retry = bool(packet.get("tool_feedback"))
+        return call(
+            "retry" if retry else "draft",
+            "write_file",
+            operation="overwrite",
+            path=NAME,
+            content=NEW if retry else NEW.replace("保留", "不应回传"),
+            citations=[ref] if retry or error == "wrong_source" else [],
+        )
+
+    script = NativeResponder(reply)
+    with chat_client(tmp_path, url, script=script) as client:
+        fid = upload(client, pid, NAME, OLD.encode()).raise_for_status().json()["file_id"]
+        run = submit(client, url, spec("insert", PARAPHRASE))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert client.get(item(pid, fid, 1)).content == OLD.encode()
+        assert card["preview"]["content"] == NEW
+        client.post(run + "/tool-response", json=choice(card)).raise_for_status()
+        result = observed(client, run, "completed")
+        (receipt,) = result["chat_runtime"]["effects"]
+        assert receipt["applied"] and receipt["file_id"] == fid and receipt["version"] == 2
+        assert client.get(item(pid, fid, 2)).content == NEW.encode()
+        assert "已保存" in output(client, run)["text"]
+
+    first, _, proposal, retry = script.requests
+    (feedback,) = script.packets[-1]["tool_feedback"]
+    assert feedback["reason"] == "invalid_draft" and feedback["issues"][0]["reason"] == error
+    assert "不应回传" not in str(retry)
+    for request in (first, proposal, retry):
+        system = request["messages"][0]["content"]
+        assert "read_file" in system and "完整原件" in system
+        assert "overwrite" in system and "分隔符" in system and "末尾换行" in system
+        assert "同一段" in system and "左右邻项" in system and "新定义" in system
+        assert "citations 只给一条" in system and "不要改写旧条目" in system
+        assert "正文事实逐条标引用" not in system and "每条引用陈述" not in system
+        assert "多份原文合成文档" not in system and "每条事实紧跟" not in system
+    assert "再次调用 write_file" in retry["messages"][0]["content"]
+    assert "再次调用 write_file" not in proposal["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_insertion_guidance_requires_both_exact_request_and_write_tool(tmp_path, enabled):
+    url, _, _ = _notice(tmp_path, FIXED)
+    prompt = REQUEST + "另外再解释新定义。" if enabled else REQUEST
+    script = NativeResponder(lambda _: dict(text="需要进一步核对。", citations=[]))
+    with chat_client(tmp_path, url, script=script) as client:
+        if not enabled:
+            set_access(client, url.split("/")[-1], False)
+        observed(client, submit(client, url, spec("other", prompt)), "completed")
+    first = script.requests[0]
+    assert ("write_file" in {t["function"]["name"] for t in first["tools"]}) == enabled
+    system = first["messages"][0]["content"]
+    assert "左右邻项" not in system
+    if enabled:
+        assert "每条引用陈述" in system and "多份原文合成文档" in system
+
+
 @pytest.mark.parametrize("change", ["extra", "wrong", "no_source", "move", "newline"])
 def test_unproven_gap_does_not_become_a_write(tmp_path, change):
     url, _, doc = _notice(tmp_path, FIXED)
