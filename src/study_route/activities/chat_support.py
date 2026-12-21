@@ -1300,16 +1300,21 @@ _CHANGE = re.compile(_CHANGE_VERB + r"\s*(?P<subject>[\u4e00-\u9fff]{2,32})")
 # by two different quantities. A question does not assert a direction.
 _FINAL_CHANGE = re.compile(
     r"(?:^|[，,：:；;。\n])\s*(?P<subject>[\u4e00-\u9fff]{2,32}?)"
-    r"(?:应当?|需要|必须|须)?(?:逐步|逐渐|适当)?" + _CHANGE_VERB + r"(?=\s*(?:$|[，,；;。.!！\n]))"
+    r"(?:应当?|需要|必须|须)?(?:逐步|逐渐|适当)?"
+    + _CHANGE_VERB
+    + r"(?!\s*[，,]\s*还是[^。！？!?；;\n]*[?？])(?=\s*(?:$|[，,；;。.!！\n]))"
 )
 
 
 def _changes(text: str) -> set[tuple[str, bool]]:
     # Keep purpose and result clauses out of the object on either side.
     clauses = re.split(r"以便?|从而|并且|为了", text)
-    changes = {(m["subject"], bool(m["up"])) for part in clauses for m in _CHANGE.finditer(part)}
-    changes.update((m["subject"], bool(m["up"])) for m in _FINAL_CHANGE.finditer(text))
-    return changes
+    return {
+        (m["subject"], bool(m["up"]))
+        for part in clauses
+        for pattern in (_CHANGE, _FINAL_CHANGE)
+        for m in pattern.finditer(part)
+    }
 
 
 def _comparison_content(claim: str) -> bool:
