@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { message, request } from '../api/client';
 import type { Material, Snapshot } from '../api/client';
 import { QuizPractice } from '../study/QuizPractice';
 import type { StudySelection } from '../study/LearningPaths';
-import { rememberPaper } from '../study/activitySession';
+import { rememberPaper, useActivityView } from '../study/activitySession';
 
 type Due = { objective_id: string; due_local: string; attempt_ids: string[] };
 export function Practice({
@@ -19,6 +19,9 @@ export function Practice({
   selection: StudySelection | null;
   onStudy: (s: StudySelection) => void;
 }) {
+  const address = window.location.hash;
+  const view = useActivityView(address);
+  const reviewNumber = useRef(0);
   const [queue, setQueue] = useState<Due[]>([]),
     [goals, setGoals] = useState<{ id: string; goal: string }[]>([]),
     [path, setPath] = useState('');
@@ -41,17 +44,28 @@ export function Practice({
     void load().catch((e) => setError(message(e)));
   }, [load]);
   async function review(item: Due, recall: boolean) {
+    const signal = view.current;
+    const ticket = ++reviewNumber.current;
+    const current = () => !signal.aborted && window.location.hash === address && ticket === reviewNumber.current;
     const target = item.objective_id;
     if (recall) {
       const s = await request<Snapshot>(endpoint + '?objective_id=' + encodeURIComponent(target));
+      if (!current()) return;
       setLook(s.turns.filter((t) => item.attempt_ids.includes(t.id)));
       setShow(false);
       return;
     }
+    // The learner can select a different paper or question while the review list loads.
+    const paperKey = 'studyroute.quiz.open.' + endpoint;
+    const questionKey = 'studyroute.quiz.question.' + endpoint;
+    const selected = sessionStorage.getItem(paperKey);
+    const focused = sessionStorage.getItem(questionKey);
     const sets = await request<{ id: string; objective_id: string }[]>(endpoint + '/quizzes');
+    if (!current() || selected !== sessionStorage.getItem(paperKey) ||
+        focused !== sessionStorage.getItem(questionKey)) return;
     const paper = sets.find((p) => p.objective_id === target);
     if (paper) rememberPaper(projectId, paper.id);
-    else sessionStorage.removeItem('studyroute.quiz.open.' + endpoint);
+    else sessionStorage.removeItem(paperKey);
     onStudy({
       pathId: path,
       objectiveId: target,

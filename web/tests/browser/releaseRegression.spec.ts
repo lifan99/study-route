@@ -400,3 +400,119 @@ for (const reason of ['review', 'answer_pending', 'teach', 'reopen'] as const) {
     });
   }
 }
+
+for (const move of ['留页', '笔记本', '笔记本往返']) {
+  test('选段问答回包 · ' + move, async ({page}) => {
+    await fixture(page);
+    const seen = barrier(), hold = barrier();
+    const source = {material_id:'m', version:'v1', unit:1, passage_id:'p'};
+    const job = {id:'asked', activity:'chat', prompt:'解释这一段', objective_id:'goal', source,
+      state:'completed', workflow_state:'completed', material_ids:['m'],
+      output:{kind:'answer', text:'已收到选段问题', sources:[]}};
+    let submissions = 0;
+    await page.route('**/a/materials', r => r.fulfill({json:[{id:'m', name:'课本.txt', version:'v1'}]}));
+    await page.route('**/a/reading', r => r.request().method() === 'PUT'
+      ? r.fulfill({json:source}) : r.fulfill({body:'null', contentType:'application/json'}));
+    await page.route('**/versions/v1/units/1', r => r.fulfill({
+      json:{id:'u', blocks:[{id:'p', text:'正文', evidence_use:'eligible'}]},
+    }));
+    await page.route('**/a/reading/display', r => r.fulfill({json:{id:null}}));
+    await page.route('**/a/activities', r => r.fulfill({json:submissions ? [job] : []}));
+    await page.route('**/a/activities/asked', r => r.fulfill({json:job}));
+    await page.route('**/a/runs/activity', async r => {
+      submissions++;
+      seen.release();
+      await hold.ready;
+      await r.fulfill({status:202,json:{run_id:job.id}});
+    });
+    await page.goto('/#/projects/a/library?tab=notebook');
+    const notes = page.locator('.notebook-blocks textarea');
+    if (move !== '留页') await notes.fill('笔记草稿');
+    await tab(page,'阅读材料').click();
+    await page.getByRole('combobox',{name:'阅读材料',exact:true}).selectOption('m.v1');
+    await page.getByLabel('就此选段提问').fill(job.prompt);
+    await page.getByRole('button',{name:'创建选段问答'}).click();
+    await seen.ready;
+    try {
+      if (move !== '留页') {
+        await tab(page,'笔记本').click();
+        await expect(notes).toHaveValue('笔记草稿');
+        if (move === '笔记本往返') await tab(page,'阅读材料').click();
+      }
+    } finally { hold.release(); }
+    await page.waitForFunction(() => !sessionStorage.getItem('studyroute.command./api/projects/a/runs/activity'));
+    const savedJob = page.getByLabel('已保存活动');
+    if (move !== '留页') {
+      expect(new URL(page.url()).hash).toBe('#/projects/a/library' + (move === '笔记本' ? '?tab=notebook' : ''));
+      expect(await page.evaluate(() => sessionStorage.getItem('studyroute.activity.selected.a'))).toBeNull();
+      if (move === '笔记本往返') await tab(page,'笔记本').click();
+      await expect(notes).toHaveValue('笔记草稿');
+      await page.getByRole('link',{name:'学习活动与作品', exact:true}).click();
+      await savedJob.selectOption('asked');
+    }
+    await expect(savedJob).toHaveValue('asked');
+    await expect(savedJob.locator('option:checked')).toContainText(job.prompt);
+    expect(submissions).toBe(1);
+  });
+}
+
+for (const move of ['留页', '离开', '往返后改选', '原页改选']) {
+  test('独立复习回包 · ' + move, async ({page}) => {
+    await fixture(page);
+    const seen = barrier(), hold = barrier();
+    const papers = ['review', 'other'].map((id,i) => ({
+      id, objective_id:i ? 'other-goal' : 'goal', difficulty:'medium', material_ids:[],
+      questions:[{question_id:id+'-q', objective_id:i ? 'other-goal' : 'goal', question_type:'choice',
+        prompt:'复习题'+i, options:{A:'草稿选项', B:'其他选项'}}],
+    }));
+    await page.route('**/a/paths', r => r.fulfill({json:{active_path_id:'path',paths:[]}}));
+    await page.route('**/a/paths/path/queue', r => r.fulfill({json:{
+      reviews:[{objective_id:'goal', attempt_ids:['one'], due_local:'2026-11-30T09:00:00+08:00'}],
+    }}));
+    await page.route('**/a/objectives', r => r.fulfill({json:[{id:'goal',goal:'阅读'},{id:'other-goal',goal:'比较'}]}));
+    await page.route('**/a/practice/mistakes', r => r.fulfill({json:[]}));
+    await page.route('**/a/runs/study?*', r => r.fulfill({body:'null', contentType:'application/json'}));
+    await page.route('**/a/questions', r => r.fulfill({json:{id:'q'}}));
+    await page.route('**/a/quizzes', r => r.fulfill({json:papers}));
+    await page.goto('/#/projects/a/practice');
+    const picker = page.getByLabel('已保存题组');
+    const answer = page.getByRole('radio',{name:'草稿选项'});
+    await expect(picker.locator('option')).toHaveCount(3);
+    if (move === '离开') await picker.selectOption('other');
+    await page.route('**/a/quizzes', async r => {
+      seen.release();
+      await hold.ready;
+      await r.fulfill({json:papers});
+    },{times:1});
+    await page.getByRole('button',{name:'进入复习作答'}).click();
+    await seen.ready;
+    const received = page.waitForResponse('**/a/quizzes');
+    try {
+      if (move === '离开' || move === '往返后改选') {
+        await page.getByRole('link',{name:'阅读与笔记', exact:true}).click();
+        await expect(page.locator('.reading-desk')).toBeVisible();
+        if (move === '往返后改选') await page.goBack();
+      }
+      if (move.endsWith('改选')) {
+        await picker.selectOption('other');
+        await answer.check();
+      }
+    } finally { hold.release(); }
+    await (await received).finished();
+    if (move === '留页') {
+      await expect(picker).toHaveValue('review');
+      const selection = await page.evaluate(() => sessionStorage.getItem('studyroute.selection.a'));
+      expect(JSON.parse(selection!)).toMatchObject({pathId:'path',objectiveId:'goal'});
+    } else {
+      await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      expect(await page.evaluate(() => ({
+        paper:sessionStorage.getItem('studyroute.quiz.open./api/projects/a'),
+        selection:sessionStorage.getItem('studyroute.selection.a'),
+      }))).toEqual({paper:'other',selection:null});
+      if (move.endsWith('改选')) {
+        await expect(picker).toHaveValue('other');
+        await expect(answer).toBeChecked();
+      }
+    }
+  });
+}

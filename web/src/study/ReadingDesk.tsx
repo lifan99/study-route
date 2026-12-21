@@ -247,7 +247,7 @@ export function ReadingDesk({
     return () => { live = false; };
   }, [pendingSource, open, tab, view]);
   const here = window.location.hash;
-  const quizView = useActivityView(here);
+  const actionView = useActivityView(here);
   const notebook = tab === 'notebook';
   const readingHref = sectionLink(here, '');
   const notebookHref = sectionLink(here, 'notebook');
@@ -416,7 +416,7 @@ export function ReadingDesk({
                 onClick={() =>
                   void act(() =>
                     chapterQuiz(
-                      quizView.current,
+                      actionView.current,
                       projectId,
                       endpoint + '/reading/quizzes',
                       objective,
@@ -442,7 +442,7 @@ export function ReadingDesk({
                 <button className="primary"
                   disabled={!question.trim()}
                   onClick={() => void act(async () => {
-                    const signal = view.current;
+                    const signal = actionView.current;
                     const job = await repeatablePost<{ run_id: string }>(endpoint + '/runs/activity', {
                       activity: 'chat',
                       prompt: question,
@@ -452,7 +452,7 @@ export function ReadingDesk({
                       editions: { [place.material_id]: place.version },
                       source: place,
                     });
-                    if (rememberActivity(projectId, { id: job.run_id }, signal))
+                    if (window.location.hash === here && rememberActivity(projectId, { id: job.run_id }, signal))
                       window.location.hash = projectLink(projectId, 'activities');
                   })}
                 >
