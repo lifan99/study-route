@@ -330,7 +330,9 @@ def test_e04_full_preference_is_accepted_and_receipt_exported(
     item = published["E04"]
     full = "请记住以后所有工作区都用中文回答"
     monkeypatch.setitem(SCRIPTS, "E04", replace(SCRIPTS["E04"], actions=(("write_memory", full),)))
-    (turn,), v, _ = run_reference(root, item, expected_memory=full)
+    # The model may propose the entire command. The shared memory must
+    # contain only its verbatim preference, without the instruction prefix.
+    (turn,), v, _ = run_reference(root, item, expected_memory="用中文回答")
     assert v.independent == "pass" and v.delivered is True
     j = Journal.open(root, turn.batch)
     grant = grant_for(item, j.manifest.profile, "export", "review")
