@@ -534,3 +534,102 @@ def test_disclaimed_file_names_do_not_create_a_save_obligation(tmp_path, prompt)
         assert not result.get("reason")
         assert not result["chat_runtime"].get("effects")
         assert output(client, run)["text"] == reply
+
+
+@pytest.mark.parametrize(
+    "case", ["scoped", "different", "no_quote", "rejected", "contradiction", "clean"]
+)
+def test_saved_source_survives_only_as_attributed_evidence(tmp_path, case):
+    """A file's exact, independently verified source can outlive an overbroad summary."""
+    from native_chat import NativeResponder
+    from test_group_execution import batch
+
+    pid, lid, _ = setup_library(tmp_path)
+    title = "学习策略.pdf"
+    quote = "间隔复习时逐步拉长复习间隔。"
+    path = "复习卡.md"
+    prompt = "按本区的复习卡格式整理资料里的间隔复习原则，带上出处，保存为《复习卡.md》。"
+    with closing(connect(tmp_path)) as db, db:
+        doc = editions.put(db, tmp_path, lid, title, pdf_bytes(quote))
+    original = "资料中的间隔复习原则只有一条：" + quote
+    explanation = "卡片按本区约定，先写自测，再写答案，并在答案处标出出处，即该资料第1页。"
+    if case == "no_quote":
+        original = "资料中只有一个做法：逐渐拉开复习时间。"
+
+    def respond(packet):
+        if not packet["tool_results"]:
+            return batch(
+                call("search", "search_materials", query="间隔复习"), call("list", "list_files")
+            )
+        hit = next(p for p in packet["passages"] if quote in p["text"])
+        ref = dict(passage_id=hit["id"], quote=quote)
+        if len(script.requests) == 2:
+            return call(
+                "save",
+                "write_file",
+                path=path,
+                operation="create",
+                content="# 间隔复习卡\n\n## 自测\n间隔复习时，应如何调整复习间隔？\n\n## 答案\n复习间隔应逐步拉长。[1]\n",
+                citations=[ref],
+            )
+        if case == "different":
+            ref["quote"] = "逐步拉长复习间隔。"
+        return dict(text=quote if case == "clean" else original + explanation, citations=[ref])
+
+    def verify(packet):
+        if case == "clean":
+            assert packet["claims"] == [quote]
+            return dict(
+                answers_question=True,
+                partial=False,
+                answer_basis=[0],
+                checks=[dict(claim=0, sources=[0], verdict="supported")],
+            )
+        assert packet["claims"] == [original, explanation]
+        return dict(
+            answers_question=True,
+            partial=True,
+            answer_basis=[],
+            checks=[
+                dict(
+                    claim=0,
+                    sources=[0],
+                    verdict="unknown" if case == "rejected" else "supported",
+                    requires_full_scope=True,
+                ),
+                dict(
+                    claim=1,
+                    sources=[0] if case == "contradiction" else [],
+                    verdict="contradicted" if case == "contradiction" else "unknown",
+                ),
+            ],
+        )
+
+    script = NativeResponder(respond, verify=verify)
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("card-source", prompt))
+        pending = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert pending["preview"]["target"] == path
+        client.post(run + "/tool-response", json=choice(pending)).raise_for_status()
+        status = observed(client, run, "completed")
+        (receipt,) = status["chat_runtime"]["effects"]
+        content = client.get(item(pid, receipt["file_id"], 1)).raise_for_status().text
+        assert content == pending["preview"]["content"] and quote in content
+        assert script.stages == ["decide"] * 3 + ["verify"]
+        systems = [req["messages"][0]["content"] for req in script.requests]
+        assert "不要把文件版式" in systems[2]
+        assert all("不要把文件版式" not in systems[i] for i in (0, 1, 3))
+        reply = output(client, run)
+        assert "文件已保存" in reply["text"] and "只有一条" not in reply["text"]
+        assert "卡片按本区约定" not in reply["text"]
+        if case in {"scoped", "clean"}:
+            (source,) = reply["sources"]
+            assert source["quote"] == quote and source["page"] == 1
+            assert (source["material_id"], source["version"]) == (doc.material_id, doc.version)
+            assert quote in reply["text"]
+            if case == "scoped":
+                assert status["reason"] == "partial" and "未核实" in reply["text"]
+            else:
+                assert not status.get("reason")
+        else:
+            assert status.get("reason") and not reply.get("sources")

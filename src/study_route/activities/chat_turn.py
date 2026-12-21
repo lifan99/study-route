@@ -1181,6 +1181,52 @@ def _previous_page(db, execution, packet, pinned, checked, *, quote):
     )
 
 
+def _published_file(ex, db, goal, effect):
+    if ex.review_goal(db) != goal:
+        raise Failure("scope_changed")
+    proof = next(
+        (p for p in writes.committed(db, ex.tid) if p["effect_id"] == effect["effect_id"]), None
+    )
+    if (
+        not proof
+        or proof["project_id"] != ex.pid
+        or proof["operation"] != effect["operation"]
+        or proof["path"] != effect["target"]
+        or proof["version"] != effect["version"]
+    ):
+        return None
+    writes.check_published(db, proof)
+    return proof
+
+
+def _saved_excerpt(ex, goal, sources, claims, scoped, review, reviewed):
+    """Report a committed citation, never the stronger claim about the entire source."""
+    effects = goal.get("effects", ())
+    if (
+        len(effects) != 1
+        or effects[0]["operation"] != "create"
+        or goal.get("declined")
+        or not reviewed
+        or not review.partial
+        or any(c.verdict == "contradicted" for c in review.checks)
+    ):
+        return None
+    (source,) = sources
+    quote = source["quote"]
+    if not any(quote in claims[i] for i in scoped):
+        return None
+    if not any(
+        p["id"] == source["passage_id"] and quote in p["text"] for p in reviewed["passages"]
+    ):
+        return None
+    with closing(ex.open_db()) as db:
+        db.execute("BEGIN")
+        proof = _published_file(ex, db, goal, effects[0])
+        if not proof or json.loads(proof["sources"]) != sources:
+            return None
+    return f"文件引用的原文为「{quote}」"
+
+
 def _finish(
     execution: Execution,
     packet: dict,
@@ -1751,6 +1797,20 @@ def _finish(
                 verified_pair = evidence.verified_pair
             field_answered |= evidence.answered
     if not supported:
+        # A scoped claim can fail without invalidating the exact quotation
+        # attached to the published file. Do not override an incomplete review.
+        if receipt and scoped and levels == {0: "material"} and not (unread or web_gap):
+            excerpt = _saved_excerpt(
+                execution, goal, checked.sources, claims, scoped, review, reviewed
+            )
+            if excerpt:
+                execution.record_issue(review_step, "verdict", "partial", used_repair)
+                return deliver(
+                    excerpt,
+                    {0},
+                    review_gap=True,
+                    limitation="文件内容和答复是否满足全部要求尚未核实。",
+                )
         verdict = "unsupported" if review.answers_question else "off_topic"
         execution.record_issue(review_step, "verdict", verdict, used_repair)
         return _gap(_UNSUPPORTED)
@@ -2574,7 +2634,7 @@ class NativeHost:
         ex = self.execution
         with closing(ex.open_db()) as db:
             db.execute("BEGIN")
-            proof = self._published_file(db, goal, effect)
+            proof = _published_file(self.execution, db, goal, effect)
             if not proof:
                 return None
             previous = None
@@ -2596,24 +2656,6 @@ class NativeHost:
                 else (),
             )
         )
-
-    def _published_file(self, db, goal, effect):
-        ex = self.execution
-        if ex.review_goal(db) != goal:
-            raise Failure("scope_changed")
-        proof = next(
-            (p for p in writes.committed(db, ex.tid) if p["effect_id"] == effect["effect_id"]), None
-        )
-        if (
-            not proof
-            or proof["project_id"] != ex.pid
-            or proof["operation"] != effect["operation"]
-            or proof["path"] != effect["target"]
-            or proof["version"] != effect["version"]
-        ):
-            return None
-        writes.check_published(db, proof)
-        return proof
 
     def _published_creation(self, window, results):
         """Recheck one receipt against the bound write, visible quotes and published version."""
@@ -2639,7 +2681,7 @@ class NativeHost:
             return None
         with closing(self.execution.open_db()) as db:
             db.execute("BEGIN")
-            if not self._published_file(db, goal, effect):
+            if not _published_file(self.execution, db, goal, effect):
                 return None
         return entry
 
