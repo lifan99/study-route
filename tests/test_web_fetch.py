@@ -1366,6 +1366,12 @@ def test_public_lookup_separates_page_result_from_search_commentary(tmp_path, ca
 @pytest.mark.parametrize(
     "case",
     [
+        "merged_review",
+        "separate_review",
+        "review_unknown",
+        "review_off_topic",
+        "summary_conflict",
+        "wrong_marker",
         "search_intro",
         "scoped_paraphrase",
         "other_event",
@@ -1395,7 +1401,7 @@ def test_public_lookup_preserves_the_fact_inside_a_scope_claim(tmp_path, case):
     quote = f"{event}为 {time} 的{subject}。"
     body = quote + ("该安排已经取消。" if case == "counterevidence" else "")
     transport = Fake(page(body.encode(), "text/plain; charset=utf-8"))
-    result = dict(title=topic, text="日程已更新。", url=OFFICIAL)
+    result = dict(title=topic.removesuffix("日程"), text="日程已更新。", url=OFFICIAL)
 
     def plan(packet, _):
         if not packet["tool_results"]:
@@ -1426,26 +1432,79 @@ def test_public_lookup_preserves_the_fact_inside_a_scope_claim(tmp_path, case):
         claims[1] = f"所有场次免费，网页原文为「{quote}」"
     if case == "only_absence":
         claims = claims[1:]
+    if case in {"merged_review", "summary_conflict"}:
+        claims = [
+            "检索到的 Northbay 研讨会页面显示「日程已更新」，正文仅注明首场圆桌为 10:35 的图像检索；"
+            "其余议程未在所读页面正文中列出，因此无法提供完整日程。"
+        ]
+        if case == "summary_conflict":
+            claims[0] = claims[0].replace("日程已更新", "日程已取消")
+    if case == "separate_review":
+        claims = [
+            "已查到 Northbay 研讨会的部分日程：首场圆桌安排在 10:35，主题为“图像检索”。",
+            "所读取页面未列出其余日程。[1]",
+        ]
+    if case == "wrong_marker":
+        claims[0] = claims[0].replace("[1]", "[2]")
 
     def draft(_):
         return dict(text="".join(claims), citations=[dict(web_id="page-2", quote=quote)])
 
+    positive = {
+        "search_intro",
+        "scoped_paraphrase",
+        "other_event",
+        "merged_review",
+        "separate_review",
+    }
+    reduced = case in positive | {
+        "review_unknown",
+        "review_off_topic",
+        "conflict",
+        "partial",
+        "unreviewed",
+    }
+
     def verify(packet):
+        # The new candidate must be verified, never promoted from the original verdict.
+        if packet["claims"] == [quote]:
+            assert reduced
+            verdict = {"conflict": "contradicted", "review_unknown": "unknown"}.get(
+                case, "supported"
+            )
+            return dict(
+                answers_question=case != "review_off_topic",
+                partial=case == "partial",
+                answer_basis=[0] if case in positive or case == "partial" else [],
+                checks=[dict(claim=0, verdict=verdict, sources=[0])],
+            )
         assert packet["claims"] == claims
-        basis = list(range(int(intro), len(claims)))
-        checks = [
-            dict(claim=i, verdict="supported", sources=[0], requires_full_scope=True)
-            if i in basis
-            else dict(claim=i, verdict="unknown", sources=[])
-            for i in range(len(claims))
-        ]
-        if case == "conflict":
-            checks[0]["verdict"] = "contradicted"
+        if case == "merged_review":
+            return dict(
+                answers_question=False,
+                partial=True,
+                answer_basis=[],
+                checks=[dict(claim=0, verdict="unknown", sources=[0])],
+            )
+        if case == "separate_review":
+            return dict(
+                answers_question=True,
+                partial=True,
+                answer_basis=[],
+                checks=[
+                    dict(claim=0, verdict="supported", sources=[0]),
+                    dict(claim=1, verdict="supported", sources=[0], requires_full_scope=True),
+                ],
+            )
+        assert not reduced
         return dict(
             answers_question=True,
-            partial=case == "partial",
-            answer_basis=[] if case == "unreviewed" else basis,
-            checks=checks,
+            partial=False,
+            answer_basis=list(range(len(claims))),
+            checks=[
+                dict(claim=i, verdict="supported", sources=[0], requires_full_scope=True)
+                for i in range(len(claims))
+            ],
         )
 
     model = ModelScript(plan, answer=draft, verify=verify)
@@ -1458,7 +1517,7 @@ def test_public_lookup_preserves_the_fact_inside_a_scope_claim(tmp_path, case):
         reply = output(client, run)
         assert transport.sent == [(OFFICIAL, IP)]
         assert model.stages.count("verify") == 1
-        if case not in {"search_intro", "scoped_paraphrase", "other_event"}:
+        if case not in positive:
             assert state.get("reason"), reply
             assert "免费" not in reply["text"] and "11:15" not in reply["text"]
             return

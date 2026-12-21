@@ -1382,6 +1382,29 @@ def _finish(
         execution.record_issue(parent, "answer_shape", "claim_count")
         return _gap(_UNSUPPORTED)
     levels = checked.levels()
+    # A citation instruction isn't a second question. Bind it to the
+    # original search receipt and the exact page supplied to both stages.
+    lookup_page = None
+    excerpt = None
+    if (
+        "page" in levels.values()
+        and not (
+            receipt
+            or unread
+            or material_required
+            or file_evidence
+            or passages
+            or web_gap
+            or draft["partial"]
+        )
+        and standalone_question(goal, draft)
+    ):
+        lookup_page = chat_web.single_lookup_page(checked.external_sources, packet, prior)
+        if join_citations and lookup_page == 0 and levels == {0: "page"}:
+            excerpt = chat_web.lookup_quote(checked.external_sources[0], packet, prior, claims)
+            if excerpt:
+                text = excerpt
+                claims = [excerpt]
     context = packet | {"claims": claims, "citations": citations}
     if checked.external_sources:
         # Bind to verified citations in review order, not search or fetch order.
@@ -1418,6 +1441,12 @@ def _finish(
         # review without proof that it would see precisely the original input.
         execution.record_issue(review_step, "verify_coverage", "incomplete", used_repair)
         return unverified("verify")
+    if lookup_page is not None:
+        page = next(s for s in checked.external_sources if s["citation_index"] == lookup_page)
+        if not chat_web.whole_page(page, packet, reviewed):
+            if excerpt:
+                return unverified("verify")
+            lookup_page = None
     if (
         levels == {0: "summary"}
         and len(public_hits) == 1
@@ -1481,29 +1510,6 @@ def _finish(
             )
         )
     }
-    # A citation instruction isn't a second question. Bind it to the
-    # original search receipt and the exact page supplied to both stages.
-    lookup_page = None
-    if (
-        "page" in levels.values()
-        and not (
-            receipt
-            or unread
-            or material_required
-            or file_evidence
-            or passages
-            or web_gap
-            or draft["partial"]
-        )
-        and standalone_question(goal, draft)
-    ):
-        lookup_page = chat_web.single_lookup_page(checked.external_sources, packet, reviewed, prior)
-        if lookup_page == 0 and levels == {0: "page"} and scoped and scoped == supported.keys():
-            excerpt = chat_web.scoped_lookup_result(
-                checked.external_sources[0], packet, reviewed, prior, review, claims, scoped
-            )
-            if excerpt:
-                return deliver(excerpt, {0})
     confirmed_delta = False
     narrowed_page = False
     field_answered = False
@@ -1768,6 +1774,8 @@ def _finish(
     else:
         verified_pair = None
     review_gap = narrowed_page or (review.partial and not verified_pair)
+    if excerpt and (review.answer_basis != [0] or "partial" not in review.model_fields_set):
+        review_gap = True
     if removed:
         review_gap |= len(used) != len(citations) or not (
             review.retained_answer(

@@ -619,7 +619,7 @@ def _complete_quote(source, packet, reviewed) -> bool:
     )
 
 
-def single_lookup_page(sources, packet, reviewed, prior) -> int | None:
+def single_lookup_page(sources, packet, prior) -> int | None:
     """Identify a complete, sole search result when the only output clause is attribution."""
     if [b.tool for b in prior] != ["search_web_summaries", "web_fetch"]:
         return None
@@ -641,7 +641,13 @@ def single_lookup_page(sources, packet, reviewed, prior) -> int | None:
         return None
     by_id = {s["web_id"]: s for s in sources}
     page = by_id.get(hits[1]["id"])
-    if not page or len(by_id) != len(sources) or not _complete_quote(page, packet, reviewed):
+    if (
+        not page
+        or len(by_id) != len(sources)
+        or page["kind"] != "page"
+        or not _whole_snapshot(page, packet)
+        or hashlib.sha256(page["quote"].encode()).hexdigest() != page["version"]
+    ):
         return None
     if len(sources) > 1:
         summary = by_id.get(hits[0]["id"])
@@ -673,59 +679,46 @@ def _lookup_narration(text, topic, summary):
     )
 
 
-def scoped_lookup_result(source, packet, reviewed, prior, review, claims, scoped) -> str | None:
-    """Recover a sole lookup's quoted fact, without publishing an assertion of exclusivity.
+def lookup_quote(source, packet, prior, claims) -> str | None:
+    """Separate one page fact from search narration before asking for a verdict.
 
-    single_lookup_page already established the search, fetch and full quote in
-    both windows. Every answer clause must still be supported by that page.
+    Only consider the complete page selected by single_lookup_page. The
+    reviewer still decides whether the actual quotation answers the request.
     """
-    if (
-        review.partial
-        or "partial" not in review.model_fields_set
-        or set(review.answer_basis) != scoped
-        or len(review.answer_basis) != len(scoped)
-    ):
-        return None
-    for check in review.checks:
-        if check.claim in scoped:
-            continue
-        if not (
-            check.claim == 0
-            and check.verdict == "unknown"
-            and not check.sources
-            and not check.requires_full_scope
-            and _lookup_narration(
-                claims[0], prior[0].arguments["query"], next(observations(packet))["text"]
-            )
-        ):
-            return None
-
     quote = source["quote"]
     fact = _MEASURED_FACT.fullmatch(quote.rstrip("。"))
-    if not fact:
+    if not fact or "\n" in quote or contains_model_link(quote):
         return None
     subject, value, qualifier = fact.groups()
+    hit = next(observations(packet))
     grounded = False
-    for i in sorted(scoped):
-        claim = claims[i].removesuffix("[1]")
-        note = scoped_page_claim(source, packet, reviewed, claim, allow_outline=True)
-        if note:
-            # Do not turn a claim that lost substantive wording into success.
-            if note[1]:
-                return None
+    for part in re.split(r"[;；\n]", "\n".join(claims)):
+        text = part.strip().removesuffix("[1]").rstrip("。")
+        if _lookup_narration(text, prior[0].arguments["query"], hit["text"]):
             continue
-        before, _, after = claim.partition(value)
+        # A sentence can begin with a search snippet and end with a page
+        # statement. Do not bind the snippet's assertions to the page.
+        lead, comma, rest = text.partition("，")
+        if comma and hit["title"] in lead and hit["text"].rstrip("。") in lead:
+            text = rest
+        if re.fullmatch(
+            r"[^，,；;。0-9]{0,16}(?:其余|其他|其它|更多)[^，,；;。0-9]{1,30}"
+            r"(?:，因此无法提供完整[^，。0-9]{1,8})?",
+            text,
+        ) and re.search(r"未(?:在|给出|列出|注明|提供|说明)|没有", text):
+            continue
+        before, _, after = text.partition(value)
         if (
             grounded
-            or not re.search(r"只|仅", before)
+            or not re.search(r"只|仅|部分", before)
             or subject not in before
-            or not after.rstrip("。").endswith(qualifier)
-            or re.findall(_FIGURE, claim) != [value]
-            or re.search(r"取消|改为|否认|不是|并非|不再|禁止", claim)
+            or not after.rstrip("”」").endswith(qualifier)
+            or re.findall(_FIGURE, text) != [value]
+            or re.search(r"取消|改为|否认|不是|并非|不再|禁止", text)
         ):
             return None
         grounded = True
-    return f"网页正文写道「{quote}」" if grounded else None
+    return quote if grounded else None
 
 
 def scoped_page_claim(
