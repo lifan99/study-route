@@ -30,6 +30,8 @@ class Observation:
     fact: ToolFact
     node: str
     revision: int
+    # Local proof only. Never project the retired selection into a model window.
+    matched_field: bool = False
 
     @property
     def observation(self):
@@ -573,6 +575,7 @@ class _Run:
             fact.kind == "material_page" and fact.data.get("passage_count")
         ):
             self.required = True
+        entry = Observation(bound, fact, node, revision or self.revision)
         if fact.kind == "effect" and fact.status == "applied":
             receipt = result.receipt
             if receipt.get("area") == "file" and receipt["operation"] in {
@@ -580,9 +583,16 @@ class _Run:
                 "overwrite",
                 "delete",
             }:
+                if (
+                    receipt["operation"] == "overwrite"
+                    and entry.revision == self.revision
+                    and completion.matches_field_write(
+                        self.prompt, self.results, self.revision, bound
+                    )
+                ):
+                    entry = replace(entry, matched_field=True)
                 self.results = self.host.retire(self.results, receipt)
                 self.exchange.take(None, None)
-        entry = Observation(bound, fact, node, revision or self.revision)
         self.results.append(entry)
         unresolved = self.repairs.unresolved.get(bound.tool, set())
         before = len(unresolved)

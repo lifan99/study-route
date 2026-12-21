@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from study_route.activities import chat_evidence, chat_web, task_inputs
 from study_route.runtime import corrections, decision_items, effects
-from study_route.runtime.file_requests import literal_create_arguments
+from study_route.runtime.file_requests import field_request, literal_create_arguments
 from study_route.runtime.gateway import Failure, Outcome
 from study_route.tools import ToolInputInvalid, ToolRejected, interaction_tools
 from study_route.tools.draft import InvalidDraft
@@ -345,13 +345,33 @@ def _binding(run, call, item, state, host, after_read, window, node):
     context = host.bind_context()
     arguments = call.arguments
     # Only fresh proposals can change. Restored bindings retain the approved bytes.
+    field = field_request(context.prompt) if call.name == "write_file" else None
+    value = window.field_value(run.results, field) if field else None
     if call.name == "write_file":
+        if field and value is not None and arguments.get("content") == value + "\n":
+            arguments = arguments | {"content": value}
         if window.packet["source_required"]:
             arguments = chat_evidence.align_insertion(window.packet, context.prompt, arguments)
         else:
             arguments = literal_create_arguments(context.prompt, arguments)
     try:
         bound = run.catalog.bind(definition, arguments, context)
+        if field:
+            # No draft, call reservation or approval exists until the content is known.
+            args = bound.arguments
+            if args["operation"] not in {"create", "overwrite"}:
+                raise ToolInputInvalid("仅提交新文件", missing=("operation",))
+            if value is None:
+                question = interaction_tools.clarification(run.catalog, context, field.question())
+                if question is None or question.tool not in run.offered:
+                    return refused("tool_not_visible")
+                bound = question
+                item = item | {"rejected": "missing_field_value"}
+            elif not window.snapshot.get("declined"):
+                if args["path"] != field.path:
+                    raise ToolInputInvalid("请按指定路径保存", missing=("path",))
+                if args.get("citations") or args["content"] != value:
+                    raise ToolInputInvalid("只写用户选定的内容", missing=("content",))
         if bound.tool == "declare_goal" and any(
             i not in bound.arguments["items"] for i in run.items
         ):

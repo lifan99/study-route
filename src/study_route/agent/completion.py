@@ -9,7 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from study_route.runtime.file_requests import (
     DefinitionInsertion,
     FieldReplacement,
+    FieldRequest,
     LiteralEdit,
+    field_request,
     literal_edit,
 )
 from study_route.tools.catalog import ToolFact
@@ -288,7 +290,9 @@ def saved_answer_blocker(goal: dict, facts: tuple[ToolFact, ...], draft: dict) -
     return None
 
 
-def _literal_request(goal: dict) -> LiteralEdit | FieldReplacement | DefinitionInsertion | None:
+def _literal_request(
+    goal: dict, *, include_field=False
+) -> LiteralEdit | FieldReplacement | DefinitionInsertion | FieldRequest | None:
     """Only a single, unchanged user instruction can close without a model reply."""
     if (
         "directory" in goal
@@ -298,19 +302,55 @@ def _literal_request(goal: dict) -> LiteralEdit | FieldReplacement | DefinitionI
     ):
         return None
     edit = literal_edit(goal["current"])
+    if edit is None and include_field:
+        edit = field_request(goal["current"])
     (request,) = goal["required_effects"]
     if not edit or request["area"] != "file" or request["operation"] != edit.operation:
         return None
     return edit
 
 
+def selected_field(field, results, revision, *, window=None) -> str | None:
+    """Use only the latest intact clarification in this revision.
+
+    A fresh proposal also requires a visible answer in its fitted model window.
+    Local verification of an applied overwrite runs before retiring its inputs.
+    """
+    for entry in reversed(results):
+        if entry.revision != revision or entry.bound.tool != "ask_user":
+            continue
+        if not entry.fact.complete or entry.fact.status != "ok":
+            return None
+        if window is not None and (
+            entry.node not in window.parents
+            or entry.fact not in window.facts
+            or entry.observation not in window.packet["tool_results"]
+        ):
+            return None
+        return field.answer(entry.fact.data)
+    return None
+
+
+def matches_field_write(prompt, results, revision, bound) -> bool:
+    if bound.tool != "write_file" or not (field := field_request(prompt)):
+        return False
+    args = bound.arguments
+    return (
+        args["path"] == field.path
+        and not args.get("citations")
+        and selected_field(field, results, revision) == args["content"]
+    )
+
+
 def single_edit(
     goal: dict, facts: tuple[ToolFact, ...]
-) -> tuple[LiteralEdit | FieldReplacement | DefinitionInsertion, dict] | None:
+) -> tuple[LiteralEdit | FieldReplacement | DefinitionInsertion | FieldRequest, dict] | None:
     """A full literal instruction can account for exactly one matching write."""
     # The full user instruction and the approved operation take precedence
     # over a model's label (including "answer" or the pre-collision operation).
-    if (edit := _literal_request(goal)) and (effect := applied_file(goal, facts)):
+    if (edit := _literal_request(goal, include_field=True)) and (
+        effect := applied_file(goal, facts)
+    ):
         return edit, effect
     return None
 
@@ -357,7 +397,7 @@ def verify_edit(
         return Delivery("已在文件末尾按要求追加一行，内容已核对。")
     if copy:
         return Delivery(f"已按你的选择另存为《{target}》，内容已核对。")
-    return Delivery("文件已保存，内容已核对。")
+    return Delivery(f"文件已保存为《{target}》，内容已核对。")
 
 
 def confirmed_files(goal, facts) -> tuple[str, ...]:

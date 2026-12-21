@@ -185,6 +185,89 @@ _INSERT = tuple(
 )
 
 
+@dataclass(frozen=True)
+class FieldRequest:
+    """One field to fill. A destination, even if readable, cannot supply its value."""
+
+    path: str
+    subject: str
+    label: str
+    attribute: str
+    operation: Literal["create"] = "create"
+
+    def question(self) -> dict:
+        return dict(
+            question_id="file_value",
+            text=f"要写入《{self.path}》的{self.subject}{self.attribute}是什么？",
+            allow_text=True,
+        )
+
+    def answer(self, data: dict) -> str | None:
+        questions, answers = data.get("questions", []), data.get("answers", [])
+        if len(questions) != 1 or len(answers) != 1:
+            return None
+        q, a = questions[0], answers[0]
+        text = q["text"]
+        if q["question_id"] != a["question_id"] or q.get("multiple"):
+            return None
+        alternatives = None
+        if text != self.question()["text"]:
+            # A different destination, approval or formatting request is
+            # not a choice of the value, even if it repeats the field name.
+            topic = re.escape(self.subject.removesuffix(self.label))
+            unit = self.label[0]
+            # Without an explicit topic, accept only ordinal or time slots.
+            slot = rf"(?:第[一二三四五六七八九十百0-9]+|[上中下]午|早晨?|晚[上间]?|夜间?){unit}"
+            match = re.fullmatch(
+                rf"(?:请问[，,]?)?请?(?:您|你)?(?:指的是|是指|选择|选取|想选|要选|选|要|是)?"
+                rf"(?:(?:{topic}的?)?{self.label}(?:{self.attribute})?(?:是什么|是哪[个一项]*)?"
+                rf"|哪一?{unit}(?:{topic})?|({slot})还是({slot}))[。？?]?",
+                text.strip(),
+            )
+            if not match:
+                return None
+            if match[1]:
+                alternatives = match.groups()
+        value = a.get("text", "").strip()
+        if ids := a.get("option_ids"):
+            if len(ids) != 1 or value:
+                return None
+            value = next((o["label"] for o in q["options"] if o["option_id"] == ids[0]), "")
+            if len(value) >= 2 and value[0] + value[-1] in (
+                "「」",
+                "\u201c\u201d",
+                "\u2018\u2019",
+                "''",
+                '""',
+            ):
+                value = value[1:-1]
+        if alternatives and value not in alternatives:
+            return None
+        return value if value and len(value.splitlines()) == 1 else None
+
+
+def field_request(prompt: str) -> FieldRequest | None:
+    """Recognize a repeated field description, not quoted content or an edit."""
+    match = re.fullmatch(
+        rf"{_REQUEST}[把将](?P<subject>[\u4e00-\u9fff]{{2,24}}?)(?:保存为|存为|写入)\s*{_TARGET}"
+        r"\s*[，,]\s*(?:只需|只|仅)?写(?:入)?(?P<label>[\u4e00-\u9fff]{2,12}?)"
+        r"(?P<attribute>名称|姓名|编号|号码|日期|地址|时间|地点)(?:就行|即可)?[。！!]?",
+        prompt.strip(),
+    )
+    if not match or not match["subject"].endswith(match["label"]):
+        return None
+    topic = match["subject"].removesuffix(match["label"]).removesuffix("的")
+    subject = topic + match["label"]
+    if re.search(
+        r"的|沿用|原有|之前|已选|复制|当前|上次|旧|原来|刚才|文件|已有|上述|读取", subject
+    ):
+        return None
+    path = match["wrapped"] or match["bare"]
+    if not re.fullmatch(r"[^《》\n，,。；;]+\.(?:md|txt)", path, re.I):
+        return None
+    return FieldRequest(path, subject, match["label"], match["attribute"])
+
+
 def literal_edit(prompt: str) -> LiteralEdit | FieldReplacement | DefinitionInsertion | None:
     """Match the entire user request. Never infer a target from tool arguments."""
     text = prompt.strip().rstrip("。！!")

@@ -25,6 +25,7 @@ from study_route.agent.completion import (
     receipt_text,
     reviewed_answer,
     saved_answer_blocker,
+    selected_field,
     single_edit,
     standalone_question,
     verify_edit,
@@ -1999,6 +2000,10 @@ class NativeWindow:
             self.snapshot["task_id"], self.snapshot["revision"], "answer", "", "shape"
         )
 
+    def field_value(self, results, field):
+        """Only an intact, visible answer to this goal can establish a user's choice."""
+        return selected_field(field, results, self.snapshot["revision"], window=self)
+
     @property
     def saved_target(self):
         """Report a proven creation even when the model named the wrong operation."""
@@ -2679,7 +2684,7 @@ class NativeHost:
 
     def literal_delivery(self, window, results):
         """Read back the exact version locally, without extending model access."""
-        from study_route.runtime.file_requests import DefinitionInsertion
+        from study_route.runtime.file_requests import DefinitionInsertion, FieldRequest, LiteralEdit
 
         goal = window.snapshot
         if not (single := single_edit(goal, window.facts)):
@@ -2700,6 +2705,15 @@ class NativeHost:
         ):
             return None
         args = entry.bound.arguments
+        if isinstance(expected, FieldRequest):
+            if args.get("citations") or effect["operation"] not in {"create", "overwrite"}:
+                return None
+            value = window.field_value(results, expected)
+            if effect["operation"] == "overwrite" and entry.matched_field:
+                value = args["content"]
+            if not value:
+                return None
+            expected = LiteralEdit("create", expected.path, value)
         if expected.path is not None and args["path"] != expected.path:
             return None
         if expected.operation != "create" and args["path"] != effect["target"]:

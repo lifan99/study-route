@@ -9,7 +9,7 @@ from typing import ClassVar
 
 from study_route.activities.chat_settings import NATIVE_COMPATIBILITY
 from study_route.runtime.contracts import ReasoningEffort
-from study_route.runtime.file_requests import DefinitionInsertion, literal_edit
+from study_route.runtime.file_requests import DefinitionInsertion, field_request, literal_edit
 from study_route.tools import ToolSpec
 
 from .model import (
@@ -215,6 +215,12 @@ def _draft_repair(feedback, *, insertion: bool) -> str:
     return instructions
 
 
+def _has_material_and_page(facts: dict) -> bool:
+    return bool(facts.get("passages")) and any(
+        r.get("data", {}).get("kind") == "page" for r in facts.get("tool_results", ())
+    )
+
+
 def _library_version_guidance(facts: dict) -> str:
     """Only a library passage carries the paired locator supplied by ChatGateway.read."""
     # Match the material scope used by chat_turn._eligible_passages.
@@ -303,6 +309,7 @@ class ChatModelGateway(ModelGateway):
         features = NATIVE_COMPATIBILITY.get(key, ())
         instructions = _NATIVE_INSTRUCTIONS + _library_version_guidance(packet["facts"])
         repair = ""
+        comparison = ""
         if packet.get("completion"):
             instructions += (
                 "只核对 current 中每项要求和本次已有依据。禁止执行任何动作或调用工具。"
@@ -343,6 +350,12 @@ class ChatModelGateway(ModelGateway):
                     "要求保存且依据足够时调用 write_file，不能只展示正文。仅用户明确要求追加时用 append。"
                     "已有同名文件时保留预览决定，用户拒绝后不要再追问许可。"
                 )
+                if field_request(facts.get("current", "")):
+                    instructions += (
+                        "用户只指定了字段和目标时，同名旧文件不是用户的选择。先用 ask_user 单独询问缺少的值。"
+                        "本轮已有答复时按原选项 ID 对应的名称或用户填写的值写入，只写该值，"
+                        "不附引文、标题或解释。正文不符时按该答复修正，仍需单独处理文件预览。"
+                    )
                 if "declare_goal" in names:
                     instructions += (
                         "若登记目标，把比较、附出处等内容要求归入 answer，文件操作登记为 effect，"
@@ -383,14 +396,8 @@ class ChatModelGateway(ModelGateway):
                 )
             if not insertion and {"search_web_summaries", "web_fetch", "write_file"} <= names:
                 instructions += "若需检索网页、读取正文再据此写文件，三步各占一轮，及早开始检索。"
-            if (
-                not insertion
-                and "write_file" in names
-                and facts.get("passages")
-                and any(
-                    r.get("data", {}).get("kind") == "page" for r in facts.get("tool_results", ())
-                )
-            ):
+            if not insertion and "write_file" in names and _has_material_and_page(facts):
+                comparison = "文件中单方陈述只标该来源的编号。若要求重述也须就近标注各自编号。"
                 instructions += (
                     "若用户要求保存且教材和网页正文已足够，直接提交草稿，留一轮纠错，不重复检索。"
                     "跨来源比较用同一维度逐条并列，一行一种来源、一句一项事实，直接体现差别。"
@@ -429,6 +436,8 @@ class ChatModelGateway(ModelGateway):
                 "review.items 按登记的 quote 逐项核对，未登记则用 current 全文。"
                 "missing 只填确实漏做的用户原话。"
             )
+            if _has_material_and_page(packet["facts"]):
+                comparison = "对照句本身就是摘要，各句点明来源，各自的原句放入 citations。"
         elif not packet["facts"].get("passages") and any(
             row.get("data", {}).get("kind") == "file" and row["data"].get("text")
             for row in packet["facts"].get("tool_results", ())
@@ -436,6 +445,12 @@ class ChatModelGateway(ModelGateway):
             instructions += (
                 "核对工作区文件中的多项内容时，按所问逐项作答，每项单独成句并引用对应原文。"
                 "只陈述已读范围能证明的内容。除非用户询问，省略文件格式、读取过程和操作状态。"
+            )
+        if comparison and not repair and not packet.get("repair_answer"):
+            instructions += (
+                "比较不同来源的说法时，按所问逐项并列原句即可，结尾不再重述。"
+                "不要因一方提到某事就说另一方未说明。只有用户明确要求查缺且已核实指定范围，"
+                "才指出哪一方缺少哪一项。" + comparison
             )
         instructions += repair
         messages = [
