@@ -563,3 +563,25 @@ def test_completion_repair_marker():
             decision_items.items(marker | damage)
     with pytest.raises(Failure, match="model_output_invalid"):
         decision_items.items(HEADER | dict(proposal_error="completion"))
+
+
+def test_goal_binding_feedback_only_accepts_closed_codes():
+    from study_route.runtime import decision_items
+
+    blocked = pending(0) | dict(
+        state="blocked",
+        tool="declare_goal",
+        blocked="invalid_arguments",
+        correction_key="0" * 64,
+        missing=[],
+        goal_issue="quote",
+    )
+    assert decision_items.items(HEADER | {"items": [blocked]}) == (blocked,)
+    for patch in (
+        {"goal_issue": "不可信文本"},
+        {"goal_issue": ["quote"]},
+        {"tool": "read_file"},
+        {"blocked": "duplicate_read"},
+    ):
+        with pytest.raises(Failure):
+            decision_items.items(HEADER | {"items": [blocked | patch]})

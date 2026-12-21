@@ -322,13 +322,16 @@ class ChatModelGateway(ModelGateway):
                     "同名资料有多个适用版本且答案不同，用户只要其中一版时，用 ask_user 让用户选定再答。"
                     "缺少必填内容时只问缺少的值，不把事实选择与操作许可混问。"
                 )
-            if not insertion and "declare_goal" in names and "write_file" in names:
+            if not insertion and "write_file" in names:
                 instructions += (
                     "要求保存且依据足够时调用 write_file，不能只展示正文。仅用户明确要求追加时用 append。"
-                    "已有同名文件时保留预览决定，用户拒绝后不要再追问许可。若登记目标，"
-                    "把比较、附出处等内容要求归入 answer，文件操作登记为 effect，"
-                    "逐字引用含文件名的操作要求，按对应操作填写 check。"
+                    "已有同名文件时保留预览决定，用户拒绝后不要再追问许可。"
                 )
+                if "declare_goal" in names:
+                    instructions += (
+                        "若登记目标，把比较、附出处等内容要求归入 answer，文件操作登记为 effect，"
+                        "逐字引用含文件名的操作要求，按对应操作填写 check。"
+                    )
             if (
                 not insertion
                 and {"list_files", "read_file"} <= names

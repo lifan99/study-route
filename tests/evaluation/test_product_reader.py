@@ -627,6 +627,34 @@ def test_group_diagnostics_never_promote_arbitrary_checkpoint_fields():
         )
 
 
+def test_goal_correction_records_only_validated_issue_codes():
+    from evals.product_reader import read_steps
+
+    blocked = dict(
+        state="blocked",
+        native_id="call-1",
+        ordinal=0,
+        tool="declare_goal",
+        blocked="invalid_arguments",
+        correction_key="0" * 64,
+        missing=[],
+        goal_issue="quote",
+    )
+    plan = dict(tool_protocol=4, goal_revision=1, source_required=True, items=[blocked])
+    old = dict(tool_protocol=4, native_id="old", blocked="invalid_arguments", goal_issue="private")
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE runtime_calls(turn_id,step,state,checkpoint)")
+        db.executemany(
+            "INSERT INTO runtime_calls VALUES('r',?,'completed',?)",
+            [("plan.0", json.dumps(plan)), ("plan.1", json.dumps(old))],
+        )
+        ledger = read_steps(db, "r", "visible")
+    action, legacy = ledger["actions"]
+    assert action["reason"] == "invalid_arguments" and action["goal_issue"] == "quote"
+    assert "goal_issue" not in legacy
+    assert "private" not in str(ledger) and blocked["correction_key"] not in str(ledger)
+
+
 def test_legacy_block_does_not_export_unvalidated_draft_fields():
     from evals.product_reader import read_steps
 

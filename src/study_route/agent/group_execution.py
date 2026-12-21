@@ -352,15 +352,24 @@ def _binding(run, call, item, state, host, after_read, window, node):
             arguments = literal_create_arguments(context.prompt, arguments)
     try:
         bound = run.catalog.bind(definition, arguments, context)
+        if bound.tool == "declare_goal" and any(
+            i not in bound.arguments["items"] for i in run.items
+        ):
+            raise interaction_tools.InvalidGoal("retain")
     except ToolInputInvalid as exc:
         page_target = run.host.rejected_page(call, state)
+        detail = {"page_target": page_target} if page_target else {}
+        if call.name == "declare_goal" and not exc.missing_only:
+            detail["goal_issue"] = (
+                exc.issue if isinstance(exc, interaction_tools.InvalidGoal) else "items"
+            )
         return refused(
             "invalid_arguments",
             tool=call.name,
             correction_key=key or run.repairs.key(run, call, state),
             missing=list(exc.missing),
             replayable=exc.missing_only,
-            **({"page_target": page_target} if page_target else {}),
+            **detail,
         )
     except ToolRejected as exc:
         bound = interaction_tools.clarification(run.catalog, context, exc.question)
@@ -430,12 +439,25 @@ def blocked(run: _Run, node, item, *, step=None, single=False):
             ):
                 raise Failure("model_output_invalid")
             feedback["missing"] = item["missing"]
+            if issue := item.get("goal_issue"):
+                feedback.update(
+                    tool=item["tool"], goal_issue=issue, hint=interaction_tools.GOAL_HINTS[issue]
+                )
             used = run.repairs.refused(run, node, item)
             if step is not None:
                 run.ex.record_issue(step, "bind", reason, int(used))
             if used:
                 feedback["reason"] = "correction_exhausted"
-                if run.compound and item["tool"] not in TARGET_READS:
+                if item["tool"] == "declare_goal":
+                    # Registration is optional. Keep the original request, validated
+                    # obligations and receipts, but never grant another registration.
+                    run.disabled.add(item["tool"])
+                    if "goal_issue" in feedback:
+                        feedback["hint"] = (
+                            "本轮不再登记，保留已登记项，依据 current 和已有结果继续完成原任务。"
+                        )
+                    retry = True
+                elif run.compound and item["tool"] not in TARGET_READS:
                     # Reads with identified targets stay available to siblings.
                     # Their exhausted targets are fenced individually in _binding.
                     run.disabled.add(item["tool"])

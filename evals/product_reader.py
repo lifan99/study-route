@@ -329,6 +329,9 @@ def _decisions(turn, step, value, decisions, editions):
         else:
             row.update(call_ref=ref)
         if _strings(item, "blocked"):
+            if "items" in value and "goal_issue" in item:
+                # Only grouped checkpoints validate this code. Never export rejected arguments.
+                row["goal_issue"] = item["goal_issue"]
             if "items" in value and item["blocked"] == "invalid_draft":
                 # _children validated the whole checkpoint. Export only bounded
                 # sentence numbers and reason codes, never retry hints or arguments.

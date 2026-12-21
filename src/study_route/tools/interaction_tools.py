@@ -103,13 +103,28 @@ class Declaration(WireModel):
     items: list[Obligation] = Field(min_length=1, max_length=24)
 
 
+# Only these codes may outlive a refused proposal. The rejected arguments never do.
+GOAL_HINTS = {
+    "items": "items 应为非空数组，每项仅含 quote、kind、check 三个非空字符串。",
+    "retain": "已登记的每一项必须原样保留，只能增加必要成果。",
+    "quote": "每个 quote 必须是 current 中连续、逐字的原话，各项不能重复。",
+    "effect_check": "kind 为 effect 时，check 只能填 create、append、overwrite 或 delete。",
+}
+
+
+class InvalidGoal(ToolInputInvalid):
+    def __init__(self, issue: str):
+        super().__init__(GOAL_HINTS[issue])
+        self.issue = issue
+
+
 def _normalize_goal(args, context):
     quotes = {item.quote for item in args.items}
     if len(quotes) != len(args.items) or any(q not in context.prompt for q in quotes):
-        raise ToolInputInvalid("请核对目标原话")
+        raise InvalidGoal("quote")
     operations = {"create", "append", "overwrite", "delete"}
     if any(i.kind == "effect" and i.check not in operations for i in args.items):
-        raise ToolInputInvalid("操作目标请填写 create、append、overwrite 或 delete")
+        raise InvalidGoal("effect_check")
     return args.model_dump()
 
 
@@ -221,7 +236,7 @@ def definitions():
         ToolDefinition(
             name="declare_goal",
             version="1.0.0",
-            description="仅复合任务登记必要成果。quote 逐字取自当前目标，kind 为 answer、effect、directory 或所需事实类型。check 填验收要求，effect 填实际操作 create、append、overwrite 或 delete，directory 填完整筛选词或 * 表示无筛选。读完整文件用 file_slice，每份文件单列一项，quote 和 check 都只填同一个完整相对路径。其他来源填精确引用标识，段落用 passage: 加段落编号。不得移除已有项，不能据此批准操作。",
+            description="复合任务可选登记必要成果。各项 quote 不重复，逐字取自当前目标，kind 为 answer、effect、directory 或所需事实类型。check 填验收要求，effect 填实际操作 create、append、overwrite 或 delete，directory 填完整筛选词或 * 表示无筛选。读完整文件用 file_slice，每份文件单列一项，quote 和 check 都只填同一个完整相对路径。其他来源填精确引用标识，段落用 passage: 加段落编号。不得移除已有项，不能据此批准操作。",
             parameters=Declaration,
             channel="interaction",
             visible=lambda view: view.compound,

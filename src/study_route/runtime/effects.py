@@ -226,7 +226,13 @@ def _operation(request):
 
 def _requirement(text):
     if _INDIRECT.search(text):
-        return None
+        # A direct output name can contain words such as 摘录. Only count the
+        # whole, explicitly named file here. _instruction still requires preview.
+        direct = _FILE.fullmatch(text)
+        if not direct or not re.fullmatch(
+            r"《[^《》\n]+\.(?:md|txt|csv|json)》", direct["name"] or "", re.I
+        ):
+            return None
     if deletion := _DELETE.fullmatch(text):
         return _delete_area(deletion), "delete", _name(deletion["name"])
     if request := _file_request(text):

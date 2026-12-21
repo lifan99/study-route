@@ -1006,3 +1006,19 @@ def test_delivery_preamble_does_not_bypass_preview():
     assert [item["target"] for item in _requirements(request)] == [change.target]
     assert _instruction(request, change) is None
     assert _instruction(request.replace("将", "把"), change) is not None
+
+
+def test_quoted_output_name_is_not_an_indirect_instruction_or_an_approval():
+    from study_route.runtime.effects import Change, _instruction, _requirements
+
+    prompt = "保存为《摘录.md》"
+    change = Change(area="file", operation="create", target="摘录.md", content="正文")
+    assert [item["target"] for item in _requirements(prompt)] == ["摘录.md"]
+    assert _instruction(prompt, change) is None
+    for indirect in (
+        "不要" + prompt,
+        "示例“" + prompt + "”",
+        "他说过" + prompt,
+        "保存为《引用原文》",
+    ):
+        assert _requirements(indirect) == []

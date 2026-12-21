@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from study_route.tools import BoundTool
 from study_route.tools.draft import issues as draft_issues
+from study_route.tools.interaction_tools import GOAL_HINTS
 
 from . import ledger
 from .tool_budget import NATIVE_TOOL_PROTOCOL
@@ -157,7 +158,15 @@ def items(plan: dict) -> tuple[dict, ...]:
                 except ValidationError:
                     _invalid()
                 continue
-            if item.keys() - _IDENTITY - {"blocked", "correction_key", "missing", "page_target"}:
+            optional = {"blocked", "correction_key", "missing", "page_target", "goal_issue"}
+            if item.keys() - _IDENTITY - optional:
+                _invalid()
+            if "goal_issue" in item and (
+                item.get("tool") != "declare_goal"
+                or "correction_key" not in item
+                or not isinstance(item["goal_issue"], str)
+                or item["goal_issue"] not in GOAL_HINTS
+            ):
                 _invalid()
             _blocked(item)
             if "page_target" in item and (

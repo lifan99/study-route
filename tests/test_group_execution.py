@@ -1540,3 +1540,112 @@ def test_first_visible_search_limit_does_not_close_other_tools(replay):
     outcome, feedback = group_execution.blocked(run, node, item, step=None if replay else "plan.2")
     assert outcome is None and feedback["reason"] == "budget_exhausted"
     assert not run.answer_only
+
+
+@pytest.mark.parametrize("save", [True, False])
+@pytest.mark.parametrize("path", ["提纲.md", "摘录.md"])
+def test_goal_repair_exhaustion_keeps_sources_and_still_requires_a_real_save(tmp_path, save, path):
+    from native_chat import NativeResponder, from_passage
+
+    pid, _, _ = setup_library(tmp_path)
+    action = f"保存为《{path}》"
+    prompt = f"摘录资料里的 quartzsignal，标注来源，{action}。"
+    goal = dict(quote=action, kind="effect", check="create")
+    steps = iter(
+        [
+            batch(
+                call("g1", "declare_goal", items=[goal | {"quote": "未提供的敏感片段"}]),
+                call("lookup", "search_materials", query="quartzsignal"),
+            ),
+            call("g2", "declare_goal", items=[goal | {"check": "错误动作"}]),
+        ]
+    )
+
+    def respond(packet):
+        if step := next(steps, None):
+            return step
+        source = from_passage(packet)
+        if not save:
+            return source | {"text": "文件已写入。"}
+        if len(script.requests) == 3:
+            return call(
+                "save",
+                "write_file",
+                path=path,
+                operation="create",
+                content=source["text"] + "[1]。",
+                citations=source["citations"],
+            )
+        return source
+
+    script = NativeResponder(respond)
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("goal-errors", prompt))
+        if save:
+            card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+            assert card["preview"]["target"] == path
+            client.post(run + "/tool-response", json=approve(card)).raise_for_status()
+        page = observed(client, run, "completed")
+        if save:
+            assert not page.get("reason"), output(client, run)
+            (receipt,) = page["chat_runtime"]["effects"]
+            assert receipt["target"] == path and receipt["can_open"]
+            saved = client.get(item(pid, receipt["file_id"], 1)).raise_for_status().text
+            assert "quartzsignal REV-TEXT[1]" in saved and "第 1 页" in saved
+        else:
+            assert page.get("reason") == "partial"
+            assert not page["chat_runtime"].get("effects")
+            assert "文件已写入" not in output(client, run)["text"]
+    assert [len(keys) for keys in charges(tmp_path)] == [1]
+    retry, resume = script.packets[1:3]
+    assert retry["passages"] == resume["passages"] and resume["passages"]
+    assert "declare_goal" in {tool["name"] for tool in retry["tools"]}
+    for packet in script.packets[2:]:
+        assert "declare_goal" not in {tool["name"] for tool in packet.get("tools", ())}
+    assert "write_file" in {tool["name"] for tool in resume["tools"]}
+    assert retry["tool_feedback"][0]["goal_issue"] == "quote"
+    assert resume["tool_feedback"][0]["goal_issue"] == "effect_check"
+    assert resume["tool_feedback"][0]["reason"] == "correction_exhausted"
+    for i in (0, 1):
+        assert "arguments" not in plan(tmp_path, i)["items"][0]
+        assert len(script.requests[i + 1]["messages"]) == 2
+    assert "未提供的敏感片段" not in str(script.requests)
+    assert "错误动作" not in str(script.requests)
+    assert rows(tmp_path, "SELECT count(*) FROM workspace_file_commits") == [(int(save),)]
+
+
+@pytest.mark.parametrize("issue", ["items", "retain"])
+def test_invalid_goal_does_not_remove_a_prior_read_requirement(tmp_path, issue):
+    pid, _, _ = setup(tmp_path, None)
+    seed(tmp_path, pid, "课程.md", "未读内容")
+    goal = dict(kind="file_slice", quote="课程.md", check="课程.md")
+    bad = (
+        {"kind": "私有草稿"}
+        if issue == "items"
+        else dict(quote="总结", kind="answer", check="概括")
+    )
+    script = NativeScript(
+        [
+            batch(
+                call("register", "declare_goal", items=[goal]),
+                call("bad", "declare_goal", items=[bad]),
+            ),
+            call("duplicate", "declare_goal", items=[goal, goal]),
+            answer(
+                dict(
+                    text="已经全部读完。",
+                    citations=[],
+                    review=dict(items=[dict(quote="课程.md", status="done")], missing=[]),
+                )
+            ),
+        ]
+    )
+    with chat_client(tmp_path, base(pid), script=script) as client:
+        run = submit(client, base(pid), spec("keep-goal", "读完课程.md 后总结"))
+        assert observed(client, run, "completed")["reason"] == "partial"
+        assert "已经全部读完" not in output(client, run)["text"]
+    assert len(script.requests) == 3 and not reads(tmp_path)
+    assert facts(script.requests[1])["tool_feedback"][0]["goal_issue"] == issue
+    assert facts(script.requests[2])["items"] == [goal]
+    assert "私有草稿" not in str(script.requests)
+    assert [len(keys) for keys in charges(tmp_path)] == [1]
