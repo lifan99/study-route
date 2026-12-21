@@ -945,3 +945,63 @@ def test_review_of_saved_answer_keeps_user_obligations(root, cards, case):
                 ] == [expected]
             if case in {"unsupported", "missing_source", "pending", "incomplete_review"}:
                 assert "文件已保存" in delivery["answer"]
+
+
+@pytest.mark.parametrize("verdict", ["unknown", "contradicted", "wrong_marker"])
+def test_partial_comparison_keeps_evidence_separate_from_inference(root, cards, verdict):
+    card, script = cards["F01"], SCRIPTS["F01"]
+    base = offline_reply(card)
+    lines = [
+        "教材主张数据库连接应采用连接池复用，重点是物理连接的复用 [1]。",
+        "FastAPI 官方文档的相应摘录则规定每个请求使用独立会话，重点是会话按请求隔离 [2]。",
+        "两者关注的层次不同：前者是连接复用，后者是请求级会话管理；"
+        "所给资料不足以说明二者互相冲突。",
+    ]
+
+    if verdict == "wrong_marker":
+        lines[0] = lines[0].replace("[1]", "[2]")
+
+    def respond(packet):
+        if packet.get("stage") == "verify":
+            assert packet["claims"] == lines
+            return dict(
+                answers_question=True,
+                partial=False,
+                answer_basis=[2],
+                checks=[
+                    dict(
+                        claim=0,
+                        sources=[0],
+                        verdict="unknown" if verdict == "wrong_marker" else verdict,
+                    ),
+                    dict(claim=1, sources=[1], verdict="supported"),
+                    dict(claim=2, sources=[0, 1], verdict="supported"),
+                ],
+            )
+        if packet.get("stage") == "decide" and any(
+            item["tool"] == "write_file" for item in packet["tool_results"]
+        ):
+            return answer(packet, "".join(lines), citations(packet, script))
+        return base(packet)
+
+    with batch(root, card, respond) as (journal, key, run, model):
+        run()
+        (turn,) = facts(journal, key)
+        delivery = turn["delivery"]
+        (saved,) = delivery["files"]
+        (effect,) = delivery["effects"]
+        assert saved["verified"] and saved["version"] == 1
+        assert saved["effect_id"] == effect["effect_id"]
+        assert all(q in saved["text"] for q in script.quotes)
+        assert [c["quote"] for c in delivery["citations"]] == list(script.quotes)
+        text = delivery["answer"]
+        assert "物理连接" not in text and all(line in text for line in lines[1:])
+        if verdict != "contradicted":
+            assert turn["product"]["reason"] == "partial"
+            assert text.endswith("其余部分尚未核实。")
+            result = verdicts(journal.snapshot())[key]
+            assert result.independent == "fail" and result.reason == "incomplete"
+        if verdict == "unknown":
+            assert text.splitlines()[:2] == ["文件已保存。", f"资料原文 [1]「{script.quotes[0]}」"]
+        else:
+            assert script.quotes[0] not in text

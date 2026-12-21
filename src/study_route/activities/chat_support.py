@@ -154,6 +154,42 @@ def postfix_supported(claim: str, refs: list[int]) -> bool:
     )
 
 
+def comparison_context(
+    check: ClaimCheck,
+    claim: str,
+    basis: Iterable[list[int]],
+    sources: list[dict],
+    originals: dict[str, str],
+    reviewed: dict,
+) -> str | None:
+    """Quote an already published source, never the inference we removed."""
+    if (
+        check.verdict != "unknown"
+        or check.supplemental
+        or check.requires_full_scope
+        or len(check.sources) != 1
+    ):
+        return None
+    (index,) = check.sources
+    if not any(index in refs and len(set(refs)) > 1 for refs in basis):
+        return None
+    source = next((s for s in sources if s["citation_index"] == index), None)
+    if not source:
+        return None
+    quote, pid = source["quote"], source["passage_id"]
+    # A fragment of a longer passage may omit a qualification. Require the
+    # same complete, plain sentence in both windows and a single matching marker.
+    if (
+        originals.get(pid) != quote
+        or not any(p["id"] == pid and p["text"] == quote for p in reviewed["passages"])
+        or not re.fullmatch(r"[\w ，,、-]+[。.]", quote)
+        or quote[:-1] not in claim
+        or re.findall(r"\[[^\]]*\]", claim) != [f"[{index + 1}]"]
+    ):
+        return None
+    return f"资料原文 [{index + 1}]「{quote}」"
+
+
 def supported_claims(
     review: SupportReview, claim_count: int, source_count: int
 ) -> dict[int, list[int]]:

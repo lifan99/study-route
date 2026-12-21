@@ -66,6 +66,7 @@ from .chat_support import (
     cited_page_reply,
     claims_absence,
     claims_file_content,
+    comparison_context,
     comparison_heading,
     comparison_location,
     comparison_prompt,
@@ -1929,7 +1930,26 @@ def _finish(
     if review_gap:
         execution.record_issue(review_step, "verdict", "partial", used_repair)
     if removed:
-        text = "\n".join(claim for i, claim in enumerate(claims) if i in supported)
+        kept = {i: claims[i] for i in supported}
+        # Supply context only for a later verified comparison. This cannot
+        # change the review, its gap, or the set of citations being published.
+        if (
+            review_gap
+            and reviewed
+            and len(removed) == 1
+            and len(used) == len(citations)
+            and not (scoped or unread or web_gap or goal.get("declined"))
+        ):
+            check = removed[0]
+            basis = (
+                supported[i] for i in review.answer_basis if i in supported and i > check.claim
+            )
+            context_line = comparison_context(
+                check, claims[check.claim], basis, checked.sources, originals, reviewed
+            )
+            if context_line:
+                kept[check.claim] = context_line
+        text = "\n".join(kept[i] for i in sorted(kept))
     return deliver(
         text,
         used,

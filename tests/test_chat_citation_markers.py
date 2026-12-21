@@ -12,6 +12,7 @@ from test_chat_web_sources import spec
 from test_library_revocation import setup_library
 from test_workspace_files import base
 
+from study_route.activities.chat_support import ClaimCheck, comparison_context
 from study_route.db import connect
 from study_route.materials import editions
 
@@ -68,3 +69,20 @@ def test_postfix_reference_is_bound_to_its_assertion(tmp_path, tail, partial, ex
             if not expected:
                 assert len(script.packets[-1]["claims"]) == 1
                 assert reply["text"] == sentence + tail
+
+
+def test_comparison_context_requires_the_same_whole_passage_and_joint_basis():
+    quote = "盐水静置 18 分钟。"
+    text = "盐水静置 18 分钟，可使溶液澄清 [2]。"
+    check = ClaimCheck(claim=0, sources=[1], verdict="unknown")
+    source = dict(citation_index=1, passage_id="p", quote=quote)
+    reviewed = dict(passages=[dict(id="p", text=quote)])
+    args = ([source], {"p": quote}, reviewed)
+    assert comparison_context(check, text, [[1, 2]], *args) == f"资料原文 [2]「{quote}」"
+    assert comparison_context(check, text, [[1], [2]], *args) is None
+    assert comparison_context(check, text, [[1, 1]], *args) is None
+    assert comparison_context(check, text, [[0, 2]], *args) is None
+    assert comparison_context(check, text, [[1, 2]], [source], {}, reviewed) is None
+    for passage in (dict(id="other", text=quote), dict(id="p", text="室温下，" + quote)):
+        different = dict(passages=[passage])
+        assert comparison_context(check, text, [[1, 2]], [source], {"p": quote}, different) is None
