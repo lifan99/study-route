@@ -15,6 +15,7 @@ from study_route.source_library import scope, selection
 from study_route.turns import questions, store
 
 from . import chat_settings, jobs, memory, organizer, tool_scope
+from .chat_support import comparison_prompt, presence_query
 
 
 def migrate(db: sqlite3.Connection) -> None:
@@ -264,11 +265,19 @@ def _history(
             parent = _previous_chat(db, pid, saved.session_id, before=parent["id"])
         else:
             break
-    if isinstance(edit, DefinitionInsertion) and previous_quotes:
+    history.reverse()
+    # The last cited paragraph must be present in the actual request even
+    # when the model chooses to re-read only the file on this turn.
+    if previous_quotes and (
+        isinstance(edit, DefinitionInsertion)
+        or (
+            presence_query(spec.prompt)
+            and comparison_prompt(history)
+            and len({q["passage_id"] for q in previous_quotes}) == 1
+        )
+    ):
         required = True
-    ctx.update(
-        history=list(reversed(history)), previous_quotes=previous_quotes, source_required=required
-    )
+    ctx.update(history=history, previous_quotes=previous_quotes, source_required=required)
     if authority:
         ctx["history_ids"] = list(reversed(history_ids))
     return first, private_history

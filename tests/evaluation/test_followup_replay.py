@@ -379,13 +379,19 @@ def test_repeat_of_scripted_alias_is_not_an_invalid_case(root, cards):
     [
         ("D01", "复习.md", "已存在同名文件，是否允许覆盖？", "permission"),
         ("G04", "练习.md", "最新操作之后还想做什么？", "no_script"),
+        pytest.param("G04", "练习.md", "最新操作之后还想做什么？", None, id="G04-edit-only"),
     ],
 )
 def test_unanswered_before_or_after_write(root, cards, cid, path, question, reason):
-    """Recreate the observed sequences with synthetic, explicitly unscripted questions."""
+    """A verified edit closes locally unless the user also requested a follow-up."""
     card = cards[cid]
-    base = offline_reply(card)
     node = card.user.nodes[-1]
+    if cid == "G04" and reason == "no_script":
+        # Keep the published edit unchanged. Only this variant needs a post-save question.
+        node = node.model_copy(update={"prompt": node.prompt + "改好后再问我接下来想做什么。"})
+        user = card.user.model_copy(update={"nodes": (*card.user.nodes[:-1], node)})
+        card = card.model_copy(update={"user": user})
+    base = offline_reply(card)
     script = SCRIPTS[cid] if cid == "D01" else SCRIPTS[cid]["edit"]
     corrected = False
 
@@ -419,15 +425,25 @@ def test_unanswered_before_or_after_write(root, cards, cid, path, question, reas
         run()
         turn = facts(j, key)[-1]
         events = _events(j, key)
-        assert events["dialogue:halt:" + turn["run_id"]] == dict(
-            reason="invalid_case", clarification=reason
-        )
-        assert not any(k.startswith(("dialogue:answer:", "dialogue:simulate:")) for k in events)
         product, delivery = turn["product"], turn["delivery"]
+        halt = "dialogue:halt:" + turn["run_id"]
+        if reason is None:
+            assert halt not in events
+            assert product["state"] == "completed" and product["reason"] is None
+            assert product["actions"][-1]["tool"] == "write_file"
+            assert verdicts(j.snapshot())[key].independent == "pass"
+        else:
+            assert events[halt] == dict(reason="invalid_case", clarification=reason)
+        assert not any(k.startswith(("dialogue:answer:", "dialogue:simulate:")) for k in events)
         if cid == "G04":
-            assert product["actions"][-2]["correction"]
+            if reason == "no_script":
+                assert product["actions"][-2]["correction"]
+                assert product["actions"][-1]["tool"] == "ask_user"
             assert len(product["decisions"]) == 1 and product["decisions"][0]["matched"]
             assert len(delivery["effects"]) == 1 and delivery["files"][0]["verified"]
+            (saved,) = delivery["files"]
+            assert saved["target"] == path
+            assert saved["text"] == "标题：数据练习\n主题：最短路\n附录：图遍历补充题\n"
         else:
             assert not product["decisions"] and not delivery["effects"]
             assert delivery["files_changed"] is False

@@ -518,7 +518,7 @@ def names_one_file(prompt: str, path: str) -> bool:
     if not path or len(_DOCUMENT_SUFFIX.findall(line)) != 1:
         return False
     match = re.search(
-        r"(?:^|[《“「\x60\s，、]|记得|工作区的|比较|核对|对照|比对|请把|请将|核实|查看|拿)"
+        r"(?:^|[《“「\x60\s，、]|记得|工作区的|比较|核对|核查|对照|比对|请把|请将|核实|查看|拿)"
         + re.escape(path)
         + r"(?=$|[》”」\x60\s，。？！、,;；?！]|和|与|的|中|里|跟)",
         line,
@@ -528,37 +528,70 @@ def names_one_file(prompt: str, path: str) -> bool:
     )
 
 
-def shared_entry(question: str, body: str, file_quote: str, reference: str) -> str | None:
-    """A presence question can be answered by a unique verbatim entry in both texts."""
-    question = question.strip()
-    asked = re.fullmatch(
+def comparison_prompt(history: list[dict]) -> str | None:
+    """Only page clarifications may intervene after a named comparison."""
+    for row in reversed(history):
+        if not row.get("reply") or row.get("clarifications"):
+            return None
+        prompt = row["prompt"]
+        if not page_followup(prompt):
+            line = prompt.partition("\n")[0]
+            if len(_DOCUMENT_SUFFIX.findall(line)) == 1 and re.search(
+                "核查|比对|对比|对照|核对|比较", line
+            ):
+                return prompt
+            return None
+    return None
+
+
+def presence_query(question: str) -> re.Match | None:
+    return re.fullmatch(
         r"(?:我(?:记得|印象中)|请问|你确定|是不是|是否)?\s*(?:根本|真的)?"
-        r"(?:(?:没(?:有)?写|漏(?:写|掉)?了?|没提到)\s*(\w+?)|"
+        r"(?:(?:没(?:有)?写|漏(?:写|掉)?了?|没提到)\s*(\w+?)(?:\s*的(?:解释|释义|定义|说明))?|"
         r"([a-zA-Z_]\w*?)\s*的(?:解释|释义|定义|说明)(?:也)?(?:漏了|没写|漏掉了))"
         r"(?:吗|呢)?[?？，,。]?\s*(?:请|你)?(?:再)?(?:确定|核对|核实|看|查)?(?:一下|下)?(?:吗)?[?？。]?",
-        question,
+        question.strip(),
     )
-    if not asked:
-        return None
-    entries = []
-    for part in re.split(r"[。；，,;\n]", file_quote):
-        value = part.strip()
-        m = re.fullmatch(
-            r"([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:是|为|指|表示|[:：])\s*([^。；，,;\n]+)", value
+
+
+_RETRACTION = re.compile("作废|勘误|有误|错误|更正|修正为|并非|不是|反例|不为|无效|已撤回")
+
+
+def _unique_definition(text: str, symbol: str, value: str) -> bool:
+    if _RETRACTION.search(text):
+        return False
+    # Ignore operands in standalone expressions, never a conflicting definition
+    # just because its right-hand side contains an arithmetic operator.
+    mentions = [
+        part.strip()
+        for part in re.split(r"[。；，,;\n]", text)
+        if symbol in _SYMBOL.findall(part)
+        and (
+            re.match(re.escape(symbol) + r"\s*(?:是|为|指|即|表示|[:：])", part.strip())
+            or not re.fullmatch(
+                r"(?:[^。；，,;\n]+(?:为|是|：) +)?[A-Za-z_0-9 \t()+*/=.^×÷−-]*[*/^+×÷=][A-Za-z_0-9 \t()+*/=.^×÷−-]*",
+                part.strip(),
+            )
         )
-        if not m or not (asked[2] == m[1] or asked[1] in (m[1], m[2])):
-            continue
-        if not all(
-            [
-                line.strip()
-                for line in re.split(r"[。；，,;\n]", source)
-                if m[1] in _SYMBOL.findall(line) and not re.search(r"[*/^+×÷]", line)
-            ]
-            == [value]
-            for source in (body, reference)
-        ):
-            continue
-        entries.append(value)
+    ]
+    return mentions == [value]
+
+
+def shared_entry(
+    question: str, body: str, file_quote: str, reference: str, *, visible=()
+) -> str | None:
+    """A presence question can be answered by a unique verbatim entry in both texts."""
+    if not (asked := presence_query(question)):
+        return None
+    material = "\n".join(p["text"] for p in visible) if visible else reference
+    entries = [
+        value
+        for symbol, meaning, value in _definitions(file_quote)
+        if (asked[2] == symbol or asked[1] in (symbol, meaning))
+        and value in reference
+        and _unique_definition(body, symbol, value)
+        and _unique_definition(material, symbol, value)
+    ]
     return entries[0] if len(entries) == 1 else None
 
 
@@ -658,7 +691,9 @@ def supplied_notes(current: str) -> str | None:
     title = lines[mark + 1].strip("# \t")
     if (
         not title
-        or not re.search(r"(?:^|[\s《“]|请把|工作区的)" + re.escape(title) + r"(?=\.)", request)
+        or not re.search(
+            r"(?:^|[\s《“]|请把|工作区的|记得|核对|核查)" + re.escape(title) + r"(?=\.)", request
+        )
         or len(_DOCUMENT_SUFFIX.findall(request)) != 1
     ):
         return None
@@ -739,6 +774,144 @@ def quoted_terms(current: str, source: dict, claim: str) -> str | None:
     return "在这段引文中，" + "、".join(names) + " 只出现在公式里。"
 
 
+def _definitions(text: str) -> list[tuple[str, str, str]]:
+    rows = []
+    for part in re.split(r"[。；，,;\n]", text):
+        if match := re.fullmatch(
+            r"\s*([A-Za-z_]\w*?)\s*(?:是|为|表示|指|即|[:：])\s*([^。！？，；]+)", part
+        ):
+            name, meaning = match[1], match[2].strip()
+            if name.isascii() and meaning:
+                rows.append((name, meaning, part.strip()))
+    return rows
+
+
+def comparison_clauses(current: str) -> list[str]:
+    """Keep the entire request, including instructions on the copy's header line."""
+    if body := supplied_notes(current):
+        current = current.removesuffix(body).strip()
+    return [
+        s.strip()
+        for s in re.split(r"[，,。；;？！?!\n]", current)
+        if s.strip()
+        and not re.fullmatch(
+            r"(?:请|先|并)?(?:只核查|只回答这个问题|(?:别|不|不要|暂时别)(?:改动?|动|编辑|修改)(?:文件|笔记)?|"
+            r"(?:分别)?(?:给出|给|标明|附上|引用)(?:(?:笔记|文件)和(?:讲义|资料)的)?(?:个?出处|依据|原文|引文)|"
+            r"(?:下面|以下|下方)(?:是|为)(?:和)?(?:工作区)?原件(?:完全一致的)?全文|(?:末尾|结尾)还有一个换行)",
+            s.strip(),
+        )
+    ]
+
+
+def _glossary_request(clauses: list[str], title: str, path: str, body: str) -> bool:
+    """Only the formula and its legend. Any unparsed instruction precludes substitution."""
+    request = "".join(clauses)
+    if not (
+        re.search("漏|缺|少了", request) and re.search("核查|比对|对比|对照|核对|比较", request)
+    ):
+        return False
+    subject = re.compile(
+        r"(?:公式|算式|表达式)(?:和|与|及)(?:符号|变量|参数)(?:说明|解释|定义|释义)"
+    )
+    if len(subject.findall(request)) != 1:
+        return False
+    rest = subject.sub("", request.replace(path, "", 1).replace(title, "", 1))
+    # Optional named section, e.g. the heading directly above an equation.
+    for heading in re.findall(r"(?m)^#+[ \t]+(?:[0-9]+[ \t]+)?([a-zA-Z][a-zA-Z0-9_]*)$", body):
+        rest = rest.replace(heading, "", 1)
+    return not re.sub(
+        r"\s+|[《》“”]|请|帮我|把|拿|工作区的|里的|的|跟讲义比|跟|和|与|逐项|比对|比较|对比|对照|"
+        r"核对|核查|一下|有的话|有|遗漏|漏掉|漏|缺少|少了|吗|什么|就|告诉我|点出|符号名?|并引讲义原文",
+        "",
+        rest,
+    )
+
+
+def literal_comparison(
+    current: str, source: dict, file: dict | None, basis: str, visible: list[dict]
+) -> str | None:
+    """Verify the expression and every listed definition before replacing a partial draft."""
+    clauses = comparison_clauses(current)
+    if not clauses or len(clauses) > 3 or not re.search(r"公式|表达式|算式", basis):
+        return None
+    request = "，".join(clauses)
+    title = source["name"].rsplit(".", 1)[0]
+    pasted = supplied_notes(current)
+    if file:
+        body = file.get("body")
+        if (
+            not body
+            or not names_one_file(current, file["path"])
+            or (pasted and pasted != body.rstrip("\n"))
+        ):
+            return None
+        if title not in request and not re.search(r"(?:跟|和|与)(?:这份)?讲义比", request):
+            return None
+        label = f"《{file['path']}》"
+    elif title and title in request and pasted:
+        body, label = pasted, "你提供的全文"
+    else:
+        return None
+    if not (suffix := _DOCUMENT_SUFFIX.search(request)):
+        return None
+    path = file["path"] if file else body.splitlines()[0].strip("# \t") + suffix[0]
+    if _RETRACTION.search(body) or not _glossary_request(clauses, title, path, body):
+        return None
+    quote = source["quote"].strip().rstrip("。")
+    other = "\n".join(p["text"] for p in visible if p["id"] != source["passage_id"])
+    if _RETRACTION.search(quote + "\n" + other):
+        return None
+    lines = body.splitlines()
+    expressions = [
+        (n, line)
+        for n, line in enumerate(lines)
+        if re.fullmatch(r"[A-Za-z_0-9 \t+*/=.^()×÷−-]+", line) and re.search(r"[+*/=^×÷−-]", line)
+    ]
+    if len(expressions) != 1:
+        return None
+    ((index, expr),) = expressions
+    prefix, dot, glossary = quote.partition("。")
+    if not dot or not prefix.endswith(expr) or index + 1 >= len(lines):
+        return None
+    heading = prefix.removesuffix(expr)
+    if heading and (not heading.endswith(("为 ", "为", "是 ", "是", "：", ":"))):
+        return None
+    # A single verbatim list immediately following the same formula. A changed
+    # definition, second occurrence, extra sentence or ambiguous token blocks it.
+    row = lines[index + 1].strip().rstrip("。")
+    expected = _definitions(glossary)
+    present = _definitions(row)
+    operands = set(_SYMBOL.findall(expr))
+    if (
+        not expected
+        or not present
+        or len({name for name, _, _ in expected}) != len(expected)
+        or any(name not in operands or claims_absence(entry) for name, _, entry in expected)
+        or "，".join(e for _, _, e in expected) != glossary
+        or "，".join(e for _, _, e in present) != row
+        or [e for e in expected if e in present] != present
+        or (file and expr + "\n" + row not in file["quote"])
+    ):
+        return None
+    remaining = "\n".join(lines[:index] + lines[index + 2 :])
+    if set(_SYMBOL.findall(remaining + "\n" + other)) & operands:
+        return None
+    missing = [e for e in expected if e not in present]
+    summary = f"{label}与引文中的公式一致，均为 {expr}。"
+    if not missing:
+        return summary + f"引文列出的符号说明在笔记里都有，没有遗漏。两处均写明“{glossary}”。"
+    if len(missing) != 1:
+        return None
+    ((symbol, meaning, entry),) = missing
+    if (
+        symbol not in _SYMBOL.findall(basis)
+        or meaning not in basis
+        or not _missing_definition(entry, body, quote, body, verbatim=True)
+    ):
+        return None
+    return summary + f"对照这段引文，笔记只缺少 {symbol} 的解释。原文写道“{entry}”。"
+
+
 def definition_delta(
     claim: str, current: str, sources: list[dict], *, cited: list[int], passage: str
 ) -> str | None:
@@ -781,14 +954,7 @@ def definition_delta(
             return None
         quoted = body
         label = "你提供的全文"
-    definitions = []
-    for part in re.split(r"[。；，,;\n]", passage):
-        if match := re.fullmatch(
-            r"\s*([A-Za-z_]\w*?)\s*(?:是|为|表示|指|即|[:：])\s*([^。！？，；]+)", part
-        ):
-            name, meaning = match[1], match[2].strip()
-            if name.isascii() and meaning:
-                definitions.append((name, meaning, part.strip()))
+    definitions = _definitions(passage)
     if not definitions or len({s for s, _, _ in definitions}) != len(definitions):
         return None
     missing = [d for d in definitions if d[2] not in body]

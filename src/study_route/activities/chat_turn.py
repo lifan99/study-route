@@ -66,10 +66,12 @@ from .chat_support import (
     claims_absence,
     claims_file_content,
     comparison_location,
+    comparison_prompt,
     conflicts_with_scope,
     covers_scope,
     definition_delta,
     extra_source_note,
+    literal_comparison,
     matches_evidence,
     names_one_file,
     optional_comment,
@@ -952,33 +954,39 @@ def _same_comparison(packet, path):
     # a follow-up; only a page clarification can intervene after the file.
     if len({ref["passage_id"] for ref in packet.get("previous_quotes", ())}) != 1:
         return False
-    for row in reversed(packet.get("history", ())):
-        if not row.get("reply"):
-            return False
-        if not page_followup(row["prompt"]):
-            return names_one_file(row["prompt"], path)
-    return False
+    prompt = comparison_prompt(packet.get("history", []))
+    return bool(prompt and names_one_file(prompt, path))
 
 
 def _presence_evidence(db, pinned, packet, checked):
     """Cross-check a positive lookup against an adopted, still visible passage."""
-    if (
-        len(checked.file_sources) != 1
-        or len(checked.sources) > 1
-        or checked.external_sources
-        or not packet.get("history")
-        or not packet["history"][-1].get("reply")
-    ):
+    if len(checked.file_sources) > 1 or len(checked.sources) > 1 or checked.external_sources:
         return None
-    (file,) = checked.file_sources
-    if not _same_comparison(packet, file["path"]):
+    if len({q["passage_id"] for q in packet.get("previous_quotes", ())}) != 1:
         return None
-    # The original file is checked locally, and only its already visible quote is published.
-    body = _read_entire_file(db, pinned, packet, file["path"], file["file_id"], file["version"])
-    if not body:
+    prior = comparison_prompt(packet.get("history", []))
+    if not prior:
         return None
-    file_citation = checked.citations[file["citation_index"]]
-    choices = []
+    pasted = supplied_notes(prior)
+    refs = []
+    if checked.file_sources:
+        (file,) = checked.file_sources
+        if not _same_comparison(packet, file["path"]):
+            return None
+        body = _read_entire_file(db, pinned, packet, file["path"], file["file_id"], file["version"])
+        if not body or (pasted and pasted != body.rstrip("\n")):
+            return None
+        quote = file["quote"]
+        label = f"《{file['path']}》"
+        refs.append(checked.citations[file["citation_index"]])
+    elif pasted and checked.sources and not _file_evidence(packet):
+        # The user's own text can establish presence in the supplied copy,
+        # never a claim about the contents or version of a workspace file.
+        body = quote = pasted
+        label = "你提供的原文"
+    else:
+        return None
+    choices = {}
     current = checked.citations[checked.sources[0]["citation_index"]] if checked.sources else None
     for ref in packet.get("previous_quotes", ()):
         # A later question may cite just the definition within the original
@@ -989,19 +997,25 @@ def _presence_evidence(db, pinned, packet, checked):
             continue
         if not chat_evidence.in_window(packet, [ref]):
             continue
-        if value := shared_entry(packet["current"], body, file["quote"], ref["quote"]):
+        if value := shared_entry(
+            packet["current"], body, quote, ref["quote"], visible=packet["passages"]
+        ):
             if current and value not in current["quote"]:
                 continue
-            choices.append((ref, value))
+            choices.setdefault(value, ref)
     if len(choices) != 1:
         return None
-    ((ref, value),) = choices
-    evidence = chat_evidence.verify_refs(db, pinned, [file_citation, ref], action="send")
+    ((value, ref),) = choices.items()
+    evidence = chat_evidence.verify_refs(db, pinned, [*refs, ref], action="send")
+    return _entry_answer(label, value, evidence.citations)
+
+
+def _entry_answer(label, value, refs):
     return Outcome(
         reply=dict(
-            text=f"《{file['path']}》里有这一项。文件和所引资料都写明了“{value}”。",
-            citations=evidence.citations,
-            indices=[0, 1],
+            text=f"这一项没有漏。{label}和所引资料都写明了“{value}”。",
+            citations=refs,
+            indices=list(range(len(refs))),
             material_required=True,
         )
     )
@@ -1177,7 +1191,7 @@ def _finish(
     # independently reopens the original rows and rechecks the final reference identities.
     try:
         text = draft["text"]
-        if not draft["citations"] or (public_hits and chat_web.contains_model_link(text)):
+        if public_hits and chat_web.contains_model_link(text):
             return source_gap("invalid" if draft["citations"] else "missing")
         with closing(execution.open_db()) as db:
             db.execute("BEGIN")
@@ -1185,6 +1199,36 @@ def _finish(
                 db, execution.pid, execution.tid, execution.ports.model.route_id
             )
             proposed = draft["citations"]
+            if not proposed:
+                if (
+                    answer_policy == "review_citations"
+                    and material_required
+                    and file_evidence
+                    and not (public_hits or web_gap or receipt or unread or draft["partial"])
+                    and standalone_question(goal, draft)
+                    and (pair := chat_evidence.explicit_entry(packet))
+                ):
+                    file, ref, title = pair
+                    checked = chat_evidence.verify_refs(db, pinned, [file, ref], action="send")
+                    source = checked.sources[0]
+                    path = checked.file_sources[0]["path"]
+                    ctx, editions, _ = tool_scope.require(db, pinned, "send", ())
+                    if (
+                        title in {source["name"], source["name"].rsplit(".", 1)[0]}
+                        and _requested_document(
+                            db,
+                            editions if editions is not None else ctx["editions"],
+                            source,
+                            packet["current"],
+                            comparison=True,
+                        )
+                        and _read_entire_file(
+                            db, pinned, packet, path, file["file_id"], file["version"]
+                        )
+                        and chat_evidence.in_window(packet, checked.citations)
+                    ):
+                        return _entry_answer(f"《{path}》", ref["quote"], checked.citations)
+                return source_gap("missing")
             if answer_policy == "review_citations":
                 proposed = chat_evidence.normalize_file_quotes(packet, proposed)
             checked = chat_evidence.verify_refs(db, pinned, proposed, action="send")
@@ -1207,10 +1251,8 @@ def _finish(
                     )
                     if location:
                         return location
-                elif (
-                    not draft["partial"]
-                    and checked.file_sources
-                    and (evidence := _presence_evidence(db, pinned, packet, checked))
+                elif not draft["partial"] and (
+                    evidence := _presence_evidence(db, pinned, packet, checked)
                 ):
                     return evidence
         if material_required and not checked.sources:
@@ -1326,10 +1368,27 @@ def _finish(
         and all_cited
         and any(c.verdict == "unknown" for c in review.checks)
     )
-    if scoped or direct_comparison:
+    literal_candidate = (
+        reviewed
+        and review.answers_question
+        and all_cited
+        and "partial" in review.model_fields_set
+        and not review.partial
+        and not (draft["partial"] or receipt or unread or web_gap or public_hits)
+        and len(checked.sources) == 1
+        and len(checked.file_sources) <= 1
+        and not checked.external_sources
+        and (checked.file_sources or supplied_notes(reviewed["current"]))
+        and len(set(review.answer_basis)) >= 2
+        and not any(check.verdict == "contradicted" for check in review.checks)
+        and originals.get(checked.sources[0]["passage_id"], "").strip()
+        == checked.sources[0]["quote"].strip()
+    )
+    comparative = False
+    if scoped or direct_comparison or literal_candidate:
         page = requested_page(goal["current"])
         indices = {i for claim in scoped for i in supported[claim]}
-        if direct_comparison:
+        if direct_comparison or literal_candidate:
             indices.update(range(len(citations)))
         sources = [
             s for s in checked.sources + checked.file_sources if s["citation_index"] in indices
@@ -1546,6 +1605,24 @@ def _finish(
                 for check in removed
             )
         )
+    # Reuse the same scope check as individual claims. A rejected aside
+    # cannot settle a gap unless the originals prove the entire request.
+    if (
+        review_gap
+        and removed
+        and literal_candidate
+        and comparative
+        and len(used) == len(citations)
+        and len(core := sorted(set(review.answer_basis) & supported.keys())) >= 2
+        and {n for i in core for n in supported[i]} == used
+    ):
+        basis = "\n".join(claims[i] for i in core)
+        file = comparison[1] if checked.file_sources else None
+        result = literal_comparison(
+            reviewed["current"], comparison[0], file, basis, reviewed["passages"]
+        )
+        if result:
+            text, removed, review_gap = result, [], False
     # Keep the unsupported claim out of the answer. A fully quoted page
     # can sometimes name the exact field we couldn't establish, without
     # reclassifying the reviewer's rejected claim as a verified fact.

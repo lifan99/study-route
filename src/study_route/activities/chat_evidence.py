@@ -14,7 +14,7 @@ from study_route.runtime.gateway import Failure
 from study_route.workspace_files import store as file_store
 
 from . import chat_context, chat_web, tool_scope
-from .chat_support import names_one_file
+from .chat_support import comparison_clauses, names_one_file, shared_entry, supplied_notes
 from .tool_scope import ToolScope
 
 
@@ -185,12 +185,7 @@ def align_insertion(packet: dict, prompt: str, arguments: dict) -> dict:
     return arguments | {"citations": matches} if len(matches) == 1 else arguments
 
 
-def _quoted_file_ref(packet: dict, passage: dict, text: str) -> dict | None:
-    """Bind a verbatim comparison only to one fully visible, named file.
-
-    A stated match isn't evidence. Let ordinary reference validation reopen
-    the exact slice before review, and never look for a match outside the turn.
-    """
+def _visible_named_file(packet: dict) -> dict | None:
     files = [
         (item, data)
         for item in packet.get("tool_results", ())
@@ -210,6 +205,50 @@ def _quoted_file_ref(packet: dict, passage: dict, text: str) -> dict | None:
         or data.get("next_offset") is not None
     ):
         return None
+    return data
+
+
+def explicit_entry(packet: dict) -> tuple[dict, dict, str] | None:
+    """Find both halves of a literal lookup without interpreting an uncited draft."""
+    if not (data := _visible_named_file(packet)):
+        return None
+    body = data["text"]
+    if supplied_notes(packet["current"]) != body.rstrip("\n"):
+        return None
+    clauses = comparison_clauses(packet["current"])
+    if len(clauses) != 2:
+        return None
+    question = re.sub(
+        r"[《“]?" + re.escape(data["path"]) + r"[》”]?\s*[中里]?", "", clauses[0], count=1
+    )
+    target = re.fullmatch(
+        r"请?(?:对照|核对|查阅)\s*([\w.-]+?)\s*(?:(?:核实|检查)(?:我有没有记错|一下)?)?", clauses[1]
+    )
+    if not target:
+        return None
+    matches = []
+    for row in packet.get("passages", ()):
+        value = shared_entry(question, body, body, row["text"], visible=packet["passages"])
+        if value and len(value) <= 1600 and body.count(value) == row["text"].count(value) == 1:
+            file = dict(
+                file_id=data["file_id"],
+                version=data["version"],
+                offset=body.index(value),
+                quote=value,
+            )
+            matches.append((file, dict(passage_id=row["id"], quote=value), target[1]))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _quoted_file_ref(packet: dict, passage: dict, text: str) -> dict | None:
+    """Bind a verbatim comparison only to one fully visible, named file.
+
+    A stated match isn't evidence. Let ordinary reference validation reopen
+    the exact slice before review, and never look for a match outside the turn.
+    """
+    if not (data := _visible_named_file(packet)):
+        return None
+    body = data["text"]
     quotes = {
         quote
         for quote in re.findall(r'[“「"]([^”」"\n]{2,1600})[”」"]', text)

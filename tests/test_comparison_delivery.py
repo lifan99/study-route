@@ -136,3 +136,221 @@ def test_followup_cannot_select_a_convenient_older_file(case):
         packet["history"].append(dict(prompt="聊聊历史。", reply="好的。"))
     packet["history"].append(dict(prompt="能再核实下是哪一页吗？请带上原句。", reply="第 2 页。"))
     assert _same_comparison(packet, "力学.md") == (case == "clarify")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "file",
+        "pasted",
+        "disagree",
+        "uncited",
+        "ambiguous",
+        "extra",
+        "correction",
+        "newline",
+        "division",
+        "retired",
+    ],
+)
+def test_definition_lookup_needs_both_originals(tmp_path, case):
+    direct = case in {"uncited", "ambiguous", "extra", "correction", "newline"}
+    notes = "# 力学\n" + NOTES
+    if case == "disagree":
+        notes = notes.replace("质量", "长度")
+    if case == "division":
+        notes += "m 是动量/速度。\n"
+    if case == "retired":
+        notes += "前述定义有误，应作废。\n"
+    other = {"ambiguous": LECTURE, "correction": "勘误。m 是长度。"}.get(case, "序言。")
+    url, _, doc = _notice(tmp_path, LECTURE, first=other)
+    pid = url.split("/")[-1]
+    with chat_client(tmp_path, url) as client:
+        fid = upload(client, pid, "力学.md", notes.encode()).raise_for_status().json()["file_id"]
+    pasted = "\n以下是工作区原件全文。\n" + notes.rstrip("\n")
+    first = "请核对力学.md 和 notice 的符号解释。" + pasted
+    follow = "我记得 m 的解释也漏了，你确定吗？"
+    if direct:
+        first = "我记得力学.md 里漏了 m 的定义。请对照 notice 核实我有没有记错，并分别给出笔记和讲义的依据。"
+        if case == "extra":
+            first += "还要核对力的单位。"
+        if case == "newline":
+            pasted = pasted.replace("以下", "还要核查力的单位。以下")
+        first += pasted
+
+    def respond(packet):
+        start = packet["prompt"] == first
+        count = len(packet["tool_results"])
+        if direct or not start and case == "file":
+            if not count:
+                return call("look", "read_file", file_id=fid, version=1)
+            if not direct:
+                return dict(
+                    text="笔记写了质量。",
+                    citations=[
+                        dict(file_id=fid, version=1, offset=notes.index(ENTRY), quote=ENTRY)
+                    ],
+                )
+        if start:
+            if count == int(direct):
+                return call("page", "read_material_page", material_id=doc.material_id, page=2)
+            if direct:
+                if case in {"ambiguous", "correction"} and count == 2:
+                    return call(
+                        "other-page", "read_material_page", material_id=doc.material_id, page=1
+                    )
+                return dict(text="read_file()", citations=[])
+            return dict(
+                text="讲义写了质量。",
+                citations=[dict(passage_id=packet["passages"][-1]["id"], quote=LECTURE)],
+            )
+        if not count:
+            return call("confirm", "read_material_page", material_id=doc.material_id, page=2)
+        return dict(
+            text="确定。两处都写了质量。",
+            citations=[dict(passage_id=packet["passages"][-1]["id"], quote=ENTRY[:-1])],
+        )
+
+    def verify(packet):
+        return dict(
+            answers_question=True,
+            partial=False,
+            answer_basis=[0],
+            checks=[
+                dict(claim=i, verdict="unknown" if i else "supported", sources=[0])
+                for i in range(len(packet["claims"]))
+            ],
+        )
+
+    script = NativeResponder(respond, verify=verify)
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("original", first))
+        state = observed(client, run, "completed")
+        if not direct:
+            assert not state.get("reason")
+            run = submit(client, url, spec("challenge", follow))
+            state = observed(client, run, "completed")
+        result = output(client, run)
+        if case not in {"file", "pasted", "uncited"}:
+            assert state.get("reason") and "m 是质量" not in result["text"], result
+            return
+        assert not state.get("reason") and "m 是质量" in result["text"], result
+        assert result["sources"][0]["page"] == 2
+        if case == "pasted":
+            assert "你提供" in result["text"] and not result.get("file_sources")
+        else:
+            assert result["file_sources"][0]["version"] == 1
+        if case == "file":
+            assert any(
+                LECTURE in p["text"]
+                for q in script.packets
+                if q["prompt"] == follow
+                for p in q["passages"]
+            )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "omitted",
+        "complete",
+        "other_request",
+        "counter",
+        "partial",
+        "truncated",
+        "mismatch",
+        "extra_line",
+        "extra_tail",
+        "extra_check",
+    ],
+)
+def test_verifiable_comparison_with_rejected_extras(tmp_path, case):
+    expr = "F = m * a"
+    defs = "F 是力，a 是加速度，m 是质量。"
+    source = "牛顿第二定律为 " + expr + "。" + defs
+    url, _, doc = _notice(tmp_path, source)
+    pid = url.split("/")[-1]
+    pasted = case in {
+        "omitted",
+        "counter",
+        "other_request",
+        "partial",
+        "extra_line",
+        "extra_tail",
+        "extra_check",
+    }
+    notes = "# 力学\n" + expr + "\n" + (defs.replace("a 是加速度，", "") if pasted else defs)
+    if case == "counter":
+        notes += "\n另注 a 指加速度。"
+    if case == "mismatch":
+        notes = notes.replace("质量", "长度")
+    with chat_client(tmp_path, url) as client:
+        fid = upload(client, pid, "力学.md", notes.encode()).raise_for_status().json()["file_id"]
+    prompt = "帮我核查力学.md 的公式和符号说明，跟讲义比有遗漏吗？先只核查，给个出处。"
+    if pasted:
+        prompt = "拿 notice 核对一下工作区的力学.md，公式和符号说明有漏的吗？有的话告诉我漏掉的符号名，给出处，先别动文件。"
+        if case == "other_request":
+            prompt += "还要解释单位。"
+        prompt += {
+            "extra_line": "\n还想知道谁最早提出这个公式。",
+            "extra_check": "核对完请写一首诗。",
+        }.get(case, "")
+        prompt += "下面是和工作区原件完全一致的全文。"
+        if case == "extra_tail":
+            prompt += "还要查原文作者。"
+        prompt += "\n" + notes
+
+    def respond(packet):
+        count = len(packet["tool_results"])
+        if not pasted and not count:
+            return call(
+                "read",
+                "read_file",
+                file_id=fid,
+                version=1,
+                limit=len(notes) - int(case == "truncated"),
+            )
+        if count == int(not pasted):
+            return call("read-page", "read_material_page", material_id=doc.material_id, page=2)
+        refs = [dict(passage_id=packet["passages"][-1]["id"], quote=source)]
+        if not pasted:
+            refs.insert(
+                0,
+                dict(
+                    file_id=fid,
+                    version=1,
+                    offset=notes.index(expr),
+                    quote=notes[notes.index(expr) :].rstrip("。"),
+                ),
+            )
+        return dict(
+            text="公式一致。"
+            + ("符号说明漏了 a，讲义写的是“a 是加速度”。" if pasted else "双方的符号说明也一致。")
+            + "题外补充说法。未改动任何文件。",
+            citations=refs,
+        )
+
+    def verify(packet):
+        indices = list(range(len(packet["citations"])))
+        return dict(
+            answers_question=True,
+            partial=case == "partial",
+            answer_basis=[0, 1],
+            checks=[
+                dict(claim=0, verdict="supported", sources=indices),
+                dict(claim=1, verdict="supported", sources=indices, requires_full_scope=pasted),
+                dict(claim=2, verdict="unknown", sources=[] if pasted else [1]),
+                dict(claim=3, verdict="unknown", sources=[]),
+            ],
+        )
+
+    script = NativeResponder(respond, verify=verify)
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("compare", prompt))
+        state = observed(client, run, "completed")
+        result = output(client, run)
+        assert (not state.get("reason")) == (case in {"complete", "omitted"}), result
+        assert "题外" not in result["text"]
+        if case in {"complete", "omitted"}:
+            assert "公式" in result["text"] and "a 是加速度" in result["text"]
+            assert result["sources"][0]["page"] == 2
