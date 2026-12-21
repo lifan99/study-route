@@ -87,6 +87,51 @@ def test_overrun_does_not_excuse_missing_or_ambiguous_evidence(change):
     assert chat_evidence.normalize_file_quotes(dict(tool_results=[row]), [ref.copy()]) == [ref]
 
 
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "adjacent",
+        "gap",
+        "changed",
+        "duplicate",
+        "other_version",
+        "partial",
+        "unrelated",
+        "unseen",
+        "invalid",
+    ],
+)
+def test_adjacent_file_lines_can_recover_a_pair_of_bad_offsets(mode):
+    # Two intact lines, both offsets past the end of the intended excerpt.
+    first = "a" * 34
+    second = "b" * 20
+    text = "序" * 30 + "\n" + first + ("\n\n" if mode == "gap" else "\n") + second + "\n"
+    if mode == "duplicate":
+        text += second + "\n"
+    row = _read(text, next_offset=90 if mode == "partial" else None)
+    packet = dict(tool_results=[row], passages=[dict(id="p", text="说明")])
+    left = dict(file_id="f", version=1, offset=79, quote=first)
+    right = dict(
+        file_id="f",
+        version=2 if mode == "other_version" else 1,
+        offset=116,
+        quote=second if mode != "changed" else second + "!",
+    )
+    source = dict(passage_id="p", quote="额外内容" if mode == "unseen" else "说明")
+    if mode == "invalid":
+        del source["quote"]
+    draft = [left, source, right] if mode != "unrelated" else [left, right]
+    actual = chat_evidence.normalize_file_quotes(packet, draft)
+    if mode == "invalid":
+        assert actual == draft
+    elif mode == "adjacent":
+        assert actual == [left | {"offset": 31}, source, right | {"offset": 66}]
+        assert chat_evidence.in_window(packet, actual)
+    else:
+        assert not chat_evidence.in_window(packet, actual)
+    assert (left["offset"], right["offset"]) == (79, 116)
+
+
 def test_exact_offset_still_identifies_a_repeated_quote():
     packet = dict(tool_results=[_read("同句。\n同句。")])
     ref = dict(file_id="f", version=1, offset=4, quote="同句。")

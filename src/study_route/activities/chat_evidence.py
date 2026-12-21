@@ -108,6 +108,9 @@ def normalize_file_quotes(packet: dict, citations: list[dict]) -> list[dict]:
     This grants no access. Both review and publication must verify the corrected refs.
     """
     corrected = citations.copy()
+    # Keep complete, uniquely located rows as independent anchors.
+    rows = []
+    passage = [c for c in citations if "passage_id" in c]
     for i, raw in enumerate(citations):
         if "file_id" not in raw:
             continue
@@ -139,9 +142,29 @@ def normalize_file_quotes(packet: dict, citations: list[dict]) -> list[dict]:
         # If the proposed slice overruns the file, require the reported
         # start itself to point into the unique verbatim match.
         length = len(ref.quote)
+        if (
+            (start == 0 or text[start - 1] == "\n")
+            and (start + length == len(text) or text[start + length] == "\n")
+            and "\n" not in ref.quote
+        ):
+            rows.append((start, i, ref))
         if ref.offset + length > len(text) and not start <= ref.offset < start + length:
             continue
         corrected[i] = raw | {"offset": start}
+    # A comparison can cite two neighboring rows with two overrun offsets.
+    # Require the same complete read, unique lines and a visible source.
+    if len(rows) == 2 and len(passage) == 1 and len(citations) == 3:
+        try:
+            source = PassageCitation.model_validate(passage[0])
+        except ValidationError:
+            return corrected
+        if source.model_dump() != passage[0] or not in_window(packet, passage):
+            return corrected
+        (a, i, first), (b, j, second) = sorted(rows)
+        same_file = (first.file_id, first.version) == (second.file_id, second.version)
+        if same_file and a + len(first.quote) + 1 == b:
+            corrected[i] = citations[i] | {"offset": a}
+            corrected[j] = citations[j] | {"offset": b}
     return corrected
 
 
