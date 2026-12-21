@@ -241,8 +241,9 @@ _JOIN = r"(?:并且|并|然后|再|同时|另外|接着|随后|顺便|最后)"
 _LEAD = rf"(?:(?:请|先|只需|帮我|{_JOIN})\s*)*"
 # Count both ways of naming an output, without extending the exact
 # instruction grammar used to authorize a write. Keep the original span.
-_DELIVERY_LEAD = rf"{_LEAD}(?:[把将]{_FILE_OBJECT}(?=(?:{_FILE_VERB})))?"
-_NEXT_FILE = re.compile(rf"\s*{_DELIVERY_LEAD}(?:{_FILE_VERB})")
+_DELIVERY_VERB = rf"(?:{_FILE_VERB}|另存为)"
+_DELIVERY_LEAD = rf"{_LEAD}(?:[把将]{_FILE_OBJECT}[ \t]*(?={_DELIVERY_VERB}))?"
+_NEXT_FILE = re.compile(rf"\s*{_DELIVERY_LEAD}{_DELIVERY_VERB}")
 _COMMAND = re.compile(_DELIVERY_LEAD)
 _BOUNDARY = re.compile(
     r'《[^《》]*》|“[^”]*”|"[^"]*"|「[^」]*」|『[^』]*』|\u2018[^\u2019]*\u2019'
@@ -279,7 +280,7 @@ def _requirements(prompt: str) -> list[dict]:
         ]
     result = []
     for quote in _clauses(prompt.rstrip("。！! ")):
-        command = quote[_COMMAND.match(quote).end() :]
+        command = re.sub(r"^另存为", "保存为", quote[_COMMAND.match(quote).end() :])
         keep = re.match(r"^(?:只)?保留", command)
         if keep:
             command = command[keep.end() :]
