@@ -205,6 +205,12 @@ def test_plan_and_public_question_are_separate_tools_on_the_wire(tmp_path):
         t["function"]["name"]: t["function"]["parameters"] for t in script.requests[0]["tools"]
     }
     assert {"ask_user", "update_plan", "search_materials"} <= tools.keys()
+    instructions = script.requests[0]["messages"][0]["content"]
+    assert "先调用 update_plan" in instructions
+    assert "用 ask_user" in instructions and "同名" in instructions
+    assert "只提交一次" in instructions and "不要并行试探" in instructions
+    assert "用户明确要求追加" in instructions
+    assert "已读完整范围" in instructions
     assert "steps" in tools["update_plan"]["required"]
     assert "questions" in tools["ask_user"]["required"]
     assert "query" in tools["search_materials"]["required"]
