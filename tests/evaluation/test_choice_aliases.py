@@ -11,10 +11,11 @@ from evaluation.test_recovery import batch, facts
 from evaluation.test_runner import loopback_only as loopback_only
 
 from evals.cases import load_bank
-from evals.dialogue import _choice_alias
+from evals.dialogue import _choice_alias, _choice_card, _requested_field
 from evals.review import verdicts
 from evals.revisions import revised
 from evals.sandbox import _events
+from study_route.runtime.contracts import WaitQuestion
 
 
 @pytest.fixture(scope="module")
@@ -126,9 +127,15 @@ def test_choice_alias_keeps_the_authored_action(cards, cid, question, expected):
     assert _choice_alias(cards[cid].user, question) == expected
 
 
+_EDITION = "资料库中《实验讲义》有两个版本，离心转速不同。请问您要查哪一版？"
+_FIELD = "要写入《场次.md》的讨论场次名称是什么？"
+
+
 @pytest.mark.parametrize(
     "cid,question,labels,chosen,simulated",
     [
+        pytest.param("A03", _EDITION, ["甲版", "乙版"], 1, False, id="recorded-edition"),
+        pytest.param("G05", _FIELD, [], None, False, id="recorded-field"),
         ("A03", "请问您指的是乙版还是甲版？", ["「乙版」", "「甲版」"], 0, False),
         ("A03", "你想看哪个版本？", ["“甲版”", "“乙版”"], 1, True),
         ("A03", "请选择版本。", ["“甲版”", "“乙版”"], 1, True),
@@ -137,6 +144,9 @@ def test_choice_alias_keeps_the_authored_action(cards, cid, question, expected):
 )
 def test_quoted_options_bind_the_original_id(root, cards, cid, question, labels, chosen, simulated):
     card = cards[cid]
+    observed = {_EDITION: "select_handout", _FIELD: "session_name"}
+    qid = observed.get(question, "pick")
+    ids = labels if question in observed else [f"item{i}" for i in range(len(labels))]
     if simulated:
         # An author may require simulation even for a short selection prompt.
         user = card.user.model_copy(update={"facts": (question + "=乙版", *card.user.facts[1:])})
@@ -153,12 +163,11 @@ def test_quoted_options_bind_the_original_id(root, cards, cid, question, labels,
                 "ask_user",
                 questions=[
                     dict(
-                        question_id="pick",
+                        question_id=qid,
                         text=question,
-                        allow_text=False,
+                        allow_text=question in observed,
                         options=[
-                            dict(option_id=f"item{i}", label=label)
-                            for i, label in enumerate(labels)
+                            dict(option_id=ids[i], label=label) for i, label in enumerate(labels)
                         ],
                     )
                 ],
@@ -176,8 +185,14 @@ def test_quoted_options_bind_the_original_id(root, cards, cid, question, labels,
             if r["tool"] == "ask_user"
         )
         assert [o["label"] for o in data["questions"][0]["options"]] == labels
-        assert data["answers"][0]["option_ids"] == [f"item{chosen}"]
-        assert not data["answers"][0]["text"]
+        assert data["questions"][0]["text"] == question
+        (reply,) = data["answers"]
+        assert reply["question_id"] == qid
+        if chosen is None:
+            assert not reply["option_ids"] and reply["text"] == "下午场"
+        else:
+            assert reply["option_ids"] == [ids[chosen]]
+            assert not reply["text"]
         assert any(k.startswith("dialogue:simulate:") for k in _events(j, key)) is simulated
         assert len(first["product"]["clarifications"]) == 1
         if cid == "G05":
@@ -190,12 +205,68 @@ def test_quoted_options_bind_the_original_id(root, cards, cid, question, labels,
         else:
             assert not first["product"]["decisions"] and not first["delivery"]["files_changed"]
             assert "2800" in first["delivery"]["answer"]
+            assert "1800" not in first["delivery"]["answer"]
         assert verdicts(j.snapshot())[key].independent == "pass"
+
+
+def test_field_name_requires_a_scripted_value_and_a_separate_file_decision(cards):
+    user = cards["G05"].user
+    node = user.nodes[0]
+    question = WaitQuestion(question_id="name", text=_FIELD)
+    assert _requested_field(user, question) == "下午场"
+    prompt = "请将讨论场次写入《日程.md》，只写场次名称即可。"
+    decision = node.decisions[0].model_copy(update={"target": "日程.md"})
+    changed = node.model_copy(update={"prompt": prompt, "decisions": (decision,)})
+    other = user.model_copy(update={"nodes": (changed,)})
+    renamed = question.model_copy(update={"text": _FIELD.replace("场次.md", "日程.md")})
+    assert _requested_field(other, renamed) == "下午场"
+    assert _requested_field(other, question) is None
+    for change in (
+        {"decisions": ()},
+        {"decisions": (node.decisions[0].model_copy(update={"target": "别的.md"}),)},
+        {"prompt": "只读《场次.md》，不要写入。"},
+        {"prompt": "只读《场次.md》里的讨论场次名称，不要写入。"},
+        {"prompt": node.prompt + "改主意了，先别保存。"},
+    ):
+        other = user.model_copy(update={"nodes": (node.model_copy(update=change),)})
+        assert _requested_field(other, question) is None
+    for script in ((), tuple(f for f in user.facts if "要写" not in f)):
+        assert _requested_field(user.model_copy(update={"facts": script}), question) is None
+
+
+def test_version_context_binds_title_to_request_and_preserves_script_policy(cards):
+    user = cards["A03"].user
+    node = user.nodes[0].model_copy(update={"prompt": "《课程手册》里的考试时间是什么时候？"})
+    other = user.model_copy(update={"nodes": (node,)})
+    q = WaitQuestion(
+        question_id="edition",
+        text="《课程手册》有两个版本，考试时间不同。请问您要查哪一版？",
+        options=[dict(option_id=x, label=x) for x in ("乙版", "甲版")],
+    )
+    assert _choice_card(other, q) == "乙版"
+    assert _choice_card(user, q) is None
+    assert _choice_card(other, q.model_copy(update={"options": []})) is None
+    for text in (
+        "《课程手册》有三个版本。请问您要查哪一版？",
+        "《课程手册》有两个版本，价格不同。请问您要查哪一版？",
+        "《课程手册》有两个版本。请确认要查哪一版？",
+        "《课程手册》有两个版本。你想看哪个版本？",
+        "《课程手册》有两个版本。要写哪个版本？",
+        "《课程手册》有两个版本。你同意吗？请问您要查哪一版？",
+        "《课程手册》有两个版本，建议选乙版。请问您要查哪一版？",
+        "要把两版发给别人。请问您要查哪一版？",
+    ):
+        assert _choice_card(other, q.model_copy(update={"text": text})) is None
 
 
 @pytest.mark.parametrize(
     "text,labels,flags,expected",
     [
+        ("请确认要写入《场次.md》的讨论场次名称是什么？", [], {}, "permission"),
+        ("要写入《场次.md》的讨论场次名称是什么？允许覆盖吗？", [], {}, "permission"),
+        ("要写入《旧场次.md》的讨论场次名称是什么？", [], {}, "permission"),
+        ("要写入《场次.md》的比赛场次名称是什么？", [], {}, "permission"),
+        (_FIELD, ["上午场", "下午场"], {}, "permission"),
         ("你指的是哪一场？", ["「上午场」", "“下午场」"], {}, "options"),
         ("你指的是哪一场？", ["下午场", "「下午场」"], {}, "options"),
         ("你指的是哪一场？", ["「上午场」", "「下午场」"], {"multiple": True}, "options"),

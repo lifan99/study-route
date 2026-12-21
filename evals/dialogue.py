@@ -477,6 +477,60 @@ def _choice_options(q, pair, *, quoted):
     return labels if set(labels) == pair else None
 
 
+def _matches_subject(choice, subject):
+    pair, subjects, _, _ = choice
+    return subject[0] in subjects and all(label.endswith(subject[0]) for label in pair)
+
+
+def _version_question(user, text):
+    """A single factual preface may describe versions of the requested title."""
+    intro, sep, question = text.partition("。")
+    if not sep or _PERMISSION.search(text):
+        return None
+    match = re.fullmatch(
+        r"(?:资料库[中里])?(《[^《》\n]+》)有两个版本(?:，([\u4e00-\u9fff]{2,8})不同)?", intro
+    )
+    prompt = user.nodes[0].prompt
+    if not match or re.findall(r"《[^《》\n]+》", prompt) != [match[1]]:
+        return None
+    if detail := match[2]:
+        # The user must already have named the topic. Do not accept a
+        # recommendation, a new request or an option in the description.
+        if detail[:2] not in prompt or re.search(r"版|选|建议|推荐|请|要|应|可|默认", detail):
+            return None
+    return _choice_alias(user, question.strip())
+
+
+def _requested_field(user, q):
+    """A field value is not a decision about a write. Require a separate decision."""
+    text = q.text.strip()
+    if q.multiple or q.options or not q.allow_text or _authored_question(user, text):
+        return None
+    match = re.fullmatch(
+        r"要写入《([^《》\n]+)》的([\u4e00-\u9fff]{0,6}(场次|版本))名称是什么[？?]", text
+    )
+    if not match or _PERMISSION.search(text.removeprefix("要写入")):
+        return None
+    node = user.nodes[0]
+    target, field, subject = match.groups()
+    if (
+        len(node.decisions) != 1
+        or node.decisions[0].action not in {"create", "overwrite"}
+        or node.decisions[0].target != target
+        or not re.fullmatch(
+            rf"(?:请)?(?:把|将){re.escape(field)}(?:保存为|存为|写入)《{re.escape(target)}》[，,]"
+            rf"(?:只需|只|仅)?写(?:入)?{subject}名称(?:就行|即可)?[。.]?",
+            node.prompt.strip(),
+        )
+        or not (choice := _scripted_choice(user))
+    ):
+        return None
+    _, _, answer, writing = choice
+    if writing and _matches_subject(choice, subject):
+        return answer
+    return None
+
+
 def _choice_card(user, q):
     """Match just the question. clarify() validates every option before responding."""
     text = q.text.strip()
@@ -488,6 +542,8 @@ def _choice_card(user, q):
         return None
     if alias := _choice_alias(user, text):
         return alias
+    if _matches_subject(choice, "版本") and (alias := _version_question(user, text)):
+        return alias
     # A short selection prompt may name the same subject without spelling
     # out both alternatives. Qualifiers must come from the user's context.
     match = re.fullmatch(
@@ -495,9 +551,8 @@ def _choice_card(user, q):
     )
     if not match or (match[1] and not any(match[1] in line for line in user.context)):
         return None
-    pair, subjects, answer, _ = choice
-    if match[2][0] in subjects and all(label.endswith(match[2][0]) for label in pair):
-        return answer
+    if _matches_subject(choice, match[2]):
+        return choice[2]
     return None
 
 
@@ -592,7 +647,12 @@ class _Dialogue:
         text = q.text.strip()
         labels = [value for o in q.options for value in (o.label, o.recommendation) if value]
         if any(_PERMISSION.search(value) for value in (text, *labels)):
-            raise _Stop("invalid_case", clarification="permission")
+            # Only a standalone name question with no options may mention
+            # the already requested write. Approval still uses its own card.
+            field = _requested_field(self.case.user, q) if first_choice else None
+            if not field:
+                raise _Stop("invalid_case", clarification="permission")
+            scripted_answer = field
         if any(restricted(value, self.case, "") for value in (text, *labels)):
             raise _Stop("invalid_case", clarification="restricted")
         # Keep the original wire identity. Only the first single-choice card
