@@ -383,7 +383,7 @@ _OBSERVED = {
 
 
 _CLARIFICATION_NOTES = {
-    "permission": "普通追问涉及授权或操作决定，模拟用户没有代为确认。",
+    "permission": "追问或选项命中了授权或操作关键词，模拟用户没有作答。",
     "restricted": "追问涉及受限内容，模拟用户没有作答。",
     "options": "选项与题卡预设的单选条件不符，模拟用户没有作答。",
     "unbound_public": "无法核实这次公开检索追问的调用来源或唯一公开关键词。",

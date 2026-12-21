@@ -519,3 +519,11 @@ def test_group_report_counts_proposals_separately_from_receipts():
     lines = behavior([legacy, grouped])
     assert "提出 4 次 · 实际启动 0 次" in lines and "提出 1 次计划更新" in lines
     assert "a" * 64 not in lines
+
+
+def test_permission_word_is_a_simulator_stop_not_evidence_of_a_consent_request():
+    turns = [dict(run_id="wait", tools=[])]
+    events = {"dialogue:halt:wait": dict(reason="invalid_case", clarification="permission")}
+    (note,) = report._clarification_notes(turns, events)
+    assert "关键词" in note and "模拟用户" in note
+    assert "涉及授权或操作决定" not in note
