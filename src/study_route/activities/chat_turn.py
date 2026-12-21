@@ -1334,6 +1334,28 @@ def _finish(
                 reply=dict(text=answer, citations=citations, indices=[0], material_required=False),
                 completion_reason=reason,
             )
+
+    def deliver(text, used, *, absence_verified=False, review_gap=False, limitation=_PARTIAL):
+        delivery = reviewed_answer(
+            goal,
+            draft,
+            ("当前无法看图，以下仅根据可读文字作答。\n" if text_only else "") + text,
+            absence_verified=absence_verified,
+            review_gap=review_gap or web_gap,
+            limitation=limitation,
+            receipt=receipt,
+            unread=_UNREAD if unread else None,
+        )
+        return Outcome(
+            reply={
+                "text": delivery.text,
+                "citations": [citation for i, citation in enumerate(citations) if i in used],
+                "indices": sorted(used),
+                "material_required": material_required,
+            },
+            completion_reason=delivery.reason,
+        )
+
     supported = supported_claims(review, len(claims), len(citations))
     supported = {
         i: refs
@@ -1420,6 +1442,22 @@ def _finish(
             comparison = checked.sources + [
                 covered.get(s["citation_index"], s) for s in checked.file_sources
             ]
+            # Compare the complete target to the quoted list before assessing
+            # absence across an entire document. Only publish the bounded,
+            # independently reconstructed comparison, never the draft's extras.
+            if (
+                literal_candidate
+                and (scoped or len(supported) < len(claims))
+                and (core := set(review.answer_basis)) <= supported.keys()
+                and {n for i in core for n in supported[i]} == set(levels)
+            ):
+                basis = "\n".join(claims[i] for i in sorted(core))
+                file = comparison[1] if checked.file_sources else None
+                result = literal_comparison(
+                    reviewed["current"], comparison[0], file, basis, reviewed["passages"]
+                )
+                if result:
+                    return deliver(result, set(levels))
             passage = next(
                 (
                     p["text"]
@@ -1609,24 +1647,6 @@ def _finish(
                 for check in removed
             )
         )
-    # Reuse the same scope check as individual claims. A rejected aside
-    # cannot settle a gap unless the originals prove the entire request.
-    if (
-        review_gap
-        and removed
-        and literal_candidate
-        and comparative
-        and len(used) == len(citations)
-        and len(core := sorted(set(review.answer_basis) & supported.keys())) >= 2
-        and {n for i in core for n in supported[i]} == used
-    ):
-        basis = "\n".join(claims[i] for i in core)
-        file = comparison[1] if checked.file_sources else None
-        result = literal_comparison(
-            reviewed["current"], comparison[0], file, basis, reviewed["passages"]
-        )
-        if result:
-            text, removed, review_gap = result, [], False
     # Keep the unsupported claim out of the answer. A fully quoted page
     # can sometimes name the exact field we couldn't establish, without
     # reclassifying the reviewer's rejected claim as a verified fact.
@@ -1648,27 +1668,15 @@ def _finish(
         execution.record_issue(review_step, "verdict", "partial", used_repair)
     if removed:
         text = "\n".join(claim for i, claim in enumerate(claims) if i in supported)
-    delivery = reviewed_answer(
-        goal,
-        draft,
-        ("当前无法看图，以下仅根据可读文字作答。\n" if text_only else "") + text,
+    return deliver(
+        text,
+        used,
         absence_verified=field_answered
         and not removed
         and all_cited
         and used_kinds == {"material"},
-        review_gap=review_gap or web_gap,
+        review_gap=review_gap,
         limitation=limitation,
-        receipt=receipt,
-        unread=_UNREAD if unread else None,
-    )
-    return Outcome(
-        reply={
-            "text": delivery.text,
-            "citations": [citation for i, citation in enumerate(citations) if i in used],
-            "indices": sorted(used),
-            "material_required": material_required,
-        },
-        completion_reason=delivery.reason,
     )
 
 

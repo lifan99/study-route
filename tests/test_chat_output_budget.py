@@ -211,6 +211,32 @@ def test_native_chat_rejects_foreign_selection_before_dispatch(tmp_path, scope):
             assert db.execute("SELECT count(*) FROM runtime_turns").fetchone()[0] == 0
 
 
+def test_acceptance_uses_remaining_output_for_repair_and_checks_the_wire():
+    from scripts.verify_chat_turn import stage_output_caps
+
+    steps = [dict(step=f"plan.{i}", attempts=1, max_tokens=4000) for i in range(5)]
+    steps += [
+        dict(step="verify.plan.4", attempts=1, max_tokens=16000),
+        dict(step="verify.plan.4.repair", attempts=1, max_tokens=12000),
+    ]
+    records = [
+        dict(
+            stage="verify" if s["step"].startswith("verify.") else "decide",
+            output_cap=s["max_tokens"],
+        )
+        for s in steps
+    ]
+    assert stage_output_caps(records, steps)
+    for wrong in (8000, 12001, 16000):
+        changed = [*records[:-1], dict(stage="verify", output_cap=wrong)]
+        assert not stage_output_caps(changed, steps)
+        assert not stage_output_caps(changed, [*steps[:-1], dict(steps[-1], max_tokens=wrong)])
+    assert not stage_output_caps(records[:-1], steps)
+    plain = [dict(stage="decide", output_cap=8000)]
+    assert stage_output_caps(plain, [dict(step="answer.0", attempts=1, max_tokens=8000)])
+    assert not stage_output_caps(plain, [dict(step="plan.0", attempts=1, max_tokens=8000)])
+
+
 def test_chat_acceptance_transport_accepts_8000_and_blocks_excess():
     wire = AuditTransport(False, Budget(1, Decimal(0), Decimal(0), Decimal(0)))
     case = Case(id="cap", prompt="合成", searches=0)

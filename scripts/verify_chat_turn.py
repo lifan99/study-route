@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from study_route.activities.chat_turn import CHAT_STAGE_OUTPUT_TOKENS, ChatGateway
 from study_route.agent.chat_model import ChatModelGateway
-from study_route.runtime.tool_budget import ANSWER_OUTPUT_TOKENS
+from study_route.runtime.tool_budget import ANSWER_OUTPUT_TOKENS, CHAT_LIMITS
 
 if __package__:
     from .verify_turn_gateway import (
@@ -204,6 +204,31 @@ def paired_messages(messages):
         if not isinstance(key, str) or not key or key in seen or key != result.get("tool_call_id"):
             return False
         seen.add(key)
+    return True
+
+
+def stage_output_caps(records, steps) -> bool:
+    """Check the synthetic turn's reservations against both wire and runtime ledger."""
+    sent = [s for s in steps if s["max_tokens"] > 0 for _ in range(s["attempts"])]
+    if len(sent) != len(records):
+        return False
+    remaining = CHAT_LIMITS.turn_output_tokens
+    for record, call in zip(records, sent, strict=True):
+        stage = call["step"].partition(".")[0]
+        if stage == "verify":
+            expected = min(remaining, CHAT_STAGE_OUTPUT_TOKENS)
+        elif stage == "answer":
+            expected = min(remaining, ANSWER_OUTPUT_TOKENS)
+        else:
+            expected = min(remaining, 4000)
+        if (
+            expected <= 0
+            or record["stage"] != ("verify" if stage == "verify" else "decide")
+            or record["output_cap"] != expected
+            or call["max_tokens"] != expected
+        ):
+            return False
+        remaining -= expected
     return True
 
 
@@ -490,11 +515,7 @@ def run_suite(root, data, wire, model, key, report, show):
                 "search_count": sum(c["attempts"] for c in steps if c["step"].startswith("search"))
                 == case.searches,
                 # The runner installs the default chat policy and opens a fresh turn per case.
-                "stage_output_caps": all(
-                    d["output_cap"]
-                    == (4000 if d["stage"] == "decide" else CHAT_STAGE_OUTPUT_TOKENS)
-                    for d in wire.records
-                ),
+                "stage_output_caps": stage_output_caps(wire.records, steps),
                 "calls_reconciled": sum(c["attempts"] for c in steps if c["max_tokens"] > 0)
                 == len(wire.records),
                 "citations": {r["material_id"] for r in refs}
