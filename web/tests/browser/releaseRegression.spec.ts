@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { progressPage } from './runPage';
 
 function barrier() {
   let release!: () => void;
@@ -226,3 +227,107 @@ test('合并回归：刷新中迟到的笔记列表不会把刚保存的版本�
   await expect(body).toBeEditable();
   await expect(body).toHaveValue('更新后的笔记');
 });
+
+for (const action of ['按选段练习', '本章检查题']) {
+  for (const destination of ['留在原页', '切换分区', '切换分区再返回', '切至会话', '切换工作区', '跨区后返回原地址']) {
+    test('练习回包 · ' + action + ' · ' + destination, async ({page}) => {
+      await fixture(page);
+      const reading = action === '按选段练习';
+      const source = {material_id:'m', version:'v1', unit:1, passage_id:'p'};
+      const book = {
+        id:'book', activity:'book', revision:2, objective_id:'goal', material_ids:['m'],
+        prompt:'合成教材', state:'completed', workflow_state:'completed',
+        output:{kind:'book', chapters:[{title:'合成章节', text:'课本正文', sources:[]}]},
+      };
+      const paper = {id:'new', objective_id:'goal', difficulty:'medium', material_ids:['m'], questions:[
+        {question_id:'q', objective_id:'goal', question_type:'choice', prompt:'练习问题', options:{A:'甲', B:'乙'}},
+      ]};
+      const origin = '?fromProject=a&fromSession=previous';
+      const start = '/#/projects/a/' + (reading ? 'library' : 'activities') + origin;
+      const post = '/api/projects/a/' + (reading ? 'reading/quizzes' : 'activities/book/chapters/0/quizzes?revision=2');
+      const hold = barrier();
+      await page.route('**/a/materials', r => r.fulfill({json:[{id:'m', name:'课本.txt', version:'v1'}]}));
+      if (reading) {
+        await page.route('**/a/reading', r => r.request().method() === 'PUT'
+          ? r.fulfill({json:source}) : r.fulfill({body:'null', contentType:'application/json'}));
+        await page.route('**/versions/v1/units/1', r => r.fulfill({
+          json:{id:'u', blocks:[{id:'p', text:'正文', evidence_use:'eligible'}]},
+        }));
+        await page.route('**/a/reading/extensions', r => r.fulfill({json:[{id:'quiz', path:'reading/quizzes'}]}));
+        await page.route('**/a/reading/display', r => r.fulfill({json:{id:null}}));
+      } else {
+        await page.route('**/a/activities', r => r.fulfill({json:[book]}));
+        await page.route('**/a/activities/book', r => r.fulfill({json:book}));
+        await page.route('**/a/activities/book/place', r => r.fulfill({json:{chapter:0}}));
+        await page.route('**/a/activities/book/display', r => r.fulfill({json:{id:'display'}}));
+        await page.route('**/a/runs/activity/book*', r => r.fulfill({
+          json:progressPage('activity','book',['completed'],Number(new URL(r.request().url()).searchParams.get('after'))),
+        }));
+      }
+      await page.route('**/a/paths', r => r.fulfill({json:{active_path_id:null}}));
+      await page.route('**/a/runs/study?*', r => r.fulfill({body:'null', contentType:'application/json'}));
+      await page.route('**/a/questions', r => r.fulfill({json:{id:'q'}}));
+      await page.route('**/a/objectives', r => r.fulfill({json:[{id:'goal', goal:'阅读'}]}));
+      await page.route('**/a/practice/mistakes', r => r.fulfill({json:[]}));
+      await page.route('**/a/quizzes', r => r.fulfill({json:[paper]}));
+      await page.route(post, async r => {
+        await hold.ready;
+        await r.fulfill({status:201, json:paper});
+      });
+      await page.goto(start);
+      if (reading) {
+        await page.getByRole('combobox', {name:'阅读材料', exact:true}).selectOption('m.v1');
+      } else {
+        await page.getByLabel('已保存活动').selectOption('book');
+        await page.getByRole('button', {name:'打开制作教材内容'}).click();
+      }
+      const request = page.waitForRequest(post);
+      await page.getByRole('button', {name:action}).click();
+      const sent = await request;
+      let expected = '#/projects/a/practice' + origin;
+      try {
+        const spec = {material_ids:['m'], objective_id:'goal'};
+        expect(sent.method()).toBe('POST');
+        expect(sent.postDataJSON()).toMatchObject(reading ? {source, body:spec} : spec);
+        if (destination.startsWith('切换分区')) {
+          await tab(page, reading ? '笔记本' : '我的作品').click();
+          await expect(page.locator(reading ? '.notebook-pane' : '.works-mode')).toBeVisible();
+          if (destination === '切换分区再返回') {
+            await tab(page, reading ? '阅读材料' : '学习活动').click();
+            await expect(page.getByRole('button', {name:action})).toBeVisible();
+          }
+        } else if (destination === '切至会话') {
+          await page.locator('.side-recent-item').click();
+          await expect(page).toHaveURL(/chat\?session=only-a$/);
+        } else if (destination !== '留在原页') {
+          await page.goto('/#/projects/b/library?tab=notebook');
+          await expect(page.locator('.notebook-pane')).toBeVisible();
+          if (destination === '跨区后返回原地址') {
+            await page.goto(start);
+            await expect(page.locator(reading ? '.reading-desk' : '.activity-desk')).toBeVisible();
+          }
+        }
+        if (destination !== '留在原页') expected = new URL(page.url()).hash;
+        await page.evaluate(() => {
+          sessionStorage.setItem('studyroute.quiz.open./api/projects/a', 'previous-paper');
+          sessionStorage.setItem('studyroute.quiz.question./api/projects/a', 'previous-question');
+        });
+      } finally {
+        hold.release();
+      }
+      // A successful response consumes the pending request, even after leaving the page.
+      await page.waitForFunction(path => !sessionStorage.getItem('studyroute.chapter.quiz.' + path), post);
+      expect(await page.evaluate(() => ({
+        hash: location.hash,
+        paper: sessionStorage.getItem('studyroute.quiz.open./api/projects/a'),
+        question: sessionStorage.getItem('studyroute.quiz.question./api/projects/a'),
+      }))).toEqual(destination === '留在原页'
+        ? {hash:expected, paper:'new', question:null}
+        : {hash:expected, paper:'previous-paper', question:'previous-question'});
+      if (destination === '留在原页') {
+        await expect(page.getByLabel('已保存题组')).toHaveValue('new');
+        await expect(page.getByRole('heading',{name:'练习问题'})).toBeVisible();
+      }
+    });
+  }
+}

@@ -247,6 +247,7 @@ export function ReadingDesk({
     return () => { live = false; };
   }, [pendingSource, open, tab, view]);
   const here = window.location.hash;
+  const quizView = useActivityView(here);
   const notebook = tab === 'notebook';
   const readingHref = sectionLink(here, '');
   const notebookHref = sectionLink(here, 'notebook');
@@ -415,6 +416,7 @@ export function ReadingDesk({
                 onClick={() =>
                   void act(() =>
                     chapterQuiz(
+                      quizView.current,
                       projectId,
                       endpoint + '/reading/quizzes',
                       objective,

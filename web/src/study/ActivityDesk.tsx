@@ -157,6 +157,7 @@ function JobOutput({
   openOnLoad?: boolean;
   onOpenLatest?: () => void;
 }) {
+  const quizView = useActivityView(window.location.hash);
   const endpoint = projectUrl(projectId) + '/activities/' + job.id,
     o = job.output;
   const chatTurn = job.activity === 'chat' && o.sources?.some(source => source.citation_index !== undefined)
@@ -373,6 +374,7 @@ function JobOutput({
                       onClick={() =>
                         void run(() =>
                           chapterQuiz(
+                            quizView.current,
                             projectId,
                             endpoint + '/chapters/' + i + '/quizzes' + (job.revision ? '?revision='+job.revision : ''),
                             job.objective_id || objective,

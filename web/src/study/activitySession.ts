@@ -4,14 +4,14 @@ import { projectRoute, studyLink } from '../learning/navigation';
 import { repeatableRequest } from './activityRequest';
 import type { StudySelection } from './LearningPaths';
 
-/** Once the view closes, its late receipts cannot select a run or navigate. */
-export function useActivityView() {
+/** Discard late receipts after unmount, or after leaving a route that shares this view. */
+export function useActivityView(route?: string) {
   const view = useRef<AbortSignal>(AbortSignal.abort());
   useLayoutEffect(() => {
     const controller = new AbortController();
     view.current = controller.signal;
     return () => controller.abort();
-  }, []);
+  }, [route]);
   return view;
 }
 
@@ -39,6 +39,7 @@ export function rememberPaper(projectId: string, id: string, questionId?: string
 }
 
 export async function chapterQuiz(
+  view: AbortSignal,
   projectId: string,
   route: string,
   objective: string,
@@ -53,11 +54,14 @@ export async function chapterQuiz(
     difficulty: 'medium',
   };
   // Reading accepts a location and a quiz specification in the same HTTP body.
+  const start = window.location.hash;
   const key = 'studyroute.chapter.quiz.' + route;
   const paper = await repeatableRequest(key, [body, source], id => {
     const spec = { ...body, request_id: id };
     return post<{ id: string }>(route, source ? { source, body: spec } : spec);
   }, 'encoded');
+  // The server may finish saving after navigation. Only the initiating view can open the result.
+  if (view.aborted || window.location.hash !== start) return;
   rememberPaper(projectId, paper.id);
-  window.location.hash = studyLink(projectId, 'practice', projectRoute(window.location.hash)?.origin);
+  window.location.hash = studyLink(projectId, 'practice', projectRoute(start)?.origin);
 }
