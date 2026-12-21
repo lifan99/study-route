@@ -1649,3 +1649,91 @@ def test_invalid_goal_does_not_remove_a_prior_read_requirement(tmp_path, issue):
     assert facts(script.requests[2])["items"] == [goal]
     assert "私有草稿" not in str(script.requests)
     assert [len(keys) for keys in charges(tmp_path)] == [1]
+
+
+@pytest.mark.parametrize("case", ["saved", "takeover", "unread", "reject"])
+def test_empty_file_search_after_save_still_requires_verified_delivery(tmp_path, monkeypatch, case):
+    from native_chat import NativeResponder, from_passage
+    from test_chat_support import _take_over
+
+    pid, _, _ = setup_library(tmp_path)
+    prompt = "摘录资料里的 quartzsignal，标注来源，保存为《复习卡.md》。"
+    initial = [
+        call("source", "search_materials", query="quartzsignal"),
+        call("list", "list_files"),
+    ]
+    if case == "unread":
+        prompt += "另请读完课程.md。"
+        goal = dict(kind="file_slice", quote="课程.md", check="课程.md")
+        initial.append(call("register", "declare_goal", items=[goal]))
+
+    def respond(packet):
+        if len(script.requests) == 1:
+            return batch(*initial)
+        source = from_passage(packet)
+        if len(script.requests) == 2:
+            return call(
+                "save",
+                "write_file",
+                path="复习卡.md",
+                operation="create",
+                content=source["text"] + "[1]。",
+                citations=source["citations"],
+            )
+        if len(script.requests) == 3:
+            return call("lookup", "search_files", query="quartzsignal")
+        return source
+
+    script = NativeResponder(respond)
+    with manual_worker(tmp_path, pid, script, monkeypatch) as (client, service):
+        run = submit(client, base(pid), spec("post-save", prompt))
+        owner = service.claim()
+        assert service.finish(owner, service.execute(owner))
+        card = observed(client, run, "waiting")["chat_runtime"]["pending"]
+        assert card["preview"]["target"] == "复习卡.md"
+        assert not rows(tmp_path, "SELECT 1 FROM workspace_file_commits")
+        decision = "reject" if case == "reject" else "approve"
+        client.post(run + "/tool-response", json=approve(card, decision)).raise_for_status()
+        owner = service.claim()
+        if case == "takeover":
+            read = gateway.Execution.read_tool
+
+            def interrupt_after_search(self, step, start):
+                read(self, step, start)
+                raise PowerLoss
+
+            with monkeypatch.context() as m:
+                m.setattr(gateway.Execution, "read_tool", interrupt_after_search)
+                with pytest.raises(PowerLoss):
+                    service.execute(owner)
+            owner = _take_over(service, owner)
+        assert service.finish(owner, service.execute(owner))
+        page = observed(client, run, "completed")
+        result = output(client, run)
+        assert len(reads(tmp_path)) == 2
+        assert [len(keys) for keys in charges(tmp_path)] == [1]
+        if case == "reject":
+            assert not page["chat_runtime"].get("effects") and "文件已保存" not in result["text"]
+            assert not rows(tmp_path, "SELECT 1 FROM workspace_file_commits")
+            assert script.stages == ["decide"] * 3
+            return
+        (receipt,) = page["chat_runtime"]["effects"]
+        assert receipt["target"] == "复习卡.md" and receipt["can_open"]
+        saved = client.get(item(pid, receipt["file_id"], 1)).raise_for_status().text
+        assert "quartzsignal REV-TEXT[1]" in saved and "第 1 页" in saved
+        assert rows(tmp_path, "SELECT count(*) FROM workspace_file_commits") == [(1,)]
+    assert script.stages[:4] == ["decide"] * 4, result
+    resumed = script.packets[3]
+    assert [r["status"] for r in resumed["tool_results"] if r["kind"] == "file_list"] == [
+        "empty",
+        "empty",
+    ]
+    offered = {tool["name"] for tool in resumed["tools"]}
+    assert not {"write_file", "search_files"} & offered
+    if case == "unread":
+        assert resumed["items"] == [goal] and {"read_file", "list_files"} <= offered
+        assert page["reason"] == "partial" and not result["sources"]
+    else:
+        assert script.stages == ["decide"] * 4 + ["verify"] and not page["reason"]
+        assert result["text"] == "文件已保存。\nquartzsignal REV-TEXT"
+        assert [source["quote"] for source in result["sources"]] == ["quartzsignal REV-TEXT"]

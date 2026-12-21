@@ -143,7 +143,16 @@ class _Run:
 
     def independent(self, node):
         """Check the whole group after reconciling all of its reads, also on replay."""
-        if not self.compound or not any(
+        if not self.compound:
+            # A new file is outside the frozen listing. An exhausted lookup
+            # cannot disprove a live save or replace the final answer review.
+            return (
+                self.problem == "file_list_empty"
+                and not self.repairs.unread
+                and self.results[-1].node == node
+                and self._window(self.ex.plan_state()).saved_target is not None
+            )
+        if not any(
             parent == node
             and feedback["reason"] == "correction_exhausted"
             and ("missing" in feedback or key in self.corrections)
