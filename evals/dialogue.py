@@ -482,10 +482,21 @@ _UNIT_NAME = {
 _ASKED_UNIT = re.compile(
     r"(?:多少|几)\s*(转/分|转|分钟|秒|毫升|毫克|千克|克|赫兹|[a-zA-Z]+)(?=[，,。？?\s]|$)"
 )
-_MEASURED_EDITIONS = re.compile(
-    r"(?:资料库[中里])?有两份同名的(《[^《》\n]+》)，([\u4e00-\u9fff]{2,8})不同[：:]"
+_BOOK_TITLE = r"《[^《》\n]+》"
+_EDITION_SOURCE = (
+    rf"(?:资料库[中里])?(?:有两(?:份|版|本)同名的?(?P<after>{_BOOK_TITLE})"
+    rf"|(?P<before>{_BOOK_TITLE})有两(?:个版本|版))"
+)
+_EDITION_VALUES = (
     r"(?P<first>[\u4e00-\u9fff]{2,3})为 *(?P<a>[0-9]+) *(?P<unit>rpm|转/分|分钟|秒|毫升|mL|mg|kg|g|Hz)，"
     r"(?P<second>[\u4e00-\u9fff]{2,3})为 *(?P<b>[0-9]+) *(?P=unit)"
+)
+_EDITION_CONTEXT = re.compile(
+    rf"{_EDITION_SOURCE}(?:，(?P<topic>[\u4e00-\u9fff]{{2,8}})不同(?:[：:]{_EDITION_VALUES})?)?"
+)
+_ANSWER_BASIS = re.compile(
+    r"(?:请问[，,]?)?(?:你|您)?(?:想|希望|要|需要)?"
+    r"(?:(?:按|依据|根据|用)哪一?版(?:本)?(?:来)?(?:回答|作答|解答)|以哪一?版(?:本)?为准)[？?]"
 )
 
 
@@ -493,7 +504,9 @@ def _choice_options(q, pair, *, quoted):
     labels = [_choice_label(o.label) if quoted else o.label for o in q.options]
     if q.multiple or len(labels) != 2 or any(o.recommendation for o in q.options):
         return None
-    if quoted and (m := _MEASURED_EDITIONS.fullmatch(q.text.strip().partition("。")[0])):
+    context = _EDITION_CONTEXT.fullmatch(q.text.strip().partition("。")[0]) if quoted else None
+    if context and context["unit"]:
+        m = context
         # Match both decorations to the question. Only the script chooses a version.
         values = {m["first"]: m["a"], m["second"]: m["b"]}
         if set(values) != pair or int(m["a"]) == int(m["b"]):
@@ -513,33 +526,35 @@ def _matches_subject(choice, subject):
     return subject[0] in subjects and all(label.endswith(subject[0]) for label in pair)
 
 
-def _version_question(user, q, pair):
-    """A single factual preface may describe versions of the requested title."""
+def _version_question(user, q, choice):
+    """Check source identity, annotations and read intent independently."""
     text = q.text.strip()
     intro, sep, question = text.partition("。")
-    if not sep or _PERMISSION.search(text):
+    match = _EDITION_CONTEXT.fullmatch(intro)
+    if not sep or not match or _PERMISSION.search(text):
         return None
-    match = re.fullmatch(
-        r"(?:资料库[中里])?(《[^《》\n]+》)有两个版本(?:，([\u4e00-\u9fff]{2,8})不同)?", intro
-    )
     prompt = user.nodes[0].prompt
-    if not match:
-        match = _MEASURED_EDITIONS.fullmatch(intro)
-        if not match or _choice_options(q, pair, quoted=True) is None:
-            return None
+    if re.findall(_BOOK_TITLE, prompt) != [match["before"] or match["after"]]:
+        return None
+    if _choice_options(q, choice[0], quoted=True) is None:
+        return None
+    if match["unit"]:
         # Never derive an edition from a quantity. The unit can only veto
         # a card that changed the user's explicitly requested measure.
         unit = _UNIT_NAME.get(match["unit"], match["unit"])
         if any(_UNIT_NAME.get(u, u) != unit for u in _ASKED_UNIT.findall(prompt)):
             return None
-    if re.findall(r"《[^《》\n]+》", prompt) != [match[1]]:
-        return None
-    if detail := match[2]:
+    if detail := match["topic"]:
         # The user must already have named the topic. Do not accept a
         # recommendation, a new request or an option in the description.
         if detail[:2] not in prompt or re.search(r"版|选|建议|推荐|请|要|应|可|默认", detail):
             return None
-    return _choice_alias(user, question.strip())
+    question = question.strip()
+    if _authored_question(user, question):
+        return None  # An exact question retains its own simulator policy.
+    if _ANSWER_BASIS.fullmatch(question):
+        return choice[2]
+    return _choice_alias(user, question)
 
 
 def _requested_field(user, q):
@@ -592,7 +607,7 @@ def _choice_card(user, q):
         return None
     if alias := _choice_alias(user, text):
         return alias
-    if _matches_subject(choice, "版本") and (alias := _version_question(user, q, choice[0])):
+    if _matches_subject(choice, "版本") and (alias := _version_question(user, q, choice)):
         return alias
     # A short selection prompt may name the same subject without spelling
     # out both alternatives. Qualifiers must come from the user's context.

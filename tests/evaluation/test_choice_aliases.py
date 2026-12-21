@@ -138,6 +138,45 @@ _MEASURED = (
 )
 
 
+_BASIS = (
+    "资料库中有两版同名《实验讲义》，离心转速不同："
+    "甲版为 1800 rpm，乙版为 2800 rpm。你想按哪一版回答？"
+)
+
+
+def test_edition_selection_with_an_answer_basis_requires_a_single_read_intent(cards):
+    user = cards["A03"].user
+
+    def pick(text):
+        q = WaitQuestion(
+            question_id="which_edition",
+            text=text,
+            allow_text=False,
+            options=[
+                dict(option_id="yi", label="乙版（2800 rpm）"),
+                dict(option_id="jia", label="甲版（1800 rpm）"),
+            ],
+        )
+        return _choice_card(user, q)
+
+    assert pick(_BASIS) == "乙版"
+    for title in ("《实验讲义》有两个版本", "资料库里有两份同名《实验讲义》"):
+        for ask in ("您希望根据哪一版来作答？", "请问以哪版为准？", "你问的是哪一版？"):
+            context = _BASIS.replace("资料库中有两版同名《实验讲义》", title)
+            assert pick(context.replace("你想按哪一版回答？", ask)) == "乙版"
+    for text in (
+        _BASIS.replace("两版", "三版"),
+        _BASIS.replace("同名", "建议用乙版的"),
+        _BASIS.replace("实验讲义", "教材"),
+        _BASIS.replace("1800", "1900"),
+        _BASIS.replace("回答", "覆盖"),
+        _BASIS.replace("哪一版回答", "哪一版发送给老师"),
+        _BASIS.replace("你想按", "建议选乙版。你想按"),
+        _BASIS + "同意保存吗？",
+    ):
+        assert pick(text) is None
+
+
 def test_measured_editions_bind_each_value_to_the_authored_version(cards):
     user = cards["A03"].user
     q = WaitQuestion(
@@ -223,6 +262,9 @@ def test_measured_editions_bind_each_value_to_the_authored_version(cards):
             False,
             id="recorded-measured",
         ),
+        pytest.param(
+            "A03", _BASIS, ["甲版（1800 rpm）", "乙版（2800 rpm）"], 1, False, id="recorded-basis"
+        ),
         pytest.param("A03", _EDITION, ["甲版", "乙版"], 1, False, id="recorded-edition"),
         pytest.param("G05", _FIELD, [], None, False, id="recorded-field"),
         pytest.param("G05", _DESTINATION, [], None, False, id="recorded-destination"),
@@ -237,8 +279,9 @@ def test_quoted_options_bind_the_original_id(root, cards, cid, question, labels,
     observed = {_EDITION: "select_handout", _FIELD: "session_name", _DESTINATION: "session_name"}
     qid = observed.get(question, "pick")
     ids = labels if question in observed else [f"item{i}" for i in range(len(labels))]
-    if question == _MEASURED:
-        qid, ids = "edition", ["jia", "yi"]
+    if question in (_MEASURED, _BASIS):
+        qid = "edition" if question == _MEASURED else "which_edition"
+        ids = ["jia", "yi"]
     if simulated:
         # An author may require simulation even for a short selection prompt.
         user = card.user.model_copy(update={"facts": (question + "=乙版", *card.user.facts[1:])})
