@@ -672,6 +672,9 @@ def test_unverified_file_claim_does_not_imply_a_gap_in_the_file(tmp_path, verdic
         reply = output(client, run)
         assert client.get(item(pid, fid)).raise_for_status().text == body
     assert script.stages == ["decide", "decide", "verify"]
+    guidance = "每项单独成句并引用对应原文"
+    systems = [r["messages"][0]["content"] for r in script.requests]
+    assert [guidance in text for text in systems] == [False, True, False]
     assert left in reply["text"] and not result["chat_runtime"].get("effects")
     complete = verdict == "supported"
     assert result.get("reason") == (None if complete else "partial")
@@ -743,6 +746,8 @@ def test_mixed_file_review_rechecks_coverage_without_repeating_actions(tmp_path,
     assert not result["chat_runtime"].get("effects")
     assert conclusion in reply["text"] and preface not in reply["text"]
     assert [s["quote"] for s in reply["file_sources"]] == [ref["quote"]]
+    systems = [r["messages"][0]["content"] for r in script.requests]
+    assert [i for i, text in enumerate(systems) if "每项单独成句并引用对应原文" in text] == [3]
     repeat = resolution in ("aside", "unresolved")
     assert script.stages == ["decide"] * 4 + ["verify"] * (2 if repeat else 1)
     if repeat:

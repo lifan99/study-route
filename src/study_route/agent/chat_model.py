@@ -429,6 +429,14 @@ class ChatModelGateway(ModelGateway):
                 "review.items 按登记的 quote 逐项核对，未登记则用 current 全文。"
                 "missing 只填确实漏做的用户原话。"
             )
+        elif not packet["facts"].get("passages") and any(
+            row.get("data", {}).get("kind") == "file" and row["data"].get("text")
+            for row in packet["facts"].get("tool_results", ())
+        ):
+            instructions += (
+                "核对工作区文件中的多项内容时，按所问逐项作答，每项单独成句并引用对应原文。"
+                "只陈述已读范围能证明的内容。除非用户询问，省略文件格式、读取过程和操作状态。"
+            )
         instructions += repair
         messages = [
             {"role": "system", "content": instructions},
