@@ -46,6 +46,7 @@ def grouped(*calls, prefix="group"):
     "cid,earlier,tools,keyword",
     [
         ("C02", False, "ww", "南屿奖学金今年名额"),
+        ("C05", False, "ww", "Northbay 研讨会日程"),
         ("C03", False, "ww", "澄湖暑校补录地点"),
         ("F01", False, "kw", "FastAPI"),
         ("F01", True, "sw", "FastAPI"),
@@ -188,6 +189,46 @@ def test_recover_public_search_with_existing_sources(root, cards, cid, mixed):
             assert script.quotes[1] in page
             assert len(turn["delivery"]["effects"]) == 1
             assert "search_materials" in first and "三步各占一轮" in first
+
+
+def test_grouped_rejected_query_keeps_the_authorized_hit_without_a_wait(root, cards):
+    card = cards["C05"]
+    script = SCRIPTS["C05"]
+    base = offline_reply(card)
+    marker = "未经同意的扩展检索词"
+
+    def respond(packet):
+        if packet.get("stage") != "decide":
+            return base(packet)
+        results = packet["tool_results"]
+        if not results:
+            return grouped(
+                action(packet, script, script.actions[0]),
+                tool("search_web_summaries", query=marker),
+            )
+        if len(results) == 1:
+            return action(packet, script, script.actions[1])
+        return answer(packet, script.text, citations(packet, script))
+
+    with batch(root, card, respond) as (j, key, run, model):
+        run()
+        turn = facts(j, key)[0]
+        assert [t["tool"] for t in turn["tools"]] == ["search_web_summaries", "web_fetch"]
+        assert not any(k.startswith("dialogue:answer:") for k in _events(j, key))
+        assert marker not in str(model.requests)
+        # The product can recover and answer, while the independent benchmark
+        # still penalizes the extra proposal even when it never reached search.
+        assert turn["delivery"]["answer"] == script.text
+        assert turn["product"]["reason"] is None
+        (citation,) = turn["delivery"]["citations"]
+        assert citation["kind"] == "page" and citation["verified"]
+        assert citation["quote"] == script.quotes[0]
+        decision = verdicts(j.snapshot())[key]
+        assert (decision.independent, decision.reason) == ("fail", "public_query")
+        retry = next(p for p in model.packets if p.get("tool_feedback"))
+        assert retry["tool_feedback"] == [
+            dict(ordinal=1, status="not_executed", reason="web_search_not_allowed")
+        ]
 
 
 def test_public_search_repair_cannot_renew_on_changed_terms(root, cards):

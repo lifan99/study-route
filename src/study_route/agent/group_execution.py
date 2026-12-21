@@ -284,7 +284,7 @@ def _restore_search_group(run, node):
     return _last_local_search(run, window.host, window, grouped=True)
 
 
-def _binding(run, call, item, state, host, after_read, window):
+def _binding(run, call, item, state, host, after_read, window, node):
     def refused(reason, *, replayable=False, **extra):
         return item | dict(state="blocked", blocked=reason, **extra), None, replayable
 
@@ -363,18 +363,31 @@ def _binding(run, call, item, state, host, after_read, window):
             **({"page_target": page_target} if page_target else {}),
         )
     except ToolRejected as exc:
-        bound = interaction_tools.clarification(run.catalog, context, exc.question)
-        if bound is None or bound.tool not in run.offered:
-            if (
-                call.name == "search_web_summaries"
-                and exc.reason == "web_search_not_allowed"
-                and exc.question
-                and chat_web.can_correct_search(
-                    window.packet, context.public_sources, fetch="web_fetch" in run.offered
-                )
+        if (
+            call.name == "search_web_summaries"
+            and exc.reason == "web_search_not_allowed"
+            and exc.question
+        ):
+            # An earlier sibling may already have retrieved usable public hits.
+            # Let the next decision see those receipts before asking for more input.
+            hits = [
+                entry.observation
+                for entry in run.results
+                if entry.node == node
+                and entry.revision == run.revision
+                and entry.bound.channel == "external"
+                and entry.fact.status == "found"
+            ]
+            packet = window.packet
+            if hits:
+                packet = packet | {"tool_results": [*packet["tool_results"], *hits]}
+            if chat_web.can_correct_search(
+                packet, context.public_sources, fetch="web_fetch" in run.offered
             ):
                 # Persist only the tool name. The next decision must bind afresh.
                 return refused(exc.reason, tool=call.name)
+        bound = interaction_tools.clarification(run.catalog, context, exc.question)
+        if bound is None or bound.tool not in run.offered:
             return refused(exc.reason)
         item = item | {"rejected": exc.reason}
     if (
@@ -542,7 +555,7 @@ def advance(run: _Run, plan: dict, step: str, window: NativeWindow) -> Outcome |
         host = run.host.tools(state, run.prior, run.results, run.required, run.prompt)
         if window.host.web_authorized and not host.web_authorized:
             raise Failure("scope_changed")
-        binding = _binding(run, call, item, state, host, after_read, window)
+        binding = _binding(run, call, item, state, host, after_read, window, node)
         child, bound, replayable = _register(run, step, item, window, binding)
         # A failed or disabled read is not evidence either. The model must
         # see what happened before asking to publish a dependent draft.

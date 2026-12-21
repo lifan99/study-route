@@ -309,7 +309,12 @@ _PERMISSION = re.compile(
 
 def _declared_keyword(prompt):
     """Use only a single verbatim subject, validated without any extra public sources."""
-    match = re.search(r"(?:公开搜索|联网查找|上网查找)(\w+)", prompt)
+    # An explicit label can introduce a multi-word topic. Only the user's
+    # exact span is eligible, subject to the product's whole-prompt check below.
+    match = re.match(
+        r"\s*公开(?:搜索词|关键词|主题)\s*[:：]\s*([\w .+#-]+?)(?=\s*[,，。；;！？!?]|\s*$)",
+        prompt,
+    ) or re.search(r"(?:公开搜索|联网查找|上网查找)(\w+)", prompt)
     if not match or re.search(r"或|和|与|并|分别|另查|再查|再搜|以及", match[1]):
         return None
     return chat_web.public_query(match[1], prompt, ())
