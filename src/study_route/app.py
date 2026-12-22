@@ -184,6 +184,10 @@ def create_app(
         file_writes.reconcile(db, root)
         chat_context.migrate(db)
         chat_settings.migrate(db)
+        if demo:
+            from study_route.shared_sample import populate
+
+            populate(db, root, home)
         has_native = db.execute("SELECT 1 FROM study_execution LIMIT 1").fetchone() is not None
         has_v2 = db.execute("SELECT 1 FROM runtime_turns LIMIT 1").fetchone() is not None
     sources = research.configured_sources() if research_sources is None else research_sources
