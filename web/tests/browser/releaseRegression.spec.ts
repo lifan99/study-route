@@ -102,10 +102,9 @@ test('发布回归：共享样例可查看笔记，不能编辑或提交', async
   const writes = await fixture(page,true);
   await page.goto('/#/projects/a/library?tab=notebook');
   await page.getByRole('combobox',{name:/^笔记页/}).selectOption('n');
-  const text = page.locator('.notebook-blocks textarea');
-  await expect(text).toHaveValue('旧内容');
-  await expect(text).not.toBeEditable();
-  await expect(page.locator('.notebook-title input')).not.toBeEditable();
+  const notebook = page.getByRole('group',{name:'笔记本',exact:true});
+  await expect(notebook.getByRole('article',{name:saved.title})).toContainText('旧内容');
+  await expect(notebook.getByRole('textbox')).toHaveCount(0);
   await expect(page.getByRole('button',{name:/保存笔记|添加笔记块|移除这块|从此版笔记生成课程/})).toHaveCount(0);
   await expect(page.getByRole('combobox',{name:/^修订版本/})).toBeEnabled();
   await page.getByRole('button',{name:/笔记来源/}).click();
