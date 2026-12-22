@@ -1,0 +1,46 @@
+name: studyroute-visitor
+x-isolation: &isolated
+  image: ${SHOWCASE_IMAGE:?supply an immutable release tag}
+  user: '10001:10001'
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  ulimits:
+    core: {soft: 0, hard: 0}
+services:
+  visitor:
+    <<: *isolated
+    network_mode: none
+    environment: {SHOWCASE_ORIGIN: "${SHOWCASE_ORIGIN:?supply a dedicated HTTPS origin}"}
+    pids_limit: 80
+    mem_limit: 420m
+    memswap_limit: 420m
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=128m,uid=10001,gid=10001,mode=0700
+    volumes:
+      - /srv/studyroute-visitor/ingress:/run/entry
+      - /srv/studyroute-visitor/provider:/run/provider:ro
+      - /srv/studyroute-public-demo/socket:/run/sample:ro
+    command: [python, -m, uvicorn, study_route.showcase.broker:build, --factory, --uds, /run/entry/app.sock, --no-proxy-headers, --no-access-log, --ws, none]
+    healthcheck:
+      test: [CMD, python, -c, "from pathlib import Path as P; assert all(P(f).is_socket() for f in ['/run/entry/app.sock','/run/provider/provider.sock','/run/sample/app.sock'])"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+  provider:
+    <<: *isolated
+    networks: [provider-egress]
+    pids_limit: 30
+    mem_limit: 110m
+    memswap_limit: 110m
+    volumes:
+      - /srv/studyroute-visitor/provider:/run/provider
+    command: [python, -m, uvicorn, study_route.showcase.provider:build, --factory, --uds, /run/provider/provider.sock, --no-proxy-headers, --no-access-log, --ws, none]
+    healthcheck:
+      test: [CMD, python, -c, "from pathlib import Path as P; assert P('/run/provider/provider.sock').is_socket()"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+networks:
+  provider-egress: {driver: bridge}

@@ -1,3 +1,4 @@
+import { ShowcaseNotice } from './shell/ShowcaseNotice';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { message, modelConfigurationText, post, request } from './api/client';
@@ -304,7 +305,7 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
         ? <WorkspaceFiles project={project.id} onExpandedChange={value => changeChatTab(value ? 'workfiles' : null)} />
         : undefined} />}>
     <main className="main">
-      {status.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
+      <ShowcaseNotice readOnly={status.shared_demo} />
       {route.view === 'learn' ? (
         <StudyHome key={route.handoff ? route.href : JSON.stringify([project.id, route.pathId])} handoff={route.handoff}
           path={route.pathId} project={project} modelStatus={status} origin={route.origin} />
@@ -430,7 +431,7 @@ export function App() {
           statusFailed={statusFailed} settingsHref={settingsHref} />
       : rail;
     return <WorkspaceShell rail={settingsRail} top={top}><main className="main">
-      {status?.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
+      <ShowcaseNotice readOnly={status?.shared_demo} />
       {content}
     </main></WorkspaceShell>;
   }
@@ -466,7 +467,7 @@ export function App() {
 
   return <WorkspaceShell rail={rail} top={top}>
     <main className="main">
-      {status?.shared_demo && <p role="note" className="sample-notice">共享样例 · 只读。这里只展示示例数据，不能发送消息或保存更改。</p>}
+      <ShowcaseNotice readOnly={status?.shared_demo} />
       {content}
     </main>
   </WorkspaceShell>;
