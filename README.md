@@ -31,6 +31,37 @@ StudyRoute 是一个在本机运行的个人学习 Agent。给它一个目标，
 
 </details>
 
+## Agent 架构与执行流程
+
+整理复习笔记时，Agent 可以自己决定先读错题还是先查讲义。StudyRoute 会把工具返回的结果与你的要求逐项核对，判断任务是否完成。
+
+```mermaid
+flowchart TD
+    goal[用户提出学习目标] --> agent[Agent 规划下一步]
+    agent -->|拟好答复| check[对照用户要求核验成果]
+    agent -->|调用工具| tools[执行层校验参数与权限]
+    tools --> sources[资料检索<br/>原文与出处]
+    tools --> files[文件读写<br/>正文与回执]
+    tools --> choice[暂停等待<br/>澄清或确认]
+    sources --> check
+    files --> check
+    choice -->|用户答复| agent
+    check -->|继续执行| agent
+    check -->|缺少验证| verify[复核已有成果]
+    verify --> check
+    check -->|完成或无法继续| reply[说明结果与剩余问题]
+    reply --> publish[复查引用权限<br/>展示回答、引用和文件]
+
+    style check fill:#dbeafe,stroke:#6088cd,color:#182e54
+    style sources fill:#e0e7ff,stroke:#858fc7,color:#252d54
+    style files fill:#e0e7ff,stroke:#858fc7,color:#252d54
+    style choice fill:#e0e7ff,stroke:#858fc7,color:#252d54
+```
+
+你确认覆盖复习笔记后，StudyRoute 还要核对写入回执和文件内容，才能报告保存成功。如果笔记已经保存，但一条引用还没核实，Agent 可以回查讲义原页，无需重复写入。
+
+想了解具体实现，可以沿着[一次聊天的执行流程](docs/architecture.md#从请求到交付)查看代码。运行[独立评测](evals/README.md)时，评测程序会另外检查回答和实际交付的文件。
+
 ## 环境要求
 
 以下步骤适用于 Linux 或 Windows 上的 WSL Ubuntu，使用 Bash 终端。
