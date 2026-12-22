@@ -10,6 +10,7 @@ import { SectionTabs } from '../shell/SectionTabs';
 import { NotebookPane, type Page, type Pointer } from './NotebookPane';
 import { chapterQuiz, repeatablePost, sessionFor, useActivityView } from './activitySession';
 import { rememberActivity } from './activitySelection';
+import './reading-notebook.css';
 
 type Unit = components['schemas']['MaterialUnit'];
 type Margin = { id: string; text: string; source: Pointer };
@@ -300,18 +301,16 @@ export function ReadingDesk({
         </select>
       </label>
     )}
-    {note.blocks.map((b, i) => (
+    {canEditNote && note.blocks.map((_, i) => (
       <div className="notebook-block-actions" key={i}>
         <span className="notebook-block-label">第 {i + 1} 块</span>
-        {canEditNote && place && (
+        {place && (
           <button onClick={() => setNote({...note, blocks:note.blocks.map((x, j) => i === j ? {...x, source:place} : x)})}>
             关联当前选段
           </button>
         )}
-        {canEditNote && (
-          <button onClick={() => setNote({...note, blocks:note.blocks.filter((_, j) => j !== i)})}>移除这块</button>
-        )}
-        {canEditNote && note.id && instruction.trim() && (
+        <button onClick={() => setNote({...note, blocks:note.blocks.filter((_, j) => j !== i)})}>移除这块</button>
+        {note.id && instruction.trim() && (
           <button disabled={JSON.stringify(note) !== JSON.stringify(latest)}
             onClick={() => void act(async () => savePage(await post<Page>(endpoint + '/notes/' + note.id + '/rewrite', {
               revision: note.revision, block: i, instruction,
@@ -345,7 +344,7 @@ export function ReadingDesk({
       {!notebook && (
       <fieldset className="reading-layout" disabled={busy} aria-label="原文与批注">
         <section className="reading-paper">
-          <div className="reading-picker">
+          <div className="reading-picker" role="group" aria-label="阅读位置">
             <label>
               阅读材料
               <select
@@ -369,7 +368,7 @@ export function ReadingDesk({
             </label>
             {place && <>
               <label>
-                页或结构单元
+                页 / 单元
                 <input
                   aria-label="页或结构单元"
                   type="number"
@@ -437,7 +436,7 @@ export function ReadingDesk({
             )}
           </div>}
         </section>
-        {(place || relocation || annotations.length > 0) && <section className="reading-notes">
+        {((!readOnly && place) || relocation || annotations.length > 0) && <aside className="reading-notes" aria-label="批注与选段提问">
           {!readOnly && place && <>
             {place.passage_id && (
               <>
@@ -499,7 +498,7 @@ export function ReadingDesk({
               })}>核对新版位置</button>}
             </p>
           ))}
-        </section>}
+        </aside>}
       </fieldset>
       )}
       {notebook && <NotebookPane page={note} busy={busy} readOnly={!canEditNote} onChange={setNote} onOpen={openSource}>

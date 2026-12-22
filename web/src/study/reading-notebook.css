@@ -1,0 +1,81 @@
+/* Keep the reading controls subordinate to the passage they select. */
+.reading-desk .reading-layout { grid-template-columns: minmax(0, 1fr); }
+.reading-desk .reading-paper {
+  padding: 0;
+  gap: 0;
+  border: 0;
+  background: transparent;
+}
+.reading-desk .reading-picker {
+  display: grid;
+  grid-template-columns: minmax(7.5rem, 1.5fr) minmax(5rem, .55fr) minmax(6rem, 1fr);
+  align-items: end;
+  gap: 10px;
+  padding: 0 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+.reading-desk .reading-picker label,
+.reading-desk .notebook-read-view .notebook-tools label {
+  gap: 4px;
+  font-size: .8125rem;
+  color: var(--muted);
+}
+.reading-desk .reading-picker :is(select, input) { min-width: 0; color: var(--ink); }
+.reading-desk .reading-paper .verbatim {
+  min-height: 0;
+  max-inline-size: 44rem;
+  margin: 0;
+  padding: clamp(16px, 2.5vw, 32px) 0;
+  overflow-wrap: anywhere;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink);
+  font-size: 1.0625rem;
+  line-height: 1.85;
+}
+.reading-desk .reading-actions { padding: 10px 0; border-top: 1px solid var(--line); }
+
+/* A published page is a document; only editable pages use the form layout. */
+.reading-desk .notebook-read-view { grid-template-columns: minmax(0, 1fr); }
+.reading-desk .notebook-read-view .notebook-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px;
+  padding: 0 0 12px;
+  border: 0;
+  border-radius: 0;
+  border-bottom: 1px solid var(--line);
+}
+.notebook-read-view .notebook-tools h3 { margin: 0; align-self: center; font-size: .9rem; }
+.notebook-read-view .notebook-tools label { max-width: 100%; }
+.notebook-read-view .notebook-tools label:first-of-type { flex: 1 1 12rem; max-width: 28rem; }
+.notebook-read-view :is(.notebook-article, .note-selection-hint) { max-width: 44rem; min-width: 0; }
+.notebook-article header { margin-bottom: 1.25rem; }
+.notebook-article h2 { margin: 0; font-size: clamp(1.45rem, 3vw, 2rem); line-height: 1.3; overflow-wrap: anywhere; }
+.notebook-article .note-revision, .notebook-read-view .note-selection-hint {
+  margin: 0 0 .42rem; color: var(--muted); font-size: .85rem;
+}
+.notebook-article .note-passage + .note-passage { margin-block-start: 1.2rem; }
+.notebook-article .note-passage p { margin: 0; font-size: 1.0625rem; line-height: 1.85; white-space: pre-wrap; overflow-wrap: anywhere; }
+.notebook-article .notebook-source {
+  margin-block-start: .25rem; padding: .4rem .25rem .4rem 0;
+  min-height: 40px; border: 0; background: transparent; color: var(--accent); text-align: start;
+}
+.notebook-article .notebook-source:hover { text-decoration: underline; }
+
+@media (min-width: 881px) {
+  .reading-desk .reading-layout:has(> .reading-notes) {
+    grid-template-columns: minmax(0, 1.85fr) minmax(250px, 1fr);
+  }
+}
+@media (max-width: 560px) {
+  .reading-desk .reading-picker {
+    grid-template-columns: minmax(0, 1.42fr) minmax(3.75rem, .65fr) minmax(0, 1fr);
+    gap: 6px;
+    padding-bottom: 8px;
+  }
+  .reading-desk .reading-picker label:first-child:not(:only-child) { grid-column: auto; }
+  .reading-desk .reading-picker :is(select, input) { padding-inline: 5px; }
+  .notebook-read-view .notebook-tools h3 { flex-basis: 100%; }
+}
