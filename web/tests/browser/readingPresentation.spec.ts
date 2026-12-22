@@ -91,6 +91,59 @@ test('可编辑的当前版本仍能保存，历史版本只读', async ({page})
   await page.getByRole('button',{name:'保存笔记'}).click();
   await expect(page.getByLabel('修订版本')).toHaveValue('3');
   expect(writes).toContain('PUT /api/projects/test/notes/note1');
+  await page.getByRole('combobox',{name:/^笔记页/}).selectOption('');
+  await expect(page.getByLabel('标题',{exact:true})).toHaveValue('');
+});
+
+test('修改正文后取消切换修订版本，保留当前版本和草稿', async ({page}) => {
+  const writes = await visit(page,'notebook',false);
+  await page.getByRole('combobox',{name:/^笔记页/}).selectOption(note.id);
+  const body = page.getByRole('textbox',{name:/^第 1 块/});
+  await body.fill('尚未保存的正文');
+  const prompts: string[] = [];
+  page.on('dialog', async dialog => {
+    prompts.push(dialog.type());
+    await dialog.dismiss();
+  });
+  await page.getByLabel('修订版本').selectOption('1');
+  expect(prompts).toEqual(['confirm']);
+  await expect(page.getByLabel('修订版本')).toHaveValue('2');
+  await expect(body).toHaveValue('尚未保存的正文');
+  expect(writes).toEqual([]);
+});
+
+test('修改标题后确认放弃草稿才能查看历史版本，返回最新版不再提示', async ({page}) => {
+  const writes = await visit(page,'notebook',false);
+  await page.getByRole('combobox',{name:/^笔记页/}).selectOption(note.id);
+  const title = page.getByLabel('标题',{exact:true});
+  await title.fill('临时标题');
+  const prompts: string[] = [];
+  page.on('dialog', async dialog => {
+    prompts.push(dialog.message());
+    await dialog.accept();
+  });
+  await page.getByLabel('修订版本').selectOption('1');
+  await expect(page.getByRole('heading',{name:'上一版检索记录'})).toBeVisible();
+  await page.getByLabel('修订版本').selectOption('2');
+  await expect(title).toHaveValue(note.title);
+  expect(prompts).toEqual([expect.stringContaining('未保存')]);
+  expect(writes).toEqual([]);
+});
+
+test('新建笔记切换到已保存页时，取消保留草稿，确认才切换', async ({page}) => {
+  const writes = await visit(page,'notebook',false);
+  const picker = page.getByRole('combobox',{name:/^笔记页/});
+  const body = page.getByRole('textbox',{name:/^第 1 块/});
+  await body.fill('新笔记的草稿');
+  page.once('dialog', dialog => dialog.dismiss());
+  await picker.selectOption(note.id);
+  await expect(picker).toHaveValue('');
+  await expect(body).toHaveValue('新笔记的草稿');
+  page.once('dialog', dialog => dialog.accept());
+  await picker.selectOption(note.id);
+  await expect(picker).toHaveValue(note.id);
+  await expect(body).toHaveValue(article);
+  expect(writes).toEqual([]);
 });
 
 test('手机笔记保持正文换行，标题与引用可见且不横向溢出', async ({page}) => {

@@ -223,16 +223,21 @@ export function ReadingDesk({
       live = false;
     };
   }, [endpoint, open, snapshot]);
+  const latest = notes.find((n) => n.id === note.id);
+  const canEditNote = !readOnly && !(note.id && latest && latest.revision !== note.revision);
+  function hasNoteDraft() {
+    return note.id ? JSON.stringify(note) !== JSON.stringify(latest)
+      : !!note.title || note.blocks.length > 1 || note.blocks.some(b => b.text || b.source);
+  }
+  function canSwitchNote() {
+    return !canEditNote || !hasNoteDraft() || window.confirm('当前笔记有未保存的修改，确定放弃修改并切换吗？');
+  }
   function savePage(saved: Page, excerpt = false) {
     noteWrites.current++;
-    const hasDraft = note.id ? JSON.stringify(note) !== JSON.stringify(latest)
-      : !!note.title || note.blocks.length > 1 || note.blocks.some(b => b.text || b.source);
-    if (excerpt && hasDraft) setRelocation('摘录已另存为新笔记。原稿仍保留在笔记本中。');
+    if (excerpt && hasNoteDraft()) setRelocation('摘录已另存为新笔记。原稿仍保留在笔记本中。');
     else setNote(saved);
     setNotes((old) => [saved, ...old.filter((n) => n.id !== saved.id)]);
   }
-  const latest = notes.find((n) => n.id === note.id);
-  const canEditNote = !readOnly && !(note.id && latest && latest.revision !== note.revision);
   useEffect(() => {
     if (tab === 'notebook' || !deferredPlace || pendingSource) return;
     let live = true;
@@ -282,7 +287,8 @@ export function ReadingDesk({
       <select value={note.id || ''}
         onChange={(e) => {
           const id = e.target.value;
-          if (id !== (note.id || '')) setNote(notes.find(n => n.id === id) || blank());
+          if (id === (note.id || '') || !canSwitchNote()) return;
+          setNote(notes.find(n => n.id === id) || blank());
         }}>
         <option value="">{readOnly ? '选择笔记页' : '新建笔记页'}</option>
         {notes.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
@@ -293,6 +299,7 @@ export function ReadingDesk({
         修订版本
         <select value={note.revision} onChange={(e) => {
           const rev = e.target.value;
+          if (rev === String(note.revision) || !canSwitchNote()) return;
           void act(async () => setNote(await request<Page>(endpoint + '/notes/' + note.id + '?revision=' + rev)));
         }}>
           {Array.from({ length: latest.revision }, (_, i) => (
@@ -311,7 +318,7 @@ export function ReadingDesk({
         )}
         <button onClick={() => setNote({...note, blocks:note.blocks.filter((_, j) => j !== i)})}>移除这块</button>
         {note.id && instruction.trim() && (
-          <button disabled={JSON.stringify(note) !== JSON.stringify(latest)}
+          <button disabled={hasNoteDraft()}
             onClick={() => void act(async () => savePage(await post<Page>(endpoint + '/notes/' + note.id + '/rewrite', {
               revision: note.revision, block: i, instruction,
             })))}>
