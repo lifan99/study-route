@@ -1,7 +1,36 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { chatLink, projectLink, projectRoute, type ChatOrigin } from '../learning/navigation';
+import { projectUrl, request } from '../api/client';
+import { chatLink, projectLink, projectRoute, studyLink, type ChatOrigin } from '../learning/navigation';
 import { ChatThread } from './ChatThread';
 import type { ChatSessions } from './useChatSessions';
+
+/* Shared demos have no composer when the workspace has no saved conversations. */
+function SampleReadingLinks({project}: {project: string}) {
+  const [available, setAvailable] = useState({materials:false, notes:false});
+  useEffect(() => {
+    const controller = new AbortController();
+    const hasItems = async (collection: string) => {
+      const rows = await request<{id:string}[]>(projectUrl(project) + '/' + collection, {signal:controller.signal});
+      return rows.some(row => !!row.id);
+    };
+    void Promise.allSettled([hasItems('materials'), hasItems('notes')]).then(([materials, notes]) => {
+      if (!controller.signal.aborted) setAvailable({
+        materials:materials.status === 'fulfilled' && materials.value,
+        notes:notes.status === 'fulfilled' && notes.value,
+      });
+    });
+    return () => controller.abort();
+  }, [project]);
+
+  return <div className="chat-home-state chat-sample-start">
+    <h1>浏览学习样例</h1>
+    <p role="status">这个工作区还没有已保存的对话。</p>
+    {(available.notes || available.materials) && <nav aria-label="浏览示例内容">
+      {available.notes && <a href={studyLink(project, 'library', undefined, {tab:'notebook'})}>查看示例笔记</a>}
+      {available.materials && <a href={studyLink(project, 'library')}>阅读示例资料</a>}
+    </nav>}
+  </div>;
+}
 
 export function ChatHome({project, session, anchor, onPosition, readOnly, sessions, tab, onTabChange}: {
   readOnly?: boolean;
@@ -68,9 +97,12 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
           <p role="alert">{sessionsError}</p>
           <button type="button" className="quiet" onClick={retry}>重新读取对话</button>
         </div>
-        : <p role="status" className="chat-home-state">
-          {!readOnly || sessionsLoading ? '正在准备对话…' : '只读样例暂无可恢复的对话。'}
-        </p>}
+        : readOnly && !sessionsLoading && !list.length && before === null
+          ? <SampleReadingLinks key={project.id} project={project.id} />
+          : <p role="status" className="chat-home-state">
+            {readOnly && !sessionsLoading && before !== null && !list.length
+              ? '可从导航查看更早的对话。' : '正在准备对话…'}
+          </p>}
     </section>;
   }
 

@@ -32,6 +32,13 @@
   font-size: 13px;
   text-align: center;
 }
+.chat-sample-start h1 { margin: 0; color: var(--ink); font-size: clamp(21px, 3vw, 28px); line-height: 1.35; }
+.chat-sample-start p { margin: 0; font-size: 15px; }
+.chat-sample-start nav { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.chat-sample-start nav a { display: inline-flex; align-items: center; min-height: 44px; padding-inline: 14px; border-radius: 8px; color: var(--accent); }
+.chat-sample-start nav a:first-child { background: var(--tint); text-decoration: none; }
+.chat-sample-start nav a:hover { text-decoration: underline; }
+
 .chat-home-state .error { margin: 0; max-width: 560px; }
 .chat-home-state .quiet {
   padding: 7px 14px;
@@ -691,20 +698,21 @@
   .chat-quick { gap: 6px; margin-top: 17px; }
   .chat-quick button { padding: 7px 10px; font-size: 12px; gap: 4px; }
   .chat-quick button svg { display: none; }
-  .chat-feed { font-size: 14px; }
-  .chat-feed .chat-message.card { font-size: 14px; }
+  .chat-feed, .chat-feed .chat-message.card,
   .chat-feed .chat-message > h3.verbatim,
-  .chat-feed .chat-message > p.verbatim { font-size: 14px; }
+  .chat-feed .chat-message > p.verbatim { font-size: 1rem; overflow-wrap: anywhere; }
   .chat-thread:not(.chat-empty) .chat-dock { padding-top: 8px; padding-bottom: 10px; }
   .chat-composer { padding: 12px 9px; }
   .chat-composer #chat-composer { min-height: 67px; }
-  .chat-composer-tools { min-height: 34px; gap: 3px; }
-  .chat-composer-tool-list { gap: 3px; }
-  .chat-tool { min-height: 32px; padding: 7px; font-size: 12px; gap: 5px; }
+  .workspace-top .topbar-task, .workspace-top .workspace-files > summary,
+  .chat-quick button { min-height: 44px; }
+  .chat-composer-tools { min-height: 44px; gap: 3px; }
+  .chat-composer-tool-list { flex-wrap: wrap; gap: 3px; }
+  .chat-tool { min-height: 44px; min-width: 44px; padding: 7px; font-size: 12px; gap: 5px; }
   .chat-tool > svg { width: 15px; height: 15px; }
   .chat-tool-suffix { font-size: 11px; }
   .chat-tool-flag { font-size: 10px; padding: 0 4px; }
-  .chat-send { width: 34px; height: 34px; }
+  .chat-send, .chat-popover-close { width: 44px; height: 44px; }
   .chat-send svg { width: 19px; height: 19px; }
   .workspace-top .workspace-files[open] { width: min(400px, calc(100vw - 20px)); }
   .chat-popover { width: min(350px, calc(100vw - 24px)); max-height: min(62vh, 520px); }
