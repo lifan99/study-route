@@ -33,7 +33,7 @@ StudyRoute 是一个在本机运行的个人学习 Agent。给它一个目标，
 
 ## Agent 架构与执行流程
 
-整理复习笔记时，Agent 可以自己决定先读错题还是先查讲义。StudyRoute 会把工具返回的结果与你的要求逐项核对，判断任务是否完成。
+Agent 自主安排步骤，StudyRoute 按你的要求核验结果。
 
 ```mermaid
 flowchart TD
@@ -58,9 +58,7 @@ flowchart TD
     style choice fill:#e0e7ff,stroke:#858fc7,color:#252d54
 ```
 
-你确认覆盖复习笔记后，StudyRoute 还要核对写入回执和文件内容，才能报告保存成功。如果笔记已经保存，但一条引用还没核实，Agent 可以回查讲义原页，无需重复写入。
-
-想了解具体实现，可以沿着[一次聊天的执行流程](docs/architecture.md#从请求到交付)查看代码。运行[独立评测](evals/README.md)时，评测程序会另外检查回答和实际交付的文件。
+[执行流程与源码](docs/architecture.md#从请求到交付) · [评测指南](evals/README.md)
 
 ## 环境要求
 
