@@ -2600,3 +2600,59 @@ test('会话切换：从文件管理返回长对话仍在原先阅读位置', as
   await button(page,'返回对话').click();
   await expect.poll(() => scroll.evaluate(box => box.scrollTop)).toBe(position);
 });
+
+test('完成的文件直接附在本轮回答下，查看详情才展开重复的目标与额度变化', async ({page},info) => {
+  const api = await scenario(page,[{...proposal, state:'completed', active:false, pending:null, allowed:['explain'],
+    scope_diff:['budget'], results:[{kind:'answer',turn_id:'first',can_open:true},
+      {area:'file',operation:'create',file_id:'notes',version:2,effect_id:'receipt',target:'复习清单.md',applied:true,visible:true,can_open:true}]}]);
+  api.history = [{...saved('first'),task_id:'a',prompt:'把链表的三个复习重点整理成一份清单。',
+    text:'复习清单已保存。建议先画出插入节点前后的指针方向，再练习删除头节点和反转链表。'},
+    {...saved('next'),task_id:'other',prompt:'为什么删除头节点要单独处理？',
+      text:'头节点没有前驱。删除它时，要更新链表的入口，而不是修改前一个节点的 next。'}];
+  await page.route('**/workspace-files/notes/versions/2', route => route.fulfill({
+    contentType:'text/plain; charset=utf-8',body:'链表复习清单：插入、删除、反转。'}));
+  await page.goto(chat);
+  const answer = page.locator('#chat-message-first');
+  const open = answer.getByRole('link',{name:'打开',exact:true});
+  await expect(open).toHaveAttribute('href','/api/projects/p/workspace-files/notes/versions/2');
+  await expect(answer.getByRole('link',{name:'下载',exact:true})).toHaveAttribute('href','/api/projects/p/workspace-files/notes/versions/2?download=true');
+  await expect(page.locator('#chat-message-next .tool-receipt')).toHaveCount(0);
+  await expect(page.locator('.task-row')).toHaveCount(0);
+  await expect(page.getByText(/已变化.*剩余额度/)).not.toBeVisible();
+  await expect(page.locator('.tool-receipt')).toHaveCount(1);
+  await open.scrollIntoViewIfNeeded();
+  await page.screenshot({path:info.outputPath('answer-file.png')});
+  await open.click();
+  const preview = page.getByRole('dialog',{name:'原文预览'});
+  await expect(preview.getByRole('heading',{name:'复习清单.md'})).toBeVisible();
+  await expect(preview.frameLocator('iframe').locator('body')).toContainText('插入、删除、反转');
+  await preview.getByRole('button',{name:'关闭原文预览'}).click();
+  await expect(open).toBeFocused();
+  await button(page,'查看完整任务').click();
+  await expect(page.getByRole('heading',{name:proposal.goal!})).toBeVisible();
+  await expect(page.getByText(/已变化.*剩余额度/)).toBeVisible();
+  await expect(page.getByRole('link',{name:'打开',exact:true})).toHaveCount(1);
+  expect(api.commands).toEqual([]);
+});
+
+test('失去打开权限的文件不作为本轮可用交付，也不遮住警示', async ({page}) => {
+  const api = await scenario(page,[{...proposal, state:'completed', active:false, pending:null, allowed:['explain'],
+    results:[{kind:'answer',turn_id:'first',can_open:true},{area:'file',operation:'create',
+      version:2,effect_id:'receipt',applied:true,visible:false,can_open:false}]}]);
+  api.history = [{...saved('first'),task_id:'a'}];
+  await page.goto(chat);
+  await expect(page.locator('.task-row')).toContainText('当前不可打开');
+  await expect(page.getByRole('link',{name:'打开',exact:true})).toHaveCount(0);
+});
+
+test('需要重新授权时不必先展开任务详情，但显示选项不等于同意', async ({page}) => {
+  const api = await scenario(page,[{...proposal,...paused,scope_diff:['selection']}]);
+  await page.goto(chat);
+  const row = page.locator('.task-row');
+  const review = row.getByRole('button',{name:'核对本任务授权',exact:true});
+  await expect(review).toBeVisible();
+  await expect(row.getByRole('button',{name:'继续任务',exact:true})).toHaveCount(0);
+  await review.click();
+  await expect(row.getByRole('button',{name:'继续任务',exact:true})).toHaveCount(0);
+  expect(api.commands).toEqual([]);
+});

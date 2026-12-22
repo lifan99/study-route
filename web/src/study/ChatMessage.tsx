@@ -6,7 +6,7 @@ import { ChatRetrieval, type RetrievalTrace } from './ChatRetrieval';
 import { ChatFileSources, ChatWebSources, type ChatFileSource, type ChatWebSource } from './ChatWebSources';
 import { Sources } from './Feedback';
 import { RunStatus } from './RunStatus';
-import { ToolProgress } from './ToolProgress';
+import { SavedFile, ToolProgress, type SavedFileReceipt } from './ToolProgress';
 import { runLabel, runUrl, type ChatRuntimeStatus, type RunState } from './runProgress';
 import { useRunProgress } from './useRunProgress';
 
@@ -30,8 +30,8 @@ function interactionVersion(status?: ChatRuntimeStatus | null) {
   ]);
 }
 
-export function ChatMessage({project, item, refresh, learnHref, handoffHref, isOrigin, taskSettled}: {
-  taskSettled?: boolean;
+export function ChatMessage({project, item, refresh, learnHref, handoffHref, isOrigin, taskSettled, deliveredFiles}: {
+  taskSettled?: boolean; deliveredFiles?: SavedFileReceipt[];
   handoffHref?: string; isOrigin: boolean; learnHref: string; project: string; item: SavedChat; refresh: (id: string) => Promise<boolean>;
 }) {
   const base = projectUrl(project);
@@ -105,6 +105,9 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
     {item.text && (item.reason === 'unverified_evidence'
       ? <aside aria-label="核验提示"><p>{item.text}</p></aside>
       : <p className="verbatim">{item.text}</p>)}
+    {!!deliveredFiles?.length && <section className="tool-progress" aria-label="已保存文件">
+      {deliveredFiles.map(receipt => <SavedFile key={receipt.effect_id} base={base} receipt={receipt} />)}
+    </section>}
     {item.learning_handoff && handoffHref && <aside aria-label="学习建议">
       <strong>{item.learning_handoff.mode === 'resume' ? '继续待答会话' : '在已有路径开始新一轮'}</strong>
       <p>{item.learning_handoff.path_name} · {item.learning_handoff.goal}</p>

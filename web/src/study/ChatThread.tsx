@@ -8,7 +8,7 @@ import { ChatMessage, type SavedChat } from './ChatMessage';
 import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningEffort } from './ChatReasoningChoice';
 import { acceptChatReceipt, chatDrafts, clearChatSubmission, listChatSubmissions, startChatSubmission, type ChatDraft, type ChatSubmission } from './chatSubmission';
 import { useActivityView } from './activitySession';
-import { TaskPanel } from './TaskPanel';
+import { completedTaskTurns, TaskPanel } from './TaskPanel';
 import { LimitInputs } from './TaskOptions';
 import { useTaskQueue } from './useRunProgress';
 import type { RunPage } from './runProgress';
@@ -327,8 +327,9 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   const answering = !queue.error && queue.items.some(t =>
     t.active && t.state === 'waiting_input' && t.pending?.kind === 'answer' &&
     !t.pause_reason && !t.scope_diff.length && t.allowed.includes('tool-response'));
-  const visibleAnswers = new Set(history?.messages.filter(m =>
-    m.state === 'completed' && !!m.text && !m.notice && !m.reason).map(m => m.id));
+  const visibleAnswers = new Map(history?.messages.filter(m =>
+    m.state === 'completed' && !!m.text && !m.notice && !m.reason).map(m => [m.id, m.task_id]));
+  const completedTurns = completedTaskTurns(queue.items, visibleAnswers, queue.pending);
   const settled = new Set(queue.items.filter(t => ['completed','failed','partial','canceled'].includes(t.state))
     .map(t => t.current_turn_id));
   const duplicate = pending.some(sent => sent.body.prompt === prompt.trim());
@@ -481,11 +482,13 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
           {error || historyError || capsError || docsError} <button onClick={() => {setError(''); reload();}}>刷新历史</button></p>}
         {queue.error && <p role="alert" className="error">任务状态待核对。{queue.error}
           <button onClick={() => void queue.refresh()}>刷新任务</button></p>}
-        {!readOnly && <TaskPanel items={queue.items} visibleAnswers={visibleAnswers} unverified={!!queue.error} project={project} session={session}
+        {!readOnly && <TaskPanel items={queue.items} completedTurns={completedTurns} unverified={!!queue.error} project={project} session={session}
           onCommand={queue.send} recipient={queue.recipientVerified ? recipient : undefined} refresh={queue.refresh} pending={queue.pending} forget={queue.forget}
           expanded={tasksExpanded} onExpandedChange={value => onTabChange?.(value ? 'jobs' : null)} />}
         {history?.before && <button onClick={() => void earlier()}>更早的消息</button>}
         {history?.messages.map(item => queue.error && item.task_id ? null : <ChatMessage key={item.id} project={project} item={item} refresh={refresh}
+          deliveredFiles={!readOnly && !tasksExpanded && item.task_id && completedTurns.get(item.task_id)?.turnId === item.id
+            ? completedTurns.get(item.task_id)?.files : undefined}
           taskSettled={!!item.task_id && settled.has(item.id)}
           handoffHref={item.learning_handoff && studyLink(project, 'learn',
             {project, session, message: item.id, receipt: item.learning_handoff.receipt},

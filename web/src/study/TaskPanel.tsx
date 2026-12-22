@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { message, projectUrl, type ChatRecipientStatus, type TaskCommand, type TaskView } from '../api/client';
 import type { components } from '../api/generated';
 import { chatLink, studyLink } from '../learning/navigation';
-import { Plan, ToolProgress } from './ToolProgress';
+import { isOpenSavedFile, Plan, ToolProgress, type SavedFileReceipt } from './ToolProgress';
 import { TaskBudget, TaskOptions } from './TaskOptions';
 import { runReasons, taskState } from './runProgress';
 import { useRunProgress } from './useRunProgress';
@@ -10,7 +10,7 @@ import { useRunProgress } from './useRunProgress';
 type Step = components['schemas']['ProgressStep'];
 export type TaskPanelProps = {
   items:TaskView[];
-  visibleAnswers:ReadonlySet<string>;
+  completedTurns:ReadonlyMap<string,CompletedTurn>;
   onCommand:(cmd:TaskCommand)=>Promise<void>;
   project:string; session:string; recipient?:ChatRecipientStatus; unverified?:boolean;
   refresh:()=>Promise<void>; pending:TaskCommand[]; forget:(id:string)=>void;
@@ -45,7 +45,7 @@ function Results({task,project,session}: {task:TaskView; project:string; session
 }
 
 function TaskRow({task, owner, project, session, onCommand, refresh, recipient, pending, forget, unverified, expanded = false}:
-  Omit<TaskPanelProps,'items'|'onExpandedChange'|'visibleAnswers'> & {task:TaskView; owner?:TaskView}) {
+  Omit<TaskPanelProps,'items'|'onExpandedChange'|'completedTurns'> & {task:TaskView; owner?:TaskView}) {
   const base = projectUrl(project);
   const run = task.current_turn_id;
   const allowed = (kind:string) => task.allowed.includes(kind);
@@ -137,6 +137,8 @@ function TaskRow({task, owner, project, session, onCommand, refresh, recipient, 
         <button className="quiet" disabled={busy} onClick={() => void submit(cmd)}>重试原命令</button>}
       <button className="quiet" disabled={busy} onClick={() => forget(cmd.command_id)}>放弃本地记录</button>
     </p>)}
+    {!expanded && needsConsent && allowed('resume') && <button type="button" className="quiet" disabled={busy}
+      onClick={() => setOptions(options === 'authorize' ? undefined : 'authorize')}>核对本任务授权</button>}
     {expanded && <fieldset disabled={busy} className="task-controls">
       {allowed('explain') && <button onClick={() => send('explain')}>解释这一步</button>}
       {allowed('clarify') && <button onClick={() => send('clarify')}>暂停并澄清</button>}
@@ -169,22 +171,36 @@ function TaskRow({task, owner, project, session, onCommand, refresh, recipient, 
         <button type="button" className="quiet" onClick={() => setEdit(undefined)}>收起</button>
       </div>
     </form>}
-    {expanded && allowed('resume') && options && <TaskOptions key={task.scope_digest + viewOptions} project={project}
+    {(expanded || needsConsent) && allowed('resume') && options && <TaskOptions key={task.scope_digest + viewOptions} project={project}
       session={session} task={task} recipient={recipient} authorize={viewOptions === 'authorize'}
       busy={busy} limits={limits} onLimits={setLimits} submit={input => send('resume',input)} />}
   </article>;
 }
 
-// Keep pending commands, receipts and out-of-page results directly accessible.
-function canSummarize(task:TaskView, answers:ReadonlySet<string>, pending:TaskCommand[]) {
-  return task.state === 'completed' && !task.active && !task.reason && !task.explanation &&
-    !task.missing.length && !task.scope_diff.length && !task.pending &&
-    !pending.some(command => command.task_id === task.task_id) && task.results.length > 0 &&
-    task.results.every(result => result.kind === 'answer' && result.can_open === true &&
-      typeof result.turn_id === 'string' && answers.has(result.turn_id));
+type CompletedTurn = {turnId:string; files:SavedFileReceipt[]};
+
+// Only move verified files when the corresponding answer is on this page.
+// Redacted, revised, unknown and non-file results remain in the task panel.
+export function completedTaskTurns(items:TaskView[], answers:ReadonlyMap<string,string | null | undefined>, pending:TaskCommand[]) {
+  const turns = new Map<string,CompletedTurn>();
+  for (const task of items) {
+    if (task.state !== 'completed' || task.active || task.reason || task.pause_reason || task.explanation ||
+        task.missing.length || task.pending || task.scope_diff.some(change => change !== 'budget') ||
+        pending.some(command => command.task_id === task.task_id)) continue;
+    const turnId = task.current_turn_id;
+    const hasAnswer = task.results.some(r => r.kind === 'answer' && r.turn_id === turnId && r.can_open === true);
+    if (!hasAnswer || !answers.has(turnId)) continue;
+    const files = task.results.filter(isOpenSavedFile);
+    if (files.length && answers.get(turnId) !== task.task_id) continue;
+    if (task.results.every(r => isOpenSavedFile(r) ||
+        (r.kind === 'answer' && r.can_open === true && typeof r.turn_id === 'string' && answers.has(r.turn_id)))) {
+      turns.set(task.task_id,{turnId,files});
+    }
+  }
+  return turns;
 }
 
-export function TaskPanel({items, visibleAnswers, expanded = false, onExpandedChange, ...props}:TaskPanelProps):React.JSX.Element {
+export function TaskPanel({items, completedTurns, expanded = false, onExpandedChange, ...props}:TaskPanelProps):React.JSX.Element {
   const owner = items.find(t => t.active);
   const shown = items.filter(t => t.state !== 'completed' || t.plan.length || t.reason || t.explanation
     || t.missing.length || t.scope_diff.length || t.pending || t.results.some(r => r.kind !== 'answer')
@@ -201,8 +217,9 @@ export function TaskPanel({items, visibleAnswers, expanded = false, onExpandedCh
     </section>;
   }
   const rows = expanded || props.unverified || !onExpandedChange ? shown
-    : shown.filter(task => !canSummarize(task, visibleAnswers, props.pending));
+    : shown.filter(task => !completedTurns.has(task.task_id));
   const completed = shown.length - rows.length;
+  const summaryNoun = shown.some(t => completedTurns.get(t.task_id)?.files.length) ? '任务' : '问答';
   return <section className="task-panel" aria-label="会话任务" data-expanded={expanded}>
     {expanded && <div className="task-panel-head">
       <h2>会话任务</h2>
@@ -211,7 +228,7 @@ export function TaskPanel({items, visibleAnswers, expanded = false, onExpandedCh
     </div>}
     {rows.map(task => <TaskRow key={task.task_id} {...props} expanded={expanded} task={task} owner={owner} />)}
     {!expanded && onExpandedChange && <div className="task-summary">
-      {completed > 0 && <span>{completed === 1 ? '问答已完成' : completed + ' 项问答已完成'}</span>}
+      {completed > 0 && <span>{(completed === 1 ? '' : completed + ' 项') + summaryNoun + '已完成'}</span>}
       <button type="button" className="quiet task-panel-expand"
         onClick={() => onExpandedChange(true)}>查看完整任务</button>
     </div>}

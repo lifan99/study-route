@@ -443,3 +443,24 @@ test('同一消息修订后旧学习链接仍发送原回执，不能跳去新�
   await expect.poll(() => seen.at(-1)).toEqual('a'.repeat(64));
   expect(seen).toContain('b'.repeat(64));
 });
+
+test('窄屏长预览先给出目标与三项决定，展开原文后仍须明确点击确认', async ({page},info) => {
+  await page.setViewportSize({width:390,height:750});
+  const api = await scenario(page,{...confirm,pending:{...confirm.pending!,preview:{
+    ...confirm.pending!.preview!,content:('覆盖后的正文。\n').repeat(120),diff:null}}});
+  await page.goto(chat);
+  const card = page.getByRole('group',{name:'请确认变更'});
+  const review = card.locator('details').filter({hasText:'待保存内容'});
+  await expect(card.getByText('笔记/连接管理.md',{exact:true})).toBeVisible();
+  await expect(review.locator('pre')).not.toBeVisible();
+  await card.locator('legend').scrollIntoViewIfNeeded();
+  for (const label of ['确认覆盖这一版','另存一份','取消保存']) {
+    const b = card.getByRole('button',{name:label,exact:true});
+    await expect(b).toBeInViewport();
+    expect(await b.evaluate(el => Boolean(el.compareDocumentPosition(el.closest('fieldset')!.querySelector('details')!) & Node.DOCUMENT_POSITION_FOLLOWING))).toBeTruthy();
+  }
+  await page.screenshot({path:info.outputPath('confirm-mobile.png')});
+  await review.locator('summary').click();
+  await expect(review.locator('pre')).toContainText('覆盖后的正文');
+  expect(api.commands).toEqual([]);
+});

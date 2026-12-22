@@ -82,15 +82,6 @@ function Decision({preview, submit}: {preview: Preview; submit: (body: Reply, ev
   return <>
     <p><strong>{areas[area]} · {operations[operation]}</strong>{version && ' · 当前版本 ' + version}</p>
     <p className="verbatim">{target}</p>
-    {diff && <>
-      <button type="button" className="quiet" aria-expanded={showDiff} aria-controls={diffId}
-        onClick={() => setShowDiff(!showDiff)}>{showDiff ? '收起差异' : '查看差异'}</button>
-      <pre className="verbatim" tabIndex={0} id={diffId} hidden={!showDiff}>{diff}</pre>
-    </>}
-    {!remove && (area === 'file' || content !== target) && <details open={!diff}>
-      <summary>待保存内容</summary>
-      <pre tabIndex={0} className="verbatim">{content}</pre>
-    </details>}
     {alternative && <p>另存为 · {alternative}</p>}
     <div className="tool-actions">
       {alternative && <button type="button" className="quiet"
@@ -101,6 +92,15 @@ function Decision({preview, submit}: {preview: Preview; submit: (body: Reply, ev
         {remove ? '取消删除' : '取消保存'}
       </button>
     </div>
+    {diff && <>
+      <button type="button" className="quiet" aria-expanded={showDiff} aria-controls={diffId}
+        onClick={() => setShowDiff(!showDiff)}>{showDiff ? '收起差异' : '查看差异'}</button>
+      <pre className="verbatim" tabIndex={0} id={diffId} hidden={!showDiff}>{diff}</pre>
+    </>}
+    {!remove && (area === 'file' || content !== target) && <details open={area !== 'file' && !diff}>
+      <summary>待保存内容</summary>
+      <pre tabIndex={0} className="verbatim">{content}</pre>
+    </details>}
   </>;
 }
 
@@ -121,25 +121,36 @@ function isReceipt(data: Record<string, unknown>): data is Receipt {
     && (data.area === 'file' || typeof data.duplicate === 'boolean');
 }
 
+export type SavedFileReceipt = Extract<Receipt, {area:'file'}>;
+
+export function SavedFile({base, receipt}: {base:string; receipt:SavedFileReceipt}) {
+  const {operation, version} = receipt;
+  const url = receipt.file_id && receipt.can_open !== false && receipt.visible !== false && operation !== 'delete'
+    ? workspaceFileUrl(base, receipt.file_id, version) : null;
+  const hidden = receipt.visible === false || (receipt.can_open === false && receipt.visible !== true);
+  const title = hidden ? areas.file : receipt.target || areas.file;
+  return <div className="tool-receipt">
+    <Icon name="file" /><span>{hidden ? '文件操作已生效，当前不可打开'
+      : (operation === 'create' ? '已保存' : '已' + operations[operation]) + ' · ' + title} · 版本 {version}
+      {receipt.needs_revision && ' · 来源有变，需要修订'}</span>
+    {url && <>
+      <SourceLink title={title} href={url}>打开</SourceLink>
+      <a href={url + '?download=true'} download><Icon name="download" size={14} /> 下载</a>
+    </>}
+  </div>;
+}
+
+export function isOpenSavedFile(data:Record<string, unknown>): data is SavedFileReceipt {
+  return data.applied === true && isReceipt(data) && data.area === 'file' &&
+    data.can_open === true && data.visible !== false && typeof data.file_id === 'string' && !!data.file_id &&
+    data.operation !== 'delete' && !data.needs_revision;
+}
+
 function Applied({base, receipt, undo, result, disabled}: {
   base: string; receipt: Receipt; undo: (url: string, id: string) => void; result?: string; disabled: boolean;
 }) {
+  if (receipt.area === 'file') return <SavedFile base={base} receipt={receipt} />;
   const {area, operation, version, effect_id} = receipt;
-  if (area === 'file') {
-    const url = receipt.file_id && receipt.can_open !== false && receipt.visible !== false && operation !== 'delete'
-      ? workspaceFileUrl(base, receipt.file_id, version) : null;
-    const hidden = receipt.visible === false || (receipt.can_open === false && receipt.visible !== true);
-    const title = hidden ? areas.file : receipt.target || areas.file;
-    return <div className="tool-receipt">
-      <Icon name="file" /><span>{hidden ? '文件操作已生效，当前不可打开'
-        : (operation === 'create' ? '已保存' : '已' + operations[operation]) + ' · ' + title} · 版本 {version}
-        {receipt.needs_revision && ' · 来源有变，需要修订'}</span>
-      {url && <>
-        <SourceLink title={title} href={url}>打开</SourceLink>
-        <a href={url + '?download=true'} download><Icon name="download" size={14} /> 下载</a>
-      </>}
-    </div>;
-  }
   const url = base + '/organizer/memories/' + encodeURIComponent(receipt.memory_id)
     + '?' + new URLSearchParams({version:String(version), effect_id});
   return <div className="tool-receipt">
