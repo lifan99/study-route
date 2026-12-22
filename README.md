@@ -58,7 +58,7 @@ flowchart TD
     style choice fill:#e0e7ff,stroke:#858fc7,color:#252d54
 ```
 
-[执行流程与源码](docs/architecture.md#从请求到交付) · [评测指南](evals/README.md)
+[执行流程与源码](docs/architecture.md#从请求到交付) · [Agent 评测](#agent-评测)
 
 ## 环境要求
 
@@ -173,6 +173,32 @@ study-route --port 8787
 | 阅读与笔记 | 阅读材料、笔记本 |
 | 设置 | 连接与授权、联网与看图、教学偏好 |
 
+## Agent 评测
+
+评测结合工具调用记录、实际交付物和最终回复，判断 Agent 能否独立完成任务。
+
+以 F04 为例，任务要求将三份变更记录合并为 `新流程.md`，保留原文件。评测核对写入回执和文件内容。即使保存成功，遗漏“双人复核”步骤也不符合交付要求。
+
+### 离线预检
+
+在仓库根目录激活虚拟环境，预检标准题组或单个案例。
+
+```bash
+source .venv/bin/activate
+python -m evals preflight --suite standard
+python -m evals preflight --suite standard --case F04
+```
+
+标准题组包含 40 题，其中 5 题各追加两次，合计 50 次主测。单独筛选 F04 时为 1 题、1 次主测。预检仅检查排程和运行条件，不调用模型（`sends=0`），不生成成绩。
+
+### 解读实测结果
+
+假设 5 题中有 3 题首次独立通过、1 题失败、1 题待核。**首试覆盖率**为 4/5（80%），**首次独立完成率**为 3/4（75%）。提示后完成单独统计。
+
+真实模型评测可能产生费用，运行前需配置模型、授权范围和预算。
+
+[评测指南与题组](evals/README.md) · [真实模型评测](evals/live.md) · [报告与失败复核](evals/review.md) · [回归案例](evals/regression.md)
+
 ## 开发
 
 ### 本地预览前端
@@ -194,11 +220,10 @@ study-route --port 8787
 | `python -m pytest -q tests/test_library_http.py` | 快速验证资料库接口 |
 | `(cd web && npm run lint)` | 检查前端代码 |
 | `make check` | 检查 Python 格式与代码、运行测试，核对前端接口类型并构建网页 |
-| `python -m evals preflight --suite standard` | 预检标准评测题组，不发送模型请求 |
+| `make check-evals` | 离线验证评测程序、浏览器入口和报告 |
 
 修改 Agent 或工具前，参阅[一次聊天的执行流程](docs/architecture.md)。
 浏览器测试和接口类型更新见[开发与验证](docs/testing.md)。
-核对模型表现、用量和失败原因见[评测指南](evals/README.md)。
 
 ## 参与贡献
 
