@@ -17,8 +17,6 @@ StudyRoute 是一款在本机运行的个人学习 Agent。它根据学习目标
 
 ## Agent 架构与执行流程
 
-Agent 根据工具反馈调整计划，StudyRoute 按任务要求核验交付结果。
-
 ```mermaid
 flowchart TD
     goal[用户提出学习目标] --> agent[Agent 规划下一步]
