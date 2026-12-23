@@ -1,7 +1,5 @@
 # StudyRoute
 
-**简体中文** · [English](README.en.md)
-
 StudyRoute 是一款在本机运行的个人学习 Agent。它根据学习目标规划任务，在授权范围内自主调用工具，检索课程资料、核对来源，生成带引用的回答或 Markdown 笔记。
 
 ## 主要功能
