@@ -17,6 +17,8 @@
 
 在 Linux 或 WSL Ubuntu 的仓库根目录，使用[开发环境](../docs/testing.md)。
 下面三条预检都不会读取密钥值或连接模型。
+从源码 ZIP 解压后，可以使用默认配置查看排程和请求上限。由于没有 Git 版本记录，
+结果中的 `fingerprint` 为 `null`。使用实测配置或 `--live` 前，请先通过 `git clone` 获取项目。
 
 ```bash
 source .venv/bin/activate

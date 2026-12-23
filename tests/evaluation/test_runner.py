@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -73,6 +74,46 @@ def test_preflight_without_secrets(cli):
     assert info["cost_micro_cny"] == [0, None]
     assert info["turns"] > 50 and info["requests"]["primary"] == 8 * info["turns"]
     assert info["protocol"] == 4 and info["engine"] == 2
+    assert len(info["fingerprint"]) == 64
+
+
+@pytest.fixture
+def archive(tmp_path, monkeypatch):
+    from evals import profile
+
+    # A ZIP extracted inside another checkout must never borrow the parent revision.
+    (tmp_path / ".git").mkdir()
+    root = tmp_path / "archive"
+    agent = Path("src/study_route/agent")
+    shutil.copytree(agent, root / agent, ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(profile, "_ROOT", root)
+    return root
+
+
+def test_archive_preflight_only_schedules_offline(archive, capsys):
+    from evals.__main__ import main
+    from evals.profile import load_profile
+
+    assert main(["preflight", "--suite", "standard"]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert (info["cases"], info["attempts"], info["sends"]) == (40, 50, 0)
+    assert info["fingerprint"] is None and not info["live_ready"]
+    assert main(["preflight", "--live"]) == 2
+    assert "git clone" in capsys.readouterr().err
+    live = load_profile(None).model_copy(update={"mode": "live"})
+    path = archive / "live.json"
+    path.write_text(live.model_dump_json())
+    assert main(["preflight", "--profile", str(path)]) == 2
+    assert "git clone" in capsys.readouterr().err
+
+
+def test_broken_checkout_does_not_fall_back_to_archive(archive, capsys):
+    from evals.__main__ import main
+
+    (archive / ".git").write_text("gitdir: missing-worktree\n")
+    assert main(["preflight"]) == 2
+    captured = capsys.readouterr()
+    assert not captured.out and "Git" in captured.err and "Traceback" not in captured.err
 
 
 @pytest.mark.parametrize(

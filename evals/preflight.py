@@ -15,7 +15,7 @@ from .cases import RESILIENCE, Case, Key, Obj, load_bank, regression_id
 from .cost import differential_rates, dispatch_quote
 from .journal import _money
 from .policy import allowed
-from .profile import Profile, Route, freeze
+from .profile import ENGINE_VERSION, Profile, Route, SourceArchive, freeze
 from .sandbox import _references
 from .stages import judge_bound, turn_bound
 
@@ -112,11 +112,16 @@ def inspect(
                 published = {c.case_id: c for c in variants(base)}
         if any(published.get(c.case_id) != c for c in bank):
             raise ValueError("unpublished or changed live card")
-    manifest = freeze(profile, bank, keys, profile.mode == "live")
-    if (
-        any(k.role != "primary" for k in keys)
-        or manifest.protocol != NATIVE_TOOL_PROTOCOL
-        or manifest.engine != 2
+    try:
+        manifest = freeze(profile, bank, keys, profile.mode == "live")
+    except SourceArchive:
+        if live or profile.mode != "offline":
+            raise
+        # Allow a schedule preview only. Never invent a commit or a runnable manifest.
+        manifest = None
+    if any(k.role != "primary" for k in keys) or (
+        manifest is not None
+        and (manifest.protocol != NATIVE_TOOL_PROTOCOL or manifest.engine != ENGINE_VERSION)
     ):
         raise ValueError("unsupported protocol or schedule")
     counts = Counter(k.case_id for k in keys)
@@ -218,9 +223,9 @@ def inspect(
         cap_micro_cny=cap,
         covers_worst_case=cap >= upper if cap is not None and upper is not None else None,
         assumptions="暂无实测样本。下限按未发请求，上限按每题最长对话、每轮最多 8 次主模型调用，含必要模拟与盲评、每题至多一次对照与一次补证。按各渠道输入输出上限和最高适用价估算，缺项为未知。专项另受测评 8 次调用上限约束，先触及按跳过处理。金额单位为微元。聊天、专项及补证沿用产品单次请求 60 秒时限，只有评委与模拟用户使用配置的 timeout_s。",
-        limits=asdict(manifest.limits),
+        limits=asdict(CHAT_LIMITS),
         workflow_limits=asdict(Inputs.limits),
-        engine=manifest.engine,
-        protocol=manifest.protocol,
-        fingerprint=manifest.fingerprint,
+        engine=ENGINE_VERSION,
+        protocol=NATIVE_TOOL_PROTOCOL,
+        fingerprint=manifest.fingerprint if manifest else None,
     )

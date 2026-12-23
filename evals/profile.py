@@ -19,6 +19,7 @@ from study_route.runtime.tool_budget import CHAT_LIMITS, NATIVE_TOOL_PROTOCOL
 from .cases import Case, Digest, Id, Key, Permission, _dump, _object
 
 _ROOT = Path(__file__).resolve().parents[1]
+ENGINE_VERSION = 2
 Amount = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]*)(\.[0-9]+)?$")]
 ModelName = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_./:-]+$")]
 
@@ -201,10 +202,21 @@ class Manifest(_Batch):
         return self
 
 
+class GitUnavailable(ValueError):
+    """The revision or worktree could not be verified."""
+
+
+class SourceArchive(GitUnavailable):
+    """No checkout metadata at the project root."""
+
+
 def _git(*args: str) -> bytes:
-    return subprocess.check_output(
-        ["git", *args], cwd=_ROOT, stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"}
-    )
+    try:
+        return subprocess.check_output(
+            ["git", *args], cwd=_ROOT, stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"}
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise GitUnavailable from exc
 
 
 def _worktree_file(path: Path) -> Path:
@@ -238,7 +250,7 @@ def require_current(manifest: Manifest) -> None:
     """Older manifests remain verifiable for read-only reports and exports."""
     if (
         manifest.protocol != NATIVE_TOOL_PROTOCOL
-        or manifest.engine != 2
+        or manifest.engine != ENGINE_VERSION
         or manifest.native_revision != ChatModelGateway.config_revision
     ):
         raise ValueError("unsupported evaluation protocol")
@@ -282,6 +294,10 @@ def freeze(profile: Profile, bank: tuple[Case, ...], keys: tuple[Key, ...], live
             "completion.py",
         )
     }
+    # Avoid picking up an unrelated parent repository when a ZIP is extracted inside it.
+    # A linked worktree has a .git file instead of a directory.
+    if not (_ROOT / ".git").exists():
+        raise SourceArchive
     manifest = _Batch(
         native_revision=ChatModelGateway.config_revision,
         live=live,
@@ -292,7 +308,7 @@ def freeze(profile: Profile, bank: tuple[Case, ...], keys: tuple[Key, ...], live
         keys=keys,
         prompt=_digest(prompts),
         protocol=NATIVE_TOOL_PROTOCOL,
-        engine=2,
+        engine=ENGINE_VERSION,
         entry="POST /api/projects/{project_id}/runs/activity",
         limits=CHAT_LIMITS,
     )

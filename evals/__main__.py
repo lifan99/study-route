@@ -15,7 +15,7 @@ from .export import matching_cards, review_pack
 from .journal import Journal
 from .policy import grant_for
 from .preflight import inspect
-from .profile import freeze, load_profile
+from .profile import GitUnavailable, freeze, load_profile
 from .report import render
 from .review import record, save_reassessment
 from .revisions import revised
@@ -221,6 +221,12 @@ def main(argv: list[str]) -> int:
         journal = Journal.create(
             Path(os.environ["STUDYROUTE_EVAL_HOME"]), manifest, args.budget_cny
         )
+    except GitUnavailable:
+        print(
+            "无法核对 Git 版本。请使用 git clone 获取项目，并检查 Git 和工作区状态。",
+            file=sys.stderr,
+        )
+        return 2
     except (KeyError, ValueError, OSError):
         print("请核对题包、筛选条件、私有配置与独立测评目录。", file=sys.stderr)
         return 2

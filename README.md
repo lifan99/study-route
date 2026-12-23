@@ -13,21 +13,14 @@ StudyRoute 是一款在本机运行的个人学习 Agent。它根据学习目标
 
 ## 界面预览
 
-以下示例展示 Agent 如何对照错题记录和数据库课程讲义生成复习笔记。
+在这个示例中，用户请 Agent 对照数据库教材和 FastAPI 文档，把两者对连接管理的建议整理成笔记。任务完成后，可以直接打开或下载 `连接管理.md`，也可以点击引用回到教材第 42 页核对原文。
 
-![会话任务面板显示执行计划和当前进度。Agent 已读取错题记录并检索讲义，正在整理易混淆的概念。](preview/tasks.png)
-
-<details>
-<summary>查看保存结果和讲义引用</summary>
-
-![任务结果包含复习笔记的打开和下载入口，以及指向讲义原页的引用。](preview/notes.png)
-
-</details>
+![已保存连接管理.md。回答下方列出教材原文和 database.pdf 第 42 页的引用入口。](preview/notes.png)
 
 <details>
-<summary>查看同名文件的覆盖确认界面</summary>
+<summary>再次保存同名笔记时，先核对差异</summary>
 
-![保存确认面板显示新旧内容的差异，提供覆盖、另存和取消选项。](preview/save.png)
+![覆盖前的确认面板显示连接管理.md 的版本、内容差异和可另存的副本名。](preview/save.png)
 
 </details>
 
@@ -70,7 +63,7 @@ flowchart TD
 
 ## 安装
 
-使用具备仓库访问权限的 GitHub 账号克隆项目。已有源码可直接进入仓库根目录。
+克隆仓库并进入项目目录。如果已经下载源码 ZIP，解压后进入包含 `pyproject.toml` 的目录，跳过这一步。
 
 ```bash
 git clone https://github.com/lifan99/study-route.git
@@ -181,7 +174,7 @@ study-route --port 8787
 
 ### 离线预检
 
-在仓库根目录激活虚拟环境，预检标准题组或单个案例。
+在项目根目录激活虚拟环境，预检标准题组或单个案例。源码 ZIP 也支持默认的离线预检。真实模型评测需要记录提交和工作区状态，请使用 `git clone` 获取项目。
 
 ```bash
 source .venv/bin/activate

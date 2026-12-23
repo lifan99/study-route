@@ -3,7 +3,7 @@
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from multiprocessing import get_context
 from pathlib import Path
 
@@ -134,8 +134,11 @@ def test_guest_entry_and_retirement(tmp_path):
                 _, turn = submit(client, a, prompt="为什么会有影子？")
                 response = observed(client, turn, "completed")
                 assert response["text"] == "这是供应商模拟答复。"
-                # A normal second browser without the first one's cookie still gets only public data.
-                with TestClient(app, base_url=origin, headers={"Origin": origin}) as other:
+                # Separate browser cookies, one app lifespan and one event loop for the slot.
+                # Entering a second TestClient would start another expiry task on a new loop.
+                with closing(TestClient(app, base_url=origin, headers={"Origin": origin})) as other:
+                    other.portal = client.portal
+                    assert COOKIE not in other.cookies
                     assert other.get("/api/status").json()["shared_demo"]
                     assert all(item["id"] != a for item in other.get("/api/projects").json())
                     assert (
@@ -143,6 +146,7 @@ def test_guest_entry_and_retirement(tmp_path):
                         == 503
                     )
                     assert client.post("/_trial/end", follow_redirects=False).status_code == 303
+                    assert COOKIE not in client.cookies
                     assert not list(guests.iterdir())
                     assert (
                         other.post(
@@ -152,9 +156,11 @@ def test_guest_entry_and_retirement(tmp_path):
                         ).status_code
                         == 303
                     )
+                    assert COOKIE in other.cookies
                     assert all(item["id"] != a for item in other.get("/api/projects").json())
                     assert client.get("/api/status").json()["shared_demo"]
                     assert other.post("/_trial/end", follow_redirects=False).status_code == 303
+                    assert COOKIE not in other.cookies
                 assert not list(guests.iterdir())
                 assert client.get("/api/status").json()["shared_demo"]
 

@@ -4,7 +4,16 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .env
+.env.*
+!.env.example
+/exports/
+/backups/
 *.sqlite3*
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+!/tests/fixtures/chat_tool_planning/legacy.db
 node_modules/
 web/dist/
 web/test-results/
