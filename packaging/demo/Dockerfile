@@ -17,6 +17,7 @@ RUN python -m venv /opt/venv \
 
 FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 WORKDIR /app
+COPY LICENSE NOTICE ./
 COPY --from=python /opt/venv /opt/venv
 COPY --from=frontend /build/dist /app/web
 ENV PATH="/opt/venv/bin:${PATH}" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \

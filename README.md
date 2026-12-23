@@ -228,4 +228,4 @@ python -m evals preflight --suite standard --case F04
 
 ## 许可证
 
-StudyRoute 采用 [MIT 许可证](LICENSE)。第三方组件遵循各自的许可证。
+StudyRoute 采用 [Apache License 2.0](LICENSE)。版权声明见 [NOTICE](NOTICE)。第三方组件遵循各自的许可证。

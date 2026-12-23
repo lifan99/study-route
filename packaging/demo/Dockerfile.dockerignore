@@ -1,4 +1,6 @@
 **
+!LICENSE
+!NOTICE
 !pyproject.toml
 !requirements-dev.lock
 !src/study_route/**/*.py

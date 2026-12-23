@@ -141,6 +141,8 @@ def build(output: Path, cache: Path, offline: bool = False) -> None:
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
         shutil.copytree(ROOT / "web/dist", stage / "web/dist")
+        for name in ("LICENSE", "NOTICE"):
+            shutil.copyfile(ROOT / name, stage / name)
         licenses = stage / "third-party-notices"
         shutil.copytree(HERE / "licenses", licenses)
         for dependency in ("react", "react-dom", "scheduler", "vite"):
@@ -172,7 +174,9 @@ def build(output: Path, cache: Path, offline: bool = False) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--cache", type=Path, default=Path.home() / ".cache" / "study-route-win-x64")
+    parser.add_argument(
+        "--cache", type=Path, default=Path.home() / ".cache" / "study-route-win-x64"
+    )
     parser.add_argument("--offline", action="store_true", help="仅使用已缓存的运行时与锁定依赖")
     args = parser.parse_args()
     build(args.output.resolve(), args.cache.resolve(), args.offline)
