@@ -1,3 +1,4 @@
+import { browserStore } from '../browserSession.ts';
 import type { TaskCommand } from '../api/client';
 
 /** A tab-local receipt survives reloads until the submitted chat is linked to its saved activity. */
@@ -78,14 +79,14 @@ export function taskCommands(project: string, session: string) {
   const key = 'studyroute.chat.commands.' + JSON.stringify([project,session]);
   function list(): TaskCommand[] {
     try {
-      const value = JSON.parse(sessionStorage.getItem(key) ?? '[]');
+      const value = JSON.parse(browserStore.tab.getItem(key) ?? '[]');
       return Array.isArray(value) ? value.filter(c => c && typeof c.task_id === 'string'
         && typeof c.command_id === 'string' && Number.isInteger(c.expected_revision)) : [];
     } catch { return []; }
   }
   function save(commands: TaskCommand[]) {
-    if (commands.length) sessionStorage.setItem(key, JSON.stringify(commands));
-    else sessionStorage.removeItem(key);
+    if (commands.length) browserStore.tab.setItem(key, JSON.stringify(commands));
+    else browserStore.tab.removeItem(key);
   }
   return {
     list,
@@ -100,6 +101,7 @@ export function taskCommands(project: string, session: string) {
 export type ChatDraft = {
   prompt:string;
   memory?:boolean;
+  materialsOnly?:boolean;
   recipientRevision?:string;
   limits?:NonNullable<TaskCommand['limits']>;
   editions?:Record<string,string>;
@@ -139,7 +141,7 @@ export function chatDrafts(storage:Storage, project:string, session:string) {
     return save(state);
   }
   function occupied(draft:ChatDraft) {
-    return !!(draft.prompt || draft.limits || draft.memory !== undefined || draft.editions);
+    return !!(draft.prompt || draft.limits || draft.memory !== undefined || draft.editions || draft.materialsOnly);
   }
   function keepUnsent(draft: ChatDraft) {
     const state = load();
@@ -152,6 +154,7 @@ export function chatDrafts(storage:Storage, project:string, session:string) {
     const body = sent.body;
     const draft:ChatDraft = {
       prompt:String(body.prompt ?? ''), memory:body.memory !== false,
+      materialsOnly:body.materials_only === true || undefined,
       recipientRevision:body.recipient_revision as string | undefined,
       limits:body.limits as ChatDraft['limits'],
       editions:body.editions as ChatDraft['editions'],

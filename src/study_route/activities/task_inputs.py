@@ -10,7 +10,7 @@ from study_route.runtime.contracts import Conflict
 from study_route.runtime.gateway import Failure, native_records
 from study_route.workspace_files import writes
 
-from . import chat_context, chat_web, tool_scope
+from . import chat_context, chat_web, course_history, tool_scope
 
 # Distinguish an explicitly empty window from legacy refs without task provenance.
 WINDOW = "task_window"
@@ -174,6 +174,7 @@ def history_ref(db, tid):
 def history_inputs(db, refs):
     """Walk prior replies once per lineage. Avoid recursively replaying overlapping windows."""
     pending = {r for r in refs if r.startswith("assistant_history:")}
+    records = {r for r in refs if r.startswith(course_history.RECORD)}
     seen = set()
     while pending:
         ref = pending.pop()
@@ -185,7 +186,18 @@ def history_inputs(db, refs):
             raise Failure("scope_changed")
         previous = tool_scope.recorded_refs(db, tid)
         pending.update(r for r in previous if r.startswith("assistant_history:"))
-        yield tid, tuple(r for r in previous if not r.startswith("assistant_history:"))
+        records.update(r for r in previous if r.startswith(course_history.RECORD))
+        yield (
+            tid,
+            tuple(
+                r
+                for r in previous
+                if not r.startswith(("assistant_history:", course_history.RECORD))
+            ),
+        )
+    # Recheck compacted student-only rows as well as the provenance of retained
+    # replies. A changed or missing original must invalidate downstream results.
+    course_history.check_records(db, records)
 
 
 def inherited_inputs(db, tid, refs):

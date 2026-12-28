@@ -1,0 +1,102 @@
+.chat-home .resume-open {
+  flex: none;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  max-width: 95%;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--rail);
+  color: #555550;
+  font-size: 13px;
+}
+.resume-open strong { font-weight: 550; color: var(--accent); }
+.resume-open svg:first-child { color: var(--accent); }
+.resume-open:hover { background: var(--tint); }
+.resume-dialog {
+  width: min(520px, calc(100% - 24px));
+  max-width: none;
+  max-height: min(760px, calc(100dvh - 32px));
+  margin-block: max(16px, calc((100dvh - 760px) / 2)) auto;
+  padding: 0 22px 18px;
+  border: 0;
+  border-radius: 18px;
+  box-shadow: 0 18px 60px #1e293b2b;
+  color: var(--ink);
+  font-size: 15px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.resume-dialog::backdrop { background: #14172355; }
+.resume-dialog > header {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-block: 15px 10px;
+  background: var(--surface);
+}
+.resume-dialog > header div { min-width: 0; }
+.resume-dialog > header p { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.resume-dialog h2 { font-size: 20px; }
+.resume-dialog h3 { margin-top: 14px; font-size: 15px; }
+.resume-dialog p, .resume-dialog small { color: #61615d; font-size: 13px; }
+.resume-dialog button, .resume-dialog a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 14px;
+  text-decoration: none;
+  scroll-margin-top: 94px;
+}
+.resume-dialog > header button { min-width: 44px; color: var(--ink); }
+.resume-dialog :is(button, a):hover { background: var(--tint); }
+.resume-links { display: flex; justify-content: space-between; gap: 6px; }
+.resume-links a { flex: 1; color: var(--ink); background: var(--rail); }
+.resume-links svg { color: var(--accent); }
+.resume-dialog .resume-pending {
+  width: 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 12px;
+  margin-top: 10px;
+  background: var(--tint);
+}
+.resume-pending span { color: var(--ink); }
+.resume-new { display: flex; align-items: center; gap: 5px; padding-block: 6px; border-bottom: 1px solid var(--line); }
+.resume-new button { flex: none; }
+.resume-discussions article { padding: 8px 0 0; }
+.resume-discussions article + article { border-top: 1px solid var(--line); }
+.resume-discussions > p { padding-block: 12px; }
+.resume-discussions .resume-discussion { width: 100%; gap: 12px; justify-content: space-between; }
+.resume-discussion strong { color: var(--ink); font-size: 15px; font-weight: 550; }
+.resume-discussion small { display: block; margin-top: 4px; }
+.resume-discussion span + span { white-space: nowrap; }
+.resume-discussions .resume-original { font-size: 13px; text-decoration: underline; }
+@media (max-width: 560px) {
+  .chat-home .resume-open { min-height: 44px; }
+  .resume-dialog { padding-inline: 14px; }
+  .resume-links a { padding-inline: 3px; }
+  .resume-discussion strong { font-size: 16px; }
+}
+@media (max-width: 375px) {
+  .resume-links svg { display: none; }
+}
+@media (max-height: 530px) {
+  .chat-home:has(.chat-empty) .chat-scenery { display: none; }
+  .chat-home:has(.chat-empty) { overflow-y: auto; }
+  .chat-home .chat-thread.chat-empty { justify-content: flex-start; }
+}

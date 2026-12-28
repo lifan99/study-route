@@ -1240,8 +1240,8 @@ def test_verification_fit_rechecks_web_excerpt_after_trimming(tmp_path, monkeypa
     pid, _, _ = setup(tmp_path, None)
     fit = tool_steps.fit_packet
 
-    def smaller(packet, stage):
-        result = fit(packet, stage)
+    def smaller(packet, stage, *, frozen=None):
+        result = fit(packet, stage, frozen=frozen)
         if stage == "verify":
             hit = result["tool_results"][0]["data"]["hits"][0]
             hit["text"] = hit["text"][:5]

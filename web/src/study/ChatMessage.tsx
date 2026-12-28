@@ -30,7 +30,8 @@ function interactionVersion(status?: ChatRuntimeStatus | null) {
   ]);
 }
 
-export function ChatMessage({project, item, refresh, learnHref, handoffHref, isOrigin, taskSettled, deliveredFiles}: {
+export function ChatMessage({project, item, refresh, learnHref, handoffHref, isOrigin, taskSettled, deliveredFiles, materialCheck}: {
+  materialCheck?: {prepare?: () => void};
   taskSettled?: boolean; deliveredFiles?: SavedFileReceipt[];
   handoffHref?: string; isOrigin: boolean; learnHref: string; project: string; item: SavedChat; refresh: (id: string) => Promise<boolean>;
 }) {
@@ -91,6 +92,10 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
       setBusy(false);
     }
   }
+  const noCitation = materialCheck && item.state === 'completed' && item.engine === 2
+    && item.text && !item.notice && !item.reason && Object.keys(item.editions).length > 0
+    && item.sources?.length === 0 && item.web_sources?.length === 0 && !item.file_sources?.length
+    && !item.visual_sources?.length && !deliveredFiles?.length && !item.chat_runtime?.effects?.length;
   return <article className="card chat-message" id={'chat-message-' + item.id} tabIndex={-1}>
     {isOrigin && <small>从学习返回的位置</small>}
     <h3 className="verbatim">{item.prompt}</h3>
@@ -105,6 +110,11 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
     {item.text && (item.reason === 'unverified_evidence'
       ? <aside aria-label="核验提示"><p>{item.text}</p></aside>
       : <p className="verbatim">{item.text}</p>)}
+    {noCitation && <small className="chat-material-check">
+      <span>这条回答未附资料引文。</span>
+      {materialCheck.prepare && !item.clarifications.length &&
+        <button type="button" className="quiet" onClick={materialCheck.prepare}>填入原问题，按当前资料核对</button>}
+    </small>}
     {!!deliveredFiles?.length && <section className="tool-progress" aria-label="已保存文件">
       {deliveredFiles.map(receipt => <SavedFile key={receipt.effect_id} base={base} receipt={receipt} />)}
     </section>}
@@ -118,7 +128,7 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
     </p>}
     <ToolProgress base={base} runId={item.id} status={synced ? controls : null} ready={terminal || (ready && synced)}
       refresh={async () => { if (terminal) await refresh(item.id); else reconnect(); }} />
-    <Sources projectId={project} turnId={item.id} sources={item.sources} returnLabel="返回对话" />
+    <Sources projectId={project} turnId={item.id} sources={item.sources} returnLabel="返回对话" showOriginal />
     {item.visual_sources?.map((ref, i) => <SourceLink key={i} returnLabel="返回对话" title={'图像解读 · 第 ' + ref.page + ' 页'}
       href={editionUrl(project, ref) + '/pages/' + ref.page + '/image?turn_id=' + encodeURIComponent(item.id)}>
       图像解读 · 第 {ref.page} 页

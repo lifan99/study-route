@@ -81,6 +81,8 @@ def selection(req: Submission) -> str:
                     "attachment_ids",
                     "import_id",
                     "web_requested",
+                    "materials_only",
+                    "include_parent_question",
                     "auto_summary",
                     "materials_requested",
                     "session_id",

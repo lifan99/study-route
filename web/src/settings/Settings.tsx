@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { pilot } from '../browserSession';
 import { ApiError, chatHistoryUrl, modelConfigurationText, projectUrl, request, type ModelStatus, type Project } from '../api/client';
 import type { components } from '../api/generated';
 import { Icon } from '../ui/Icon';
@@ -130,7 +131,7 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
     }).catch(() => {
       if (!signal.aborted) setWebStatus('无法读取活动页聊天的网页检索状态');
     });
-    if (session) {
+    if (session && !pilot) {
       // The first possible message is excluded, so we only use the chat endpoint's status fields.
       void request<ChatStatus>(chatHistoryUrl(projectId, session, {before:'1'}), { signal })
         .then(chat => {
@@ -190,7 +191,12 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
       {active === 'base' && <>
       <section className="settings-panel" aria-labelledby="settings-connection">
         <h2 id="settings-connection">连接状态</h2>
-        <dl className="settings-list model-list">
+        {pilot ? <p>{pilot.content === 'offline'
+          ? '本机演练使用模拟回复，选中的材料只在本机处理。'
+          : '本次试用由服务端提供聊天模型。'}
+          你无需配置密钥。每门课程单独授权，停止发送后仍可管理已保存的资料。
+          {projectContext ? ' 当前课程为「' + projectContext.project.title + '」。' : ' 从课程内打开设置可查看或撤回授权。'}
+        </p> : <dl className="settings-list model-list">
           <div className="settings-row">
             <dt><Icon name="book" size={18} />教学模型</dt>
             <dd>
@@ -218,7 +224,7 @@ export function Settings({ status, statusFailed, projectContext, waitingForProje
                 : '从已有聊天会话打开设置，才会读取该项目的发送状态。'}</p>
             </dd>
           </div>
-        </dl>
+        </dl>}
       </section>
         {projectId && !status?.shared_demo && (
           <section className="settings-panel" aria-labelledby="settings-recipient">

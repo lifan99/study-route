@@ -46,7 +46,9 @@ function QuotedSource({ citation }: { citation: Citation }) {
   );
 }
 
-export function Sources({ projectId, sources, turnId, returnLabel }: { projectId: string; sources: Citation[]; turnId?: string; returnLabel?: string }) {
+export function Sources({ projectId, sources, turnId, returnLabel, showOriginal }: {
+  projectId: string; sources: Citation[]; turnId?: string; returnLabel?: string; showOriginal?: boolean;
+}) {
   function hrefFor(path: string) {
     if (!turnId) return path;
     const url = new URL(path, window.location.origin);
@@ -61,7 +63,8 @@ export function Sources({ projectId, sources, turnId, returnLabel }: { projectId
           <QuotedSource citation={c} />
           <SourceLink returnLabel={returnLabel} title={c.name + ' · ' + (c.locator?.label || ('第 ' + c.page + ' 页'))} href={hrefFor(c.locator || turnId ? unitViewUrl(editionUrl(projectId, c), c.locator?.unit ?? c.page, c.parser_version, c.passage_id) : pdfUrl(projectId, c, c.page))}>
             <Icon name="file" size={14} />
-            {c.name} · {c.locator?.label || ('第 ' + c.page + ' 页')}<Icon name="link" size={13} />
+            <span title={showOriginal && c.version ? '版本 ' + c.version : undefined}>{c.name} · {c.locator?.label || ('第 ' + c.page + ' 页')}</span>
+            {showOriginal && <strong className="source-action">查看原文</strong>}<Icon name="link" size={13} />
           </SourceLink>
           {!c.locator && c.box && (
             <SourceLink returnLabel={returnLabel} title={c.name + ' · 引文区域'} className="region-link" href={hrefFor(pageToolUrl(editionUrl(projectId, c), c.page, 'region', c.box))}

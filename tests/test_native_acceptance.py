@@ -458,8 +458,8 @@ def test_completion_uses_clarification(tmp_path, monkeypatch, trimmed):
     if trimmed:
         fit = tool_steps.fit_packet
 
-        def trim_question(packet, stage):
-            packet = fit(packet, stage)
+        def trim_question(packet, stage, *, frozen=None):
+            packet = fit(packet, stage, frozen=frozen)
             if stage != trimmed:
                 return packet
             return packet | {

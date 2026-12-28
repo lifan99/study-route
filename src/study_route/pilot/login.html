@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>进入学习空间 · study-route</title>
+  <style>
+    *{box-sizing:border-box}
+    body{margin:0;display:grid;min-height:100svh;place-items:center;padding:26px 18px;color:#20304b;background:linear-gradient(155deg,#edf4ff,#f9fafc 54%,#f4f6fc);font:16px/1.7 system-ui,"Microsoft YaHei",sans-serif}
+    main{width:min(100%,410px)}
+    .brand{display:flex;gap:9px;align-items:center;font-size:18px;font-weight:650;color:#224b94;margin:0 0 24px}
+    article{border-radius:24px;background:white;padding:clamp(23px,6vw,36px);border:1px solid #dce6f5;box-shadow:0 16px 54px #37517b0e}
+    h1{font-size:26px;font-weight:660;margin:4px 0}
+    p{font-size:14px;color:#586880;margin:0}
+    label{display:block;margin:26px 0 6px;font-weight:600;font-size:14px}
+    input,button{border-radius:11px;width:100%;padding:12px 15px;font:inherit}
+    input{border:1px solid #b7c6df;color:inherit}
+    input:focus-visible,button:focus-visible{outline:3px solid #70a8ec;outline-offset:3px}
+    button{border:0;color:white;font-weight:550;background:#245cce;cursor:pointer;margin:16px 0 14px}
+    button:hover{background:#214daf}
+    [role=alert]:not(:empty){margin:6px 0 0;color:#a63024}
+    .tip{font-size:13px}
+  </style>
+</head>
+<body>
+  <main>
+    <div class="brand">
+      <svg width="27" height="27" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+        <path d="M14 8C11 5 6 5 2 6v16c4-1 9-1 12 2 3-3 8-3 12-2V6c-4-1-9-1-12 2Zm0 0v16" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+        <path d="m18 2 5-1v11l-2.5-1.5L18 13Z" fill="#e99947"/>
+      </svg>
+      study-route
+    </div>
+    <article>
+      <h1>进入你的学习空间</h1>
+      <p>用收到的个人访问码登录，查看课程、笔记和上次的讨论。</p>
+      <form method="post" action="/_space/login">
+        <label for="code">个人访问码</label>
+        <input id="code" name="code" type="password" maxlength="64" required
+               autocomplete="current-password" placeholder="输入或粘贴访问码" aria-describedby="message">
+        <p id="message" role="alert">{{error}}</p>
+        <button type="submit">进入学习空间</button>
+      </form>
+      <p class="tip">访问码可反复登录，请妥善保管。在共用设备上使用后，请从导航栏退出。</p>
+    </article>
+  </main>
+</body>
+</html>

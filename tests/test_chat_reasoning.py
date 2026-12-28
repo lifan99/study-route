@@ -142,12 +142,20 @@ def test_auto_off_and_max_share_the_same_stage_reservations(tmp_path, effort, wi
         transport=httpx.MockTransport(complete),
     )
     with TestClient(app_for(tmp_path, model, [pid]), base_url=BASE) as api:
-        tid = (
-            submit(api, pid, **({"reasoning_effort": effort} if effort else {}))
+        options = {"reasoning_effort": effort} if effort else {}
+        tid = submit(api, pid, prompt="什么是惯性？", **options).raise_for_status().json()["run_id"]
+        observed(api, urls(pid)[1] + "/turns/" + tid, "completed")
+        assert sent == [(*wire, 8000)]
+
+        # The original question needs material. With no selection and no tool
+        # support, show the missing input locally instead of awaiting a model.
+        missing = (
+            submit(api, pid, request_id="read", session_id="other", **options)
             .raise_for_status()
             .json()["run_id"]
         )
-        observed(api, urls(pid)[1] + "/turns/" + tid, "completed")
+        view = observed(api, urls(pid)[1] + "/turns/" + missing, "completed")
+        assert view["reason"] == "missing_evidence" and "资料库" in view["text"]
     assert sent == [(*wire, 8000)]
 
 

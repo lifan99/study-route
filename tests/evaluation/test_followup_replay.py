@@ -633,9 +633,9 @@ def test_mixed_draft_repair_uses_bound_numbers_before_one_save(root, cards):
             dict(claim=1, reason="wrong_source", markers=[2], candidates=[1], citation_kinds=kinds),
             dict(claim=2, reason="wrong_source", markers=[1], candidates=[2], citation_kinds=kinds),
         ]
-        assert "candidates" in messages[0]["content"] and "create" in messages[0]["content"]
-        assert "原句[1]" in messages[0]["content"] and "原句[2]" in messages[0]["content"]
-        # No example before both sources are available or after the write.
+        assert all(key in messages[0]["content"] for key in ("candidates", "markers"))
+        # Both sources must be present for cross-source guidance. A successful
+        # receipt closes the writing phase.
         guided = [
             p
             for p, r in zip(model.packets, model.requests, strict=True)
@@ -745,7 +745,7 @@ def test_correction_keeps_page_identity_and_reviews_the_answer_separately(root, 
         assert recipients == [{"prompt", "criteria", "evidence"}]
         ((retry, guide),) = [(p, m) for p, m in exchange if p.get("tool_feedback")]
         assert retry["tool_feedback"][0]["issues"][0]["reason"] == "negation_changed"
-        assert "按原句" in guide and "原句[2]" in guide
+        assert "negation_changed" in str(retry["tool_feedback"]) and "否定" in guide
         assert "逐句" in instructions and "保存回执" in instructions
 
 
@@ -779,8 +779,8 @@ def test_mixed_repair_rebuilds_unmarked_comparison_from_visible_sources(root, ca
         ((retry, guide),) = retries
         (issue,) = retry["tool_feedback"][0]["issues"]
         assert issue["claim"] == 3 and issue["reason"] == "ambiguous_source"
-        assert "没有编号" in guide and "逐条并列" in guide
-        assert "原句[1]" in guide and "原句[2]" in guide and "合并标注" in guide
+        assert not issue.get("markers") and len(issue["candidates"]) > 1
+        assert "markers" in guide and "candidates" in guide
         assert private not in str(model.requests) + str(turn)
         (saved,) = turn["delivery"]["files"]
         assert saved["verified"] and saved["text"].startswith(repaired)

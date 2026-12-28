@@ -48,6 +48,9 @@ class CheckedRefs:
     sources: list[dict]
     external_sources: list[dict]
     file_sources: list[dict]
+    material_required: bool = False
+    selected_materials: frozenset[str] = frozenset()
+    restricted: bool = True
 
     def levels(self):
         return {
@@ -376,7 +379,24 @@ def verify_refs(
         if any(isinstance(c, WebCitation) for c in proposals)
         else {}
     )
-    checked = CheckedRefs([], [], [], [])
+    # Check the same limitation on publication and again on file commit. A
+    # valid file slice or web receipt cannot stand in for a requested passage.
+    strict = bool(ctx.get("materials_only") or ("materials_only" in ctx and ctx.get("source")))
+    if strict and any(not isinstance(c, PassageCitation) for c in proposals):
+        raise Failure("model_output_invalid")
+    # A positive request permits additional sources but a generated document
+    # still needs a material citation. Use the frozen request, not the fact a
+    # tool volunteered a search in an otherwise ordinary conversation.
+    required = strict or ("materials_only" in ctx and ctx.get("source_required", False))
+    checked = CheckedRefs(
+        [],
+        [],
+        [],
+        [],
+        material_required=required,
+        selected_materials=frozenset(ctx["editions"]),
+        restricted=strict or "materials_only" not in ctx,
+    )
     for i, citation in zip(indices, proposals, strict=True):
         if isinstance(citation, PassageCitation):
             if "passage:" + citation.passage_id not in seen:

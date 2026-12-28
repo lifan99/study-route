@@ -4,6 +4,7 @@ from contextlib import closing
 from uuid import uuid4
 
 from fastapi import APIRouter, Query
+from pydantic import BaseModel
 
 from study_route.activities import chat_trace, chat_visibility, jobs, learning_handoff, progress
 from study_route.agent import vision
@@ -12,6 +13,19 @@ from study_route.runtime import store as runtime_store
 from study_route.runtime.contracts import PublicVisibility
 from study_route.source_library import selection
 from study_route.turns import questions, store
+
+
+class ChatOrigin(BaseModel):
+    session_id: str
+    first_id: str
+    first_prompt: str
+    last_id: str
+    last_prompt: str
+
+
+class ChatOrigins(BaseModel):
+    discussions: list[ChatOrigin]
+    before: int | None
 
 
 def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
@@ -40,6 +54,42 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
             "sessions": [dict(row) for row in rows[:40]],
             "before": rows[39]["position"] if len(rows) > 40 else None,
         }
+
+    @router.get("/chat-origins")
+    def chat_origins(
+        project_id: str, before: int | None = Query(None, gt=0, le=2**63 - 1)
+    ) -> ChatOrigins:
+        # The ordinary history reader exposes the student's own prompts even when
+        # an answer is hidden. Do not copy answers, materials or model questions
+        # into this index. Empty chats have no original question to return to.
+        # Unary + removes SQLite's column affinity so both keys of the
+        # activity_chat_session expression index can be used for each lookup.
+        with closing(open_db()) as db:
+            store.get_project(db, project_id)
+            rows = db.execute(
+                """SELECT s.session_id, first.id AS first_id, last.id AS last_id,
+                          substr(json_extract(first.spec,'$.prompt'),1,91) AS first_prompt,
+                          substr(json_extract(last.spec,'$.prompt'),1,91) AS last_prompt,
+                          last.rowid AS position
+                     FROM session_libraries s
+                     JOIN activity_runs last ON last.rowid=(
+                       SELECT a.rowid FROM activity_runs a
+                        WHERE a.project_id=s.project_id AND a.activity='chat'
+                          AND json_extract(a.spec,'$.session_id')=+s.session_id
+                        ORDER BY a.rowid DESC LIMIT 1)
+                     JOIN activity_runs first ON first.rowid=(
+                       SELECT a.rowid FROM activity_runs a
+                        WHERE a.project_id=s.project_id AND a.activity='chat'
+                          AND json_extract(a.spec,'$.session_id')=+s.session_id
+                        ORDER BY a.rowid LIMIT 1)
+                    WHERE s.project_id=? AND (? IS NULL OR last.rowid<?)
+                    ORDER BY last.rowid DESC LIMIT 13""",
+                (project_id, before, before),
+            ).fetchall()
+        return ChatOrigins(
+            discussions=[ChatOrigin(**row) for row in rows[:12]],
+            before=rows[11]["position"] if len(rows) > 12 else None,
+        )
 
     @router.get("/learning-handoffs/{message_id}")
     def learning_target(

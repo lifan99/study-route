@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { projectUrl, request } from '../api/client';
 import { chatLink, projectLink, projectRoute, studyLink, type ChatOrigin } from '../learning/navigation';
 import { ChatThread } from './ChatThread';
+import { ResumeLearning } from './ResumeLearning';
 import type { ChatSessions } from './useChatSessions';
 
 /* Shared demos have no composer when the workspace has no saved conversations. */
@@ -109,6 +110,8 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
   return <section className="chat-home" aria-label={`${project.title} 对话`}>
     {!readOnly && <button type="button" className="chat-write-skip"
       onClick={() => document.getElementById('chat-composer')?.focus()}>写消息</button>}
+    {!readOnly && !tab && <ResumeLearning key={JSON.stringify([session, anchor])}
+      project={project} origin={{project:project.id, session, message:anchor || undefined}} sessions={sessions} />}
     <ChatThread key={JSON.stringify([project.id, session, anchor])} readOnly={readOnly} project={project.id}
       session={session} anchor={anchor} onSent={refresh} onPosition={updatePosition}
       tab={tab} onTabChange={onTabChange}

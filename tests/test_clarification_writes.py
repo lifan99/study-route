@@ -1,9 +1,12 @@
 """Plain chat clarification and file decisions can coexist in one turn."""
 
+import pytest
 from chat_activity_client import answer_wait, clarification
 from test_activity_runs import observed, submit
+from test_agent_loop import output
 from test_chat_tool_planning import ModelScript, answer_plan, setup
 from test_chat_web_sources import spec
+from test_group_execution import rows
 from test_tool_effects import choice
 from test_workspace_files import base, endpoint, item, seed, set_access
 from test_workspace_writes import routine, write
@@ -48,26 +51,32 @@ def test_plain_clarification_then_save_as_keeps_original(tmp_path):
         assert c.get(item(pid, original)).raise_for_status().text == "上午场"
 
 
-def test_rejection_after_clarification_also_blocks_renamed_retry(tmp_path):
+@pytest.mark.parametrize("single_field", [True, False])
+def test_rejection_after_clarification_also_blocks_renamed_retry(tmp_path, single_field):
+    # Keep exercising the runtime denial when a general request still needs a
+    # reply. An unambiguous field is settled by the user's own rejection.
+    prompt = PROMPT if single_field else "帮我确认讨论场次，整理成文件。"
     pid, _, _ = setup(tmp_path, None)
     original = seed(tmp_path, pid, NAME, "上午场")
     script = planner(write(path=NAME, content="下午场"), write(path="改名.md", content="下午场"))
     with routine(tmp_path, pid, script) as c:
-        run, card = clarify(c, pid)
+        run, card = clarify(c, pid, prompt)
         c.post(run + "/tool-response", json=choice(card, "reject")).raise_for_status()
-        assert not observed(c, run, "completed")["chat_runtime"].get("effects")
-        assert [r["status"] for r in script.packets[-1]["tool_results"]] == ["ok", "rejected"]
-        from contextlib import closing
-
-        from study_route.db import connect
-
-        with closing(connect(tmp_path)) as db:
-            assert (
-                db.execute(
-                    "SELECT json_extract(checkpoint,'$.status') FROM runtime_calls WHERE step='write.2'"
-                ).fetchone()[0]
-                == "denied"
-            )
+        result = observed(c, run, "completed")
+        assert not result["chat_runtime"].get("effects")
+        writes = rows(
+            tmp_path,
+            "SELECT step,json_extract(checkpoint,'$.status') FROM runtime_calls "
+            "WHERE step LIKE 'write.%' ORDER BY step",
+        )
+        if single_field:
+            assert script.stages == ["decide", "decide"]
+            assert not result.get("reason")
+            assert "取消" in output(c, run)["text"]
+            assert writes == [("write.1", "rejected")]
+        else:
+            assert [r["status"] for r in script.packets[-1]["tool_results"]] == ["ok", "rejected"]
+            assert writes == [("write.1", "rejected"), ("write.2", "denied")]
         assert len(c.get(endpoint(pid)).raise_for_status().json()["files"]) == 1
         assert c.get(item(pid, original)).raise_for_status().text == "上午场"
 

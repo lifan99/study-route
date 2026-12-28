@@ -674,9 +674,11 @@ def test_saved_source_survives_only_as_attributed_evidence(tmp_path, case):
         content = client.get(item(pid, receipt["file_id"], 1)).raise_for_status().text
         assert content == pending["preview"]["content"] and quote in content
         assert script.stages == ["decide"] * 3 + ["verify"]
-        systems = [req["messages"][0]["content"] for req in script.requests]
-        assert "不要把文件版式" in systems[2]
-        assert all("不要把文件版式" not in systems[i] for i in (0, 1, 3))
+        # A real receipt, never the plan or draft, may inform the final answer.
+        assert [
+            any(f["kind"] == "effect" and f["status"] == "applied" for f in p["verified"])
+            for p in script.packets
+        ] == [False, False, True, True]
         reply = output(client, run)
         assert "文件已保存" in reply["text"] and "只有一条" not in reply["text"]
         assert "卡片按本区约定" not in reply["text"]

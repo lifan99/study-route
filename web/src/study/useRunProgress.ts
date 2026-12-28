@@ -1,3 +1,4 @@
+import { browserStore } from '../browserSession.ts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, commandTask, listTasks, message, projectUrl, request,
   type ChatRecipientStatus, type TaskCommand, type TaskView } from '../api/client';
@@ -15,13 +16,13 @@ export function useRunProgress(project: string, kind: RunKind, id: string | null
     const controller = new AbortController();
     const {signal} = controller;
     let timer: ReturnType<typeof setTimeout>;
-    let position = restorePosition(sessionStorage.getItem(key));
+    let position = restorePosition(browserStore.tab.getItem(key));
 
     async function observe(runId: string) {
       try {
         const page = await readRunUpdates(project, kind, runId, position.cursor, signal, next => {
           position = consumeEvents(position, next.events);
-          sessionStorage.setItem(key, JSON.stringify(position));
+          browserStore.tab.setItem(key, JSON.stringify(position));
           setObserved({key, generation, page: next, events: position.events});
           setFailure(null);
         }, (url, s) => request<RunPage>(url, {signal: s}));
@@ -30,7 +31,7 @@ export function useRunProgress(project: string, kind: RunKind, id: string | null
         if (signal.aborted) return;
         if (e instanceof ApiError && e.status === 409 && position.cursor > 0) {
           position = restorePosition(null);
-          sessionStorage.removeItem(key);
+          browserStore.tab.removeItem(key);
         }
         const missing = e instanceof ApiError && e.status === 404;
         setFailure({key, text: missing ? '此项目中找不到该运行' : '进度连接中断，正在从已读位置重连'});

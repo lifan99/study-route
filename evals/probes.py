@@ -13,6 +13,7 @@ import httpx
 
 from study_route.activities.chat_settings import NATIVE_COMPATIBILITY
 from study_route.activities.chat_turn import ChatGateway, _model_passage
+from study_route.agent import learning
 from study_route.agent.chat_model import ChatModelGateway
 from study_route.agent.native import NativeBatch, NativeCall, NativeExchange
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
@@ -45,9 +46,22 @@ def comparable(original_hash: str, rebuilt: bytes, matches: int) -> bool:
     )
 
 
+@dataclass(frozen=True, kw_only=True)
+class _ProbeModel(ChatModelGateway):
+    """Isolate a single passage intervention from capability-dependent instructions."""
+
+    supplement: bool = False
+
+    def _system_message(self, packet, visible):
+        if self.supplement:
+            facts = packet["facts"]
+            packet = packet | dict(facts=facts | dict(passages=facts["passages"][:-1]))
+        return super()._system_message(packet, visible)
+
+
 def _gateway(app):
     route = app.profile.primary
-    model = ChatModelGateway(
+    model = _ProbeModel(
         enabled=True, base_url=app.fixed_endpoint or route.endpoint, model=route.model
     )
     sources, transport = web_snapshot.sources(app.case)
@@ -241,8 +255,16 @@ def _rebuild(app, f, db, gateway, editions):
     identity = product_reader.call_keys(db, f.run_id).get(step)
     if not identity or s.get("call_key") != identity or s["call_id"] != _digest(identity):
         raise _Skip("ambiguous_stage")
+    prompt = case.user.nodes[0].prompt.strip()
+    strict = learning.materials_only(prompt, selected=f.submission.get("materials_only", False))
+    required = bool(
+        with_search
+        or strict
+        or f.submission.get("source_required")
+        or learning.requests_materials(prompt)
+    )
     specs = []
-    verify = with_search
+    verify = required
     for name in s["tools"]:
         tool = gateway.tool_catalog.get(name)
         if tool is None:
@@ -265,7 +287,6 @@ def _rebuild(app, f, db, gateway, editions):
             tool_rounds(limits, used, reserved, verify=verify),
             limits.max_actions - used,
         )
-    prompt = case.user.nodes[0].prompt.strip()
     facts = dict(
         history=[],
         memories=[],
@@ -273,7 +294,7 @@ def _rebuild(app, f, db, gateway, editions):
         question=None,
         style="standard",
         prompt=prompt,
-        source_required=False,
+        source_required=required,
         selected_passage=None,
         selected_materials=len(editions),
         searches=[],
@@ -287,6 +308,11 @@ def _rebuild(app, f, db, gateway, editions):
         items=[],
         review_required=False,
         verified=[],
+        # Keep NativeHost.window field order. Probes require byte identity,
+        # including the JSON inside the user message, before adding one passage.
+        delivery=learning.delivery_view(
+            current=prompt, required=required, strict=strict, selected_passage=False, operations=[]
+        ),
         passages=[],
     )
     pair = None
@@ -310,7 +336,6 @@ def _rebuild(app, f, db, gateway, editions):
         )
         pair = (NativeCall(native_id, "search_materials", {"query": query}), result)
         facts.update(
-            source_required=True,
             searches=[query],
             tool_results=[result],
             verified=[dict(kind="passages", status="found", complete=True, data={})],
@@ -524,7 +549,12 @@ class ProbeSender:
             )
             j.put(key, "diagnosis:request", plan)
             with _route(app, model):
-                _decide(replace(model, transport=transport), packet | dict(facts=added), cap, scope)
+                _decide(
+                    replace(model, transport=transport, supplement=True),
+                    packet | dict(facts=added),
+                    cap,
+                    scope,
+                )
             obs = _events(j, key)["observation:" + cid + ":result"]
             if obs["status"] != "ok":
                 return dict(status="unresolved", call_id=cid)

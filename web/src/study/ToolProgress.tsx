@@ -1,4 +1,5 @@
 import { useId, useRef, useState, type MouseEvent, type ReactElement } from 'react';
+import { createPortal } from 'react-dom';
 import { ApiError, message, request, workspaceFileUrl } from '../api/client';
 import type { components } from '../api/generated';
 import { SourceLink } from '../materials/SourceLink';
@@ -11,6 +12,7 @@ type Answer = Schemas['ToolAnswer'];
 type Choice = NonNullable<ToolResponse['choice']>;
 type Reply = {kind: 'decision'; choice: Choice} | {kind: 'answer'; answers: Answer[]};
 type ToolProgressProps = {
+  guide?: HTMLElement | null;
   base: string;
   runId: string;
   status?: ChatRuntimeStatus | null;
@@ -72,35 +74,39 @@ function Questions({questions, submit}: {questions: Schemas['WaitQuestion'][]; s
 }
 
 function Decision({preview, submit}: {preview: Preview; submit: (body: Reply, event: MouseEvent) => void}) {
-  const [showDiff, setShowDiff] = useState(false);
   const diffId = useId();
   const {area, operation, target, diff, content, save_as: alternative} = preview;
   const remove = operation === 'delete';
   const overwrite = operation === 'overwrite';
+  const previewFirst = area === 'file' && !remove;
+  const [showDiff, setShowDiff] = useState(previewFirst && !!diff);
   const version = preview.expected_version?.match(/(?:^|:)(\d+)$/)?.[1];
   const approve = remove ? '确认删除' : overwrite ? '确认覆盖这一版' : operation === 'append' ? '确认追加' : '确认保存';
+  const actions = <div className="tool-actions">
+    {alternative && <button type="button" className={previewFirst && overwrite ? 'primary' : 'quiet'}
+      onClick={e => submit({kind:'decision', choice:'save_as'}, e)}>另存一份</button>}
+    <button type="button" className={remove || (previewFirst && overwrite) ? 'quiet danger' : 'primary'}
+      aria-describedby={previewFirst ? diffId + '-operation ' + diffId + '-target' : undefined}
+      onClick={e => submit({kind:'decision', choice:'approve'}, e)}>{approve}</button>
+    <button type="button" className="quiet" onClick={e => submit({kind:'decision', choice:'reject'}, e)}>
+      {remove ? '取消删除' : '取消保存'}
+    </button>
+  </div>;
   return <>
-    <p><strong>{areas[area]} · {operations[operation]}</strong>{version && ' · 当前版本 ' + version}</p>
-    <p className="verbatim">{target}</p>
+    <p id={diffId + '-operation'}><strong>{areas[area]} · {operations[operation]}</strong>{version && ' · 当前版本 ' + version}</p>
+    <p id={diffId + '-target'} className={previewFirst ? 'verbatim file-target' : 'verbatim'}>{target}</p>
     {alternative && <p>另存为 · {alternative}</p>}
-    <div className="tool-actions">
-      {alternative && <button type="button" className="quiet"
-        onClick={e => submit({kind:'decision', choice:'save_as'}, e)}>另存一份</button>}
-      <button type="button" className={remove ? 'quiet danger' : 'primary'}
-        onClick={e => submit({kind:'decision', choice:'approve'}, e)}>{approve}</button>
-      <button type="button" className="quiet" onClick={e => submit({kind:'decision', choice:'reject'}, e)}>
-        {remove ? '取消删除' : '取消保存'}
-      </button>
-    </div>
+    {!previewFirst && actions}
     {diff && <>
       <button type="button" className="quiet" aria-expanded={showDiff} aria-controls={diffId}
         onClick={() => setShowDiff(!showDiff)}>{showDiff ? '收起差异' : '查看差异'}</button>
       <pre className="verbatim" tabIndex={0} id={diffId} hidden={!showDiff}>{diff}</pre>
     </>}
-    {!remove && (area === 'file' || content !== target) && <details open={area !== 'file' && !diff}>
+    {!remove && (area === 'file' || content !== target) && <details open={!diff}>
       <summary>待保存内容</summary>
       <pre tabIndex={0} className="verbatim">{content}</pre>
     </details>}
+    {previewFirst && actions}
   </>;
 }
 
@@ -129,7 +135,7 @@ export function SavedFile({base, receipt}: {base:string; receipt:SavedFileReceip
     ? workspaceFileUrl(base, receipt.file_id, version) : null;
   const hidden = receipt.visible === false || (receipt.can_open === false && receipt.visible !== true);
   const title = hidden ? areas.file : receipt.target || areas.file;
-  return <div className="tool-receipt">
+  return <div className="tool-receipt" data-saved={!!url && !receipt.needs_revision}>
     <Icon name="file" /><span>{hidden ? '文件操作已生效，当前不可打开'
       : (operation === 'create' ? '已保存' : '已' + operations[operation]) + ' · ' + title} · 版本 {version}
       {receipt.needs_revision && ' · 来源有变，需要修订'}</span>
@@ -161,7 +167,8 @@ function Applied({base, receipt, undo, result, disabled}: {
   </div>;
 }
 
-export function ToolProgress({base, runId, status, ready, refresh}: ToolProgressProps): ReactElement | null {
+export function ToolProgress({base, runId, status, ready, refresh, guide}: ToolProgressProps): ReactElement | null {
+  const heading = useRef<HTMLLegendElement>(null);
   const [problem, setProblem] = useState('');
   const [busy, setBusy] = useState(false);
   const [undone, setUndone] = useState<Record<string,string>>({});
@@ -217,11 +224,22 @@ export function ToolProgress({base, runId, status, ready, refresh}: ToolProgress
     });
   }
 
+  function reveal() {
+    heading.current?.focus({preventScroll:true});
+    heading.current?.scrollIntoView({block:'start'});
+  }
   return <section className="tool-progress" aria-label="任务进度与操作" aria-busy={busy}>
     {status?.plan && <Plan plan={status.plan} stopped={!['queued','running','waiting_input'].includes(status.phase)} />}
     {problem && <p role="alert" className="error">{problem}</p>}
     {card && <fieldset key={card.wait_id + ':' + card.expected_revision} disabled={busy || !ready} className="tool-card">
-      <legend>{card.kind === 'answer' ? '请补充信息' : card.preview?.kind === 'confirm' ? '请确认变更' : '保存预览'}</legend>
+      <legend ref={heading} tabIndex={-1}>{card.kind === 'answer' ? '请补充信息' : card.preview?.kind === 'confirm' ? '请确认变更' : '保存预览'}</legend>
+      {/* Only the verified card owns its jump link. No second copy of the wait or its actions. */}
+      {guide && ready && !busy && (card.kind === 'answer' ? card.questions?.length : card.preview) ? createPortal(
+        <button type="button" className="task-jump" onClick={reveal}>
+          <Icon name={card.kind === 'answer' ? 'chat' : 'file'} size={17} />
+          {card.kind === 'answer' ? '需要补充信息' : card.preview?.area === 'file' ? '有文件变更待确认' : '有记忆变更待确认'}
+          <strong>{card.kind === 'answer' ? '回答问题' : '查看变更'}<Icon name="up" size={16} /></strong>
+        </button>, guide) : null}
       {card.kind === 'answer' && card.questions && <Questions questions={card.questions} submit={submit} />}
       {card.kind === 'decision' && card.preview && <Decision preview={card.preview} submit={submit} />}
     </fieldset>}

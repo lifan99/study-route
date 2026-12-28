@@ -189,6 +189,7 @@ def goal(db: sqlite3.Connection, tid: str) -> dict:
     if not row:
         raise Conflict("任务已改变")
     required, results = effects.obligations(db, row["id"], row["goal_revision"], row["goal"])
+    writes = effects.task_writes(db, row["id"])
     return dict(
         handoffs={tool: r["refs"] for tool, r in handoffs(db, row).items()},
         task_id=row["id"],
@@ -197,7 +198,8 @@ def goal(db: sqlite3.Connection, tid: str) -> dict:
         current=row["goal"],
         revision=row["goal_revision"],
         items=json.loads(row["items"] or "[]"),
-        needs_input=bool(effects.task_effects(db, row["id"])[1]),
+        needs_input=bool(writes.pending),
+        write_attempted=writes.attempted,
         required_effects=required,
         effects=results,
     )

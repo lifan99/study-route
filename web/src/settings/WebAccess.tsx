@@ -85,13 +85,18 @@ export function useWebAccess(active: boolean) {
   return {state, check, notice};
 }
 
-export function WebAccess({ returnHref, state }: { returnHref: string; state: WebSettingsState }) {
+export function WebAccess({ returnHref, state, materialsOnly }: {
+  returnHref: string; state: WebSettingsState; materialsOnly?: boolean;
+}) {
   const detailId = useId();
 
   let suffix = '';
   let detail = '正在读取联网设置';
   let active = false;
-  if (state === 'loading') {
+  if (materialsOnly) {
+    suffix = '关闭';
+    detail = '本轮仅依据资料，不联网';
+  } else if (state === 'loading') {
     suffix = '…';
   } else if (state === 'unsupported') {
     suffix = '未接入';
@@ -116,7 +121,7 @@ export function WebAccess({ returnHref, state }: { returnHref: string; state: We
 
   return <a className={'chat-tool chat-web-access' + (active ? ' is-active' : '')}
     href={settingsLink({href: returnHref}, 'net')} aria-label="联网" aria-describedby={detailId} title={`${detail}。前往设置查看实例授权。`}>
-    <Icon name="web" size={16} /><span>联网</span>
+    <Icon name="web" size={16} /><span>{suffix === '未配置' ? '网页搜索' : '联网'}</span>
     {suffix && <span className="chat-tool-suffix" aria-hidden="true">{suffix}</span>}
     <span id={detailId} className="chat-visually-hidden">{detail}</span>
   </a>;

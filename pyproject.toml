@@ -27,6 +27,7 @@ study-route-replay = "study_route.replay:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
+"study_route.pilot" = ["login.html"]
 "study_route.materials" = ["windows_ocr.ps1"]
 "study_route.activities" = ["windows_speech.ps1"]
 

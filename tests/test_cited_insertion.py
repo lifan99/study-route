@@ -157,7 +157,9 @@ def test_insertion_guidance_requires_both_exact_request_and_write_tool(tmp_path,
     system = first["messages"][0]["content"]
     assert "左右邻项" not in system
     if enabled:
-        assert "每条引用陈述" in system and "多份原文合成文档" in system
+        # General writing stays available. Extra teaching work rules out an
+        # automatic, byte-preserving insertion into an existing document.
+        assert "write_file" in system and "overwrite" not in system
 
 
 @pytest.mark.parametrize("change", ["extra", "wrong", "no_source", "move", "newline"])

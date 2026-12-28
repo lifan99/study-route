@@ -717,6 +717,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/chat-origins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Chat Origins */
+        get: operations["chat_origins_api_projects__project_id__chat_origins_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project_id}/learning-handoffs/{message_id}": {
         parameters: {
             query?: never;
@@ -2221,6 +2238,26 @@ export interface components {
             /** Message */
             message: string;
         };
+        /** ChatOrigin */
+        ChatOrigin: {
+            /** Session Id */
+            session_id: string;
+            /** First Id */
+            first_id: string;
+            /** First Prompt */
+            first_prompt: string;
+            /** Last Id */
+            last_id: string;
+            /** Last Prompt */
+            last_prompt: string;
+        };
+        /** ChatOrigins */
+        ChatOrigins: {
+            /** Discussions */
+            discussions: components["schemas"]["ChatOrigin"][];
+            /** Before */
+            before: number | null;
+        };
         /** ChatReceipt */
         ChatReceipt: {
             /** Run Id */
@@ -2900,6 +2937,10 @@ export interface components {
             recipient_revision?: string | null;
             /** Web Requested */
             web_requested?: boolean | null;
+            /** Materials Only */
+            materials_only?: boolean;
+            /** Include Parent Question */
+            include_parent_question?: boolean;
             /** Auto Summary */
             auto_summary?: boolean;
             /** Activity */
@@ -5584,6 +5625,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    chat_origins_api_projects__project_id__chat_origins_get: {
+        parameters: {
+            query?: {
+                before?: number | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatOrigins"];
                 };
             };
             /** @description Forbidden */

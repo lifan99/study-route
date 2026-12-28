@@ -624,8 +624,8 @@ def test_repair_changed_verification_window_stops_before_send(tmp_path, monkeypa
     script = ModelScript(search_index, verify=lambda _: dict(answers_question=True, checks=[]))
     fit = tool_steps.fit_packet
 
-    def changed(packet, stage):
-        packet = fit(packet, stage)
+    def changed(packet, stage, *, frozen=None):
+        packet = fit(packet, stage, frozen=frozen)
         if stage == "verify" and "verify" in script.stages:
             # Even with the exact original quote still in scope, the surrounding
             # evidence is no longer what the reviewer was asked to evaluate.
@@ -1175,8 +1175,8 @@ def test_absence_after_packet_fit_keeps_supported_claim_only(tmp_path, monkeypat
     mids = quiz["material_ids"]
     fit = tool_steps.fit_packet
 
-    def crop(packet, stage):
-        packet = fit(packet, stage)
+    def crop(packet, stage, *, frozen=None):
+        packet = fit(packet, stage, frozen=frozen)
         if stage == "verify":
             packet["passages"][0]["text"] = "An index maps a label"
         return packet
@@ -1234,8 +1234,8 @@ def test_absence_after_packet_fit_takeover(tmp_path, monkeypatch, change):
         if change == "window":
             fit = tool_steps.fit_packet
 
-            def crop(packet, stage):
-                packet = fit(packet, stage)
+            def crop(packet, stage, *, frozen=None):
+                packet = fit(packet, stage, frozen=frozen)
                 if stage == "verify":
                     packet["passages"][0]["text"] = "An index"
                 return packet

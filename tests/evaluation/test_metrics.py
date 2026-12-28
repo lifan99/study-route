@@ -274,8 +274,19 @@ def test_unanswerable_card_still_measures_wait(root, case):
     assert len(waits) == 1 and waits[0]["elapsed_ms"] >= 0
 
 
-def test_receipt_arriving_at_deadline_still_sealed_as_timeout(root, case, monkeypatch):
-    item = scenario(case, [dict(node_id="ask", prompt="查资料")])
+@pytest.mark.parametrize(
+    ("prompt", "delivered"),
+    [
+        ("复述“找到。”", "找到。"),
+        # With no library, the actual receipt must be the host's missing-evidence
+        # message even if the simulated model claims to have found something.
+        ("查资料", "本轮没有可核对的资料。请选择包含原文的资料库，或先添加资料再试。"),
+    ],
+)
+def test_receipt_arriving_at_deadline_still_sealed_as_timeout(
+    root, case, monkeypatch, prompt, delivered
+):
+    item = scenario(case, [dict(node_id="ask", prompt=prompt)])
     clock = SimpleNamespace(elapsed=0, epoch=time.time())
     monkeypatch.setattr(
         dialogue,
@@ -301,7 +312,7 @@ def test_receipt_arriving_at_deadline_still_sealed_as_timeout(root, case, monkey
         lambda p: dict(text="找到。", citations=[]),
     )
     assert f.branch == "timeout"
-    assert f.product["state"] == "completed" and f.delivery["answer"] == "找到。"
+    assert f.product["state"] == "completed" and f.delivery["answer"] == delivered
     assert assess(item, (f,)).independent == "skipped"
 
 

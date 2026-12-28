@@ -150,6 +150,8 @@ def test_local_startup_can_limit_enabled_activities(tmp_path, monkeypatch):
 
 
 def test_followup_uses_only_its_parent_chain_and_frozen_reading_selection(tmp_path):
+    import json
+
     from test_activity_runs import observed, submit
 
     url, quiz = prepare_chat(tmp_path)
@@ -189,8 +191,17 @@ def test_followup_uses_only_its_parent_chain_and_frozen_reading_selection(tmp_pa
             assert packet["goal"] == "index" and [p["id"] for p in packet["passages"]] == [
                 pointer["passage_id"]
             ]
+            # These short parent turns all fit. The limit applies to serialized
+            # history together with its quotes, not to a fixed turn count.
+            assert (
+                sum(
+                    len(json.dumps(x, ensure_ascii=False))
+                    for x in (packet["history"], packet.get("previous_quotes", []))
+                )
+                <= 6000
+            )
             assert [h["prompt"] for h in packet["history"]] == [
-                f"Clarify item {j}" for j in range(max(0, i - 4), i)
+                f"Clarify item {j}" for j in range(i)
             ]
             assert submit(c, url, body) == run and script.plan_calls == i + 1
         assert (

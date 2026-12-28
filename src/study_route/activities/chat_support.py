@@ -1,13 +1,16 @@
 """把材料结论逐项与已核对引句比对，拒绝缺项或无法确认的释义。"""
 
 import re
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from study_route.agent import learning
 from study_route.agent.model import check_call_allowed
 from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.materials.formats import supported_extensions
@@ -24,6 +27,9 @@ class ClaimCheck(BaseModel):
     sources: list[int] = Field(max_length=5)
     requires_full_scope: bool = False
     supplemental: bool = False
+    role: Literal["fact", "explanation", "example"] = "fact"
+    # Claim indices, never citation indices. An illustration supplies no source.
+    premises: list[int] = Field(default_factory=list, max_length=32)
 
 
 class SupportReview(BaseModel):
@@ -88,7 +94,7 @@ class SupportReview(BaseModel):
             and {item.claim for item in self.checks} == set(range(claim_count))
             and all(
                 all(0 <= source < source_count for source in item.sources)
-                and (item.verdict != "supported" or bool(item.sources))
+                and (item.verdict != "supported" or item.role != "fact" or bool(item.sources))
                 for item in self.checks
             )
         )
@@ -196,7 +202,85 @@ def supported_claims(
     """Reject malformed coverage; each independently supported claim keeps its own real quotes."""
     if not review.answers_question or not review.covers(claim_count, source_count):
         return {}
-    return {item.claim: item.sources for item in review.checks if item.verdict == "supported"}
+    return {
+        item.claim: item.sources
+        for item in review.checks
+        if item.verdict == "supported" and item.role == "fact"
+    }
+
+
+@dataclass(frozen=True)
+class Teaching:
+    visible: dict[int, list[int]]
+    labels: dict[int, str]
+    has_example: bool
+
+
+def teaching_content(
+    review: SupportReview,
+    claims: list[str],
+    supported: dict[int, list[int]],
+    rules: dict,
+    citations: list[dict],
+    *,
+    operation_claims: set[int],
+) -> Teaching:
+    """Apply dependencies *after* host checks. Only facts can supply references.
+
+    Earlier premises make this one forward pass. A missing, circular or removed
+    premise invalidates the dependent text, not independent parts of the answer.
+    """
+    visible = {}
+    labels = {}
+    examples = set()
+    for check in sorted(review.checks, key=lambda c: c.claim):
+        i, refs = check.claim, check.premises
+        if len(set(refs)) != len(refs) or not set(refs) <= visible.keys():
+            continue
+        claim = claims[i]
+        if check.role == "fact":
+            if i not in supported or any(ref in labels for ref in refs):
+                continue
+            if rules.get("verbatim") and not any(
+                claim.strip('“”「」"') in citations[j]["quote"] for j in supported[i]
+            ):
+                continue
+            visible[i] = supported[i]
+            continue
+        if (
+            not rules
+            or rules.get("verbatim")
+            or not refs
+            or check.verdict != "supported"
+            or check.sources
+            or check.supplemental
+            or check.requires_full_scope
+            or i in operation_claims
+            or _MARKER.search(claim)
+            or _ASSERTION.search(claim)
+            or not matches_evidence(claim, set())
+            or learning.attributes_to_material(claim)
+            or claims_absence(claim)
+        ):
+            continue
+        example = check.role == "example"
+        if example and rules.get("examples") == "excluded":
+            continue
+        # New quantities are only safe as visibly hypothetical inputs. An
+        # example is not a premise for a new real-world assertion.
+        if not example and examples.intersection(refs):
+            continue
+        if _teaching_quantities(claim) - _teaching_quantities(
+            " ".join(claims[n] for n in refs)
+        ) and not (
+            example and re.search(r"假设|假如|如果|设想|\b(?:suppose|imagine|if)\b", claim, re.I)
+        ):
+            continue
+        if example:
+            examples.add(i)
+        visible[i] = []
+        labels[i] = "自拟例子" if example else "讲解"
+    return Teaching(visible, labels, bool(examples))
 
 
 # A textbook can itself discuss websites. Require a web receipt for a
@@ -229,20 +313,7 @@ def covers_scope(expected: dict[str, str], shown: dict[str, str]) -> bool:
     )
 
 
-# A reviewer may omit the flag. Look for claims of silence, not every negative
-# proposition (e.g. a prohibition stated directly in the quoted sentence).
-_ABSENCE = re.compile(
-    r"(?:未曾?|没有|没|不曾|并无|无)(?:明确|具体|详细|直接)?"
-    r"(?:写|提(?![交供前取升醒])|列(?:出|明)?|载明|说明|注明|标明|记载|记录|涉及|给出|披露|出现|明确)"
-    r"|没(?:有)?找到|找不到|只字未提|一栏空缺"
-    r"|(?:没有|未见|缺少)(?=[\u4e00-\u9fff]{0,10}(?:编号|代码|单号|号码|车次|班次|航班))"
-    r"|(?:未见|没有|未提供|缺少|并无|无)[^。！？；;，,\n]{0,32}(?:信息|记载|描述|记录|说明|内容)"
-    r"|\b(?:not|never|doesn't|isn't|no)\s+(?:explicitly\s+)?"
-    r"(?:mention\w*|stat(?:e|ed)|list(?:ed)?|specif(?:y|ied)|record(?:ed)?)\b"
-    r"|\b(?:silent on|no reference to|not found in)\b",
-    re.I,
-)
-
+_ABSENCE = learning.ABSENCE
 
 _POSSIBLE_OMISSION = re.compile(
     r"(?:未|没(?:有)?|不曾)(?:明确|直接|具体)?提供"
@@ -610,7 +681,7 @@ def comparison_prompt(history: list[dict]) -> str | None:
     for row in reversed(history):
         if not row.get("reply") or row.get("clarifications"):
             return None
-        prompt = row["prompt"]
+        prompt = row.get("amendment", row["prompt"])
         if not page_followup(prompt):
             line = prompt.partition("\n")[0]
             if len(_DOCUMENT_SUFFIX.findall(line)) == 1 and re.search(
@@ -1154,6 +1225,25 @@ def _missing_definition(statement, body, reference, file_quotes, *, verbatim=Fal
     return False
 
 
+_PAGE_TERM = r"(?:官网|网页|网站|页面)的?(?:正文|原文|全文)"
+_SUMMARY_TERM = r"网页摘要|搜索摘要|检索摘要"
+
+
+def literal_material_topic(claim: str, citation: dict, originals: dict[str, str]) -> bool:
+    """A lesson can teach what a source type is without consulting that source.
+
+    Only recover a complete verbatim sentence. Recheck attribution with the
+    source type reduced to the noun: asserting what a page *says* still needs
+    a page. Neither the displayed text nor its reference is rewritten here.
+    """
+    if not (original := originals.get(citation.get("passage_id"))):
+        return False
+    if claim != citation["quote"] or claims_absence(claim) or claim not in answer_claims(original):
+        return False
+    noun = re.sub(rf"{_PAGE_TERM}|{_SUMMARY_TERM}", "网页", claim)
+    return noun != claim and matches_evidence(noun, {"material"})
+
+
 def matches_evidence(claim: str, levels: set[str]) -> bool:
     """Explicit attribution cannot promote a matching quote to another source."""
     if claims_file_content(claim) and "file" not in levels:
@@ -1165,14 +1255,14 @@ def matches_evidence(claim: str, levels: set[str]) -> bool:
         return False
     if (
         re.search(
-            r"(?:官网|网页|网站|页面)的?(?:正文|原文|全文)|已读正文|(?:已|核对|查看|阅读|检查|核实)(?:过|了)?全文|\bfull (?:page|text)\b",
+            rf"{_PAGE_TERM}|已读正文|(?:已|核对|查看|阅读|检查|核实)(?:过|了)?全文|\bfull (?:page|text)\b",
             claim,
             re.I,
         )
         and "page" not in levels
     ):
         return False
-    if re.search(r"网页摘要|搜索摘要|检索摘要", claim) and "summary" not in levels:
+    if re.search(_SUMMARY_TERM, claim) and "summary" not in levels:
         return False
     return not _WEB_ATTRIBUTION.search(claim) or bool({"page", "summary"} & levels)
 
@@ -1181,7 +1271,7 @@ def matches_evidence(claim: str, levels: set[str]) -> bool:
 _ORDERED_ITEM = re.compile(r"^ {0,3}[0-9]{1,3}[.)][ \t]+(?=\S)", re.MULTILINE)
 _MARKER = re.compile(r"\[([0-9][0-9,，、 ]*)\]")
 _NEGATION = re.compile(
-    r"不要|不得|不应|不宜|不建议|不可以|不能|不可|禁止|避免|无需|切勿|严禁"
+    r"不要|不得|不应|不宜|不建议|不可以|不能|不可|不会|并非|禁止|避免|无需|切勿|严禁"
     r"|\b(?:not|never|avoid|forbidden|prohibited|mustn't|shouldn't|don't)\b",
     re.I,
 )
@@ -1192,21 +1282,26 @@ _NUMBER = re.compile(
     r"|(?<![第一二三四五六七八九十百])[一二三四五六七八九十](?=[个次种项条份组人天步]|小时|分钟)",
     re.I,
 )
-_CARDINALS = {
-    word: str(n)
-    for forms in (
-        "one two three four five six seven eight nine ten".split(),
-        "一二三四五六七八九十",
-    )
-    for n, word in enumerate(forms, 1)
-}
 
 
 def _quantities(text):
     return {
-        _CARDINALS.get(value, value)
+        learning.CARDINALS.get(value, value)
         for value in _NUMBER.findall(text.casefold().replace("两", "二").replace("双人", "二人"))
     }
+
+
+# An indefinite article or pronoun is not a measured value. Mask on both
+# sides: “一种过程” cannot supply the one in “一分钟”.
+_INDEFINITE = re.compile(
+    r"一(?:个(?!小时|月|星期|季度)|[种条份组项])"
+    r"|\bone(?=$|[.,!?;:]|\s+(?:example|way|of)\b)",
+    re.I,
+)
+
+
+def _teaching_quantities(text: str) -> set[str]:
+    return _quantities(_INDEFINITE.sub(" ", text))
 
 
 _ASSERTION = re.compile(r"必须|应当|规定|要求|务必|强制|一律|仅限|原文|显示|指出|已经|改为")
@@ -1231,7 +1326,7 @@ def optional_comment(
         count = counted[1].replace("两", "二")
         if material_count and file_count:
             return False
-        if _CARDINALS.get(count, count) != str(material_count or file_count):
+        if learning.CARDINALS.get(count, count) != str(material_count or file_count):
             return False
         claim = claim[counted.end() :]
         if material_count:
@@ -1303,15 +1398,75 @@ def _draft_sentences(text: str) -> list[str]:
     return answer_claims(text)
 
 
-def _draft_claims(text: str) -> Iterable[str]:
-    """Bind every claim in a comparison column to its source, for validation only."""
-    if "|" not in text:
+def section_count(body: str) -> int:
+    """Largest number of titled sections with prose at a single Markdown depth.
+
+    A cover cannot be added to its subsections to meet a bound. Each paragraph
+    contributes to its section and ancestors at most once per section. Treat
+    a bold label with list children the same way as in the citation check.
+    """
+    tokens = MarkdownIt("commonmark").parse(body)
+    pending: set[int] = set()
+    counts: Counter[int] = Counter()
+    for i, token in enumerate(tokens):
+        if token.type == "heading_open" and not token.level:
+            depth = int(token.tag[1:])  # h1 to h6
+        elif token.type == "paragraph_open":
+            depth = 7 + token.level
+        else:
+            continue
+        pending = {d for d in pending if d < depth}
+        if title := _outline_heading(tokens[i : i + 4]):
+            if _MARKER.sub("", title.removeprefix("# ")).strip():
+                pending.add(depth)
+        elif (
+            pending
+            and token.type == "paragraph_open"
+            and _MARKER.sub("", tokens[i + 1].content).strip()
+        ):
+            counts.update(pending)
+            pending.clear()
+    return max(counts.values(), default=0)
+
+
+def _outline_heading(block: list[Token]) -> str | None:
+    """Recognize one Markdown title or a bold list label with actual children."""
+    if len(block) < 3 or block[1].type != "inline" or "\n" in block[1].content:
+        return None
+    title = block[1].content
+    if block[0].type != "heading_open":
+        if (
+            block[0].type != "paragraph_open"
+            or len(block) < 4
+            or block[3].type not in ("bullet_list_open", "ordered_list_open")
+        ):
+            return None
+        parts = [t for t in block[1].children or () if t.type != "text" or t.content]
+        if [t.type for t in parts] != ["strong_open", "text", "strong_close"]:
+            return None
+        title = parts[1].content
+    # An outline number ends with punctuation and whitespace. Keep decimals,
+    # quantities, prohibitions and citations for the same checks as the body.
+    return "# " + re.sub(r"^\d{1,3}(?:\.\d{1,3})*[.)]\s+", "", title)
+
+
+def _draft_claims(text: str, *, outline: bool = False) -> Iterable[str]:
+    """Separate outline structure and bind table claims, for validation only."""
+    if "|" not in text and not outline:
         yield from _draft_sentences(text)
         return
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = text.split("\n")
     cursor = 0
-    for token in MarkdownIt("commonmark").enable("table").parse(text):
+    tokens = MarkdownIt("commonmark").enable("table").parse(text)
+    for i, token in enumerate(tokens):
+        if outline and token.map and token.map[0] >= cursor:
+            if title := _outline_heading(tokens[i : i + 4]):
+                first, end = token.map
+                yield from _draft_sentences("\n".join(lines[cursor:first]))
+                yield title
+                cursor = end
+                continue
         if token.type != "table_open" or token.level or not token.map:
             continue
         first, end = token.map
@@ -1383,14 +1538,40 @@ def _comparison_content(claim: str) -> bool:
     )
 
 
-def file_claim_issues(
+def _overlap(sentence: str, claim: str) -> bool:
+    return any(w in claim for w in tokens(sentence) if len(w) > 1)
+
+
+def _separate_negation(quote: str, claim: str) -> bool:
+    """A negative in a different sentence is not a veto on ordinary notes.
+
+    Keep the conservative check for a single assertion and for any overlap
+    with a negated sentence. This does not establish support for the claim.
+    """
+    sentences = answer_claims(quote)
+    negative = [s for s in sentences if _NEGATION.search(s)]
+    if not negative or len(negative) == len(sentences):
+        return False
+    return not any(_overlap(s, claim) for s in negative)
+
+
+@dataclass(frozen=True)
+class FileReview:
+    issues: list[dict]
+    has_synthesis: bool
+
+
+def review_file_claims(
     body: str,
     levels: dict[int, str],
     quotes: list[str],
     *,
     material_pages: dict[int, int] | None = None,
     comparison: str = "",
-) -> list[dict]:
+    require_material: bool = False,
+    named_materials: frozenset[int] = frozenset(),
+    allow_synthesis: bool = False,
+) -> FileReview:
     """Check the numbered body only. Never include draft text in feedback."""
     text = _ORDERED_ITEM.sub("- ", body)
     quotes = [_ORDERED_ITEM.sub("", quote) for quote in quotes]
@@ -1398,15 +1579,19 @@ def file_claim_issues(
     excerpts = [q.rstrip("。.!?！？").casefold() for q in quotes]
     quantities = [_quantities(q) for q in quotes]
     changes = [_changes(q) for q in quotes]
+    outline = require_material or bool(named_materials) or allow_synthesis
     mixed = bool(
         re.search(r"教材|课本|讲义|资料|附件", comparison)
         and re.search(r"官网|官方文档|官方说明|公开文档|网页|网站", comparison)
     )
     covered = set()
+    attributed = set()
+    has_synthesis = False
 
     # Count evidence in the body, not the generated bibliography. Keep the
     # source's own wording as an anchor when one line cites multiple sources.
     def problem(index, line):
+        nonlocal has_synthesis
         # Only host-known positions may leave a rejected draft. Never echo
         # untrusted marker strings, excerpts, paths, or model-generated IDs.
         markers = [n.strip() for group in _MARKER.findall(line) for n in re.split("[,，、]", group)]
@@ -1415,7 +1600,9 @@ def file_claim_issues(
         claim = _MARKER.sub("", line).casefold()
         explicit = not matches_evidence(claim, set())
         if not levels:
-            return dict(claim=index, reason="missing_source") if explicit else None
+            return (
+                dict(claim=index, reason="missing_source") if explicit or require_material else None
+            )
         actual = {i for i, quote in enumerate(excerpts) if quote and quote in claim}
         marked = {numbers[n] for n in markers}
         matching = {i for i, grade in levels.items() if matches_evidence(claim, {grade})}
@@ -1431,7 +1618,16 @@ def file_claim_issues(
                 result["citation_kinds"] = [levels[i] for i in range(len(levels))]
             return result
 
-        if not marked:
+        # Preserve an existing unique binding. Only defer a missing or
+        # ambiguous attribution, never a marker, a copied quote or a source.
+        unbound = not actual and not marked and not explicit
+        synthesis = allow_synthesis and unbound and (require_material or len(compatible) > 1)
+        if require_material and unbound and not synthesis:
+            title = line.startswith("#") or (index == 1 and not re.search(r"[。！？.!?，,]", line))
+            if title and not _NEGATION.search(claim) and _editorial_line(line, excerpts):
+                return None
+            return issue("ambiguous_source" if len(compatible) > 1 else "missing_source")
+        if not marked and not synthesis:
             # Formatting and explicit author commentary cannot excuse a copied fact,
             # a quantity, a prohibition or an attributed claim.
             if (
@@ -1448,13 +1644,32 @@ def file_claim_issues(
             return issue("wrong_source")
         if {excerpts[i] for i in actual} - {excerpts[i] for i in selected}:
             return issue("wrong_source")
-        if bool(_NEGATION.search(claim)) != any(_NEGATION.search(quotes[i]) for i in selected):
-            return issue("negation_changed")
+        negative = bool(_NEGATION.search(claim))
+        if synthesis:
+            # Candidates are not joint proof. A possible reversal in a related
+            # sentence needs attribution, not a claim that all quotes disagree.
+            conflict = any(
+                negative != bool(_NEGATION.search(sentence)) and _overlap(sentence, claim)
+                for i in compatible
+                for sentence in answer_claims(quotes[i])
+            )
+            if conflict or _ASSERTION.search(claim) or learning.attributes_to_material(claim):
+                return issue("ambiguous_source" if len(compatible) > 1 else "missing_source")
+        elif negative != any(_NEGATION.search(quotes[i]) for i in selected):
+            if (
+                negative
+                or require_material
+                or comparison
+                or levels != {0: "material"}
+                or not _separate_negation(quotes[0], claim)
+            ):
+                return issue("negation_changed")
         for subject, up in _changes(claim):
             directions = {d for i in selected for obj, d in changes[i] if obj == subject}
             if directions == {not up}:
                 return issue("negation_changed")
-        if material_pages and selected & material_pages.keys() and _PAGE_NUMBER.search(claim):
+        page = _PAGE_NUMBER.search(claim)
+        if material_pages and selected & material_pages.keys() and page:
             locator = _single_locator(claim)
             if not locator or {material_pages.get(i) for i in selected} != {
                 int(locator[1] or locator[2])
@@ -1462,8 +1677,20 @@ def file_claim_issues(
                 return issue("wrong_source")
             # Remove only the verified locator, never the same number in prose.
             claim = claim[: locator.start()] + " " + claim[locator.end() :]
-        if _quantities(claim) - set().union(*(quantities[i] for i in selected)):
+        values = _quantities(claim)
+        if values - set().union(*(quantities[i] for i in selected)):
             return issue("unsupported_quantity")
+        if synthesis and (page or values):
+            # A number occurring somewhere among the candidates cannot by
+            # itself validate the fact or the locator on this line.
+            return issue("ambiguous_source" if len(compatible) > 1 else "missing_source")
+        if outline and line.startswith("# "):
+            return None  # Even a cited heading is not a delivered outline.
+        if synthesis:
+            has_synthesis = True
+            return None
+        if _comparison_content(claim) and re.search(r"\w", claim):
+            attributed.update(selected)
         if mixed and _comparison_content(claim):
             kinds = {levels[i] for i in selected}
             if len(kinds) == 1:
@@ -1473,14 +1700,28 @@ def file_claim_issues(
         return None
 
     issues = []
-    for index, line in enumerate(_draft_claims(text), 1):
+    for index, line in enumerate(_draft_claims(text, outline=outline), 1):
         if found := problem(index, line):
             issues.append(found)
             if len(issues) == MAX_DRAFT_ISSUES:
                 break
     if mixed and not issues and not {"material", "page"} <= covered:
         issues.append(dict(claim=1, reason="missing_source"))
-    return issues
+    if (
+        (require_material or has_synthesis)
+        and not issues
+        and not any(levels[i] == "material" for i in attributed)
+    ):
+        issues.append(dict(claim=1, reason="missing_source"))
+    if named_materials and not issues and not attributed.intersection(named_materials):
+        issues.append(dict(claim=1, reason="missing_source"))
+    return FileReview(issues, has_synthesis)
+
+
+def file_claim_issues(
+    body: str, levels: dict[int, str], quotes: list[str], **options
+) -> list[dict]:
+    return review_file_claims(body, levels, quotes, **options).issues
 
 
 def _editorial_line(line: str, excerpts: list[str]) -> bool:
@@ -1498,7 +1739,7 @@ def _editorial_line(line: str, excerpts: list[str]) -> bool:
     if outline:
         subjects = re.split("[、和及与]", outline["subjects"])
         count = outline["count"]
-        if len(subjects) != int(_CARDINALS.get(count, count)) or not all(
+        if len(subjects) != int(learning.CARDINALS.get(count, count)) or not all(
             part and any(part in excerpt for excerpt in excerpts) for part in subjects
         ):
             return False

@@ -5,16 +5,17 @@ import json
 import sqlite3
 from dataclasses import asdict
 
+from study_route.agent import learning
 from study_route.materials import library, turn_evidence
 from study_route.materials.quotes import original_quote
-from study_route.runtime import effects, ledger
+from study_route.runtime import effects, ledger, tasks
 from study_route.runtime.contracts import Conflict, Submission
 from study_route.runtime.file_requests import DefinitionInsertion, FieldReplacement, literal_edit
 from study_route.runtime.gateway import Failure
 from study_route.source_library import scope, selection
 from study_route.turns import questions, store
 
-from . import chat_settings, jobs, memory, organizer, tool_scope
+from . import chat_settings, course_history, jobs, memory, organizer, tool_scope
 from .chat_support import comparison_prompt, presence_query
 
 
@@ -116,6 +117,54 @@ def checked_citations(db, pid, editions, sources, *, window=None):
     return refs
 
 
+def regrant_constraints(db: sqlite3.Connection, pid: str, tid: str) -> dict[str, bool]:
+    """A library selection cannot represent a frozen reader passage."""
+    if db.execute(
+        """SELECT 1 FROM runtime_chat_context c JOIN activity_runs a ON a.id=c.turn_id
+           WHERE a.project_id=? AND c.turn_id=? AND
+             (json_extract(c.context,'$.source') IS NOT NULL OR
+              json_extract(a.spec,'$.source') IS NOT NULL)""",
+        (pid, tid),
+    ).fetchone():
+        raise Conflict("此任务仅限原选段，请沿用原选段继续。如需更换资料范围，请另开任务。")
+    return source_constraints(db, pid, tid)
+
+
+def source_constraints(db: sqlite3.Connection, pid: str, tid: str) -> dict[str, bool]:
+    """Recover only the restrictions. No prior text, grants or evidence are copied."""
+    constraints = saved_constraints(db, pid, tid)
+    if constraints is None:
+        raise Conflict("无法确认原任务的资料范围")
+    return constraints
+
+
+def saved_constraints(db: sqlite3.Connection, pid: str, tid: str) -> dict[str, bool] | None:
+    """Old activities may have no chat checkpoint to show in a read-only view."""
+    row = db.execute(
+        """SELECT json_extract(c.context,'$.materials_only'),
+                  json_extract(c.context,'$.source_required'), t.goal
+           FROM runtime_chat_context c JOIN activity_runs a ON a.id=c.turn_id
+           LEFT JOIN agent_tasks t ON t.current_turn_id=c.turn_id AND t.goal_revision>1
+           WHERE a.project_id=? AND c.turn_id=?""",
+        (pid, tid),
+    ).fetchone()
+    return _constraints(bool(row[0]), bool(row[1]), row[2]) if row is not None else None
+
+
+def _constraints(strict: bool, required: bool, amendment: str | None) -> dict[str, bool]:
+    # A replacement goal may add a restriction without mutating the old consent.
+    if amendment:
+        strict = learning.materials_only(amendment, selected=strict)
+        required |= learning.requests_materials(amendment)
+    return {"materials_only": strict, "source_required": required or strict}
+
+
+def materials_only(db: sqlite3.Connection, pid: str, req: Submission) -> bool:
+    return learning.materials_only(req.prompt, selected=req.materials_only) or bool(
+        req.parent_run_id and source_constraints(db, pid, req.parent_run_id)["materials_only"]
+    )
+
+
 def requires_source(db: sqlite3.Connection, tid: str, output: dict) -> bool:
     """Carry an established source obligation even after a no-answer or a memory opt-out."""
     pinned = db.execute(
@@ -150,20 +199,33 @@ def _private_binding(row: sqlite3.Row | None) -> bool:
     )
 
 
+def _typed_answers(db, tid):
+    """Display strings can contain model-written option labels. Reopen only typed text."""
+    return [
+        {"answer": text}
+        for (text,) in db.execute(
+            """SELECT json_extract(item.value,'$.text') FROM chat_clarifications c
+               JOIN runtime_events e ON e.turn_id=c.run_id AND e.legacy_seq=c.wait_seq
+               JOIN runtime_answers a ON a.turn_id=e.turn_id AND a.wait_id=e.wait_id
+               JOIN json_each(CASE WHEN json_valid(a.answer) THEN a.answer END,'$.answers') item
+               WHERE c.run_id=? ORDER BY c.wait_seq,item.key""",
+            (tid,),
+        )
+        if text
+    ]
+
+
 def _history(
     db, pid, spec, editions, parent, epoch, gateway, ctx, seed, private_history, *, route=None
 ):
     """Bind completed pairs within the frozen authority. Never mint new grants here."""
-    history_ids = []
-    history = []
-    previous_quotes = []
+    window = course_history.Window(seed)
     authority = ctx.get("tool_scope")
     grant = getattr(editions, "pin", None)
     required = ctx["source_required"]
     first = parent["id"] if parent else None
     edit = literal_edit(spec.prompt) if parent else None
-    budget = 6000
-    while parent and len(history) < 4:
+    while parent and window.remaining > 0:
         private_history = private_history or _private_binding(parent)
         if route is not None:
             previous = ledger.scope(db, parent["id"])
@@ -171,13 +233,20 @@ def _history(
                 break
         if authority:
             try:
-                from . import task_inputs
-
-                task_inputs.require_current(db, parent["id"])
                 prior = tool_scope.pin(db, pid, parent["id"], gateway.model.route_id)
                 if not prior.private or prior.route != gateway.route_id:
                     break
+                # The gateway already reopens the task graph via dependencies()
+                # and checks the complete live union on this same snapshot.
                 gateway.guard(db, pid, parent["id"], action="resume")
+                # A previous turn may have been entitled to use private preferences
+                # while the present reader or strict-source request is not.
+                if authority["memories"] is None:
+                    memory.check_refs(
+                        db,
+                        tool_scope.ToolScope(**authority),
+                        tool_scope.recorded_refs(db, parent["id"]),
+                    )
             except Failure:
                 break
         prior_grant = scope.load_pin(db, pid, parent["id"])
@@ -195,9 +264,39 @@ def _history(
         reply = json.loads(parent["output"])
         if spec.parent_run_id and parent["id"] == first:
             required = required or requires_source(db, first, reply)
-        if not spec.memory or (old and not old["memory"]) or (stamp[0] if stamp else 0) != epoch:
+        if (stamp[0] if stamp else 0) != epoch:
+            break
+        task = db.execute(
+            """SELECT id,scope_turn_id,goal,goal_revision FROM agent_tasks WHERE current_turn_id=?""",
+            (parent["id"],),
+        ).fetchone()
+        reset = False
+        if task and (task["goal_revision"] > 1 or task["scope_turn_id"] != parent["id"]):
+            # After fresh consent or a refresh, the original submission may
+            # predate the new grant. Use the same boundary as review_goal().
+            origin = tasks.authorized_start(db, task, include_editions=True)
+            authorized = db.execute(
+                "SELECT prompt FROM runtime_turns WHERE id=? AND project_id=?", (origin, pid)
+            ).fetchone()
+            if not authorized or authorized[0] != saved.prompt:
+                break
+            reset = origin != task["scope_turn_id"]
+        if spec.include_parent_question:
+            # This grant names a single visible user question. No assistant
+            # answer, quotes, prior tools, other turns or clarifications.
+            if (
+                parent["id"] == spec.parent_run_id
+                and old
+                and stamp
+                and _same_sources(spec, saved, parent, editions)
+            ):
+                window.append(parent["id"], {"prompt": saved.prompt}, [])
+            break
+        if not spec.memory or (old and not old["memory"]):
             break
         pair = {"prompt": saved.prompt}
+        if task and task["goal_revision"] > 1 and task["goal"] != saved.prompt:
+            pair["amendment"] = task["goal"]
         clarifications = jobs._clarifications(db, parent["id"])
         if clarifications and authority and tool_scope.retired_input(db, parent["id"]):
             # A stored answer may include a model-written option label. The
@@ -227,35 +326,17 @@ def _history(
         else:
             # Assistant prose and follow-up questions can carry original text too.
             # Across source scopes retain only text the user entered, not old evidence.
-            clarifications = [{"answer": item["answer"]} for item in clarifications]
+            if clarifications:
+                clarifications = _typed_answers(db, parent["id"])
         if clarifications:
             pair["clarifications"] = clarifications
-        pair_size = len(json.dumps(pair, ensure_ascii=False))
-        if pair_size > budget:
-            break
-        published = reply.get("sources", []) if same_sources else []
+        published = reply.get("sources", []) if same_sources and not window.abbreviating else []
         if spec.source and any(c.get("passage_id") != spec.source.passage_id for c in published):
             # A legacy answer may have cited a different passage in the same edition.
             break
         cited = checked_citations(db, pid, editions, published)
-        if len(set(seed) | {ref["passage_id"] for ref, _ in cited}) > 5:
+        if not window.append(parent["id"], pair, cited) or reset:
             break
-        # History remembers the adopted slice independently of the evidence checkpoint.
-        # The checkpoint identity still describes the full, currently readable paragraph.
-        quotes = []
-        for ref, quote in cited:
-            item = {"passage_id": ref["passage_id"], "quote": quote}
-            if len(quote) <= 1600 and item not in previous_quotes and item not in quotes:
-                quotes.append(item)
-        size = pair_size + (len(json.dumps(quotes, ensure_ascii=False)) if quotes else 0)
-        if size > budget:
-            break
-        history_ids.append(parent["id"])
-        history.append(pair)
-        previous_quotes.extend(quotes)
-        budget -= size
-        for ref, _ in cited:
-            seed.setdefault(ref["passage_id"], ref)
         ancestor = old["parent"] if old else saved.parent_run_id
         if ancestor:
             parent = jobs.load(db, pid, ancestor)
@@ -265,7 +346,8 @@ def _history(
             parent = _previous_chat(db, pid, saved.session_id, before=parent["id"])
         else:
             break
-    history.reverse()
+    history = window.pairs[::-1]
+    previous_quotes = window.quotes
     # The last cited paragraph must be present in the actual request even
     # when the model chooses to re-read only the file on this turn.
     if previous_quotes and (
@@ -279,7 +361,7 @@ def _history(
         required = True
     ctx.update(history=history, previous_quotes=previous_quotes, source_required=required)
     if authority:
-        ctx["history_ids"] = list(reversed(history_ids))
+        course_history.freeze(db, ctx, window)
     return first, private_history
 
 
@@ -287,7 +369,9 @@ def bind_history(db, pid, tid, gateway):
     """Only the first successful claim can fill the deferred history and seed."""
     run = jobs.load(db, pid, tid)
     spec = jobs.Request.model_validate_json(run["spec"])
-    if not spec.session_id and not spec.parent_run_id:
+    # Explicit one-question grants were already frozen from the exact visible
+    # record at admission. Never replace them with a fresh projection on claim.
+    if spec.include_parent_question or (not spec.session_id and not spec.parent_run_id):
         return
     try:
         ctx, verified = checked_context(db, pid, tid)
@@ -348,11 +432,9 @@ def freeze(
 ) -> None:
     from .chat_turn import CHAT_STAGE_OUTPUT_TOKENS
 
-    authority = (
-        tool_scope.freeze(db, pid, tid, gateway, memories=req.memory and not spec.source)
-        if gateway
-        else None
-    )
+    strict = materials_only(db, pid, req)
+    use_memories = req.memory and not spec.source and not strict
+    authority = tool_scope.freeze(db, pid, tid, gateway, memories=use_memories) if gateway else None
     private = not authority or authority["private"]
     selection.touch_session(db, pid, spec.session_id)
     grant = getattr(editions, "pin", None)
@@ -367,7 +449,12 @@ def freeze(
     private_history = _private_binding(recent)
     epoch = organizer.memory_epoch(db, pid)
     seed = {}
-    required = req.source_required or spec.source is not None
+    required = (
+        strict
+        or req.source_required
+        or spec.source is not None
+        or (not (spec.attachment_ids or spec.import_id) and learning.requests_materials(req.prompt))
+    )
     # Deferred history is bound on first claim. An explicit parent's established
     # obligation already constrains web admission, even with memory switched off.
     if defer_history and parent and spec.parent_run_id:
@@ -379,7 +466,7 @@ def freeze(
             seed[passage["id"]] = turn_evidence.reference(passage)
     prefs = (
         organizer.context(db, pid)
-        if not authority and private and req.memory and not editions
+        if not authority and private and use_memories and not editions
         else {"memories": [], "style": organizer.settings(db, pid)["style"]}
     )
     if authority and authority["memories"] is not None:
@@ -394,6 +481,7 @@ def freeze(
         # The saved policy fixes claim indices for resumed citation reviews.
         answer_policy="review_citations",
         reasoning_effort=req.reasoning_effort,
+        materials_only=strict,
         source_required=required,
         editions=editions,
         session_id=req.session_id,
@@ -419,19 +507,24 @@ def freeze(
         pid,
         spec,
         editions,
-        None if defer_history else parent,
+        # Bind an explicit question now, so stale consent fails before admission.
+        None if defer_history and not spec.include_parent_question else parent,
         epoch,
         gateway,
         ctx,
         seed,
         private_history,
     )
+    if spec.include_parent_question:
+        if not ctx["history"]:
+            raise Conflict("原问题已不可用，请在追问中写明主题后重新提交。")
+        ctx["include_parent_question"] = True
     if spec.attachment_ids:
         ctx["attachments"] = jobs.attachment_text(db, pid, spec)
     if spec.import_id and not editions:
         imported = organizer.record(db, pid, "imports", spec.import_id)
         ctx["external_conversation"] = {"source": imported["source"], "text": imported["text"]}
-    if req.web_requested is not False and not spec.source:
+    if not strict and req.web_requested is not False and not spec.source:
         web = chat_settings.web_grant(
             db, route=web_route, fetch=bool(gateway and gateway.web_fetch_available)
         )
@@ -449,7 +542,7 @@ def freeze(
         allowed = not mixed or (gateway and web.mode == "public")
         if web.available and allowed and (not req.auto_summary or web.mode == "summary"):
             ctx["web"] = asdict(web)
-    if req.web_requested and not req.auto_summary and "web" not in ctx:
+    if not strict and req.web_requested and not req.auto_summary and "web" not in ctx:
         raise jobs.Denied("本轮来源或会话范围不允许网页检索")
     db.execute(
         "INSERT INTO runtime_chat_context VALUES(?,?,?,?,?)",
@@ -474,15 +567,24 @@ def checked_context(
     purpose="read",
 ):
     row = db.execute(
-        """SELECT c.*,a.editions,a.spec FROM runtime_chat_context c JOIN activity_runs a ON a.id=c.turn_id
+        """SELECT c.*,a.editions,a.spec,t.goal AS amendment
+         FROM runtime_chat_context c JOIN activity_runs a ON a.id=c.turn_id
+         LEFT JOIN agent_tasks t ON t.current_turn_id=c.turn_id AND t.goal_revision>1
          WHERE a.project_id=? AND c.turn_id=?""",
         (pid, tid),
     ).fetchone()
-    if not row or (
-        check_memory and row["memory"] and row["epoch"] != organizer.memory_epoch(db, pid)
-    ):
+    if not row:
         raise Failure("scope_changed")
     ctx = json.loads(row["context"])
+    if (ctx.get("include_parent_question") or (check_memory and row["memory"])) and row[
+        "epoch"
+    ] != organizer.memory_epoch(db, pid):
+        raise Failure("scope_changed")
+    if row["amendment"] and "materials_only" in ctx:
+        ctx.update(_constraints(ctx["materials_only"], ctx["source_required"], row["amendment"]))
+        if ctx["materials_only"]:
+            ctx["memories"] = []
+            ctx.pop("web", None)
     editions = json.loads(row["editions"])
     verified = None
     if ctx.get("library_pin"):

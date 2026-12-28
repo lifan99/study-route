@@ -42,9 +42,23 @@
    核对请求、目标、预览和授权。[文件写入](../src/study_route/workspace_files/writes.py)
    处理版本和恢复。模型提出调用、用户同意、文件写入成功是三件不同的事。
 6. **核对交付**。[完成判断](../src/study_route/agent/completion.py)
-   对照用户当前要求、工具事实和复核结果。计划可以调整，用户指定的资料和成果仍要满足。
+   对照用户当前要求、工具事实和复核结果。用户拒绝保存时，记录这次决定，停止这笔写入。
+   [聊天流程](../src/study_route/activities/chat_turn.py)单独检查已经生成的讲解。
+   有可独立使用的内容时，连同核验通过的引用一起保留。文件状态以实际操作记录为准。
    聊天回复、引用和文件分别展示，页面入口见[聊天消息](../web/src/study/ChatMessage.tsx)
    和[工作区文件](../web/src/study/WorkspaceFiles.tsx)。
+
+## 从上次的问题继续
+
+「接着学」按课程列出讨论的原题和最近一次提问。选择旧讨论会回到原会话，另开聊天则保留获准的偏好，不带入旧讨论。
+[课程历史](../src/study_route/activities/course_history.py)会复查历史内容依赖的资料和许可。
+当模型输入空间不足时，先缩短历史，移除旧回答时同步移除它的引文。
+排查问题时，区分[界面上能找回的讨论](../web/src/study/ResumeLearning.tsx)与模型在本轮实际收到的上下文。
+
+个人版的工作区可以共享资料库。[双人离线演练](../README.md#双人离线演练)按学生分开存储。
+[登录会话](../src/study_route/pilot/auth.py)确定学生身份，
+[空间入口](../src/study_route/private_spaces.py)把请求交给该学生的应用实例。
+每个实例有独立的数据目录，工作区和会话编号只在对应的空间内使用。
 
 ## 资料从哪里来
 
@@ -59,9 +73,12 @@
 | 引用打开 | [授权与回源](../src/study_route/source_library/scope.py) 的 `authorize_open` | 核对材料、版本、回合和引用位置。旧版失效时不能偷换新版 |
 | 新资料格式 | [格式注册表](../src/study_route/materials/formats.py) | 解析结果或含义变化时更新对应解析器版本，验证定位与旧引用 |
 
-普通聊天使用 SQLite FTS5 全文检索。
+普通聊天用 Jieba 分词，由 SQLite FTS5 召回匹配的片段。按会话选库时，
+[资料查询](../src/study_route/materials/library.py)在获准且命中的片段中重算 BM25，
+避免其他资料库的词频分布影响排名。单次查询默认返回最多 5 条。
 [本地检索适配器](../packages/rag-tool/src/rag_tool/retriever.py)
-接收限定范围的查询函数。这条路径不要求另起向量数据库。
+接收限定范围的查询函数。独立检索组件另有[混合检索](../packages/rag-tool/src/rag_tool/hybrid.py)实现，
+普通聊天没有启用这条向量检索路径。
 搜索返回空结果时，先检查选库和可检索文字。
 只有确实核对了用户指定的全部范围，才能据此回答“这份讲义没有记载”。
 

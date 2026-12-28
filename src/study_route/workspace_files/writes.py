@@ -12,7 +12,12 @@ from uuid import uuid4
 
 from study_route.runtime import effects, task_commands
 from study_route.runtime.contracts import Conflict
-from study_route.runtime.file_requests import DefinitionInsertion, FieldReplacement, literal_edit
+from study_route.runtime.file_requests import (
+    DefinitionInsertion,
+    FieldReplacement,
+    field_request,
+    literal_edit,
+)
 from study_route.runtime.gateway import Failure
 from study_route.tools.draft import InvalidDraft
 
@@ -144,14 +149,41 @@ def _alternative(db, scope, path):
     return None
 
 
-def _sources(db, scope, proposals):
+def _sources(db, scope, proposals, task, operation):
     from study_route.activities import chat_evidence
+    from study_route.agent import learning
 
     checked = chat_evidence.verify_refs(db, scope, proposals)
-    return sorted(
-        checked.sources + checked.external_sources + checked.file_sources,
-        key=lambda r: r["citation_index"],
-    ), checked.levels()
+    goal = task["goal"] if task else ""
+    generated = operation != "delete" and not literal_edit(goal) and not field_request(goal)
+    named_titles = set()
+    if generated and checked.selected_materials and (names := learning.named_inputs(goal)):
+        # A title cannot select a library, grant a read or stand in for an ID.
+        # Within the checked editions, one verified source per exact title
+        # suffices even if several directories contain a file with that name.
+        for (title,) in db.execute(
+            """SELECT DISTINCT m.name FROM materials m JOIN json_each(?) j ON j.value=m.id
+               WHERE m.name IN (SELECT value FROM json_each(?))""",
+            (json.dumps(sorted(checked.selected_materials)), json.dumps(sorted(names))),
+        ):
+            named_titles.add(title)
+    required = generated and checked.material_required
+    if (required or named_titles) and not checked.sources:
+        raise InvalidDraft([dict(claim=1, reason="missing_source")])
+    if named_titles - {ref["name"] for ref in checked.sources}:
+        raise InvalidDraft([dict(claim=1, reason="wrong_source")])
+    indices = frozenset(
+        ref["citation_index"] for ref in checked.sources if ref["name"] in named_titles
+    )
+    return (
+        sorted(
+            checked.sources + checked.external_sources + checked.file_sources,
+            key=lambda r: r["citation_index"],
+        ),
+        checked,
+        required,
+        indices,
+    )
 
 
 def _footer(sources):
@@ -194,6 +226,7 @@ def _exact_self_edit(db, scope, prior, body, sources, edit):
 def draft(db, scope, arguments):
     """Compute complete bytes, including an existing prefix, before asking for a decision."""
     from study_route.activities import chat_context, chat_support, chat_web
+    from study_route.agent import learning
 
     path, op = arguments["path"], arguments["operation"]
     prior, before = _current(db, scope, path)
@@ -214,7 +247,8 @@ def draft(db, scope, arguments):
                 for q in ctx.get("previous_quotes", ())
                 if edit.candidate(body, prior["digest"], q["quote"]) is not None
             ]
-    sources, levels = _sources(db, scope, proposals)
+    sources, checked, require_material, named = _sources(db, scope, proposals, task, op)
+    levels = checked.levels()
     claims = body
     if insertion:
         verified = (
@@ -230,16 +264,36 @@ def draft(db, scope, arguments):
         body, claims = verified
     if chat_web.contains_model_link(body):
         raise Failure("model_output_invalid")
-    if problems := chat_support.file_claim_issues(
+    goal = task["goal"] if task else ""
+    comparison = effects.saved_comparison(goal)
+    # Only real, verified material references can make a draft a material note.
+    # A create collision is an overwrite even before the approval UI labels it.
+    synthesis = (
+        bool(task)
+        and not checked.restricted
+        and set(levels.values()) == {"material"}
+        and (op == "append" or (op == "create" and not prior))
+        and not (edit or field_request(goal) or comparison)
+        and learning.allows_note_synthesis(goal)
+    )
+    review = chat_support.review_file_claims(
         claims,
         levels,
         [ref["quote"] for ref in sources],
-        comparison=effects.saved_comparison(task["goal"]) if task else "",
+        require_material=require_material,
+        named_materials=named,
+        comparison=comparison,
+        allow_synthesis=synthesis,
         material_pages={
             ref["citation_index"]: ref["page"] for ref in sources if "passage_id" in ref
         },
-    ):
-        raise InvalidDraft(problems)
+    )
+    if review.issues:
+        raise InvalidDraft(review.issues)
+    if task and op in ("create", "overwrite") and not edit and not field_request(task["goal"]):
+        minimum = learning.section_minimum(task["goal"], path)
+        if minimum and (actual := chat_support.section_count(body)) < minimum:
+            raise InvalidDraft([dict(claim=actual + 1, reason="incomplete_outline")])
     if sources:
         if Path(path).suffix.lower() not in {".md", ".txt"}:
             raise Failure("model_output_invalid")
@@ -247,6 +301,10 @@ def draft(db, scope, arguments):
         if not insertion and (
             op != "overwrite" or not _exact_self_edit(db, scope, prior, body, sources, edit)
         ):
+            if review.has_synthesis:
+                body += (
+                    "\n\n核对范围：已核对引用的原文。其余整理和分析未逐句核实，可能包含模型推断。"
+                )
             body += _footer(sources)
     if op == "append":
         body = before + body
@@ -279,7 +337,16 @@ def draft(db, scope, arguments):
 def _verify(db, scope, change):
     store.require_access(db, scope)
     proposals, saved = json.loads(change.evidence)
-    sources, _ = _sources(db, scope, proposals)
+    task = task_commands.current(db, scope.tid)
+    if change.goal_revision is not None and (
+        not task or task["goal_revision"] != change.goal_revision
+    ):
+        raise Failure("scope_changed")
+    try:
+        sources, _, _, _ = _sources(db, scope, proposals, task, change.operation)
+    except InvalidDraft:
+        # A stored decision can never open a fresh correction opportunity.
+        raise Failure("scope_changed") from None
     if saved != sources:
         raise Failure("scope_changed")
     return sources

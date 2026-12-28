@@ -1,3 +1,4 @@
+import { browserStore } from '../browserSession.ts';
 import { checkedResponse, projectUrl, request } from '../api/client';
 
 export type Library = {id: string; name: string};
@@ -34,7 +35,7 @@ export async function saveChatSelection(endpoint: string, choice: LibrarySelecti
     await response.json();
     // Only invalidate other views. Never publish a response as authoritative state.
     try {
-      localStorage.setItem(selectionChanged, JSON.stringify({endpoint, nonce:crypto.randomUUID()}));
+      browserStore.local.setItem(selectionChanged, JSON.stringify({endpoint, nonce:crypto.randomUUID()}));
     } catch { /* With storage disabled, returning to the tab will still reload. */ }
     window.dispatchEvent(new CustomEvent(selectionChanged, {detail:endpoint}));
     return response.headers.get('ETag');

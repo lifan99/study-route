@@ -9,7 +9,7 @@ from uuid import NAMESPACE_URL, uuid5
 from fastapi import APIRouter, File, HTTPException, Path, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 
-from study_route.activities import chat_trace, editions, jobs, lessons, progress
+from study_route.activities import chat_context, chat_trace, editions, jobs, lessons, progress
 from study_route.activities.runtime_bridge import from_legacy
 from study_route.runtime.contracts import ReasoningEffort, ToolResponse
 from study_route.runtime.native import ActivityCapability
@@ -327,6 +327,11 @@ def activity_routes(
     def visible_activity(db, project_id, job, engine, *, reason=None):
         if engine != 2 or job["activity"] != "chat":
             return job
+        # A regeneration creates a new request. Preserve its source ceiling,
+        # including an amendment, without returning history or expired grants.
+        saved = chat_context.saved_constraints(db, project_id, job["id"])
+        if saved and saved["materials_only"]:
+            job["materials_only"] = True
         output = job["output"]
         show_trace = reason in ("unverified_evidence", "budget_exhausted")
         if not output and not show_trace:

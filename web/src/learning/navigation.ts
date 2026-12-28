@@ -1,3 +1,4 @@
+import { privatePage } from '../browserSession.ts';
 import { useSyncExternalStore } from 'react';
 
 export type ProjectView = 'chat' | 'learn' | 'path' | 'study' | 'records' | 'practice' | 'library' | 'libraries' | 'activities' | 'organizer';
@@ -47,7 +48,7 @@ function setChatOriginParams(params: URLSearchParams, project: string, origin?: 
     params.set('fromProject', project);
     params.set('fromSession', origin.session);
     if (origin.message) params.set('fromMessage', origin.message);
-    if (origin.topic?.trim()) params.set('topic', origin.topic.trim().slice(0, 120));
+    if (!privatePage && origin.topic?.trim()) params.set('topic', origin.topic.trim().slice(0, 120));
   }
 }
 
@@ -71,7 +72,7 @@ export function chatOrigin(project: string, params: URLSearchParams): ChatOrigin
   if (params.get('fromProject') !== project || !session) return;
   return {project, session, message: params.get('fromMessage') || undefined,
     receipt: params.get('handoff') === '1' ? params.get('receipt') ?? undefined : undefined,
-    topic: params.get('topic')?.slice(0, 120) || undefined};
+    topic: privatePage ? undefined : params.get('topic')?.slice(0, 120) || undefined};
 }
 
 function subscribe(notify: () => void) {

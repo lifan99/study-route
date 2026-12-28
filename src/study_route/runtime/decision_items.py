@@ -147,7 +147,12 @@ def items(plan: dict) -> tuple[dict, ...]:
         elif state == "blocked":
             if item.get("blocked") == "invalid_draft":
                 if (
-                    item.keys() != _IDENTITY | {"blocked", "correction_key", "issues"}
+                    item.keys() - {"operation"}
+                    != _IDENTITY | {"blocked", "correction_key", "issues"}
+                    or (
+                        "operation" in item
+                        and item["operation"] not in ("create", "append", "overwrite", "delete")
+                    )
                     or item["tool"] != "write_file"
                     or not isinstance(item["correction_key"], str)
                     or not re.fullmatch("[0-9a-f]{64}", item["correction_key"])

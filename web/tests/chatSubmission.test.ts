@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { migrateStorage } from '../src/migrateStorage.ts';
 import {
-  acceptChatReceipt, clearChatSubmission, listChatSubmissions, startChatSubmission,
+  acceptChatReceipt, chatDrafts, clearChatSubmission, listChatSubmissions, startChatSubmission,
 } from '../src/study/chatSubmission.ts';
 
 function storage(): Storage {
@@ -18,6 +18,28 @@ function storage(): Storage {
 }
 
 const body = {activity: 'chat', session_id: 'lesson', prompt: '查月标规程', tools: ['materials']};
+
+test('退回的查证消息保留原限定，新草稿的选择不会被覆盖', () => {
+  const saved = storage();
+  const drafts = chatDrafts(saved, 'project', 'lesson');
+  const strict = {...body, materials_only:true, memory:false, web_requested:false};
+  const sent = startChatSubmission(saved, 'project', strict);
+  drafts.replace({prompt:'', materialsOnly:true});
+  const other = startChatSubmission(saved, 'project', {...body, prompt:'普通讲解'});
+  const state = drafts.restore(other);
+  assert.equal(state.current.materialsOnly, true);
+  assert.equal(state.saved[0].prompt, '普通讲解');
+  assert.ok(!state.saved[0].materialsOnly);
+  drafts.replace({prompt:'下一条'});
+  drafts.restore(sent);
+  assert.equal(drafts.load().current.prompt, '下一条');
+  const restored = chatDrafts(saved, 'project', 'lesson').edit(1).current;
+  assert.equal(restored.prompt, body.prompt);
+  assert.equal(restored.materialsOnly, true);
+  assert.equal(restored.memory, false);
+  assert.deepEqual(listChatSubmissions(saved, 'project')[0].body, strict);
+  assert.deepEqual(chatDrafts(saved, 'project', 'other').load().current, {prompt:''});
+});
 
 test('丢了回执也保留发送编号和原参数，直到关联到已保存活动', () => {
   const saved = storage();

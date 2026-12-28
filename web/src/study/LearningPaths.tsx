@@ -1,3 +1,4 @@
+import { browserStore } from '../browserSession.ts';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { editionUrl, message, post, request, unitViewUrl } from '../api/client';
 import type { Citation, Material } from '../api/client';
@@ -328,7 +329,7 @@ export function LearningPaths({
         return;
       }
       if (item.reason === 'review') {
-        sessionStorage.removeItem('studyroute.quiz.open.' + endpoint);
+        browserStore.tab.removeItem('studyroute.quiz.open.' + endpoint);
         onStudy(link, 'practice');
         return;
       }

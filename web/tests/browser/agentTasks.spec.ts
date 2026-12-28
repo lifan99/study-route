@@ -109,7 +109,7 @@ async function scenario(page: Page, tasks: Task[] = [proposal], session = 's') {
 }
 
 test('queue survives reload · 31 条消息时从会话队列恢复等待卡，仍可输入', async ({page}) => {
-  await scenario(page);
+  const api = await scenario(page);
   await page.goto(chat);
   await expect(page.getByText('消息 m29')).toBeVisible();
   await page.reload();
@@ -117,6 +117,18 @@ test('queue survives reload · 31 条消息时从会话队列恢复等待卡，�
   await expect(page.getByText('等待确认', {exact:true})).toBeVisible();
   await expect(button(page,'确认覆盖这一版')).toBeEnabled();
   await expect(page.getByRole('textbox', {name:'消息',exact:true})).toBeEnabled();
+  const jump = page.getByRole('button', {name:/有文件变更待确认.*查看变更/});
+  await expect(jump).toBeInViewport({ratio:1});
+  await composer(page).fill('下一条问题');
+  await jump.click();
+  const heading = page.locator('.task-row .tool-card > legend');
+  await expect(heading).toBeFocused();
+  await expect(heading).toBeInViewport({ratio:1});
+  await expect(page.getByText('复习清单.md', {exact:true})).toBeInViewport({ratio:1});
+  await expect(button(page,'确认覆盖这一版')).not.toBeFocused();
+  await expect(composer(page)).toHaveValue('下一条问题');
+  expect(api.posts).toEqual([]);
+  expect(api.writes).toEqual([]);
 });
 
 test('另一标签页取消，重连时移除历史卡和不可打开的文件', async ({page}) => {
@@ -130,6 +142,7 @@ test('另一标签页取消，重连时移除历史卡和不可打开的文件',
     results:[{...hidden, effect_id:'a', file_id:'private'}, {...hidden, effect_id:'b'}]}];
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await expect(page.getByText('已取消', {exact:true})).toBeVisible();
+  await expect(page.locator('.task-jump')).toHaveCount(0);
   await expect(button(page,'确认覆盖这一版')).toHaveCount(0);
   await expect(page.getByText(/受限.md|复习清单.md/)).toHaveCount(0);
   await expect(page.getByText(/文件操作已生效/)).toHaveCount(2);
@@ -1771,6 +1784,7 @@ test('R4 关闭选库遇到冲突时不放行发送，用户可按新版本确�
   await mode.selectOption('none');
   await save.click();
   await expect(page.locator('.chat-library-panel [role=alert]')).toContainText('确认是否仍要关闭');
+  await expect(button(page,'会话资料库')).toContainText('待核对');
   await expect(mode).toHaveValue('none');
   await expect(send).toBeDisabled();
   await page.keyboard.press('Escape');
@@ -1908,7 +1922,8 @@ test('F01 另一标签页更新选库后当前页先核对再发送所选范围'
   }, {key:'studyroute.chat-library.changed', value:JSON.stringify({
     endpoint:'/api/projects/p/chat-library-selection/s', at:Date.now(), nonce:1,
   })});
-  await expect(trigger).toContainText(/·\s*1/);
+  await expect(trigger).toContainText('合成受限库');
+  await expect(trigger).toContainText('指定');
   await expect(send).toBeEnabled();
   await trigger.click();
   await expect(page.getByLabel('选库方式')).toHaveValue('selected');
@@ -2655,4 +2670,88 @@ test('需要重新授权时不必先展开任务详情，但显示选项不等�
   await review.click();
   await expect(row.getByRole('button',{name:'继续任务',exact:true})).toHaveCount(0);
   expect(api.commands).toEqual([]);
+});
+
+// The trusted entry point sets a page tag. Only the server knows the current login.
+async function privateChat(page: Page) {
+  const api = await scenario(page);
+  const login = {tag:'session-a'};
+  await page.route(url => url.pathname === '/', async route => {
+    const response = await route.fetch();
+    const meta = '<meta name="study-route-session" content="' + login.tag + '">';
+    await route.fulfill({response, body:(await response.text()).replace('<head>', '<head>' + meta)});
+  });
+  await page.route('/_space/session', route =>
+    route.request().headers()['x-study-session'] === login.tag
+      ? route.fulfill({status:204})
+      : route.fulfill({status:401, headers:{'X-Study-Session':'stale'}}));
+  return {api, login};
+}
+
+test('私人空间不导入或改写个人版记录，同名会话切换后不复用草稿及待补交请求', async ({page}) => {
+  const {api, login} = await privateChat(page);
+  await page.addInitScript(() => {
+    if (!sessionStorage.length) {
+      sessionStorage.setItem('studyroute.chat.draft.["p","s"]', '个人版的草稿');
+      localStorage.setItem('zhibu.draft.p', '旧版练习');
+    }
+  });
+  await page.goto(chat);
+  await expect(composer(page)).toBeEnabled();
+  expect.soft(await composer(page).inputValue()).toBe('');
+  await composer(page).fill('甲的待补交请求');
+  await button(page,'发送新任务').click();
+  await expect(button(page,'按原编号补交')).toBeVisible();
+  await composer(page).fill('甲的下一条草稿');
+  await openComposerOptions(page);
+  await page.getByLabel('学习主题').fill('甲的学习主题');
+  await button(page,'关闭本轮选项').click();
+  await page.getByRole('link',{name:'引导学习',exact:true}).click();
+  await expect(page.getByText(/甲的学习主题/)).toBeVisible();
+  expect.soft(page.url()).not.toContain('topic=');
+  await page.goBack();
+  await expect(composer(page)).toHaveValue('甲的下一条草稿');
+  await expect(button(page,'按原编号补交')).toBeVisible();
+  expect.soft(await page.evaluate(() => [{...sessionStorage}, {...localStorage}])).toEqual([
+    {'studyroute.chat.draft.["p","s"]':'个人版的草稿'}, {'zhibu.draft.p':'旧版练习'},
+  ]);
+
+  login.tag = 'session-b';
+  api.tasks = [];
+  await page.reload();
+  await expect(composer(page)).toBeEnabled();
+  expect.soft(await composer(page).inputValue()).toBe('');
+  await expect.soft(button(page,'按原编号补交')).toHaveCount(0);
+  await expect(button(page,'确认覆盖这一版')).toHaveCount(0);
+  expect(api.posts).toHaveLength(1);
+});
+
+test('旧页审批使用打开时的会话标签，服务端判定登录失效后销毁旧内容', async ({page}) => {
+  await privateChat(page);
+  await page.goto(chat);
+  await composer(page).fill('甲的私人输入');
+  await page.route('**/tool-response', route =>
+    route.fulfill({status:409, headers:{'X-Study-Session':'stale'}}));
+  const sent = page.waitForRequest('**/tool-response');
+  await page.locator('meta[name="study-route-session"]').evaluate(el => el.setAttribute('content', 'session-b'));
+  await button(page,'确认覆盖这一版').click();
+  const request = await sent;
+  expect.soft(request.headers()['x-study-session']).toBe('session-a');
+  expect(request.postDataJSON()).toMatchObject({choice:'approve', wait_id:'old-card', expected_revision:37});
+  await expect(page.locator('#chat-composer')).toHaveCount(0);
+  await expect(page.getByText('消息 m29')).toHaveCount(0);
+  await expect(button(page,'确认覆盖这一版')).toHaveCount(0);
+  await expect(page.getByRole('link',{name:'重新进入'})).toBeVisible();
+});
+
+test('旧页进入历史缓存前隐藏，恢复时先重新校验，退出后不显示旧内容', async ({page}) => {
+  const {login} = await privateChat(page);
+  await page.goto(chat);
+  await expect(composer(page)).toBeEnabled();
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true})));
+  expect.soft(await composer(page).isVisible()).toBe(false);
+  login.tag = '';
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true})));
+  await expect(page.locator('#chat-composer')).toHaveCount(0);
+  await expect(page.getByRole('link',{name:'重新进入'})).toBeVisible();
 });

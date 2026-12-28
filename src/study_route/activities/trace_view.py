@@ -14,7 +14,7 @@ from study_route.runtime.service import TurnService
 from study_route.tracing.redact import packet_for
 from study_route.tracing.store import TraceStore, _digest
 
-from . import chat_trace, tool_scope
+from . import chat_trace, course_history, tool_scope
 
 _INVALID = (Failure, KeyError, ValueError, TypeError, IndexError, AttributeError, RecursionError)
 
@@ -92,6 +92,7 @@ def _scope(db, runtime, project, session, turn):
     _require(active == inputs.keys())
     ids = ctx["history_ids"]
     _require(len(ids) == len(ctx["history"]))
+    course_history.check_frozen(db, ctx)
     return row, ctx, inputs, {p["passage_id"]: p for p in passages}
 
 
@@ -153,9 +154,7 @@ def sink_for_turn(
             if state == "attempted":
                 packet = packet_for(data)
                 _require(packet["prompt"] == row["prompt"])
-                history = packet.get("history", [])
-                if history:
-                    _require(history == ctx["history"][-len(history) :])
+                course_history.suffix(ctx, packet)
                 _require(list(tool_scope.packet_refs(db, key.turn_id, packet)) == inputs[key.step])
                 for part in packet["passages"]:
                     _require(passages[part["id"]]["text"].startswith(part["text"]))

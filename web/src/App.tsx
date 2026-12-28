@@ -1,3 +1,4 @@
+import { pageFetch, pilot, privatePage } from './browserSession';
 import { ShowcaseNotice } from './shell/ShowcaseNotice';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
@@ -229,7 +230,10 @@ function NavigationRail({project, projects, route, origin, status, statusFailed,
       {projects.map(p => <a key={p.id} href={projectLink(p.id)}><Icon name="folder" size={18} /><span>{p.title}</span></a>)}
     </nav>}
     <div className="rail-footer">
-      {status ? <div className="rail-models">
+      {pilot ? <div className="rail-models">
+        <strong>{pilot.content === 'offline' ? '本机演练 · 无外发' : '受邀学习空间'}</strong>
+        <span>{pilot.dataset.account}</span>
+      </div> : status ? <div className="rail-models">
         <span className="rail-model-status"><span className={'status-dot ' + (status.chat_model_configured ? 'connected' : '')}
           aria-hidden="true" />聊天模型{modelConfigurationText(status.chat_model_configured)}</span>
         <span className="rail-model-status"><span className={'status-dot ' + (status.model_configured ? 'connected' : '')}
@@ -239,7 +243,12 @@ function NavigationRail({project, projects, route, origin, status, statusFailed,
         <a className="rail-settings" href={settingsHref} aria-current={settingsActive ? 'page' : undefined}>
           <Icon name="settings" size={17} />设置
         </a>
-        <span className="rail-owner">个人工作区</span>
+        {pilot ? <button type="button" className="quiet"
+          onClick={async () => {
+            const result = await pageFetch('/_space/logout', {method:'POST'}).catch(() => undefined);
+            if (result?.ok) window.location.replace('/');
+            else if (!result) window.alert('未能确认退出结果，请刷新页面核对登录状态。');
+          }}>退出登录</button> : <span className="rail-owner">个人工作区</span>}
       </div>
     </div>
   </>;
@@ -277,6 +286,10 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
     ? (chatPosition?.project === project.id && chatPosition.session === session ? chatPosition :
       {project: project.id, session, message: anchor || undefined})
     : route.origin;
+  // Private learning topics stay in this document, out of browser history.
+  const learningOrigin = privatePage && route.origin && chatPosition?.project === route.origin.project
+    && chatPosition.session === route.origin.session
+    ? {...route.origin, topic:chatPosition.topic?.trim()} : route.origin;
   const title = project.title;
   const settingsHref = settingsLink(route);
   const sessions = useChatSessions(project.id, !!readOnly);
@@ -308,7 +321,7 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
       <ShowcaseNotice readOnly={status.shared_demo} />
       {route.view === 'learn' ? (
         <StudyHome key={route.handoff ? route.href : JSON.stringify([project.id, route.pathId])} handoff={route.handoff}
-          path={route.pathId} project={project} modelStatus={status} origin={route.origin} />
+          path={route.pathId} project={project} modelStatus={status} origin={learningOrigin} />
       ) : route.view === 'chat' ? (
         <ChatHome key={project.id} readOnly={readOnly} project={project} session={session}
           anchor={anchor} onPosition={onPosition} sessions={sessions} tab={chatTab}

@@ -119,6 +119,9 @@ test('读完两页事件才允许回答，重载后按卡片修订提交多题�
   expect(api.cursors).toContain(101);
   await expect(page.getByText('选择课程')).toHaveCount(0);
   await page.reload();
+  await expect(page.getByText(/-旧正文/)).toBeVisible();
+  await button(page,'收起差异').click();
+  await expect(page.getByText(/-旧正文/)).toBeHidden();
   await button(page,'查看差异').click();
   await expect(page.getByText(/-旧正文/)).toBeVisible();
   await expect(page.getByText(/笔记\/连接管理-2.md/)).toBeVisible();
@@ -170,10 +173,11 @@ test('撤权无新事件时清空旧内容，等待中仍能停止并从历史�
     clarifications:[{question:'内部课程', answer:'私有教材'}],
   });
   await page.goto(chat);
-  await expect(button(page,'查看差异')).toBeVisible();
+  await expect(button(page,'收起差异')).toBeVisible();
   api.runtime = {phase:'waiting_input', allowed_actions:['cancel'], effects:[savedFile]};
   api.history = {notice:'资料权限已变更'};
-  await expect(button(page,'查看差异')).toHaveCount(0);
+  await expect(button(page,'收起差异')).toHaveCount(0);
+  await expect(page.getByText(/-旧正文/)).toHaveCount(0);
   await expect(page.getByText(/私有教材|旧文件.md/)).toHaveCount(0);
   await expect(page.getByLabel('补充说明')).toHaveCount(0);
   await button(page,'停止本轮').click();
@@ -444,7 +448,7 @@ test('同一消息修订后旧学习链接仍发送原回执，不能跳去新�
   expect(seen).toContain('b'.repeat(64));
 });
 
-test('窄屏长预览先给出目标与三项决定，展开原文后仍须明确点击确认', async ({page},info) => {
+test('窄屏长预览先给出目标和原文，滚动后三项决定可达且仍须明确确认', async ({page},info) => {
   await page.setViewportSize({width:390,height:750});
   const api = await scenario(page,{...confirm,pending:{...confirm.pending!,preview:{
     ...confirm.pending!.preview!,content:('覆盖后的正文。\n').repeat(120),diff:null}}});
@@ -452,14 +456,20 @@ test('窄屏长预览先给出目标与三项决定，展开原文后仍须明�
   const card = page.getByRole('group',{name:'请确认变更'});
   const review = card.locator('details').filter({hasText:'待保存内容'});
   await expect(card.getByText('笔记/连接管理.md',{exact:true})).toBeVisible();
-  await expect(review.locator('pre')).not.toBeVisible();
+  await expect(review.locator('pre')).toBeVisible();
   await card.locator('legend').scrollIntoViewIfNeeded();
+  await review.locator('pre').evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await expect(review.locator('pre')).toContainText('覆盖后的正文。\n'.repeat(120), {useInnerText:false});
   for (const label of ['确认覆盖这一版','另存一份','取消保存']) {
     const b = card.getByRole('button',{name:label,exact:true});
+    await b.scrollIntoViewIfNeeded();
     await expect(b).toBeInViewport();
-    expect(await b.evaluate(el => Boolean(el.compareDocumentPosition(el.closest('fieldset')!.querySelector('details')!) & Node.DOCUMENT_POSITION_FOLLOWING))).toBeTruthy();
+    expect(await b.evaluate(el => Boolean(el.compareDocumentPosition(el.closest('fieldset')!.querySelector('details')!) & Node.DOCUMENT_POSITION_PRECEDING))).toBeTruthy();
+    await b.click({trial:true});
   }
   await page.screenshot({path:info.outputPath('confirm-mobile.png')});
+  await review.locator('summary').click();
+  await expect(review.locator('pre')).toBeHidden();
   await review.locator('summary').click();
   await expect(review.locator('pre')).toContainText('覆盖后的正文');
   expect(api.commands).toEqual([]);

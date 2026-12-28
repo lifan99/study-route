@@ -13,6 +13,7 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from study_route.agent import learning
 from study_route.agent import vision as page_vision
 from study_route.agent.completion import (
     Delivery,
@@ -23,10 +24,13 @@ from study_route.agent.completion import (
     created_file,
     declined_delivery,
     receipt_text,
+    refusal_only,
     reviewed_answer,
+    save_status,
     saved_answer_blocker,
     selected_field,
     single_edit,
+    single_file_refusal,
     standalone_question,
     verify_edit,
 )
@@ -77,6 +81,7 @@ from .chat_support import (
     definition_delta,
     extra_source_note,
     literal_comparison,
+    literal_material_topic,
     matches_evidence,
     names_one_file,
     optional_comment,
@@ -90,6 +95,7 @@ from .chat_support import (
     supplied_notes,
     supported_claims,
     supports_file_omission,
+    teaching_content,
 )
 from .research import Provider
 from .turn_tools import TurnGateway
@@ -124,7 +130,7 @@ _MISSING = "当前可核对的依据不足，无法确认所问内容。可以�
 _UNSUPPORTED = "这份回答的引句或结论未能通过原文核对，暂时无法确认。"
 _ANSWER_INVALID = "回答格式未通过检查，暂不展示结论。"
 _REVIEW_INVALID = "回答未能通过核验，暂不展示结论。"
-_PARTIAL = "其余部分尚未核实。"
+_PARTIAL = "缺少足够的依据，其余部分尚未核实。"
 SAVED_UNVERIFIED = "文件已保存。文件内容和答复是否满足全部要求尚未核实。"
 _UNREAD = "部分文件未能读取，相关内容尚未核实。"
 _WEB_PARTIAL = "其余部分在网页摘要中缺少可核对的依据。"
@@ -197,6 +203,8 @@ class ChatGateway(TurnGateway):
     open_admission: bool = False
     shared_demo: bool = False
     all_model_projects: bool = False
+    # The invited service has no implicit recipient, even for a text-only turn.
+    require_confirmation: bool = False
     private_input_projects: frozenset[str] = frozenset()
     tool_catalog: ToolCatalog | None = field(default=None, repr=False)
 
@@ -378,6 +386,8 @@ class ChatGateway(TurnGateway):
             and req.reasoning_effort not in self.available_reasoning(pid)
         ):
             raise Denied("当前对话模型不支持所选思考档位")
+        if self.require_confirmation and req.recipient_revision is None:
+            raise Denied("请先确认此课程的模型接收方")
         if req.recipient_revision is not None or req.selection:
             status = tool_scope.status(db, pid, self)
             if status["revision"] != req.recipient_revision or not status["enabled"]:
@@ -409,6 +419,7 @@ class ChatGateway(TurnGateway):
         if (
             req.web_requested
             and not req.auto_summary
+            and not chat_context.materials_only(db, pid, req)
             and not chat_context.chat_settings.web_grant(
                 db, route=self.web_route, fetch=self.web_fetch_available
             ).available
@@ -531,6 +542,12 @@ def _gap(text: str = _MISSING) -> Outcome:
         reply={"kind": "limitation", "text": text, "citations": []},
         completion_reason="unverified_evidence" if text == _UNSUPPORTED else "missing_evidence",
     )
+
+
+def missing_evidence(packet: dict) -> Outcome:
+    if learning.empty_material_scope(packet):
+        return _gap("本轮没有可核对的资料。请选择包含原文的资料库，或先添加资料再试。")
+    return _gap()
 
 
 def unread() -> Outcome:
@@ -663,7 +680,8 @@ def _tool_view(
             and not frozen["tool_scope"].get("demo")
             and not frozen.get("source")
         ),
-        may_use_memory=(frozen.get("tool_scope") or {}).get("memories") is not None,
+        may_use_memory=not frozen.get("materials_only")
+        and (frozen.get("tool_scope") or {}).get("memories") is not None,
         may_use_files=bool(
             (frozen.get("tool_scope") or {}).get("files") and not frozen.get("source")
         ),
@@ -1261,10 +1279,14 @@ def _finish(
         if not passages or not any(o.get("passage_count") for o in text_only):
             return _gap(page_vision.UNAVAILABLE)
         packet = packet | {"source_required": True}
-    if any(o.get("interpretation") and o.get("page_ref") for o in observations) and not passages:
+    if (
+        not learning.exclusive(packet)
+        and any(o.get("interpretation") and o.get("page_ref") for o in observations)
+        and not passages
+    ):
         packet = packet | {"source_required": False}
     if packet["source_required"] and not passages:
-        return _gap()
+        return missing_evidence(packet)
     file_evidence = _file_evidence(packet)
     # A failed native summary has no data payload. Preserve its verified
     # status even when the model follows up with an unsupported direct answer.
@@ -1314,6 +1336,12 @@ def _finish(
             return _gap(_WEB_NO_EVIDENCE)
         draft = draft | {"text": "\n".join(retained)}
     if not packet["source_required"]:
+        if (
+            not packet.get("attachments")
+            and not packet.get("external_conversation")
+            and learning.attributes_to_material(draft["text"])
+        ):
+            return source_gap("missing")
         # A default library makes tools available even in ordinary conversation.
         # Only actual directory or page observations can imply an uncited lookup.
         if any(
@@ -1352,6 +1380,10 @@ def _finish(
                 db, execution.pid, execution.tid, execution.ports.model.route_id
             )
             proposed = draft["citations"]
+            if learning.exclusive(packet) and (
+                not proposed or any("passage_id" not in ref for ref in proposed)
+            ):
+                return source_gap("missing")
             if not proposed:
                 if (
                     answer_policy == "review_citations"
@@ -1575,13 +1607,21 @@ def _finish(
         )
 
     supported = supported_claims(review, len(claims), len(citations))
-    supported = {
-        i: refs
-        for i, refs in supported.items()
-        if matches_evidence(claims[i], {levels[n] for n in refs})
-        and (not join_citations or postfix_supported(claims[i], refs))
-    }
     originals = {p["id"]: p["text"] for p in passages}
+    literal_topics = set()
+    for i, refs in list(supported.items()):
+        if join_citations and not postfix_supported(claims[i], refs):
+            del supported[i]
+        elif not matches_evidence(claims[i], {levels[n] for n in refs}):
+            if (
+                material_required
+                and not (public_hits or file_evidence or _FILE_REPORT.search(claims[i]))
+                and len(refs) == 1
+                and literal_material_topic(claims[i], citations[refs[0]], originals)
+            ):
+                literal_topics.add(i)
+            else:
+                del supported[i]
     scoped = {
         item.claim
         for item in review.checks
@@ -1823,6 +1863,22 @@ def _finish(
             if evidence.verified_pair:
                 verified_pair = evidence.verified_pair
             field_answered |= evidence.answered
+    teaching = teaching_content(
+        review,
+        claims,
+        supported,
+        packet.get("delivery", {}),
+        citations,
+        operation_claims={i for i, claim in enumerate(claims) if _FILE_REPORT.search(claim)},
+    )
+    supported = teaching.visible
+    labels = teaching.labels | {i: "资料原文" for i in literal_topics if i in supported}
+    if labels:
+        for i, label in labels.items():
+            if labels.get(i - 1) != label and not claims[i].startswith(label):
+                claims[i] = f"【{label}】{claims[i]}"
+        text = "\n".join(claims)
+        verified_pair = None
     if not supported:
         # A scoped claim can fail without invalidating the exact quotation
         # attached to the published file. Do not override an incomplete review.
@@ -1929,6 +1985,9 @@ def _finish(
         ):
             limitation = notice
             review_gap = True
+    if packet.get("delivery", {}).get("examples") == "requested" and not teaching.has_example:
+        review_gap = True
+        limitation = "你要求的自拟例子还没能提供。"
     if review_gap:
         execution.record_issue(review_step, "verdict", "partial", used_repair)
     if removed:
@@ -2009,7 +2068,13 @@ class NativeWindow:
         """Report a proven creation even when the model named the wrong operation."""
         if self.verify and self.snapshot.get("required_effects"):
             effect = applied_file(self.snapshot, self.facts)
-            if effect and effect["operation"] == "create":
+            if effect and (
+                effect["operation"] == "create"
+                or (
+                    effect["operation"] == "overwrite"
+                    and self.snapshot["required_effects"][0]["operation"] == "create"
+                )
+            ):
                 return effect["target"]
         return None
 
@@ -2090,23 +2155,69 @@ def _file_report(clause: str, confirmed: tuple[str, ...]) -> bool:
     return bool(status and any(status[1] in (path, path.rsplit(".", 1)[0]) for path in confirmed))
 
 
-def _content_only(draft, target, *, declined=False, confirmed=()):
+# Direct status reports only. A lesson can legitimately discuss "saved" or
+# quote a success message, including how to save a file.
+_SAVE_ASSERTION = re.compile(
+    r"^(?:(?:我|本次|系统)?已(?:经)?(?:帮你|为你)?(?:把|将)?[^，。！？；\n]{0,22}?"
+    r"(?:另存|保存|写入|覆盖|(?:生成|创建)了?(?:文件|文档|副本|《))(?!的)"
+    r"|(?:文件|文档|记录|笔记|提纲|副本|《[^》]+》)已(?:经)?(?:另存|保存|写入|创建)(?!的)"
+    r"|(?:另存|保存|写入|覆盖)(?:成功|完成)(?!的)"
+    r"|(?:I(?: have|['’]ve)? |(?:the |your )?(?:file|document|copy|outline) "
+    r"(?:has been |was |is )?)(?:saved|written|overwritten)\b)",
+    re.I,
+)
+
+
+# An introductory acknowledgement left alone is not a teaching claim.
+_REPORT_LEAD = re.compile(
+    r"(?:好[的啊]?|没问题|当然|顺便(?:说一下)?|另外|(?:除)?此[之以]?外|ok(?:ay)?|sure|done|also)[，,；;]?",
+    re.I,
+)
+
+
+def _without_reports(claim: str, confirmed: tuple[str, ...] | None) -> str:
+    # Keep adjacent teaching clauses. In ordinary chat only remove positive
+    # assertions. After a refusal or a batch, the host owns all status reports.
+    parts = []
+    for clause in re.finditer(r"[^，,；;]*[，,；;]+|[^，,；;]+$", learning.mask_quotes(claim)):
+        words = clause[0].lstrip(" \t-*#_")
+        if confirmed is None:
+            report = _SAVE_ASSERTION.match(words)
+        else:
+            report = _file_report(words, confirmed)
+        if not report:
+            parts.append(claim[clause.start() : clause.end()])
+        elif parts and _REPORT_LEAD.fullmatch(parts[-1].strip()):
+            parts.pop()
+    body = "".join(parts).strip()
+    if body != claim and body.endswith(("，", ",", "；", ";")):
+        body = body[:-1] + "。"
+    return body
+
+
+def _content_only(draft, target, *, declined=False, confirmed=(), status=None):
     """Let the verified receipt speak for the operation, preserving independent content."""
-    if not (target or declined or confirmed) or draft.get("kind") != "answer":
+    if draft.get("kind") != "answer":
         return draft
     text = draft["text"]
+    copy_target = status.copy_target if status else None
+    if copy_target or not (target or declined or confirmed):
+        claims = answer_claims(text, join_items=True)
+        retained = [body for claim in claims if (body := _without_reports(claim, None))]
+        if retained == claims:
+            # The copy name is a new outcome. Supply it even when the model
+            # omitted the operation entirely. Cited answers get it after review.
+            if copy_target and not target and copy_target not in text:
+                return draft | {"text": status.text + "\n" + text}
+            return draft
+        if status and not target:
+            retained.insert(0, status.text)
+        return draft | {"text": "\n".join(retained)} if retained else {"kind": "insufficient"}
     if confirmed and _confirmed_summary(text, len(confirmed)):
         return draft
     if declined or confirmed:
         claims = answer_claims(text, join_items=True)
-        retained = []
-        for claim in claims:
-            clauses = re.split(r"(?<=[，,；;])", claim)
-            body = "".join(c for c in clauses if not _file_report(c, confirmed)).strip()
-            if body.endswith(("，", ",", "；", ";")):
-                body = body[:-1] + "。"
-            if body:
-                retained.append(body)
+        retained = [body for claim in claims if (body := _without_reports(claim, confirmed))]
         if retained == claims:
             return draft
         if confirmed:
@@ -2368,7 +2479,7 @@ class NativeHost:
         *,
         resolve_files=False,
     ):
-        from study_route.agent.completion import review_input
+        from study_route.agent.completion import operation_states, review_input
 
         from . import task_inputs
 
@@ -2453,7 +2564,17 @@ class NativeHost:
                 if fact.kind == "goal" and fact.complete and entry.revision == snapshot["revision"]
                 for item in entry.bound.arguments["items"]
             ]
-            return review_input(snapshot, facts, declarations=declarations)
+            view = review_input(snapshot, facts, declarations=declarations)
+            # Preserve the exact input digest for older suspended answer reviews.
+            if view is not None and "materials_only" in self.frozen:
+                view["delivery"] = learning.delivery_view(
+                    current=view["current"],
+                    required=required,
+                    strict=self.frozen["materials_only"],
+                    selected_passage=bool(self.frozen["source"]),
+                    operations=operation_states(snapshot, facts),
+                )
+            return view
 
         original = review(tuple(r.fact for r in results))
         if original is None:
@@ -2476,7 +2597,7 @@ class NativeHost:
             packet["previous_quotes"] = [
                 q for q in quotes if q["quote"] in texts.get(q["passage_id"], "")
             ]
-        fitted, facts = tool_steps.fit_facts(packet, results)
+        fitted, facts = tool_steps.fit_facts(packet, results, frozen=self.frozen)
         fitted.update(review(facts))
         if len(encode_context(fitted)) > MAX_CONTEXT_CHARS:
             raise Failure("model_input_budget_exhausted")
@@ -2867,18 +2988,37 @@ class NativeHost:
             return None
         return self.finish(window, draft, step)
 
-    def finish(self, window, draft, step, *, unread=False):
+    def finish(self, window, draft, step, *, unread=False, unsaved=None):
         saved = window.saved_target
+        # A user's approval proves the action even if the original wording
+        # could not be parsed. It does not close other pending work or change
+        # the planning tool set.
+        if window.verify and not window.snapshot.get("required_effects"):
+            if effect := applied_file(window.snapshot, window.facts):
+                saved = effect["target"]
         refusal = declined_delivery(window.snapshot, window.facts)
         # The host settles only the write status. Independent prose and cited
         # answers still go through the normal publication checks.
         confirmed = (
             () if window.verify or refusal else confirmed_files(window.snapshot, window.facts)
         )
-        body = _content_only(draft, saved, declined=bool(refusal), confirmed=confirmed)
-        if refusal and body["kind"] == "insufficient":
+        status = (
+            save_status(window.snapshot, window.facts)
+            if not refusal and (saved or not window.verify)
+            else None
+        )
+        body = _content_only(
+            draft, saved, declined=bool(refusal), confirmed=confirmed, status=status
+        )
+        if body["kind"] == "insufficient" and (gap := refusal or unsaved):
+            # Removing the model's false receipt can leave no prose to review.
+            # Preserve the independently established operation outcome.
+            if refusal:
+                gap = refusal_only(window.snapshot, refusal, window.packet.get("delivery", {}))
             return replace(
-                delivery_outcome(refusal), answer_step=step, declined=window.snapshot["declined"]
+                delivery_outcome(gap),
+                answer_step=step,
+                declined=window.snapshot["declined"] if refusal else None,
             )
         try:
             outcome = _finish(
@@ -2890,22 +3030,33 @@ class NativeHost:
                 draft=body,
                 parent=step,
                 goal=window.snapshot,
-                receipt=Delivery("文件已保存。") if saved else refusal,
+                receipt=Delivery(status.text) if saved and status else refusal or unsaved,
                 unread=unread,
                 prior=window.host.prior,
-            )
-            if saved and outcome.reply and not outcome.reply.get("citations"):
-                # A failed review can still report the independently verified write.
-                outcome = replace(outcome, reply=outcome.reply | {"text": SAVED_UNVERIFIED})
-            # Recheck declined originals inside the final publication transaction.
-            return replace(
-                outcome, answer_step=step, declined=window.snapshot.get("declined") or None
             )
         except Failure as exc:
             if exc.reason == "uncited_answer":
                 self.execution.record_issue(step, "source", "outside_window")
-                return _gap(_UNSUPPORTED)
-            raise
+                outcome = _gap(_UNSUPPORTED)
+            elif (
+                exc.reason == "budget_exhausted"
+                and refusal
+                and single_file_refusal(window.snapshot)
+            ):
+                # The review or its optional correction did not fit. Never
+                # retry or publish the draft to compensate for the missing check.
+                self.execution.require_settled()
+                outcome = unverified("verify")
+            else:
+                raise
+        # A failed review does not erase an independently verified decision.
+        if saved and outcome.reply and not outcome.reply.get("citations"):
+            outcome = replace(outcome, reply=outcome.reply | {"text": SAVED_UNVERIFIED})
+        elif refusal and outcome.reply and outcome.reply.get("kind") == "limitation":
+            # Only host-owned text, never promote rejected model prose.
+            outcome = delivery_outcome(Delivery(refusal.text + "\n" + _UNSUPPORTED, "partial"))
+        # Recheck declined originals inside the final publication transaction.
+        return replace(outcome, answer_step=step, declined=window.snapshot.get("declined") or None)
 
     def retire(self, results, receipt):
         self.frozen = self.frozen | {"history": [], "previous_quotes": []}

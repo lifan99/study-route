@@ -1,3 +1,4 @@
+import { pageFetch } from '../browserSession.ts';
 import type { components } from './generated';
 
 type Schemas = components['schemas'];
@@ -77,7 +78,7 @@ export async function request<T>(url: string, options?: RequestInit): Promise<T>
 
 export async function checkedResponse(url: string, options?: RequestInit) {
   let response: Response;
-  try { response = await fetch(url, options); }
+  try { response = await pageFetch(url, options); }
   catch { throw new Error('连接中断。请确认 StudyRoute 正在运行后重试。'); }
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));

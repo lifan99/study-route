@@ -59,7 +59,7 @@ def _digest(value: str) -> str:
 
 def bind_project(db, pid, gateway):
     """A project must have its own grant before displaying or using private defaults."""
-    if gateway.shared_demo or gateway.dispatch_blocker(pid, {}):
+    if gateway.shared_demo or gateway.dispatch_blocker(pid, {}) or gateway.require_confirmation:
         return
     current = _digest(gateway.model.route_id)
     # A new project can inherit personal memory, even when it has no history.
@@ -413,6 +413,8 @@ def check_origin(db, scope, tid, refs, trail):
 
 def packet_refs(db, tid, packet):
     """Called after packet fitting. Source contents, credentials and paths stay out of the ledger."""
+    from . import course_history
+
     # The gateway already revalidated this context under the same write lock.
     ctx = json.loads(
         db.execute("SELECT context FROM runtime_chat_context WHERE turn_id=?", (tid,)).fetchone()[0]
@@ -432,14 +434,19 @@ def packet_refs(db, tid, packet):
         refs.update("attachment:" + aid for aid in ctx["attachment_ids"])
     if packet.get("external_conversation"):
         refs.add("import:" + ctx["import_id"])
+    if packet.get("history") or packet.get("previous_quotes"):
+        course_history.suffix(ctx, packet)
     if count := len(packet.get("history", ())):
         from . import task_inputs
 
+        records = course_history.check_frozen(db, ctx)
         previous_ids = ctx["history_ids"][-count:]
         if len(previous_ids) != count:
             raise Failure("scope_changed")
         for previous, pair in zip(previous_ids, packet["history"], strict=True):
             refs.add("history:" + previous)
+            if records:
+                refs.add(records[previous])
             task_inputs.require_current(db, previous)
             prior_refs = recorded_refs(db, previous)
             if task and (

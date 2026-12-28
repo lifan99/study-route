@@ -187,24 +187,58 @@ def _effect_links(goal, facts):
     return tuple(pending), matched
 
 
+def operation_states(goal: dict, facts: tuple[ToolFact, ...]) -> list[dict]:
+    """Project the same proof used for completion, without private targets or receipt IDs."""
+    requests = goal.get("required_effects", ())
+    if not requests:
+        return []
+    current = goal["current"]
+    links = _effect_links(goal, facts)
+    status = {}
+    if links is not None:
+        status = {id(request): "applied" if receipt else "pending" for request, receipt in links[1]}
+    offsets = {}
+    states = []
+    for request in requests:
+        quote = request["quote"]
+        start = current.find(quote, offsets.get(quote, 0))
+        # Some earlier obligations are normalized or expanded from a list.
+        # A missing verbatim match must not manufacture a span.
+        item = dict(
+            area=request["area"],
+            operation=request["operation"],
+            status=status.get(id(request), "declined" if links is not None else "unverified"),
+        )
+        if start >= 0:
+            offsets[quote] = start + len(quote)
+            item["span"] = [start, offsets[quote]]
+        states.append(item)
+    return states
+
+
 def pending_effects(goal, facts) -> tuple[dict, ...] | None:
     """Unattempted requests only. None means an operation could not be reconciled."""
     links = _effect_links(goal, facts)
     if links is None:
         return None
     pending, matched = links
+    return pending if _declared_actions_match(goal, matched) else None
+
+
+def _declared_actions_match(goal, pairs) -> bool:
+    matched = list(pairs)
     for item in goal.get("items", ()):
         if item["kind"] != "effect":
             continue
         pair = next(((r, e) for r, e in matched if _declares_action(item, r, e)), None)
         if pair is None:
-            return None
+            return False
         matched.remove(pair)
-    return pending
+    return True
 
 
-def applied_file(goal: dict, facts: tuple[ToolFact, ...]) -> dict | None:
-    """Single live file receipt for this revision, independent of semantic completion."""
+def _applied_effect(goal: dict, facts: tuple[ToolFact, ...]) -> dict | None:
+    """One live operation for this revision, even without a parsed imperative."""
     if (
         not _available(goal)
         or goal.get("needs_input")
@@ -215,20 +249,47 @@ def applied_file(goal: dict, facts: tuple[ToolFact, ...]) -> dict | None:
     ):
         return None
     effect = goal["effects"][0]
-    if (
-        effect["revision"] != goal["revision"]
-        or effect["area"] != "file"
-        or effect["operation"] not in ("create", "append", "overwrite")
-        or (
-            goal.get("required_effects")
-            and goal["required_effects"][0]["candidates"] != [effect["effect_id"]]
-        )
+    if effect["revision"] != goal["revision"] or (
+        goal.get("required_effects")
+        and goal["required_effects"][0]["candidates"] != [effect["effect_id"]]
     ):
         return None
     links = _effect_links(goal, facts)
     if links is None or links[0]:
         return None
     return effect
+
+
+def applied_file(goal: dict, facts: tuple[ToolFact, ...]) -> dict | None:
+    """Single live file receipt for this revision, independent of semantic completion."""
+    effect = _applied_effect(goal, facts)
+    if (
+        effect
+        and effect["area"] == "file"
+        and effect["operation"] in ("create", "append", "overwrite")
+    ):
+        return effect
+    return None
+
+
+@dataclass(frozen=True, repr=False)
+class SaveStatus:
+    text: str
+    copy_target: str | None = None
+
+
+def save_status(goal: dict, facts: tuple[ToolFact, ...]) -> SaveStatus | None:
+    """Use the approved copy name or a neutral receipt, never a model's label."""
+    effect = _applied_effect(goal, facts)
+    if not effect or effect["operation"] not in ("create", "append", "overwrite"):
+        return None
+    if effect["area"] == "file":
+        if effect.get("saved_as"):
+            return SaveStatus(f"已另存为{effect['target']}。", copy_target=effect["target"])
+        return SaveStatus("文件已保存。")
+    if effect["area"] in ("workspace_memory", "personal_memory"):
+        return SaveStatus("偏好已保存。")
+    return None
 
 
 def created_file(goal: dict, facts: tuple[ToolFact, ...]) -> str | None:
@@ -425,6 +486,29 @@ def confirmed_files(goal, facts) -> tuple[str, ...]:
     return tuple(e["target"] for e in effects)
 
 
+def unattempted_save(goal, facts) -> str | None:
+    """Only the absence of *all* write slots across the task proves no attempt."""
+    if (
+        not _available(goal)
+        or goal.get("write_attempted") is not False
+        or goal.get("needs_input")
+        or goal.get("effects")
+        or goal.get("declined") != {}
+        or len(goal.get("required_effects", ())) != 1
+        or any(f.kind in {"wait", "effect"} for f in facts)
+    ):
+        return None
+    (request,) = goal["required_effects"]
+    if (
+        request["area"] == "file"
+        and request["operation"] == "create"
+        and pending_effects(goal, facts) == (request,)
+        and matches_action(goal["current"], request, request["quote"])
+    ):
+        return request["quote"]
+    return None
+
+
 def file_gap(goal, facts, *, invalid_draft: bool) -> Delivery | None:
     """Report reconciled writes only. Unknown and refused operations are not failures."""
     if not goal.get("original_allowed") or goal.get("declined") != {}:
@@ -451,6 +535,12 @@ def file_gap(goal, facts, *, invalid_draft: bool) -> Delivery | None:
 _CANCELED_SAVE = Delivery("按你的选择取消了保存，原件未变。")
 
 
+def _canceled_save(goal: dict) -> Delivery:
+    if goal.get("declined_creation"):
+        return Delivery("按你的选择取消了保存。")
+    return _CANCELED_SAVE
+
+
 def literal_refusal(goal, facts) -> Delivery | None:
     """A verified rejection settles the sole requested edit, even after reading the file."""
     if (
@@ -459,21 +549,49 @@ def literal_refusal(goal, facts) -> Delivery | None:
         or goal["effects"]
         or goal.get("needs_input")
         or any(f.kind == "wait" for f in facts)
-        or not _literal_request(goal)
+        or not _literal_request(goal, include_field=True)
     ):
         return None
+    # A declined single field, like a literal edit, needs no further proposal.
     # The runtime revalidated the original version. Only the matching decision
     # and its live tool fact can close this request, never a denied retry.
     links = _effect_links(goal, facts)
-    return _CANCELED_SAVE if links and not links[0] else None
+    return _canceled_save(goal) if links and not links[0] else None
+
+
+def single_file_refusal(goal: dict) -> bool:
+    """Limit independent delivery to one decision. Only declined_delivery proves it."""
+    return (
+        len(goal.get("declined") or ()) == 1
+        and not goal["effects"]
+        and len(goal["required_effects"]) <= 1
+        and sum(item["kind"] == "effect" for item in goal.get("items", ())) <= 1
+    )
 
 
 def declined_delivery(goal, facts) -> Delivery | None:
     """A verified refusal closes the proposal, but cannot count as a saved file."""
-    if not goal.get("declined") or not _available(goal):
+    if (
+        not goal.get("declined")
+        or not _available(goal)
+        or goal.get("needs_input")
+        or any(f.kind == "wait" for f in facts)
+    ):
         return None
     requests = goal["required_effects"]
-    if not requests or pending_effects(goal, facts) != ():
+    links = _effect_links(goal, facts)
+    if links is None or links[0]:
+        return None
+    # No open requests. Only here may a declaration name an operation
+    # closed by refusal. It still cannot match a receipt in pending_effects.
+    matched = links[1]
+    closed = [(r, None) for r in requests if not any(r is m for m, _ in matched)]
+    accounted = _declared_actions_match(goal, matched + closed)
+    if not requests or not accounted:
+        # The live decision proves the single refusal independently of how the
+        # model described the task. An unmatched declaration stays incomplete.
+        if single_file_refusal(goal):
+            return Delivery("已按你的选择取消这次文件操作。", None if accounted else "partial")
         return None
     if any(r["area"] != "file" or r["operation"] == "delete" for r in requests):
         return Delivery("未执行你拒绝的操作。", "partial")
@@ -482,14 +600,33 @@ def declined_delivery(goal, facts) -> Delivery | None:
     if (
         saved + canceled != len(requests)
         or "directory" in goal
-        or any(item["kind"] != "effect" for item in goal.get("items", ()))
+        or any(item["kind"] not in ("answer", "effect") for item in goal.get("items", ()))
     ):
         return Delivery("未执行你拒绝的操作，其余要求尚未全部核实。", "partial")
     if saved:
         return Delivery(
             f"已核实保存 {saved} 份文件，另有 {canceled} 份已按你的选择取消保存。", "partial"
         )
-    return _CANCELED_SAVE
+    return _canceled_save(goal)
+
+
+def refusal_only(goal: dict, receipt: Delivery, rules: dict) -> Delivery:
+    """A decision on a file alone cannot account for an independent answer."""
+    requests = goal.get("required_effects", ())
+    if not requests:
+        # We know the decision, but cannot subtract an unbound request
+        # from the user's words to prove that this was the entire task.
+        return Delivery(receipt.text + "\n尚不能确认答复是否完整。", "partial")
+    remainder = goal["current"]
+    for request in requests:
+        remainder = remainder.replace(request["quote"], "", 1)
+    if (
+        rules.get("examples") == "requested"
+        or any(item["kind"] == "answer" for item in goal.get("items", ()))
+        or re.search(r"\w", remainder)
+    ):
+        return Delivery(receipt.text + "\n其余要求的文字答复尚未交付。", "partial")
+    return receipt
 
 
 def standalone_question(goal: dict, draft: dict) -> bool:

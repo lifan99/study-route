@@ -170,7 +170,9 @@ def test_correct_draft_before_approval_and_resume_once(tmp_path):
         assert len(retry["messages"]) == 2
         repair = "再次调用 write_file"
         assert repair in retry["messages"][0]["content"]
-        assert "第一项事实[1]。" in retry["messages"][0]["content"]
+        issues = facts(retry)["tool_feedback"][0]["issues"]
+        assert not issues[0].get("markers") and issues[0]["candidates"]
+        assert issues[1]["markers"] != issues[1]["candidates"]
         assert all(repair not in r["messages"][0]["content"] for r in script.requests[:2])
         (feedback,) = facts(retry)["tool_feedback"]
         assert feedback["status"] == "not_executed" and feedback["reason"] == "invalid_draft"

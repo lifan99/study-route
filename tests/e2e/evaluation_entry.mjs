@@ -144,9 +144,12 @@ try {
       await button(page,"关闭原文预览").click();
     }
     if (cid === "F01") {
-      const download = page.waitForEvent("download");
-      await task.getByRole("link",{name:"下载",exact:true}).click();
-      result.download = (await readFile(await (await download).path())).toString("hex");
+      const files = article.getByRole("region", {name:"已保存文件"});
+      const [download] = await Promise.all([
+        page.waitForEvent("download"),
+        files.getByRole("link",{name:"下载",exact:true}).click(),
+      ]);
+      result.download = (await readFile(await download.path())).toString("hex");
     }
   }
   assert.equal(sends,1);

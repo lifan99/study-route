@@ -1,3 +1,4 @@
+import { browserStore } from '../browserSession.ts';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, message, post, projectUrl, request } from '../api/client';
 import type { components } from '../api/generated';
@@ -79,6 +80,7 @@ type Job = {
   material_ids: string[];
   editions: Record<string, string>;
   parent_run_id: string | null;
+  materials_only?: boolean;
   import_id?: string | null;
   source: components['schemas']['Pointer'] | null;
   error?: string;
@@ -420,6 +422,7 @@ export function ActivityDesk({
     [jobs, setJobs] = useState<Job[]>([]),
     [job, setJob] = useState<Job | null>(null);
   const [followup, setFollowup] = useState('');
+  const [questionForFollowup, setQuestionForFollowup] = useState<string | null>(null);
   const [memory, setMemory] = useState(true);
   const [followupMemory, setFollowupMemory] = useState(true);
   const [regenerateMemory, setRegenerateMemory] = useState(true);
@@ -431,12 +434,12 @@ export function ActivityDesk({
   const reasoningEfforts = chat?.reasoning_efforts ?? [];
   function sessionReasoning(sessionId: string) {
     const key = reasoningKey(projectId, sessionId);
-    return supportedReasoning(reasoningEfforts, reasoning[key] ?? localStorage.getItem(key));
+    return supportedReasoning(reasoningEfforts, reasoning[key] ?? browserStore.local.getItem(key));
   }
   function rememberReasoning(sessionId: string, choice: ReasoningChoice) {
     const key = reasoningKey(projectId, sessionId);
-    if (choice === 'auto') localStorage.removeItem(key);
-    else localStorage.setItem(key, choice);
+    if (choice === 'auto') browserStore.local.removeItem(key);
+    else browserStore.local.setItem(key, choice);
     setReasoning(previous => ({ ...previous, [key]: choice }));
   }
   const [kind, setKind] = useState('chat'),
@@ -464,8 +467,8 @@ export function ActivityDesk({
   const ids = kind === 'chat' ? chatIds : activityIds;
   const setIds = kind === 'chat' ? setChatIds : setActivityIds;
   const doing = useRef(false);
-  const [pending, setPending] = useState(() => listChatSubmissions(sessionStorage, projectId));
-  const syncPending = useCallback(() => setPending(listChatSubmissions(sessionStorage, projectId)), [projectId]);
+  const [pending, setPending] = useState(() => listChatSubmissions(browserStore.tab, projectId));
+  const syncPending = useCallback(() => setPending(listChatSubmissions(browserStore.tab, projectId)), [projectId]);
   const {page:progress,events,error:progressError,reconnect}=useRunProgress(endpoint,'activity',job?.id??null);
   const reload = useCallback(async () => {
     const signal = view.current;
@@ -485,6 +488,7 @@ export function ActivityDesk({
       if (selectionRef.current?.id !== id) {
         setJob(null);
         setFollowup('');
+        setQuestionForFollowup(null);
         setFollowupWeb(false);
         setRegenerateWeb(false);
         setFollowupMemory(true);
@@ -526,7 +530,7 @@ export function ActivityDesk({
         endpoint + '/runs/activity/receipts/' + encodeURIComponent(sent.id), {signal},
       );
       if (signal.aborted) return null;
-      const accepted = acceptChatReceipt(sessionStorage, projectId, sent, receipt.run_id);
+      const accepted = acceptChatReceipt(browserStore.tab, projectId, sent, receipt.run_id);
       syncPending();
       return accepted;
     } catch (error) {
@@ -537,7 +541,7 @@ export function ActivityDesk({
 
   const openChat = useCallback(async (sent: ChatSubmission) => {
     if (!sent.runId || !await open(sent.runId)) return false;
-    clearChatSubmission(sessionStorage, projectId, sent);
+    clearChatSubmission(browserStore.tab, projectId, sent);
     syncPending();
     return true;
   }, [open, projectId, syncPending]);
@@ -553,7 +557,7 @@ export function ActivityDesk({
     const list = reload().catch(error => { lookupError(error); return []; });
     async function recover(initial: boolean) {
       const ticket = navigation.current;
-      const found = (await Promise.all(listChatSubmissions(sessionStorage, projectId)
+      const found = (await Promise.all(listChatSubmissions(browserStore.tab, projectId)
         .map(sent => lookupChat(sent, signal).catch(error => { lookupError(error); return null; }))))
         .filter((sent): sent is ChatSubmission => sent !== null);
       if (!active || signal.aborted || navigation.current !== ticket || selectionRef.current) return;
@@ -615,12 +619,12 @@ export function ActivityDesk({
     } catch (error) {
       // Only errors which reject admission outright may drop the receipt. A timeout is ambiguous.
       if (error instanceof ApiError && [400, 403, 422].includes(error.status)) {
-        clearChatSubmission(sessionStorage, projectId, sent);
+        clearChatSubmission(browserStore.tab, projectId, sent);
         if (!signal.aborted) syncPending();
       }
       throw error;
     }
-    const accepted = acceptChatReceipt(sessionStorage, projectId, sent, created.run_id);
+    const accepted = acceptChatReceipt(browserStore.tab, projectId, sent, created.run_id);
     if (!accepted || signal.aborted) return;
     syncPending();
     await reload();
@@ -637,7 +641,9 @@ export function ActivityDesk({
   async function start(original?: Job, nextPrompt?: string) {
     const signal = view.current;
     const localTools = original ? original.tools.filter(tool => tool !== 'web') : ['materials'];
-    const chatTools = (web: boolean) => web && chatWebAvailable ? [...localTools, 'web'] : localTools;
+    const materialsOnly = original?.activity === 'chat' && original.materials_only;
+    const chatTools = (web: boolean) =>
+      web && chatWebAvailable && !materialsOnly ? [...localTools, 'web'] : localTools;
     const spec = original
       ? {
           activity: original.activity,
@@ -679,11 +685,13 @@ export function ActivityDesk({
     if (spec.activity === 'chat') {
       const useMemory = !original ? memory : nextPrompt ? followupMemory : regenerateMemory;
       const input: ActivityDraft = {...body, activity:'chat', web_requested:spec.tools.includes('web'),
-        ...(useMemory ? {} : {memory:false})};
-      const sent = startChatSubmission(sessionStorage, projectId, input, session);
+        ...(materialsOnly ? {materials_only:true, memory:false} : useMemory ? {} : {memory:false}),
+        ...(materialsOnly && nextPrompt && questionForFollowup === original.id
+          ? {include_parent_question:true} : {})};
+      const sent = startChatSubmission(browserStore.tab, projectId, input, session);
       syncPending();
       if (!original) { setExtra([]); setMemory(true); }
-      else if (nextPrompt) { setFollowupWeb(false); setFollowupMemory(true); }
+      else if (nextPrompt) { setFollowupWeb(false); setFollowupMemory(true); setQuestionForFollowup(null); }
       else { setRegenerateWeb(false); setRegenerateMemory(true); }
       await sendChat(sent);
     } else {
@@ -783,7 +791,7 @@ export function ActivityDesk({
         </button>
         {!sent.runId && <>
           <button onClick={() => void run(() => sendChat(sent))}>按原编号补交</button>
-          <button onClick={() => { clearChatSubmission(sessionStorage, projectId, sent); syncPending(); }}>
+          <button onClick={() => { clearChatSubmission(browserStore.tab, projectId, sent); syncPending(); }}>
             不再从这里找回
           </button>
           <p>不再找回不会取消后端可能已经收到的消息，你仍可从已保存活动中查看。</p>
@@ -944,27 +952,44 @@ export function ActivityDesk({
             )}
 
             <button onClick={() => void run(async()=>{reconnect();await open(job.id,selectionRef.current?.revision);})}>刷新进度</button>
-            {job.activity === 'chat' && !job.source && (
+            {job.activity === 'chat' && job.materials_only && (
+              <p className="muted small">重新生成和追问仍仅依据资料，不联网，不使用记忆。</p>
+            )}
+            {job.activity === 'chat' && !job.source && !job.materials_only && (
               <ChatChoice label="重新生成时允许使用记忆" checked={regenerateMemory} onChange={setRegenerateMemory} />
             )}
-            {job.activity === 'chat' && !job.source && chatWebAvailable && (
+            {job.activity === 'chat' && !job.source && !job.materials_only && chatWebAvailable && (
               <ChatChoice label="重新生成时允许网页检索" checked={regenerateWeb} onChange={setRegenerateWeb} />
             )}
             {needsReconciliation && <p>重新生成会发起新请求，可能再次产生用量。</p>}
             <button onClick={() => void run(() => start(job))}>重新生成一份</button>
             {job.activity === 'chat' && job.state === 'completed' && job.session_id && (
               <>
+                {job.materials_only && (
+                  <>
+                    <ChatChoice label="本次附上原问题作为背景" checked={questionForFollowup === job.id}
+                      onChange={checked => setQuestionForFollowup(checked ? job.id : null)} />
+                    <p className="muted small">
+                      {questionForFollowup === job.id
+                        ? <>将附上「{job.prompt}」</>
+                        : '请在追问中写明主题，或选择附上原问题。'}
+                    </p>
+                    {questionForFollowup === job.id && (
+                      <p className="muted small">不带上次的回答和引文，本次会重新查证资料。</p>
+                    )}
+                  </>
+                )}
                 <label>
                   继续追问
                   <input value={followup} onChange={(e) => setFollowup(e.target.value)} />
                 </label>
-                {!job.source && <ChatChoice label="本次追问允许使用记忆" checked={followupMemory} onChange={setFollowupMemory} />}
-                {!job.source && chatWebAvailable && (
+                {!job.source && !job.materials_only && <ChatChoice label="本次追问允许使用记忆" checked={followupMemory} onChange={setFollowupMemory} />}
+                {!job.source && !job.materials_only && chatWebAvailable && (
                   <ChatChoice label="本次追问允许网页检索" checked={followupWeb} onChange={setFollowupWeb} />
                 )}
                 {reasoningEfforts.length > 0 && !job.attachment_ids.length && !job.import_id
                   && !job.tools.includes('web')
-                  && !(chatWebAvailable && followupWeb) && (
+                  && !(chatWebAvailable && followupWeb && !job.materials_only) && (
                   <ChatReasoningChoice label="追问思考档位" options={reasoningEfforts}
                     value={sessionReasoning(job.session_id)}
                     onChange={choice => { if (job.session_id) rememberReasoning(job.session_id, choice); }} />

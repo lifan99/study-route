@@ -56,6 +56,11 @@ class Request(ChatRequestOptions):
 
     @model_validator(mode="after")
     def chat_memory_only(self):
+        if (
+            self.activity != "chat"
+            and {"materials_only", "include_parent_question"} & self.model_fields_set
+        ):
+            raise ValueError("本轮资料限制仅适用于普通聊天")
         if self.auto_summary and (
             self.activity != "chat" or "web" in self.tools or self.web_requested is not None
         ):
@@ -64,6 +69,9 @@ class Request(ChatRequestOptions):
             raise ValueError("只有聊天任务可以设置额度或许可")
         if self.activity != "chat" and "memory" in self.model_fields_set:
             raise ValueError("记忆开关仅适用于普通聊天")
+        self.check_question_grant(self.session_id, self.parent_run_id, self.memory)
+        if self.include_parent_question and "web" in self.tools:
+            raise ValueError("附上原问题时不能联网")
         return self
 
 

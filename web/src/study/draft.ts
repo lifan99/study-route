@@ -1,3 +1,4 @@
+import { browserStore } from '../browserSession.ts';
 import type { Snapshot } from '../api/client';
 import type { components } from '../api/generated';
 
@@ -81,7 +82,7 @@ function isQuestion(value: unknown): value is Question {
 export function loadDraft(projectId: string): Draft {
   try {
     const key = 'studyroute.draft.' + projectId;
-    const value = JSON.parse(sessionStorage.getItem(key) || localStorage.getItem(key) || 'null');
+    const value = JSON.parse(browserStore.tab.getItem(key) || browserStore.local.getItem(key) || 'null');
     if (!value || typeof value.answer !== 'string') return emptyDraft;
     return {
       answer: value.answer,
@@ -128,8 +129,8 @@ export function saveDraft(projectId: string, draft: Draft) {
   const key = 'studyroute.draft.' + projectId,
     data = JSON.stringify(draft);
   // 同一浏览器里的另一个标签页可以推进到下一题，本标签页仍能恢复自己的草稿。
-  sessionStorage.setItem(key, data);
-  localStorage.setItem(key, data);
+  browserStore.tab.setItem(key, data);
+  browserStore.local.setItem(key, data);
 }
 
 export function reconcileDraft(draft: Draft, snapshot: Snapshot): Draft {

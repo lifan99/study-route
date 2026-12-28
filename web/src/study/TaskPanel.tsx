@@ -9,6 +9,7 @@ import { useRunProgress } from './useRunProgress';
 
 type Step = components['schemas']['ProgressStep'];
 export type TaskPanelProps = {
+  guide?: HTMLElement | null;
   items:TaskView[];
   completedTurns:ReadonlyMap<string,CompletedTurn>;
   onCommand:(cmd:TaskCommand)=>Promise<void>;
@@ -44,7 +45,7 @@ function Results({task,project,session}: {task:TaskView; project:string; session
   });
 }
 
-function TaskRow({task, owner, project, session, onCommand, refresh, recipient, pending, forget, unverified, expanded = false}:
+function TaskRow({task, owner, project, session, onCommand, refresh, recipient, pending, forget, unverified, guide, expanded = false}:
   Omit<TaskPanelProps,'items'|'onExpandedChange'|'completedTurns'> & {task:TaskView; owner?:TaskView}) {
   const base = projectUrl(project);
   const run = task.current_turn_id;
@@ -119,7 +120,7 @@ function TaskRow({task, owner, project, session, onCommand, refresh, recipient, 
       </li>)}</ol>
     </details>}
     {task.results.length > 0 && <h4>已有成果</h4>}
-    <ToolProgress base={base} runId={run} ready={!busy}
+    <ToolProgress base={base} runId={run} ready={!busy} guide={guide}
       status={{phase:'waiting_input',allowed_actions:verified ? ['tool-response'] : [],
         pending:verified ? card : null,effects}} refresh={async () => { reconnect(); await refresh(); }} />
     <Results task={task} project={project} session={session} />

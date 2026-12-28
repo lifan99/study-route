@@ -32,8 +32,9 @@ type SaveCheck = {
   written?: string | null;
 };
 
-export function ChatLibrarySelection({project, session, locked, onChange}: {
+export function ChatLibrarySelection({project, session, locked, onChange, materialsOnly, onMaterialsOnly}: {
   project: string; session: string; locked: boolean; onChange: (scope: ChatLibraryScope) => void;
+  materialsOnly: boolean; onMaterialsOnly: (enabled: boolean) => void;
 }) {
   const endpoint = projectUrl(project) + '/chat-library-selection/' + encodeURIComponent(session);
   const [list, setList] = useState<LibraryList | null>(null);
@@ -174,16 +175,18 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
       value.library_ids.every(id => saved.library_ids.includes(id));
   }
   const dirty = !!draft && !!saved && !matchesSaved(draft!);
-  const savedValid = !!saved && validSelection(saved, list);
-  const savedIds = saved?.mode === 'inherit'
-    ? list?.default_library_ids.filter(id => list.libraries.some(library => library.id === id)) ?? []
-    : saved?.mode === 'selected'
-      ? saved.library_ids.filter(id => list?.libraries.some(library => library.id === id))
-      : [];
-  const savedLabel = !saved ? '' : saved.mode === 'none' ? '不用'
-    : saved.mode === 'inherit' ? (savedIds.length ? String(savedIds.length) : '默认')
-      : savedValid ? String(savedIds.length) : '需确认';
-  const active = !!saved && saved.mode !== 'none' && savedValid && savedIds.length > 0;
+  // Use the same effective selection as the sender. The checkboxes can be ahead
+  // of the server until the read following a save has completed.
+  const effective = saved && list ? effectiveSelection(saved, list) : null;
+  const savedValid = !!effective;
+  const status = error ? '待核对' : !saved ? '读取中' : saving ? '核对中' : dirty ? '未保存'
+    : !effective ? '已失效' : saved.mode === 'none' ? '不用'
+      : effective.mode === 'none' ? '默认未选' : '';
+  const names = status || !effective || !list ? []
+    : effective.library_ids.map(id => list.libraries.find(lib => lib.id === id)?.name);
+  const active = names.length > 0;
+  const modeLabel = saved?.mode === 'inherit' ? '默认' : '指定';
+  const summary = status || modeLabel + ' · ' + names.join('、');
   const inherited = list?.libraries.filter(library => list.default_library_ids.includes(library.id)).map(library => library.name);
   const emptySelected = draft?.mode === 'selected' && draft.library_ids.length === 0;
   const canSave = dirty && (emptySelected || validSelection(draft!, list)) && !saving;
@@ -242,19 +245,22 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
 
   return <div className="chat-library-wrap" ref={wrap}>
     <button ref={trigger} type="button" className={'chat-tool chat-library-trigger' +
-      (active ? ' is-active' : '') + (!savedValid ? ' has-warning' : '')}
-      aria-label="会话资料库" aria-expanded={open} aria-controls={panelId}
+      (active ? ' is-active' : '') + (error || dirty || (saved && !savedValid) ? ' has-warning' : '')}
+      aria-label="会话资料库" aria-expanded={open} aria-controls={panelId} title={summary}
+      aria-describedby={panelId + '-current'}
       onClick={() => {
         const next = !open;
         setOpen(next);
         if (next) window.dispatchEvent(new CustomEvent('studyroute:popover', {detail:'library'}));
       }}>
-      <Icon name="library" size={16} /><span>资料库</span>
-      {savedLabel && <span className="chat-tool-suffix">· {savedLabel}</span>}
-      {dirty && <span className="chat-tool-flag">未保存</span>}
-      {!saved && !error && <span className="chat-tool-suffix">…</span>}
-      {error && !list && <span className="chat-tool-suffix">待核对</span>}
+      <Icon name="library" size={16} /><span>{materialsOnly ? '仅资料' : '资料库'}</span>
+      {active ? <>
+        <span className="chat-library-name">{names[0]}</span>
+        {names.length > 1 && <span>另 {names.length - 1} 个</span>}
+        <span className="chat-tool-suffix">{modeLabel}</span>
+      </> : <span>{status}</span>}
     </button>
+    <span className="chat-visually-hidden" id={panelId + '-current'}>{materialsOnly && '本轮仅依据资料，'}{summary}</span>
     {open && <div ref={panel} style={placement.style} id={panelId} className="chat-popover chat-library-panel" role="dialog" aria-label="会话资料库">
       <div className="chat-popover-head">
         <strong>会话资料库</strong>
@@ -264,6 +270,17 @@ export function ChatLibrarySelection({project, session, locked, onChange}: {
       {error && <p className="error" role="alert">{error} <button type="button"
         disabled={saving} onClick={() => void refresh()}>重新读取选库</button></p>}
       {list && draft ? <>
+        <p className="chat-library-hint">选库只限定可用范围，实际引用请看回答下方的来源。</p>
+        <div className="chat-library-constraint">
+          <label className="settings-checkbox">
+            <input type="checkbox" checked={materialsOnly} disabled={locked || saving}
+              onChange={event => onMaterialsOnly(event.target.checked)}
+              aria-describedby={panelId + '-scope'} />本轮仅依据资料
+          </label>
+          <p id={panelId + '-scope'} className="muted small">
+            只按所选资料核对事实。资料不足时会说明，下一条新消息恢复自动。
+          </p>
+        </div>
         <label className="chat-library-mode">选库方式
           <select value={draft.mode} disabled={locked || saving} onChange={event => edit({
             mode: event.target.value as LibrarySelection['mode'], library_ids: [],

@@ -1,3 +1,4 @@
+import { browserStore } from '../browserSession.ts';
 import {currentStudy, StudyReceipt} from './StudyReceipt';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
@@ -32,7 +33,7 @@ export function Workspace(props: WorkspaceProps) {
   const key = 'studyroute.selection.' + props.project.id;
   const [selection, setSelection] = useState<StudySelection | null>(() => {
     try {
-      return JSON.parse(sessionStorage.getItem(key) || 'null');
+      return JSON.parse(browserStore.tab.getItem(key) || 'null');
     } catch {
       return null;
     }
@@ -93,7 +94,7 @@ export function SelectedWorkspace({
   );
   const endpoint = projectUrl(project.id);
   const runKey = 'studyroute.study.run.' + draftKey;
-  const [chosenRun, setChosenRun] = useState<string | null>(() => sessionStorage.getItem(runKey));
+  const [chosenRun, setChosenRun] = useState<string | null>(() => browserStore.tab.getItem(runKey));
   const pendingTurn = snapshot?.turns.find(t => t.submission_id === draft.pending?.submission_id);
   const runId = pendingTurn?.id ?? chosenRun;
   const {page: runPage, events, error: progressError, reconnect} =
@@ -164,7 +165,7 @@ export function SelectedWorkspace({
     setDraftKey(key);
     saveDraft(key, next);
     setDraft(next);
-    setChosenRun(sessionStorage.getItem('studyroute.study.run.' + key));
+    setChosenRun(browserStore.tab.getItem('studyroute.study.run.' + key));
   }, [endpoint, project.id, legacyKey, selection, studySession, view, bound]);
   useEffect(() => {
     alive.current = true;
@@ -223,7 +224,7 @@ export function SelectedWorkspace({
   }, [observedRevision, refresh, view]);
   const completedRevision = runPage?.state === 'completed' ? observedRevision : '';
   useEffect(() => {
-    if (completedRevision) localStorage.setItem('studyroute.revision.' + project.id, completedRevision);
+    if (completedRevision) browserStore.local.setItem('studyroute.revision.' + project.id, completedRevision);
   }, [completedRevision, project.id]);
 
   async function commandRun(action: 'cancel' | 'retry') {
@@ -277,8 +278,8 @@ export function SelectedWorkspace({
     try {
       const page = await post<RunPage>(endpoint + '/runs/study', pending);
       if (!alive.current) return;
-      sessionStorage.setItem(runKey, page.run_id);
-      localStorage.setItem('studyroute.revision.' + project.id, page.run_id);
+      browserStore.tab.setItem(runKey, page.run_id);
+      browserStore.local.setItem('studyroute.revision.' + project.id, page.run_id);
       setChosenRun(page.run_id);
       reconnect();
       await refresh();
@@ -303,8 +304,8 @@ export function SelectedWorkspace({
       card.question_id,
       parent || '',
     ].join('.');
-    const id = sessionStorage.getItem(key) || crypto.randomUUID();
-    sessionStorage.setItem(key, id);
+    const id = browserStore.tab.getItem(key) || crypto.randomUUID();
+    browserStore.tab.setItem(key, id);
     let live = true;
     async function ensureIssue() {
       const existing = await currentStudy(endpoint, {objective_id: card!.objective_id, question_id: card!.question_id,
@@ -353,7 +354,7 @@ export function SelectedWorkspace({
   if (originalRun && view === 'study') return <StudyReceipt endpoint={endpoint} id={originalRun}
     continueLabel="继续学习" onAgain={() => {
       setOriginalRun(null); setChosenRun(null);
-      sessionStorage.removeItem(runKey);
+      browserStore.tab.removeItem(runKey);
       updateDraft(old => ({...old, pending: null, answer: ''}));
     }} />;
   return (

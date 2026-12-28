@@ -18,6 +18,7 @@ class DraftIssue(BaseModel):
         "wrong_source",
         "negation_changed",
         "unsupported_quantity",
+        "incomplete_outline",
     ]
     markers: list[CitationNumber] = Field(default_factory=list, max_length=5)
     candidates: list[CitationNumber] = Field(default_factory=list, max_length=5)

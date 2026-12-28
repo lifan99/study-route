@@ -567,8 +567,8 @@ def test_notice_absence_cannot_join_two_versions_of_one_document(tmp_path, monke
     fit = tool_steps.fit_packet
     mixed = []
 
-    def splice(packet, stage):
-        packet = fit(packet, stage)
+    def splice(packet, stage, *, frozen=None):
+        packet = fit(packet, stage, frozen=frozen)
         if stage == "verify":
             # Keep the real cited first page but substitute a stale, uncited last page.
             packet["passages"][1].update(id=prior["id"], text=prior["text"], version=old.version)

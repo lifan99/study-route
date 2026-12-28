@@ -64,7 +64,7 @@ try {
     assert.equal(response.status(), 200, path);
     return response.json();
   };
-  const {project, library, material, version, prompts} = await get('/fixture');
+  const {project, library, material, version, prompts, lesson, recheck, followup} = await get('/fixture');
   const root = '/api/projects/' + project;
   const runs = root + '/runs/activity';
   const sends = [];
@@ -85,7 +85,7 @@ try {
     await page.getByRole('link', {name:'返回原项目'}).click();
     await expect(message).toBeVisible();
   }
-  async function send(prompt) {
+  async function send(prompt, strict=false) {
     await message.fill(prompt);
     const request = changed(runs);
     await button(page,'发送').click();
@@ -99,7 +99,11 @@ try {
     assert.equal(body.activity, 'chat');
     assert.equal(body.prompt, prompt);
     assert.deepEqual(body.tools, ['materials']);
-    assert.equal(body.web_requested, undefined);
+    assert.equal(body.web_requested, strict ? false : undefined);
+    if (strict) {
+      assert.equal(body.materials_only, true);
+      assert.equal(body.memory, false);
+    }
     assert.equal((await get(runs + '/receipts/' + body.request_id)).run_id, id);
     const article = page.locator('#chat-message-' + id);
     await expect(article).toBeVisible();
@@ -115,8 +119,11 @@ try {
     }, {timeout:12000}).toBe(state);
     return status.chat_runtime;
   }
-  async function download(turn) {
-    const link = turn.task.getByRole('link', {name:'下载', exact:true});
+  async function download(turn, {failed = false} = {}) {
+    // Completed deliveries live under the answer. An interrupted answer
+    // exposes its already committed receipt in the task instead.
+    const area = failed ? turn.task : turn.article.getByRole('region', {name:'已保存文件'});
+    const link = area.getByRole('link', {name:'下载', exact:true});
     const event = page.waitForEvent('download');
     await link.click();
     const file = await event;
@@ -173,7 +180,7 @@ try {
   assert.deepEqual([book.material_id, book.version, book.page], [material, version, 42]);
   assert.deepEqual([site.url, site.kind, site.web_id], [related, 'page', 'page-3']);
   await expect(first.article).toContainText('官网正文建议每个请求使用一个会话。',{timeout:14000});
-  await expect(first.task).toContainText('已保存 · 连接管理.md');
+  await expect(first.article.getByRole('region', {name:'已保存文件'})).toContainText('已保存 · 连接管理.md');
   await expect(first.article).toContainText('已读正文');
   const snapshot = first.article.getByRole('region', {name:'本轮网页来源快照'});
   const fingerprint = snapshot.getByText(site.version, {exact:true});
@@ -239,7 +246,7 @@ try {
   const failedStatus = await wait(failed,'failed');
   assert.equal(failedStatus.effects[0].target, '回执.md');
   await page.reload();
-  assert.equal(await download(failed), '已提交');
+  assert.equal(await download(failed, {failed:true}), '已提交');
 
   await newChat();
   const revoke = await send(prompts[3]);
@@ -279,6 +286,106 @@ try {
   await expect(changedRow.getByRole('link', {name:'下载'})).toHaveCount(0);
   assert.equal(await readFile(join(data, 'workspace-files', project, saved.file_id + '.1'), 'utf8'), text);
 
+  // Exercise the one-turn source choice against an actual course PDF.
+  await newChat();
+  await consent(true);
+  const picker = button(page,'会话资料库');
+  async function selectLesson() {
+    await picker.click();
+    await page.getByLabel('选库方式').selectOption('selected');
+    await page.getByRole('checkbox', {name:'数据库教材'}).uncheck();
+    await page.getByRole('checkbox', {name:'物理课'}).check();
+    const enrolled = page.waitForResponse(r => r.url().includes('/chat-library-selection/') && r.request().method() === 'PUT');
+    await button(page,'保存会话选库').click();
+    assert.ok((await enrolled).ok());
+  }
+  await selectLesson();
+  const strict = page.getByRole('checkbox', {name:'本轮仅依据资料'});
+  await strict.check();
+  await page.keyboard.press('Escape');
+  const physics = await send(lesson, true);
+  const preview = (await wait(physics, 'waiting')).pending.preview;
+  assert.equal(preview.target, '物理复习.md');
+  assert.ok(preview.content.includes('速度与方向.pdf') && preview.content.includes('第 2 页'));
+  await page.reload();
+  await physics.task.getByText('待保存内容', {exact:true}).click();
+  const shown = physics.task.locator('details pre');
+  await expect(shown).toBeVisible();
+  assert.equal(await shown.textContent(), preview.content);
+  await evidence('lesson-preview');
+  await button(physics.task, '确认保存').click();
+  const settled = await wait(physics, 'completed');
+  assert.equal(settled.effects.length, 1);
+  await expect(physics.article).toContainText('【讲解】转弯时');
+  await expect(physics.article).toContainText('【自拟例子】想象你匀速骑车');
+  assert.equal(await download(physics), preview.content);
+  await evidence('lesson-delivered');
+  await physics.article.getByRole('link', {name:/速度与方向.pdf.*2/}).first().click();
+  await expect(page.frameLocator('dialog iframe').locator('body')).toContainText('速度既有大小，也有方向。');
+  await evidence('lesson-source');
+  await button(page, '关闭原文预览').click();
+  await picker.click();
+  await expect(strict).not.toBeChecked();
+  await page.keyboard.press('Escape');
+  const lessonSteps = (await get('/fixture')).stages.slice(before.stages.length);
+  assert.deepEqual(lessonSteps, ['decide','decide','decide','verify']);
+
+  // The question is identical. Preparing a grounded draft cannot dispatch,
+  // copy a previous grant, or reuse the previous submission identity.
+  await newChat();
+  await selectLesson();
+  await page.keyboard.press('Escape');
+  const initial = await send(recheck);
+  await wait(initial,'completed');
+  await expect(initial.article).toContainText('速度只表示快慢。');
+  await expect(initial.article).toContainText('这条回答未附资料引文。');
+  await evidence('lesson-uncited');
+  await button(initial.article,'填入原问题，按当前资料核对').click();
+  await expect(message).toHaveValue(recheck);
+  const offset = before.stages.length + lessonSteps.length;
+  assert.deepEqual((await get('/fixture')).stages.slice(offset), ['decide']);
+  const checked = await send(recheck,true);
+  assert.notEqual(initial.id, checked.id);
+  assert.equal(initial.session, checked.session);
+  await wait(checked,'completed');
+  await expect(checked.article).toContainText('速度既有大小，也有方向。');
+  await expect(checked.article.getByRole('link', {name:/速度与方向.pdf.*2/}).first()).toBeVisible();
+  await expect(checked.article).not.toContainText('这条回答未附资料引文。');
+  await expect(initial.article).toContainText('这条回答未附资料引文。');
+  await expect(initial.article.getByRole('button',{name:'填入原问题，按当前资料核对'})).toHaveCount(0);
+  await evidence('lesson-rechecked');
+  const recheckedSteps = (await get('/fixture')).stages.slice(offset);
+  assert.deepEqual(recheckedSteps,['decide','decide','decide','verify']);
+  assert.equal(queries.length, 3);
+  // The original question requested a file. Reusing it for context must
+  // neither repeat the action nor pass a prior answer off as a fresh lookup.
+  await page.goto(origin + '/#/projects/' + project + '/activities?run=' + physics.id);
+  const attach = page.getByRole('checkbox', {name:'本次附上原问题作为背景'});
+  await expect(attach).not.toBeChecked();
+  await attach.check();
+  await expect(page.getByText('将附上「' + lesson + '」')).toBeVisible();
+  await page.getByLabel('继续追问').fill(followup);
+  await evidence('lesson-followup');
+  const posting = changed(runs);
+  await button(page, '提交追问').click();
+  const answer = await posting;
+  assert.equal(answer.status(), 202, await answer.text());
+  const followBody = answer.request().postDataJSON();
+  assert.equal(followBody.parent_run_id, physics.id);
+  assert.equal(followBody.include_parent_question, true);
+  assert.equal(followBody.memory, false);
+  assert.equal(followBody.web_requested, false);
+  assert.equal(followBody.materials_only, true);
+  assert.equal(followBody.prompt, followup);
+  const followId = (await answer.json()).run_id;
+  const followed = await wait({run:runs + '/' + followId}, 'completed');
+  assert.equal(followed?.effects?.length || 0, 0);
+  const activity = await get(root + '/activities/' + followId);
+  assert.equal(activity.materials_only, true);
+  assert.equal(activity.output.sources[0].quote, '速度既有大小，也有方向。');
+  const followSteps = (await get('/fixture')).stages.slice(offset + recheckedSteps.length);
+  assert.deepEqual(followSteps,['decide','decide','verify']);
+  assert.equal(queries.length, 3);
   const demo = await server(true);
   local.add(demo);
   await page.goto(demo);
@@ -292,7 +399,8 @@ try {
   await evidence('readonly');
   console.log(JSON.stringify({result:'passed', first:first.id, session:first.session, saved, book:book.page,
     url:site.url, stages, conflict:conflict.id, failed:failed.id, canceled:revoke.id, queries,
-    requests:before.stages.length, pages:before.pages.map(p => p[0]), demo:'read-only'}));
+    requests:before.stages.length, pages:before.pages.map(p => p[0]), demo:'read-only',
+    lesson:{page:2, saved:settled.effects.length, stages:lessonSteps}, recheck:recheckedSteps, followup:followSteps}));
 } catch (error) {
   if (page) {
     await evidence('failure').catch(() => {});

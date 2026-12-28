@@ -149,9 +149,11 @@ def create_app(
     chat_gateway: "ChatGateway | None" = None,
     chat_quote: "Quote | None" = None,
     chat_web_transport: "PublicTransport | None" = None,
+    allow_chat_web: bool = True,
     chat_tool_definitions: tuple[ToolDefinition, ...] = (),
     local_trace: TraceConsole | None = None,
     trace_console: bool = False,
+    model_label: str | None = None,
 ) -> FastAPI:
     if any(name.startswith(LEGACY_ENV_PREFIX) for name in os.environ):
         raise ValueError("请将旧版环境变量的前缀改为 STUDYROUTE_ 并移除旧变量后再启动。")
@@ -237,7 +239,7 @@ def create_app(
         if demo
         else chat_gateway.vision or vision.configured(root),
         web_provider=web_provider,
-        web_accepting=chat_accepting and "chat" in enabled,
+        web_accepting=allow_chat_web and chat_accepting and "chat" in enabled,
         shared_demo=demo,
     )
     if chat_gateway.tool_catalog is None:
@@ -361,7 +363,8 @@ def create_app(
         )
     )
     can_browse = bool(
-        runtime.chat_accepting
+        allow_chat_web
+        and runtime.chat_accepting
         and chat_gateway.model.enabled
         and (chat_gateway.all_model_projects or chat_gateway.allowed_projects)
         and "chat" in enabled
@@ -486,7 +489,7 @@ def create_app(
             "local_folders_enabled": folders.enabled(),
             "model_configured": getattr(tutor, "configured", True),
             "chat_model_configured": bool(chat_gateway.model and chat_gateway.model.enabled),
-            "model": os.environ.get("STUDYROUTE_MODEL", ""),
+            "model": os.environ.get("STUDYROUTE_MODEL", "") if model_label is None else model_label,
             "message": getattr(tutor, "status", ""),
         }
 

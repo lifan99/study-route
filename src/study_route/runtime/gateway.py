@@ -17,12 +17,21 @@ from . import (
     effects,
     interactions,
     ledger,
+    pilot_quota,
     store,
     task_budget,
     task_commands,
     tasks,
 )
-from .contracts import Conflict, Publication, Publisher, StepInput, Submission, WaitCard
+from .contracts import (
+    Conflict,
+    ProvisionalUsage,
+    Publication,
+    Publisher,
+    StepInput,
+    Submission,
+    WaitCard,
+)
 from .ledger import Limits
 from .tool_budget import stage_cap
 
@@ -592,6 +601,14 @@ class Execution:
             and self.capability.guard == getattr(self.ports, "guard", None)
         )
 
+    def _require_trial_guard(self, db):
+        # A legacy executor cannot provide a priced task receipt. Conversely,
+        # a pilot route must not silently operate on an unallocated database.
+        if not self._native_guard() and pilot_quota.installed(db):
+            raise Failure("egress_denied")
+        if getattr(self.ports, "require_confirmation", False) and not pilot_quota.installed(db):
+            raise Failure("egress_denied")
+
     def review_goal(self, db: sqlite3.Connection) -> dict:
         """Read under a task fence. Repeat in the send transaction for the final packet."""
         current = task_commands.boundary(db, self.tid, self.generation)
@@ -612,7 +629,9 @@ class Execution:
                 return goal
             verified_editions(db, self.capability, self.pid, tid, pinned, action="send")
         declined = effects.declined_files(db, self.pid, self.tid, goal["revision"], self.ports)
-        return goal | {"original_allowed": True, "declined": declined}
+        if declined and declined.includes_creation:
+            goal["declined_creation"] = True
+        return goal | {"original_allowed": True, "declined": declined.matches if declined else None}
 
     def update_plan(self, revision: int, update: dict) -> int:
         with self.write() as db:
@@ -854,6 +873,7 @@ class Execution:
                 raise Failure("external_result_unknown")
             if not authorized(db):
                 return revoked
+            self._require_trial_guard(db)
             self.check_action_budget(db, limits, step)
             attempt = db.execute(
                 """INSERT INTO runtime_calls(turn_id,step,state,generation,attempts)
@@ -910,6 +930,7 @@ class Execution:
     ) -> None:
         with self.write() as db:
             self._owned(db)
+            self._require_trial_guard(db)
             if authorized and not authorized(db):
                 raise Failure(STAGE_SCOPE_CHANGED)
             self._passages(db, for_model=True, checked_scope=self._scope(db, action="send"))
@@ -948,6 +969,10 @@ class Execution:
 
     def _usage(self, step: str, counts: dict[str, int], *, attempt=1) -> None:
         # A late receipt can report its original dispatch's cost, never grant publication rights.
+        if self._task and isinstance(counts, ProvisionalUsage):
+            # A later final bill can legitimately differ from these counters.
+            # Neither settle nor merge them with a future trusted receipt.
+            return
         counts = {
             k: v
             for k, v in counts.items()

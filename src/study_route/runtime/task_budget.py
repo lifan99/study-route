@@ -3,7 +3,7 @@
 import json
 from dataclasses import asdict, dataclass, replace
 
-from . import ledger
+from . import ledger, pilot_quota
 from .contracts import Conflict
 from .ledger import Limits
 from .tool_budget import CHAT_LIMITS, stage_cap
@@ -29,6 +29,23 @@ class Quote:
         return (
             self.max_input_tokens if prompt is None else prompt
         ) * self.input_microunits + output * self.output_microunits
+
+    def receipt(self, max_tokens: int, usage: dict) -> int | None:
+        """Only a complete, consistent token split can replace a priced hold."""
+        if not isinstance(usage, dict) or usage.get("sent", True) is not True:
+            return None
+        prompt, output = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        if (
+            not _amount(prompt)
+            or not _amount(output)
+            or prompt > self.max_input_tokens
+            or output > max_tokens
+        ):
+            return None
+        total = usage.get("total_tokens", prompt + output)
+        if not _amount(total) or total != prompt + output:
+            return None
+        return self.cost(output, prompt)
 
 
 def _task(db, task_id):
@@ -304,6 +321,8 @@ def reserve(db, tid: str, step: str, attempt: int, units: dict) -> bool:
             or charged + held + cost + closing > ceiling
         ):
             return False
+        if not pilot_quota.permits(db, tid, cost):
+            return False
     db.execute(
         """INSERT INTO runtime_call_attempts(turn_id,step,attempt,state,max_tokens,quote,reserved)
         VALUES(?,?,?,?,?,?,?)""",
@@ -322,7 +341,7 @@ def reserve(db, tid: str, step: str, attempt: int, units: dict) -> bool:
 
 def settle(db, tid: str, step: str, attempt: int, usage: dict | None) -> None:
     """A single final receipt releases the bound. Ambiguity leaves the full amount held."""
-    if usage is None or type(attempt) is not int:
+    if not isinstance(usage, dict) or type(attempt) is not int:
         return
     key = (tid, step, attempt)
     row = db.execute(
@@ -334,6 +353,7 @@ def settle(db, tid: str, step: str, attempt: int, usage: dict | None) -> None:
         return
     state = "settled"
     cost = row["reserved"]
+    complete_partial = False
     if usage.get("sent") is False and len(usage) == 1:
         # Only a trusted transport/reconciler may assert this. Preserve the physical
         # attempt sequence, but release the call slot for the next owner.
@@ -354,20 +374,30 @@ def settle(db, tid: str, step: str, attempt: int, usage: dict | None) -> None:
     elif not ledger.is_action(step):
         prompt, output = usage.get("prompt_tokens"), usage.get("completion_tokens")
         if row["quote"]:
+            # Late reconciliation must respect partial counters observed by the
+            # original transport, even after its owner was stopped.
+            prior = ledger.call(db, tid, step)
+            if prior:
+                partial = json.loads(prior["usage"])
+                if prior["attempts"] != attempt or any(
+                    usage.get(k, v) != v for k, v in partial.items()
+                ):
+                    return
+                usage = partial | usage
             quote = Quote(**json.loads(row["quote"]))
-            if (
-                not _amount(prompt)
-                or not _amount(output)
-                or prompt > quote.max_input_tokens
-                or output > row["max_tokens"]
-                or usage.get("total_tokens", prompt + output) != prompt + output
-            ):
+            cost = quote.receipt(row["max_tokens"], usage)
+            if cost is None:
                 return
-            cost = quote.cost(output, prompt)
+            complete_partial = prior is not None and partial != usage
         elif not (_amount(usage.get("total_tokens")) or (_amount(prompt) and _amount(output))):
             return
-    db.execute(
+    updated = db.execute(
         """UPDATE runtime_call_attempts SET state=?,charged=?,usage=?
         WHERE turn_id=? AND step=? AND attempt=? AND state='held'""",
         (state, cost, json.dumps(usage), *key),
     )
+    if updated.rowcount and complete_partial:
+        db.execute(
+            "UPDATE runtime_calls SET usage=? WHERE turn_id=? AND step=? AND attempts=?",
+            (json.dumps(usage), *key),
+        )

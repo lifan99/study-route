@@ -250,6 +250,8 @@ def test_generic_request_and_runtime_import_boundary():
         "memory",
         "reasoning_effort",
         "web_requested",
+        "materials_only",
+        "include_parent_question",
         "auto_summary",
         "attachment_ids",
         "materials_requested",
@@ -258,16 +260,21 @@ def test_generic_request_and_runtime_import_boundary():
     }
     body = {"capability": "acceptance", "submission_id": "generic", "prompt": "x"}
     plain = Submission(**body).model_dump(mode="json")
-    assert "auto_summary" not in plain
-    for flag in (True, False):
-        with pytest.raises(ValidationError, match="只用于普通对话"):
-            Submission(**body, auto_summary=flag)
     chat = body | {"capability": "chat", "web_requested": True}
-    assert Submission(**chat, auto_summary=True).model_dump(mode="json")["auto_summary"] is True
-    assert "auto_summary" not in Submission(**chat, auto_summary=False).model_dump(mode="json")
-    for invalid in (0, 1, "true", "false", None):
-        with pytest.raises(ValidationError):
-            Submission(**chat, auto_summary=invalid)
+    assert "include_parent_question" not in plain
+    for flag in (False, True):
+        with pytest.raises(ValidationError, match="只用于普通对话"):
+            Submission(**body, include_parent_question=flag)
+    for option in ("auto_summary", "materials_only"):
+        assert option not in plain
+        for flag in (True, False):
+            with pytest.raises(ValidationError, match="只用于普通对话"):
+                Submission(**body, **{option: flag})
+        assert Submission(**chat, **{option: True}).model_dump(mode="json")[option] is True
+        assert option not in Submission(**chat, **{option: False}).model_dump(mode="json")
+        for invalid in (0, 1, "true", "false", None):
+            with pytest.raises(ValidationError):
+                Submission(**chat, **{option: invalid})
     assert task_options.keys().isdisjoint(plain)
     assert Submission(**body, **dict.fromkeys(task_options)).model_dump(mode="json") == plain
     for name, value in task_options.items():

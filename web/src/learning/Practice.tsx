@@ -1,3 +1,4 @@
+import { browserStore } from '../browserSession.ts';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { message, request } from '../api/client';
 import type { Material, Snapshot } from '../api/client';
@@ -58,14 +59,14 @@ export function Practice({
     // The learner can select a different paper or question while the review list loads.
     const paperKey = 'studyroute.quiz.open.' + endpoint;
     const questionKey = 'studyroute.quiz.question.' + endpoint;
-    const selected = sessionStorage.getItem(paperKey);
-    const focused = sessionStorage.getItem(questionKey);
+    const selected = browserStore.tab.getItem(paperKey);
+    const focused = browserStore.tab.getItem(questionKey);
     const sets = await request<{ id: string; objective_id: string }[]>(endpoint + '/quizzes');
-    if (!current() || selected !== sessionStorage.getItem(paperKey) ||
-        focused !== sessionStorage.getItem(questionKey)) return;
+    if (!current() || selected !== browserStore.tab.getItem(paperKey) ||
+        focused !== browserStore.tab.getItem(questionKey)) return;
     const paper = sets.find((p) => p.objective_id === target);
     if (paper) rememberPaper(projectId, paper.id);
-    else sessionStorage.removeItem(paperKey);
+    else browserStore.tab.removeItem(paperKey);
     onStudy({
       pathId: path,
       objectiveId: target,

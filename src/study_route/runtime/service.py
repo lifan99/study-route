@@ -415,6 +415,8 @@ class TurnService:
             recipient_revision=cmd.recipient_revision,
             web_requested=choice.web_requested,
             memory=choice.memory,
+            # New consent can replace access but cannot waive the evidence requirement.
+            **self.projection.source_constraints(db, pid, tid),
         )
         editions = cap.ports.pin(db, pid, req)
         old_pin = ledger.scope(db, tid)

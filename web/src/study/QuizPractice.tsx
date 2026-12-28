@@ -1,3 +1,4 @@
+import { browserStore } from '../browserSession.ts';
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { checkedResponse, message, post, request } from '../api/client';
@@ -100,11 +101,11 @@ export function AnswerCard({
             t.purpose === 'practice' && (!confirmed || (t.learning_path_id === linkPath && t.session_id === session)),
         )
         .at(-1);
-      let id = sessionStorage.getItem(opened);
+      let id = browserStore.tab.getItem(opened);
       if (previous && ((!alreadyIssued && !id) || previous.submission_id === stored.pending?.submission_id)) {
         if (live) {
           setTurn(previous);
-          sessionStorage.removeItem(opened);
+          browserStore.tab.removeItem(opened);
           saveDraft(storageKey, emptyDraft);
           setReady(true);
         }
@@ -116,7 +117,7 @@ export function AnswerCard({
       }
       if (!live) return;
       id = id || crypto.randomUUID();
-      sessionStorage.setItem(opened, id);
+      browserStore.tab.setItem(opened, id);
       await post(endpoint + '/questions', {
         objective_id: card.objective_id,
         question_id: card.question_id,
@@ -188,7 +189,7 @@ export function AnswerCard({
         if (original) { setRunId(original.run_id); return; }
         throw new Error(result.error || '请重试原答。');
       }
-      sessionStorage.removeItem(opened);
+      browserStore.tab.removeItem(opened);
       saveDraft(storageKey, emptyDraft);
       setTurn(result);
       onSettled();
@@ -203,7 +204,7 @@ export function AnswerCard({
     }
   }
   if (runId) return <StudyReceipt endpoint={endpoint} id={runId} onAgain={() => {
-    saveDraft(storageKey, emptyDraft); sessionStorage.setItem(opened, crypto.randomUUID());
+    saveDraft(storageKey, emptyDraft); browserStore.tab.setItem(opened, crypto.randomUUID());
     setFields(Array<string>(size).fill('')); setFresh(true); setRunId(null); setTurn(null);
     retry(g => g + 1);
   }} />;
@@ -229,7 +230,7 @@ export function AnswerCard({
           <button
             onClick={() => {
               setFields(Array<string>(size).fill(''));
-              sessionStorage.setItem(opened, crypto.randomUUID());
+              browserStore.tab.setItem(opened, crypto.randomUUID());
               setReady(false);
               setTurn(null);
               setFresh(true);
@@ -304,15 +305,15 @@ export function QuizPractice({
   const [recall,setRecall]=useState<{question_id:string;due:number}[]|null>(null);
   const [papers, setPapers] = useState<Paper[]>([]);
   const key = 'studyroute.quiz.open.' + endpoint;
-  const [active, setActive] = useState(() => sessionStorage.getItem(key) || '');
+  const [active, setActive] = useState(() => browserStore.tab.getItem(key) || '');
   const [focused, setFocused] = useState(
-    () => sessionStorage.getItem('studyroute.quiz.question.' + endpoint) || '',
+    () => browserStore.tab.getItem('studyroute.quiz.question.' + endpoint) || '',
   );
   function selectPaper(id: string, questionId = '') {
-    sessionStorage.setItem(key, id);
+    browserStore.tab.setItem(key, id);
     const questionKey = 'studyroute.quiz.question.' + endpoint;
-    if (questionId) sessionStorage.setItem(questionKey, questionId);
-    else sessionStorage.removeItem(questionKey);
+    if (questionId) browserStore.tab.setItem(questionKey, questionId);
+    else browserStore.tab.removeItem(questionKey);
     setFocused(questionId);
     setActive(id);
   }
@@ -360,11 +361,11 @@ export function QuizPractice({
     const encoded = JSON.stringify(body);
     let id = crypto.randomUUID() as string;
     try {
-      const old = JSON.parse(sessionStorage.getItem(key) || 'null');
+      const old = JSON.parse(browserStore.tab.getItem(key) || 'null');
       if (old?.encoded === encoded && typeof old.id === 'string') id = old.id;
-      sessionStorage.setItem(key, JSON.stringify({ encoded, id }));
+      browserStore.tab.setItem(key, JSON.stringify({ encoded, id }));
       const result = await post<Paper>(endpoint + '/quizzes', { ...body, request_id: id });
-      sessionStorage.removeItem(key);
+      browserStore.tab.removeItem(key);
       setPapers((prev) => [result, ...prev.filter((p) => p.id !== result.id)]);
       selectPaper(result.id);
     } catch (e) {
@@ -540,7 +541,7 @@ export function QuizPractice({
             value={focused || paper.questions[0]?.question_id || ''}
             onChange={(e) => {
               setFocused(e.target.value);
-              sessionStorage.setItem('studyroute.quiz.question.' + endpoint, e.target.value);
+              browserStore.tab.setItem('studyroute.quiz.question.' + endpoint, e.target.value);
             }}
           >
             {paper.questions.map((q, i) => (

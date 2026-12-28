@@ -1,3 +1,4 @@
+import { browserStore, pilot } from '../browserSession.ts';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { ApiError, chatHistoryUrl, message, post, projectUrl, request } from '../api/client';
@@ -76,13 +77,13 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   const [native, setNative] = useState<boolean>();
   const [options, setOptions] = useState<ReasoningEffort[]>([]);
   const effortKey = reasoningKey(project, session);
-  const [choice, setChoice] = useState(() => localStorage.getItem(effortKey));
-  const drafts = useMemo(() => chatDrafts(sessionStorage,project,session),[project,session]);
+  const [choice, setChoice] = useState(() => browserStore.local.getItem(effortKey));
+  const drafts = useMemo(() => chatDrafts(browserStore.tab,project,session),[project,session]);
   const [composer,setComposer] = useState(drafts.load);
   const draft = composer.current;
-  const {prompt,limits,editions = {}} = draft;
+  const {prompt,limits,editions = {},materialsOnly = false} = draft;
   const selected = Object.keys(editions);
-  const readPending = useCallback(() => listChatSubmissions(sessionStorage, project)
+  const readPending = useCallback(() => listChatSubmissions(browserStore.tab, project)
     .filter(sent => sent.sessionId === session), [project, session]);
   const [pending, setPending] = useState(readPending);
   // Pending messages keep their immutable choices. Until a new draft has a
@@ -104,7 +105,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   const filesOpen = !readOnly && tab === 'workfiles';
   const returnScroll = useRef<number | null>(null);
   const firstScroll = useRef(false);
-  const scrollOnUpdate = useRef(false);
+  const follow = useRef<string | null>(null);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const optionsWrap = useRef<HTMLDivElement>(null);
   const optionsButton = useRef<HTMLButtonElement>(null);
@@ -162,7 +163,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     if (signal.aborted) return;
     const item = page.messages.at(-1);
     if (item?.id !== receipt.run_id || item?.request_id !== sent.id) throw new Error('回执和聊天记录尚未匹配。');
-    clearChatSubmission(sessionStorage,project,sent);
+    clearChatSubmission(browserStore.tab,project,sent);
     setPending(readPending());
   },[base,project,session,readPending]);
 
@@ -207,7 +208,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
         for (const sent of readPending()) {
           if (sent.id === sending.current) continue;
           if (latest.messages.some(m => m.request_id === sent.id && (!sent.runId || m.id === sent.runId))) {
-            clearChatSubmission(sessionStorage,project,sent);
+            clearChatSubmission(browserStore.tab,project,sent);
           } else {
             // Lookup is safe on reload. A missing receipt never resubmits the request.
             void reconcile(sent,signal).catch(() => { if (!signal.aborted) setPending(readPending()); });
@@ -244,21 +245,28 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   useLayoutEffect(() => {
     if (!filesOpen && scrollBox.current && returnScroll.current !== null) {
       scrollBox.current.scrollTop = returnScroll.current;
-      scrollOnUpdate.current = false;
+      follow.current = null;
     }
   }, [filesOpen]);
 
   useLayoutEffect(() => {
-    if (!history || archivedPage || anchored) return;
     const box = scrollBox.current;
-    if (!box) return;
-    if (!firstScroll.current) {
+    if (!history || !box || archivedPage || filesOpen) return;
+    if (!firstScroll.current && !anchored) {
       firstScroll.current = true;
       box.scrollTop = box.scrollHeight;
-    } else if (scrollOnUpdate.current) {
-      scrollOnUpdate.current = false;
-      box.scrollTop = box.scrollHeight;
     }
+    // Queue refreshes may arrive before this submission appears in history.
+    // Follow only our accepted run and reveal the beginning of long replies.
+    if (!follow.current) return;
+    const sent = history.messages.find(item => item.id === follow.current);
+    if (!sent) return;
+    const article = document.getElementById('chat-message-' + sent.id);
+    if (!article || !box.contains(article)) return;
+    const bounds = box.getBoundingClientRect();
+    const rect = article.getBoundingClientRect();
+    if (rect.bottom > bounds.bottom) box.scrollTop += Math.max(0, rect.top - bounds.top);
+    if (sent.state !== 'running' && sent.state !== 'queued') follow.current = null;
   }, [history, archivedPage, anchored, filesOpen]);
 
   const refresh = useCallback(async (id: string) => {
@@ -299,18 +307,35 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     }
   }
   const {recipient,recipientVerified} = queue;
+  const [confirming, setConfirming] = useState(false);
+  async function confirmRecipient() {
+    if (!pilot || confirming || !recipientVerified || !recipient?.recipient || recipient.enabled) return;
+    const signal = view.current;
+    setConfirming(true);
+    try {
+      await request(projectUrl(project) + '/chat-recipient', {method:'PUT', signal,
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({enabled:true, revision:recipient.revision})});
+      if (!signal.aborted) reload();
+    } catch (e) {
+      if (!signal.aborted) setError(message(e));
+    } finally {
+      if (!signal.aborted) { setConfirming(false); void queue.refresh(); }
+    }
+  }
   function requestStatus(revision:unknown, requested:ChatDraft['limits']) {
     const taskProtocol = native !== undefined || !!recipient?.task_limits || !!revision || !!requested;
     const unverified = taskProtocol && !recipientVerified;
     const recipientChanged = !!revision && revision !== recipient?.revision;
     const missingPrice = requested?.max_microunits != null && !recipient?.cost_limit_available;
-    const blocked = readOnly || !history?.can_send || !scopeReady || !capsReady || unverified || recipientChanged || missingPrice;
+    const blocked = readOnly || (!!pilot && !recipient?.enabled) || !history?.can_send || !scopeReady || !capsReady || unverified || recipientChanged || missingPrice;
     return {unverified,recipientChanged,missingPrice,blocked};
   }
   const {unverified,recipientChanged,missingPrice,blocked} = requestStatus(draft.recipientRevision,limits);
   const missingEdition = selected.some(id => !materials.some(m => m.id === id && m.version === editions[id]));
   const libraryNeedsRecipient = libraryScope.effective?.mode === 'selected' && !recipient?.enabled;
-  const canSend = !blocked && !missingEdition && !libraryNeedsRecipient;
+  const needsMaterials = materialsOnly && !selected.length && libraryScope.effective?.mode === 'none';
+  const canSend = !blocked && !missingEdition && !libraryNeedsRecipient && !needsMaterials;
   function canDispatch(sent:ChatSubmission) {
     const {recipient_revision,limits} = sent.body;
     const status = requestStatus(recipient_revision,limits as ChatDraft['limits']);
@@ -320,7 +345,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     // Bind what the user actually saw, including the last known recipient
     // during an outage. Verification is still required at dispatch.
     draftVersion.current += 1;
-    const revision = draft.recipientRevision ?? (recipient?.task_limits ? recipient.revision : undefined);
+    const revision = draft.recipientRevision ?? (recipient?.task_limits && (!pilot || recipient.enabled) ? recipient.revision : undefined);
     setComposer(drafts.replace({...draft,recipientRevision:revision,...fields}));
   }
   const active = queue.items.some(t => t.active || t.position !== null || !!t.pause_reason);
@@ -336,9 +361,20 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   const previous = history?.messages.filter(item => ['completed', 'partial'].includes(item.state)).at(-1);
   const sameEditions = previous && Object.keys(previous.editions).length === selected.length
     && selected.every(id => previous.editions[id] === editions[id]);
-  // The server resolves library membership and checks the prior turn against the current scope.
-  const serverScope = history?.modern && selected.length === 0;
-  const linked = !serverScope && previous?.can_link && sameEditions && (history?.modern || previous.engine === 1);
+  // The modern server binds authorized history for this session. Reselecting
+  // the same materials does not make a new message an explicit continuation.
+  const serverScope = history?.modern && (selected.length === 0 || sameEditions);
+  const linked = !history?.modern && previous?.can_link && sameEditions && previous.engine === 1;
+  // Offer a new editable question, never replay a run. Current selections,
+  // the current recipient and the ordinary send checks stay authoritative.
+  const canPrepare = canSend && !prompt && !active && !busy && !preparingUi
+    && !queue.error && !pending.length && !!recipient?.enabled
+    && (selected.length > 0 || libraryScope.effective?.mode === 'selected');
+  function prepareQuestion(item:SavedChat) {
+    if (!canPrepare || preparing.current || sending.current || drafts.load().current.prompt) return;
+    updateDraft({prompt:item.prompt, materialsOnly:true});
+    document.getElementById('chat-composer')?.focus();
+  }
   const web = useWebAccess(!readOnly && !!history && tab !== 'workfiles');
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -349,14 +385,13 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     const submittedDraft = draft;
     const submittedVersion = draftVersion.current;
     try {
-      scrollOnUpdate.current = true;
       const effort = supportedReasoning(options, choice);
       // An ordinary new chat pins the saved library choice in the submission itself.
       // The server still validates it against the session's effective scope, so an
       // old snapshot or a concurrent tab can never silently widen what is read.
       const pinnedLibrary = !linked && selected.length === 0 && recipient?.enabled && recipient.task_limits
         && libraryScope.effective;
-      const mode = await web.check(signal);
+      const mode = materialsOnly ? 'off' : await web.check(signal);
       // Navigation or a wider web grant can stop the send before it has a
       // request id. Keep the original if the user edited the draft meanwhile.
       if (signal.aborted || !mode) {
@@ -364,18 +399,20 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
         return;
       }
       const autoSummary = mode === 'summary' && selected.length === 0 && (!pinnedLibrary || pinnedLibrary.mode === 'none');
+      const allowMemory = memory && !materialsOnly;
       const pinned = pinnedLibrary && libraryScope.effective
-        ? {selection: {...libraryScope.effective, memory, web_requested:mode === 'public' || autoSummary}}
+        ? {selection: {...libraryScope.effective, memory:allowMemory, web_requested:mode === 'public' || autoSummary}}
         : mode === 'off' || (mode === 'summary' && selected.length > 0)
           ? {web_requested:false} : {};
-      const body: ActivityDraft = {activity: 'chat', ...(memory ? {} : {memory:false}), session_id: session, prompt: prompt.trim(), tools: ['materials'],
+      const body: ActivityDraft = {activity: 'chat', ...(allowMemory ? {} : {memory:false}), session_id: session, prompt: prompt.trim(), tools: ['materials'],
+        ...(materialsOnly && {materials_only:true, web_requested:false}),
         ...(limits && {limits}),
         ...(recipient?.enabled && recipient.task_limits && {recipient_revision:recipient.revision}),
         material_ids: selected, editions, ...(linked ? {parent_run_id: previous.id} : {}), ...pinned,
         ...(autoSummary && {auto_summary:true}),
         ...(effort === 'auto' ? {} : {reasoning_effort: effort})};
       try {
-        const sent = startChatSubmission(sessionStorage, project, body);
+        const sent = startChatSubmission(browserStore.tab, project, body);
         // Only clear the exact draft version that was submitted. New text typed
         // while the settings request awaited stays in the composer and storage.
         const unchanged = draftVersion.current === submittedVersion
@@ -405,14 +442,16 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       } catch (e) {
         if (e instanceof ApiError && [400,403,409,422].includes(e.status)) {
           const restored = drafts.restore(sent);
-          clearChatSubmission(sessionStorage,project,sent);
+          clearChatSubmission(browserStore.tab,project,sent);
           if (!signal.aborted) setComposer(restored);
           if (!signal.aborted && e.status === 409) { reload(); void queue.refresh(); }
         }
         throw e;
       }
-      if (!acceptChatReceipt(sessionStorage, project, sent, receipt.run_id)) return;
+      if (!acceptChatReceipt(browserStore.tab, project, sent, receipt.run_id)) return;
       if (signal.aborted) return;
+      follow.current = receipt.run_id;
+      if (archivedPage) window.location.replace(chatLink(project, session));
       reload();
       void queue.refresh();
       queue.nudge();
@@ -426,13 +465,46 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
     }
   }
   const tasksExpanded = !readOnly && tab === 'jobs';
+  const [taskGuide, setTaskGuide] = useState<HTMLDivElement | null>(null);
+  const previousTab = useRef(tab);
+  useLayoutEffect(() => {
+    // Opening the task list is explicit. Reloads and progress updates stay put.
+    if (tasksExpanded && previousTab.current !== tab) {
+      follow.current = null;
+      scrollBox.current?.querySelector('.task-panel')?.scrollIntoView({block:'start'});
+    }
+    previousTab.current = tab;
+  }, [tab, tasksExpanded]);
   const welcome = !!history && !archivedPage && history.messages.length === 0 && pending.length === 0 &&
     composer.saved.length === 0 && queue.items.length === 0 && !active && !queue.error && !error &&
     !historyError && !capsError && !docsError && !hadMessages.current && !tasksExpanded;
   const previousUnlinked = !!previous && !linked && !(serverScope && previous.can_link);
-  const notice: ReactNode = (web.notice || !history?.can_send || !scopeReady || native === false || unverified ||
-    recipientChanged || missingPrice || missingEdition || previousUnlinked || active || libraryNeedsRecipient) ? <>
-      {web.notice && <p role="status" className="chat-composer-note">{web.notice}</p>}
+  const notice: ReactNode = (pilot || web.notice || !history?.can_send || !scopeReady || native === false || unverified ||
+    recipientChanged || missingPrice || missingEdition || previousUnlinked || active || libraryNeedsRecipient || materialsOnly) ? <>
+      {pilot && recipientVerified && (recipient?.enabled
+        ? <p className="recipient-summary">
+          <span>{pilot.content === 'offline' ? '本机演练 · 模拟回复，不外发' : recipient.recipient}</span>
+          <a href={settingsLink({href:chatLink(project,session,anchor || undefined)}, '')}>查看或撤回授权</a>
+        </p>
+        : <section className="recipient-confirm">
+          <div>
+            <strong><Icon name="shield" size={17} />
+              {pilot.content === 'offline' ? '本机演练 · 模拟回复，不外发' : '首次提问前，请确认模型接收方'}
+            </strong>
+            <p>{recipient?.recipient || '接收方未配置'}</p>
+            {pilot.content !== 'offline' && <p>确认后，本课程的问题、讨论和获准使用的记忆、所选资料及文件片段可按需提供给此接收方。</p>}
+          </div>
+          <div className="recipient-action">
+            <button type="button" className="primary" disabled={confirming || !recipient?.recipient || readOnly}
+              onClick={() => void confirmRecipient()}>{confirming ? '正在确认…' : '确认接收方并允许发送'}</button>
+            <span>确认后仍需手动发送</span>
+          </div>
+        </section>)}
+      {materialsOnly && <p role="status" className="chat-composer-note">
+        {needsMaterials ? '请选择资料库或在「本轮选项」中选材。' : '本轮仅依据资料，不联网，不使用记忆。'}
+        <button type="button" disabled={busy} onClick={() => updateDraft({materialsOnly:false})}>恢复自动</button>
+      </p>}
+      {!materialsOnly && web.notice && <p role="status" className="chat-composer-note">{web.notice}</p>}
       {!history?.can_send && <p className="chat-composer-note chat-composer-blocker">
         {history?.send_blocker || '聊天模型尚未配置或此项目未启用聊天。可查看历史和学习内容。'}
       </p>}
@@ -446,7 +518,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       {!unverified && missingPrice && <p className="chat-composer-note">当前接收方没有报价，无法按已填的费用上限发送。</p>}
       {missingEdition && <p className="chat-composer-note">选材已变，请重新确认。
         <button type="button" onClick={() => updateDraft({editions:undefined})}>清除选材</button></p>}
-      {libraryNeedsRecipient && <p className="chat-composer-note">所选资料库需要先核对并授权聊天接收方。
+      {!pilot && libraryNeedsRecipient && <p className="chat-composer-note">所选资料库需要先核对并授权聊天接收方。
         <a href={settingsLink({href: chatLink(project, session, anchor || undefined)}, '')}>前往设置</a></p>}
       {previousUnlinked && <p className="chat-composer-note">{history?.modern && previous?.can_link
         ? '选材已变，续聊只沿用当前授权范围内的历史。' : '上一轮的上下文无法安全续接，请在新消息中重述必要约定。'}</p>}
@@ -473,6 +545,9 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
 
   return <div className={'chat-thread' + (welcome ? ' chat-empty' : '')}>
     <div className="chat-scroll" ref={scrollBox}
+      onWheel={() => { follow.current = null; }}
+      onTouchMove={() => { follow.current = null; }}
+      onKeyDown={() => { follow.current = null; }}
       onScroll={event => { returnScroll.current = event.currentTarget.scrollTop; }}>
       {welcome ? <div className="chat-welcome-head">
         <ChatScenery />
@@ -483,10 +558,14 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
         {queue.error && <p role="alert" className="error">任务状态待核对。{queue.error}
           <button onClick={() => void queue.refresh()}>刷新任务</button></p>}
         {!readOnly && <TaskPanel items={queue.items} completedTurns={completedTurns} unverified={!!queue.error} project={project} session={session}
+          guide={taskGuide}
           onCommand={queue.send} recipient={queue.recipientVerified ? recipient : undefined} refresh={queue.refresh} pending={queue.pending} forget={queue.forget}
           expanded={tasksExpanded} onExpandedChange={value => onTabChange?.(value ? 'jobs' : null)} />}
         {history?.before && <button onClick={() => void earlier()}>更早的消息</button>}
         {history?.messages.map(item => queue.error && item.task_id ? null : <ChatMessage key={item.id} project={project} item={item} refresh={refresh}
+          materialCheck={history.modern && !readOnly ? {
+            prepare:canPrepare && !archivedPage && item === history.messages.at(-1) ? () => prepareQuestion(item) : undefined,
+          } : undefined}
           deliveredFiles={!readOnly && !tasksExpanded && item.task_id && completedTurns.get(item.task_id)?.turnId === item.id
             ? completedTurns.get(item.task_id)?.files : undefined}
           taskSettled={!!item.task_id && settled.has(item.id)}
@@ -498,17 +577,19 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
         {!readOnly && pending.map(sent => <div key={sent.id} role="status" className="task-pending">
           {sent.id === sending.current ? '正在确认接收…' : '发送结果待确认。'}
           {typeof sent.body.prompt === 'string' && <p>{sent.body.prompt}</p>}
+          {sent.body.materials_only === true && <small>这条消息仅依据资料。</small>}
           {sent.body.memory === false && <small>这条消息不使用记忆。</small>}
           <button disabled={busy} onClick={() => void recover(sent)}>按原编号查询</button>
           {!busy && !sent.runId && <button disabled={!canDispatch(sent)}
             onClick={() => void dispatch(sent)}>按原编号补交</button>}
           {!busy && !sent.runId && !canDispatch(sent) && <small>暂不能按原条件补交，仍可查询回执。</small>}
           {!busy && <button onClick={() => {
-            clearChatSubmission(sessionStorage, project, sent); setPending(readPending());
+            clearChatSubmission(browserStore.tab, project, sent); setPending(readPending());
           }}>放弃本地回执</button>}
         </div>)}
         {!readOnly && composer.saved.map((other,index) => <aside key={index} className="task-pending">
           待核对的草稿<p className="verbatim">{other.prompt}</p>
+          {other.materialsOnly && <small>这条消息仅依据资料。</small>}
           <button disabled={busy} onClick={() => setComposer(drafts.edit(index))}>编辑这条草稿</button>
           <button disabled={busy} onClick={() => setComposer(drafts.discard(index))}>放弃这条草稿</button>
         </aside>)}
@@ -520,13 +601,15 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       <p className="chat-readonly-note">共享样例为只读，当前不能发送消息或保存更改。</p>
     </div>}
     {!readOnly && history && <div className="chat-dock" data-answering={answering}>
+      <div ref={setTaskGuide} className="task-guide" />
       <ChatComposer prompt={prompt} onPrompt={text => updateDraft({prompt:text, memory})} onSend={send}
         disabled={!canSend || busy || duplicate || preparingUi} active={active}
         placeholder={welcome ? '让我查资料、讲概念，或整理一份笔记…' : answering ? '另发消息，加入队列…' : '继续提问…'}
         notice={notice}
         tools={<>
-          <ChatLibrarySelection project={project} session={session} locked={busy} onChange={setLibraryScope} />
-          <WebAccess state={web.state} returnHref={chatLink(project, session, anchor || undefined)} />
+          <ChatLibrarySelection project={project} session={session} locked={busy} onChange={setLibraryScope}
+            materialsOnly={materialsOnly} onMaterialsOnly={enabled => updateDraft({materialsOnly:enabled})} />
+          <WebAccess state={web.state} materialsOnly={materialsOnly} returnHref={chatLink(project, session, anchor || undefined)} />
           <div className="chat-options-wrap" ref={optionsWrap}>
             <button ref={optionsButton} type="button" className="chat-tool" aria-label="本轮选项"
               aria-expanded={optionsOpen} aria-controls={optionsPanelId}
@@ -555,11 +638,11 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
                   draft={limits} onChange={value => updateDraft({limits:value})} />
               </details>}
               <div className="memory-choice">
-                <label className="settings-checkbox"><input type="checkbox" disabled={busy}
-                  checked={memory}
+                <label className="settings-checkbox"><input type="checkbox" disabled={busy || materialsOnly}
+                  checked={memory && !materialsOnly}
                   onChange={event => updateDraft({memory:event.target.checked})} />本轮允许使用记忆</label>
                 <a href={studyLink(project, 'organizer', {project, session})}>管理记忆</a>
-                <small>关闭后，本轮不读写个人和工作区记忆。</small>
+                <small>{materialsOnly ? '仅依据资料时，本轮关闭记忆。' : '关闭后，本轮不读写个人和工作区记忆。'}</small>
               </div>
               {materials.length > 0 && <fieldset><legend>本轮选材</legend>
                 {materials.map(m => <label key={m.id}><input type="checkbox" checked={selected.includes(m.id)}
@@ -572,7 +655,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
               </fieldset>}
               {options.length > 0 && <ChatReasoningChoice label="下一轮思考档位" options={options}
                 value={supportedReasoning(options, choice)} onChange={value => {
-                  localStorage.setItem(effortKey, value); setChoice(value);
+                  browserStore.local.setItem(effortKey, value); setChoice(value);
                 }} />}
             </div>}
           </div>

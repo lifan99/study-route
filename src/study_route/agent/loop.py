@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass, replace
 from functools import partial
 
-from study_route.activities import chat_turn, task_inputs, tool_steps
+from study_route.activities import chat_evidence, chat_turn, task_inputs, tool_steps
 from study_route.runtime import corrections, decision_items
 from study_route.runtime.contracts import StepInput
 from study_route.runtime.gateway import Execution, Failure, Outcome
@@ -18,7 +18,7 @@ from study_route.tools import (
 )
 from study_route.tools.catalog import ToolFact
 
-from . import completion, group_execution
+from . import completion, group_execution, learning
 from .chat_model import supports_native
 from .model_transport import model_connections
 from .native import NativeExchange
@@ -277,16 +277,19 @@ class _Run:
                 closed.update(self.repairs.stalled(self, tool, targets, window))
         return tuple(q for q in missing if q not in closed)
 
+    def _file_gap(self, window):
+        return completion.file_gap(
+            window.snapshot,
+            window.facts,
+            invalid_draft=("write_file", "invalid_draft") in self.tool_corrections.values(),
+        )
+
     def _effect_gap(self, window):
         goal = window.snapshot
         if completion.applied_file(goal, window.facts):
             return _review_gap(window)
         if not self.repairs.unread:
-            delivery = completion.file_gap(
-                goal,
-                window.facts,
-                invalid_draft=("write_file", "invalid_draft") in self.tool_corrections.values(),
-            )
+            delivery = self._file_gap(window)
             if delivery:
                 return chat_turn.delivery_outcome(delivery)
             # An explicit refusal settles just this proposed change. Do not
@@ -308,6 +311,53 @@ class _Run:
             insufficient=draft.get("kind") == "insufficient",
         )
         decision = completion.assess(goal, window.facts, draft.get("review"))
+        if (
+            goal["insufficient"]
+            and decision.state == "continue"
+            and learning.empty_material_scope(window.packet)
+        ):
+            return completion.Decision("partial")
+        # Record a skipped first reading in the same checkpoint as other
+        # omissions. A restart restores it without renewing its budget.
+        if (
+            (
+                decision.state == "complete"
+                or (
+                    decision.reason == "effect_unproven"
+                    and completion.unattempted_save(goal, window.facts)
+                )
+            )
+            and learning.reading_requested(window.packet, goal["current"])
+            and window.packet["source_required"]
+            and not window.packet.get("passages")
+            and not self.results
+            and not draft.get("citations")
+            and not self._tried(goal["current"])
+            and any(
+                tool.name == "search_materials"
+                for tool in self._tools(self.ex.plan_state(), window)
+            )
+        ):
+            return completion.Decision("continue", (goal["current"],), "work_missing")
+        # Do not prompt a write from a bare reference, an unseen passage or
+        # a different source. A later proposal still needs its own draft and
+        # permission checks. No retry if any write might have been attempted.
+        if (
+            decision.reason == "effect_unproven"
+            and (refs := draft.get("citations"))
+            and (not window.packet["source_required"] or any("passage_id" in r for r in refs))
+            and chat_evidence.in_window(window.packet, refs)
+            and not self.repairs.unread
+            # An exhausted registration has already had its final opportunity
+            # to act on the original request without a new declaration.
+            and "declare_goal" not in self.disabled
+            and "write_file" not in self.repairs.unresolved
+            and not any(t == "write_file" for t, _ in self.tool_corrections.values())
+            and (quote := completion.unattempted_save(goal, window.facts))
+            and not self._tried(quote)
+            and self._actionable(window, (quote,))
+        ):
+            return completion.Decision("continue", (quote,), "work_missing")
         if decision.reason == "work_missing" and decision.state == "continue":
             declared = {i["quote"] for i in goal["items"]} & set(decision.missing)
             missing = tuple(
@@ -494,15 +544,40 @@ class _Run:
                     window, self.results, draft, step, used=int(repaired)
                 ):
                     return result
+            current_answer = not review or review.get("revision", 1) == window.snapshot["revision"]
+            # A closed file operation and an incomplete task can coexist. Route
+            # the current answer through the same publication gate as a complete
+            # one. Only the host can prove the refusal and check the content.
+            if (
+                decision.state == "partial"
+                and decision.reason != "evidence_gap"
+                and current_answer
+                and draft.get("kind") == "answer"
+                and not self.repairs.unread
+                and completion.single_file_refusal(window.snapshot)
+                and self.declined_write(window)
+            ):
+                outcome = self.host.finish(window, draft, step)
+                # A rejected action cannot prove a declaration of success. When
+                # that is the only blocker the host's receipt settles it. Other
+                # task gaps survive even if the independent prose is publishable.
+                if decision.reason == "effect_unproven":
+                    return outcome
+                return replace(outcome, completion_reason=outcome.completion_reason or "partial")
             if decision.reason == "effect_unproven":
+                if (
+                    not self.repairs.unread
+                    and not repaired
+                    and draft.get("citations")
+                    and completion.unattempted_save(window.snapshot, window.facts)
+                    and (gap := self._file_gap(window))
+                ):
+                    return self.host.finish(window, draft, step, unsaved=gap)
                 return self._effect_gap(window)
             # Keep independently verifiable partial claims, never a stale
             # revision or an unproven effect. The ordinary source check still runs.
-            cited_partial = (
-                draft.get("partial")
-                and draft.get("citations")
-                and (not review or review["revision"] == window.snapshot["revision"])
-            )
+            cited = current_answer and draft.get("citations")
+            cited_partial = draft.get("partial") and cited
             if not cited_partial and (
                 decision.reason in {"review_missing", "review_invalid"}
                 or (completion_repair and decision.state != "complete")
@@ -524,12 +599,14 @@ class _Run:
                 return _review_gap(window) if saved else _limited()
             if self.repairs.unread and not draft.get("citations"):
                 return self.limited()
-            if decision.reason == "work_missing" and not cited_partial:
-                return _work_gap(window, decision.missing)
             if decision.state != "complete" and not cited_partial:
+                if decision.reason == "work_missing":
+                    return _work_gap(window, decision.missing)
                 if completion.applied_file(window.snapshot, window.facts):
                     return _review_gap(window)
-                return chat_turn._gap() if draft.get("kind") == "insufficient" else self.limited()
+                if draft.get("kind") == "insufficient":
+                    return chat_turn.missing_evidence(window.packet)
+                return self.limited()
             return self.host.finish(window, draft, step, unread=self.repairs.unread)
         if blocked := plan.get("blocked"):
             if blocked == "duplicate_plan":
@@ -894,6 +971,24 @@ class _Run:
         # A group cannot be replayed with one of its corrections removed.
         self.pairs = None
 
+    @staticmethod
+    def declined_write(window):
+        # Never re-offer the write just because an ordinary request produced
+        # no parsed action. Use the same live refusal proof as publication.
+        return completion.declined_delivery(window.snapshot, window.facts)
+
+    def declined_retry(self):
+        # A blocked proposal holds neither arguments nor a decision. Re-read
+        # the actual refusal even on recovery, and revalidate at publication.
+        window = self._window(self.ex.plan_state())
+        receipt = self.declined_write(window)
+        if not receipt:
+            return self.limited()
+        response = completion.refusal_only(
+            window.snapshot, receipt, window.packet.get("delivery", {})
+        )
+        return replace(chat_turn.delivery_outcome(response), declined=window.snapshot["declined"])
+
     def _tools(self, state, window):
         """Share the same live tool and evidence budget filters with continuation."""
         if self.answer_only or not state.remaining_actions:
@@ -906,7 +1001,7 @@ class _Run:
         # still read and answer without proposing to overwrite the new file.
         # saved_target already requires a unique, live match to the approved
         # request, even when the user chose a different name for the copy.
-        delivered = window.saved_target
+        delivered = window.saved_target or self.declined_write(window)
         return tuple(
             t
             for t in self.catalog.describe(window.host.view)
@@ -958,6 +1053,14 @@ class _Run:
             if not supported and (
                 self.required or window.snapshot["required_effects"] or self.results
             ):
+                if (
+                    not self.results
+                    and not window.snapshot["required_effects"]
+                    and not window.snapshot["effects"]
+                    and learning.empty_material_scope(window.packet)
+                ):
+                    # A different model cannot supply a missing selection.
+                    return chat_turn.missing_evidence(window.packet)
                 return Outcome(reason="waiting_model")
             tools = self._tools(state, window) if supported else ()
             limits = (state.limits, state.model_calls, state.reserved_tokens)

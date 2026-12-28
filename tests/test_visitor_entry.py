@@ -141,6 +141,9 @@ def test_guest_entry_and_retirement(tmp_path):
                     assert COOKIE not in other.cookies
                     assert other.get("/api/status").json()["shared_demo"]
                     assert all(item["id"] != a for item in other.get("/api/projects").json())
+                    # A quick chat can finish within Slot.claim's two-second cooldown.
+                    # Test occupancy alone, then retry immediately after release.
+                    time.sleep(2.1)
                     assert (
                         other.post("/_trial/start", data={"key": "synthetic-test-B"}).status_code
                         == 503

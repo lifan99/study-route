@@ -291,6 +291,36 @@ def _clauses(text):
     yield text[start:].strip()
 
 
+# Notice a terminal output even when the object or the teaching request before
+# it is open-ended. This is deliberately separate from the write grant grammar.
+_OUTPUT = re.compile(
+    r"(?:保?存(?:为|到|入|成|至)|导出为|\bsave\b[^,.!?\n]{0,100}?\b(?:as|to)\s+)"
+    r"\s*(?P<file>《[^《》\n]+\.(?:md|txt|csv|json)》|[^\s《》]+\.(?:md|txt|csv|json))"
+    r"(?:\s*[里中])?\.?$"
+    r"|保?存(?:成|为|一?个|一份)(?:笔记|文件|提纲|文档)(?:吧)?$",
+    re.I,
+)
+
+
+def _output_request(text):
+    match = _OUTPUT.search(text)
+    # 分别 describes a distribution, not the prohibition 别. This distinction
+    # belongs to delivery accounting only. The write grant remains unchanged.
+    if not match or _INDIRECT.search(text.replace("分别", "分")):
+        return None
+    # Require an imperative boundary, not just the occurrence of a verb in
+    # reported speech. Negation of the action differs from a negative object.
+    prefix = text[: match.start()]
+    if not re.search(
+        rf"(?:^|{_JOIN})\s*(?:请|帮我)?(?:[把将][^，。；\n]+)?\s*$"
+        r"|(?:^|\b(?:and|then)\s+)(?:please\s+)?$",
+        prefix,
+        re.I,
+    ) or re.search(r"(?:不|勿|无[需须]|已(?:经)?)\s*$", prefix):
+        return None
+    return "file", "create", _name(match["file"]) if match["file"] else None
+
+
 def _requirements(prompt: str) -> list[dict]:
     """Delivery only. Never pass a clause, or its inferred target, to propose()."""
     # The same exact instruction drives the local content check. Never use
@@ -311,7 +341,7 @@ def _requirements(prompt: str) -> list[dict]:
         keep = re.match(r"^(?:只)?保留", command)
         if keep:
             command = command[keep.end() :]
-        if not (requirement := _requirement(command)):
+        if not (requirement := _requirement(command) or _output_request(command)):
             continue
         area, operation, target = requirement
         if area == "file" and (intro := _COMPARISON.match(command)):
@@ -325,6 +355,25 @@ def _requirements(prompt: str) -> list[dict]:
         else:
             result.append(item)
     return result
+
+
+def single_markdown_output(prompt: str, path: str | None = None) -> str | None:
+    """The original clause for one named output. Never a permission to write."""
+    requests = _requirements(prompt)
+    if len(requests) != 1:
+        return None
+    item = requests[0]
+    target = item["target"]
+    if (
+        item["area"] == "file"
+        and item["operation"] == "create"
+        and not item["retained"]
+        and target
+        and target.lower().endswith(".md")
+        and (path is None or target == path)
+    ):
+        return item["quote"]
+    return None
 
 
 def may_request_change(prompt: str) -> bool:
@@ -631,7 +680,11 @@ def decide(db, tid: str, wait_id: str, command: ToolResponse, *, ports=None) -> 
     change = _draft(row)
     if command.choice == "reject":
         declined = None
-        if change.area == "file" and change.expected_version and change.goal_revision:
+        if (
+            change.area == "file"
+            and (change.expected_version or change.operation == "create")
+            and change.goal_revision
+        ):
             from . import task_commands
 
             task = task_commands.current(db, tid)
@@ -884,6 +937,18 @@ def execute(execution, bound):
 
 
 def task_effects(db, task_id: str) -> tuple[set[str], set[str]]:
+    state = task_writes(db, task_id)
+    return state.applied, state.pending
+
+
+@dataclass(frozen=True)
+class TaskWrites:
+    applied: set[str]
+    pending: set[str]
+    attempted: bool
+
+
+def task_writes(db, task_id: str) -> TaskWrites:
     """Recovery can reuse a fact, never its original authorization or a pending action."""
     from .gateway import Failure
 
@@ -894,7 +959,10 @@ def task_effects(db, task_id: str) -> tuple[set[str], set[str]]:
         WHERE task_id=? AND (c.step GLOB 'write.*' OR e.effect_id IS NOT NULL)""",
         (task_id,),
     )
+    attempted = False
     for state, raw, eid in rows:
+        # Canceled, denied and rejected slots still prove that this was tried.
+        attempted = True
         if state == "canceled":
             continue
         if state == "prepared" and eid:
@@ -912,7 +980,7 @@ def task_effects(db, task_id: str) -> tuple[set[str], set[str]]:
         ):
             raise Failure("external_result_unknown")
         done.add(eid)
-    return done, pending
+    return TaskWrites(done, pending, attempted)
 
 
 def _applied_receipt(checkpoint, effect_id):
@@ -992,8 +1060,14 @@ def _decline_digest(row, wait_id, approval, target_hash, proof):
     return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
 
 
-def declined_files(db, pid, tid, revision, ports) -> dict[str, list[int]] | None:
-    """Only an explicit decision for this turn and unchanged original closes its own request."""
+@dataclass(frozen=True)
+class DeclinedFiles:
+    matches: dict[str, list[int]]
+    includes_creation: bool
+
+
+def declined_files(db, pid, tid, revision, ports) -> DeclinedFiles | None:
+    """Redeem a decision against the rejected preview and any existing original."""
     rows = db.execute(
         """SELECT e.*, c.checkpoint, w.wait_id, w.card, a.answer
            FROM runtime_effects e JOIN runtime_calls c USING(turn_id,step)
@@ -1004,6 +1078,7 @@ def declined_files(db, pid, tid, revision, ports) -> dict[str, list[int]] | None
         (tid,),
     )
     closed = {}
+    creation = False
     for row in rows:
         checkpoint = json.loads(row["checkpoint"])
         proof = checkpoint.get("declined")
@@ -1012,7 +1087,8 @@ def declined_files(db, pid, tid, revision, ports) -> dict[str, list[int]] | None
         signature = proof.pop("digest", None)
         answer = json.loads(row["answer"] or "{}")
         card = json.loads(row["card"] or "{}")
-        target_hash = json.loads(row["draft"]).get("target_hash")
+        discarded = json.loads(row["draft"])
+        target_hash = discarded.get("target_hash")
         writer = ports.tool_catalog.writer(row["tool"], row["version"])
         if (
             row["kind"] != "discarded"
@@ -1033,10 +1109,18 @@ def declined_files(db, pid, tid, revision, ports) -> dict[str, list[int]] | None
         ):
             return None
         scope, _ = writer.scope(db, pid, tid, ports.model.route_id)
-        if not _read(db, writer.unchanged, scope, proof["version"], target_hash):
+        if "version" not in proof:
+            return None
+        if proof["version"] is None:
+            # The signed decision canceled this creation. There is no original
+            # to revalidate and no claim that the name is still unused.
+            if discarded.get("area") != "file" or discarded.get("operation") != "create":
+                return None
+            creation = True
+        elif not _read(db, writer.unchanged, scope, proof["version"], target_hash):
             return None
         closed[row["effect_id"]] = proof["matches"]
-    return closed
+    return DeclinedFiles(closed, creation)
 
 
 def obligations(db, task_id, revision, prompt):
@@ -1066,16 +1150,24 @@ def obligations(db, task_id, revision, prompt):
         for request, item in zip(requests, required, strict=True):
             if _satisfies(request, proposed, change, revision):
                 item["candidates"].append(row["effect_id"])
-        results.append(
-            dict(
-                effect_id=row["effect_id"],
-                revision=change.goal_revision,
-                area=change.area,
-                operation=change.operation,
-                target=change.target if change.area == "file" else receipt["target"],
-                version=receipt["version"],
-            )
+        result = dict(
+            effect_id=row["effect_id"],
+            revision=change.goal_revision,
+            area=change.area,
+            operation=change.operation,
+            target=change.target if change.area == "file" else receipt["target"],
+            version=receipt["version"],
         )
+        # Only the user's approval can substitute the proposed alternate.
+        # Keep this in the private link, subject to the live receipt checks.
+        if (
+            change.area == "file"
+            and change.operation == "create"
+            and change.target != proposed.target
+            and change.target == proposed.save_as
+        ):
+            result["saved_as"] = True
+        results.append(result)
     return required, results
 
 

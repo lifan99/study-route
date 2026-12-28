@@ -4,6 +4,8 @@ from study_route.agent.runtime import MAX_CONTEXT_CHARS, encode_context
 from study_route.tools import BoundTool, library_tools
 from study_route.tools.catalog import ToolFact
 
+from . import course_history
+
 _OBSERVATION_LIMIT = 4096
 
 
@@ -56,7 +58,7 @@ def _fit_information(item):
     return observation
 
 
-def fit_packet(packet: dict, stage: str) -> dict:
+def fit_packet(packet: dict, stage: str, *, frozen=None) -> dict:
     """Keep question, schemas and evidence before ancillary history or old tool text."""
     packet = packet | {"stage": stage}
     if stage != "plan":
@@ -70,9 +72,7 @@ def fit_packet(packet: dict, stage: str) -> dict:
             t | {"description": t["description"][:80]} for t in packet.get("tools", ())
         ]
     if not fits():
-        packet["history"] = list(packet.get("history", ()))
-        while packet["history"] and not fits():
-            packet["history"].pop(0)
+        course_history.fit(packet, fits, frozen)
     if not fits():
         results = packet["tool_results"] = list(packet["tool_results"])
         for i, item in enumerate(results):
@@ -106,9 +106,9 @@ def fit_packet(packet: dict, stage: str) -> dict:
     return packet
 
 
-def fit_facts(packet: dict, results) -> tuple[dict, tuple[ToolFact, ...]]:
+def fit_facts(packet: dict, results, *, frozen=None) -> tuple[dict, tuple[ToolFact, ...]]:
     """Reduce completeness and identities together when a displayed window shrinks."""
-    window = fit_packet(packet, "decide")
+    window = fit_packet(packet, "decide", frozen=frozen)
     shown = []
     for entry, item in zip(results, window["tool_results"], strict=True):
         fact = entry.fact

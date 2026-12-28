@@ -12,6 +12,7 @@ from study_route.runtime.gateway import Failure, Outcome
 from study_route.tools import ToolInputInvalid, ToolRejected, interaction_tools
 from study_route.tools.draft import InvalidDraft
 
+from . import learning
 from .native import NativeCall
 
 if TYPE_CHECKING:
@@ -290,6 +291,17 @@ def _binding(run, call, item, state, host, after_read, window, node):
 
     definition = run.catalog.get(call.name)
     if item["ordinal"] in run.denied or call.name not in run.offered:
+        # Some providers can still propose a tool removed after a refusal.
+        # Only a whole batch of such writes can settle against that refusal.
+        # Keep a blocked decision, never bind arguments or reserve an action.
+        if (
+            call.name == "write_file"
+            and call.name not in run.offered
+            and run.denied == set(range(len(run.calls)))
+            and all(c.name == call.name for c in run.calls)
+            and run.declined_write(window)
+        ):
+            return refused("write_declined", tool=call.name)
         # Exhaustion hides the schema and the decoder scrubs the arguments.
         # Report only the limit, never infer a match or replay this proposal.
         if (
@@ -446,6 +458,12 @@ def _binding(run, call, item, state, host, after_read, window, node):
 def blocked(run: _Run, node, item, *, step=None, single=False):
     """The same recorded rejection must make the same decision after a takeover."""
     reason = item["blocked"]
+    if reason == "write_declined":
+        if item.get("tool") != "write_file":
+            raise Failure("model_output_invalid")
+        if step is not None:
+            run.ex.record_issue(step, "bind", "rejected")
+        return run.declined_retry(), None
     feedback = dict(ordinal=item["ordinal"], status="not_executed", reason=reason)
     retry = False
     key = None
@@ -494,6 +512,8 @@ def blocked(run: _Run, node, item, *, step=None, single=False):
             feedback["reason"] = "correction_exhausted"
         else:
             feedback.update(tool=item["tool"], issues=item["issues"])
+            if "operation" in item:
+                feedback.update(operation=item["operation"], revision=run.revision)
             retry = run._progress(reason, key=key, tool=item["tool"])
     elif reason == "web_search_not_allowed" and item.get("tool") == "search_web_summaries":
         # One chance per goal revision, independent of proposed text and sibling calls.
@@ -562,8 +582,25 @@ def _register(run, step, item, window, binding):
         try:
             # A source repair cannot become an unchecked free-form write by
             # dropping every marker and citation. Leave ordinary notes alone.
-            if _draft_key(run, bound) in run.corrections and not bound.arguments.get("citations"):
+            citations = bound.arguments.get("citations", [])
+            if _draft_key(run, bound) in run.corrections and not citations:
                 raise InvalidDraft([{"claim": 1, "reason": "missing_source"}])
+            strict = learning.exclusive(window.packet)
+            material = window.packet.get("delivery", {}).get("basis") == "materials"
+            # A repair may reselect an authorized passage. Keep the existing
+            # hard failure for a false external quotation or file offset.
+            other = [ref for ref in citations if "passage_id" not in ref]
+            if material and other and not chat_evidence.in_window(window.packet, other):
+                raise Failure("model_output_invalid")
+            if strict or material:
+                invalid = [
+                    index
+                    for index, ref in enumerate(citations, 1)
+                    if (strict and "passage_id" not in ref)
+                    or not chat_evidence.in_window(window.packet, [ref])
+                ]
+                if invalid:
+                    raise InvalidDraft([{"claim": 1, "reason": "wrong_source", "markers": invalid}])
             run.ex.bind_item(step, item["ordinal"], child, write=bound)
             return binding
         except InvalidDraft as exc:
@@ -575,6 +612,7 @@ def _register(run, step, item, window, binding):
                 state="blocked",
                 tool=bound.tool,
                 blocked="invalid_draft",
+                operation=bound.arguments["operation"],
                 correction_key=_draft_key(run, bound),
                 issues=exc.issues,
             )

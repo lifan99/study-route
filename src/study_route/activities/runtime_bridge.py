@@ -44,6 +44,8 @@ def from_legacy(req: Request, *, structured: bool = False) -> Submission | Activ
             import_id=req.import_id,
             web_requested=True if "web" in req.tools else req.web_requested,
             auto_summary=req.auto_summary,
+            materials_only=req.materials_only,
+            include_parent_question=req.include_parent_question,
             memory=req.memory,
             limits=req.limits,
             selection=req.selection,
@@ -85,6 +87,8 @@ def from_legacy(req: Request, *, structured: bool = False) -> Submission | Activ
 
 
 class ActivityProjection:
+    source_constraints = staticmethod(chat_context.regrant_constraints)
+
     def __init__(self, *, web_route: str | None = None, chat_gateway=None):
         self.chat_gateway = chat_gateway
         self.web_route = web_route
@@ -115,7 +119,15 @@ class ActivityProjection:
             attachment_ids=submission.attachment_ids,
             import_id=submission.import_id,
             web_requested=submission.web_requested,
-            **({"memory": submission.memory} if submission.capability == "chat" else {}),
+            **(
+                {
+                    "memory": submission.memory,
+                    "materials_only": submission.materials_only,
+                    "include_parent_question": submission.include_parent_question,
+                }
+                if submission.capability == "chat"
+                else {}
+            ),
             tools=(
                 ["materials"]
                 if submission.material_ids
@@ -173,7 +185,8 @@ class ActivityProjection:
             """INSERT INTO runtime_chat_context
                SELECT ?,CASE WHEN ? IS NULL THEN parent END,memory,epoch,
                json_set(CASE WHEN ? IS NULL THEN context ELSE
-                 json_set(context,'$.editions',json(?),'$.library_pin.editions',json(?),
+                 json_set(json_remove(context,'$.history_binding','$.quote_owners'),
+                          '$.editions',json(?),'$.library_pin.editions',json(?),
                           '$.history',json_array(),'$.history_ids',json_array(),'$.previous_quotes',json_array())
                END,'$.tool_scope.tid',?)
                FROM runtime_chat_context WHERE turn_id=?""",

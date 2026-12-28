@@ -7,6 +7,11 @@ from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+
+class ProvisionalUsage(dict[str, int]):
+    """Counters observed in a non-final response, suitable for tracing only."""
+
+
 ReasoningEffort = Literal["off", "low", "high", "max"]
 Identifier = Annotated[str, Field(min_length=1, max_length=128)]
 Text = Annotated[str, Field(min_length=1, max_length=2000)]
@@ -133,10 +138,31 @@ class TaskOptions(WireModel):
 
 class ChatRequestOptions(TaskOptions):
     web_requested: bool | None = Field(default=None, strict=True)
+    # Optional on the wire so legacy submission digests are unchanged.
+    materials_only: bool = Field(
+        default_factory=lambda: False, strict=True, exclude_if=lambda value: not value
+    )
+    # Separate, one-question consent. This never turns on history or memory.
+    include_parent_question: bool = Field(
+        default_factory=lambda: False, strict=True, exclude_if=lambda value: not value
+    )
+
     # The ceiling belongs to this message, including chats without a pinned library.
     auto_summary: bool = Field(
         default_factory=lambda: False, strict=True, exclude_if=lambda v: not v
     )
+
+    def check_question_grant(self, session, parent, memory):
+        if self.include_parent_question and (
+            not session
+            or not parent
+            or not self.materials_only
+            or memory
+            or self.selection
+            or self.web_requested
+            or self.auto_summary
+        ):
+            raise ValueError("附上原问题仅适用于指定上一问、关闭记忆和联网的资料追问")
 
     @model_validator(mode="after")
     def summary_grant(self):
@@ -183,6 +209,8 @@ class Submission(ActivityIdentity, ChatRequestOptions):
             "attachment_ids",
             "import_id",
             "web_requested",
+            "materials_only",
+            "include_parent_question",
             "auto_summary",
             "materials_requested",
             "source_required",
@@ -194,6 +222,7 @@ class Submission(ActivityIdentity, ChatRequestOptions):
             "session_id",
         }:
             raise ValueError("会话上下文字段只用于普通对话")
+        self.check_question_grant(self.session_id, self.parent_run_id, self.memory)
         return self
 
 
@@ -407,6 +436,10 @@ class Publisher(Protocol):
 
 
 class Projection(Publisher, Protocol):
+    def source_constraints(
+        self, db: sqlite3.Connection, project_id: str, turn_id: str
+    ) -> dict[str, bool]: ...
+
     def record_operation(self, db: sqlite3.Connection, row: sqlite3.Row) -> None: ...
 
     def prior(

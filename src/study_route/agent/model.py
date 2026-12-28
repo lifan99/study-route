@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from study_route.runtime.contracts import ReasoningEffort
+from study_route.runtime.contracts import ProvisionalUsage, ReasoningEffort
 from study_route.tools import ToolSpec
 from study_route.tracing.calls import attempted, observe, received
 
@@ -290,6 +290,26 @@ def send_once[T](
         return result
 
 
+def _final_usage(body, usage, counts):
+    """Accept a completed provider turn, independent of the quality of its answer."""
+    choices = body.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        return False
+    choice = choices[0]
+    if not isinstance(choice.get("message"), dict) or choice.get("finish_reason") not in (
+        "stop",
+        "length",
+        "tool_calls",
+        "content_filter",
+    ):
+        return False
+    # Do not turn a contradictory or corrupt total into an omitted optional field.
+    return usage.get("sent", True) is True and all(
+        k not in usage or k in counts
+        for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+    )
+
+
 def _read_choice(
     status: int, raw: bytearray | None, *, strict: bool
 ) -> tuple[dict, dict[str, int]]:
@@ -314,8 +334,13 @@ def _read_choice(
         counts = None
     if counts is None:
         raise ModelUnavailable(invalid, reason=invalid_reason)
+    if strict and (body.get("status", "completed") != "completed" or body.get("error")):
+        # A 200 response can itself acknowledge unfinished work. Never publish
+        # its choices or make the unused part of its reservation available.
+        pending = True
     if counts and (report := model_usage.get()):
-        report(counts)
+        provisional = strict and (pending or duplicate or not _final_usage(body, usage, counts))
+        report(ProvisionalUsage(counts) if provisional else counts)
     if pending:
         raise ModelUnavailable(
             "模型调用尚无最终回执，请核对。", reason="model_result_unknown", usage=counts
