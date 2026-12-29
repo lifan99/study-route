@@ -36,6 +36,10 @@ def bootstrap(db):
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         session_id TEXT NOT NULL,mode TEXT NOT NULL CHECK(mode IN ('inherit','selected','none')),
         library_ids TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(project_id,session_id))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS hidden_chats(
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('archived','deleted')),
+        PRIMARY KEY(project_id,session_id))""")
     row = db.execute("SELECT project_id FROM home_workspace").fetchone()
     if row:
         return row[0]

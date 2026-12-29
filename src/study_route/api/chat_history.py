@@ -3,16 +3,47 @@
 from contextlib import closing
 from uuid import uuid4
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Response
 from pydantic import BaseModel
 
 from study_route.activities import chat_trace, chat_visibility, jobs, learning_handoff, progress
 from study_route.agent import vision
 from study_route.runtime import interactions
 from study_route.runtime import store as runtime_store
-from study_route.runtime.contracts import PublicVisibility
+from study_route.runtime.contracts import Conflict, PublicVisibility
 from study_route.source_library import selection
 from study_route.turns import questions, store
+
+
+class ChatSession(BaseModel):
+    session_id: str
+    legacy_id: str | None = None
+    title: str
+    position: int
+    empty: bool
+
+
+class ChatPage(BaseModel):
+    sessions: list[ChatSession]
+    before: int | None
+    # Distinguish first visit from an intentionally empty recent list.
+    has_hidden: bool
+
+
+def _session(db, project_id, session_id):
+    # Called inside the same write transaction as the change. Neither a title
+    # nor a client-side message count establishes that deletion is safe.
+    row = db.execute(
+        """SELECT h.state,
+                  EXISTS(SELECT 1 FROM activity_runs a WHERE a.project_id=s.project_id
+                    AND a.activity='chat' AND json_extract(a.spec,'$.session_id')=+s.session_id) AS used
+             FROM session_libraries s LEFT JOIN hidden_chats h USING(project_id,session_id)
+            WHERE s.project_id=? AND s.session_id=?""",
+        (project_id, session_id),
+    ).fetchone()
+    if row is None:
+        raise KeyError("找不到本工作区中的对话。")
+    return row
 
 
 class ChatOrigin(BaseModel):
@@ -39,21 +70,82 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
         return {"session_id": sid}
 
     @router.get("/chats")
-    def sessions(project_id: str, before: int | None = Query(None, gt=0)):
-        with closing(open_db()) as db:
+    def sessions(
+        project_id: str,
+        before: int | None = Query(None, gt=0, le=2**63 - 1),
+        archived: bool = False,
+    ) -> ChatPage:
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN")
             store.get_project(db, project_id)
             rows = db.execute(
-                """SELECT s.session_id,NULL AS legacy_id,coalesce((SELECT substr(json_extract(a.spec,'$.prompt'),1,60)
-                     FROM activity_runs a WHERE a.project_id=s.project_id AND a.activity='chat'
-                     AND json_extract(a.spec,'$.session_id')=s.session_id ORDER BY a.rowid DESC LIMIT 1),'新聊天') AS title,
-                     s.position FROM session_libraries s WHERE s.project_id=? AND (? IS NULL OR s.position<?)
-                     ORDER BY s.position DESC LIMIT 41""",
-                (project_id, before, before),
+                """SELECT s.session_id, s.position, last.rowid IS NULL AS empty,
+                          coalesce(substr(json_extract(last.spec,'$.prompt'),1,60),'新聊天') AS title
+                     FROM session_libraries s LEFT JOIN hidden_chats h USING(project_id,session_id)
+                     LEFT JOIN activity_runs last ON last.rowid=(
+                       SELECT a.rowid FROM activity_runs a
+                        WHERE a.project_id=s.project_id AND a.activity='chat'
+                          AND json_extract(a.spec,'$.session_id')=+s.session_id
+                        ORDER BY a.rowid DESC LIMIT 1)
+                    WHERE s.project_id=? AND h.state IS ? AND (? IS NULL OR s.position<?)
+                    ORDER BY s.position DESC LIMIT 41""",
+                (project_id, "archived" if archived else None, before, before),
             ).fetchall()
-        return {
-            "sessions": [dict(row) for row in rows[:40]],
-            "before": rows[39]["position"] if len(rows) > 40 else None,
-        }
+            hidden = db.execute(
+                "SELECT 1 FROM hidden_chats WHERE project_id=? LIMIT 1", (project_id,)
+            ).fetchone()
+        return ChatPage(
+            sessions=[ChatSession(**row) for row in rows[:40]],
+            before=rows[39]["position"] if len(rows) > 40 else None,
+            has_hidden=hidden is not None,
+        )
+
+    @router.delete("/chats", status_code=204)
+    def delete_empty_chat(project_id: str, session_id: str = Query(min_length=1)) -> Response:
+        key = (project_id, session_id)
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = _session(db, *key)
+            if (
+                row["used"]
+                or db.execute(
+                    "SELECT 1 FROM agent_tasks WHERE project_id=? AND session_id=? LIMIT 1", key
+                ).fetchone()
+            ):
+                raise Conflict("对话已有消息或任务，请使用归档。")
+            db.execute("DELETE FROM activity_attachments WHERE project_id=? AND session_id=?", key)
+            db.execute("DELETE FROM session_libraries WHERE project_id=? AND session_id=?", key)
+            db.execute(
+                "DELETE FROM library_choice_revisions WHERE project_id=? AND session_id=?", key
+            )
+            db.execute("INSERT INTO hidden_chats VALUES(?,?,'deleted')", key)
+        return Response(status_code=204)
+
+    @router.put("/chat-archive", status_code=204)
+    def archive_chat(
+        project_id: str, archived: bool, session_id: str = Query(min_length=1)
+    ) -> Response:
+        key = (project_id, session_id)
+        with closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = _session(db, *key)
+            if archived:
+                if not row["used"]:
+                    raise Conflict("空对话可以直接删除。")
+                if db.execute(
+                    """SELECT 1 FROM agent_tasks WHERE project_id=? AND session_id=?
+                          AND (active OR state NOT IN ('completed','failed','canceled'))
+                       UNION ALL
+                       SELECT 1 FROM activity_runs WHERE project_id=? AND activity='chat'
+                          AND json_extract(spec,'$.session_id')=?
+                          AND state NOT IN ('completed','failed','canceled','partial') LIMIT 1""",
+                    (*key, *key),
+                ).fetchone():
+                    raise Conflict("还有未结束的任务，请先完成或取消任务再归档。")
+                db.execute("INSERT OR IGNORE INTO hidden_chats VALUES(?,?,'archived')", key)
+            elif row["state"] == "archived":
+                selection.touch_session(db, *key)
+        return Response(status_code=204)
 
     @router.get("/chat-origins")
     def chat_origins(
@@ -83,6 +175,8 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
                           AND json_extract(a.spec,'$.session_id')=+s.session_id
                         ORDER BY a.rowid LIMIT 1)
                     WHERE s.project_id=? AND (? IS NULL OR last.rowid<?)
+                      AND NOT EXISTS (SELECT 1 FROM hidden_chats h
+                           WHERE h.project_id=s.project_id AND h.session_id=s.session_id)
                     ORDER BY last.rowid DESC LIMIT 13""",
                 (project_id, before, before),
             ).fetchall()
@@ -116,6 +210,7 @@ def history_routes(open_db, gateway, enabled, tutor, runtime) -> APIRouter:
         with closing(open_db()) as db, db:
             db.execute("BEGIN")
             project = store.get_project(db, project_id)
+            selection.check_not_deleted(db, project_id, session_id)
             default = questions.objective_for(db, project)["id"]
             scope = "project_id=? AND activity='chat' AND json_extract(spec,'$.session_id')=?"
             if through:

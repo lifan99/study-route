@@ -77,7 +77,14 @@ try {
       await task.getByRole("radio", {name:"乙版"}).check();
       await button(task,"提交回答").click();
     } else {
+      // Overwrite previews open on reload. Check the visible diff before
+      // exercising the collapse/reopen controls and the original decision.
+      const diff = task.locator("pre").filter({hasText:cid === "D01" ? "+先看例题" : "+周四复核"});
+      await expect(diff).toBeVisible();
+      await button(task,"收起差异").click();
+      await expect(diff).toBeHidden();
       await button(task,"查看差异").click();
+      await expect(diff).toBeVisible();
       await expect(task).toContainText(cid === "D01" ? "+先看例题" : "+周四复核");
       if (cid === "D01") {
         await button(task,"取消保存").click();

@@ -175,5 +175,9 @@ export function chatDrafts(storage:Storage, project:string, session:string) {
     window.addEventListener(key,update);
     return () => window.removeEventListener(key,update);
   }
-  return {load,replace,restore,keepUnsent,edit,discard,subscribe,notify:() => window.dispatchEvent(new Event(key))};
+  function clear() {
+    storage.removeItem(key);
+    storage.removeItem(legacy);
+  }
+  return {load,replace,restore,keepUnsent,edit,discard,subscribe,clear,notify:() => window.dispatchEvent(new Event(key))};
 }

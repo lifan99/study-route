@@ -54,6 +54,8 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
     if (position?.session === session) onPosition({...position, topic});
   }, [onPosition, position, session, topic]);
 
+  const cleared = sessions.hasHidden && !list.length && before === null && !readOnly;
+
   // ChatHome, not the rail, owns the one automatic "new conversation" action.
   // The address is remembered so a failed or late response cannot create twice.
   useEffect(() => {
@@ -61,7 +63,7 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
       addressed.current = '';
       return;
     }
-    if (sessionsLoading || sessionsError) return;
+    if (sessionsLoading || sessionsError || cleared) return;
     const address = window.location.hash;
     if (addressed.current === address) return;
     // The address can change before hashchange unmounts this chat.
@@ -84,7 +86,7 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
     }
     addressed.current = address;
     void create(tab, {replace:true}).catch(() => undefined);
-  }, [before, create, list, project.id, readOnly, session, sessionsError, sessionsLoading, tab]);
+  }, [before, cleared, create, list, project.id, readOnly, session, sessionsError, sessionsLoading, tab]);
 
   function retry() {
     addressed.current = '';
@@ -98,6 +100,11 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
           <p role="alert">{sessionsError}</p>
           <button type="button" className="quiet" onClick={retry}>重新读取对话</button>
         </div>
+        : cleared && !sessionsLoading
+          ? <div className="chat-home-state">
+            <p role="status">暂无最近对话</p>
+            <button type="button" className="quiet" onClick={() => void create().catch(() => undefined)}>开始新对话</button>
+          </div>
         : readOnly && !sessionsLoading && !list.length && before === null
           ? <SampleReadingLinks key={project.id} project={project.id} />
           : <p role="status" className="chat-home-state">

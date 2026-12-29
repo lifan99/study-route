@@ -119,6 +119,28 @@ try {
   assert.deepEqual(initialCalls.calls.map(c => [c.step, c.attempts]), [['plan.0', 1]]);
   console.log('Verified: lost browser receipt recovers the same reply after reload, with no second POST.');
 
+  const rail = tab.getByRole('navigation', {name:'最近对话'});
+  await button('新对话').click();
+  const remove = rail.getByRole('button', {name:/^删除对话/}).first();
+  await expect(remove).toBeVisible();
+  tab.once('dialog', dialog => dialog.accept());
+  await remove.click();
+  await expect(tab).toHaveURL(url + path);
+  await rail.getByRole('button', {name:'归档对话「' + directPrompt + '」'}).click();
+  await expect(rail.getByRole('link', {name:directPrompt})).toHaveCount(0);
+  await button('已归档').click();
+  await button('恢复对话「' + directPrompt + '」').click();
+  await rail.getByRole('link', {name:directPrompt}).click();
+  await expect(article(directPrompt)).toHaveAttribute('id', 'chat-message-' + acceptedId);
+  const restoredAnswer = article(directPrompt).locator('.chat-answer');
+  await expect(restoredAnswer.locator('strong')).toHaveText('离线固定回答');
+  await expect(restoredAnswer.locator('.katex')).toBeVisible();
+  await tab.evaluate(() => document.fonts.ready);
+  assert.ok(await tab.evaluate(() => [...document.fonts].some(font =>
+    font.family.startsWith('KaTeX') && font.status === 'loaded')));
+  assert.equal(browserPosts, 1);
+  console.log('Verified: empty deletion and archive/restore preserve the same conversation and answer.');
+
   await expect(article(directPrompt).getByRole('link', {name:'查看学习建议'})).toHaveCount(0);
   await verifyHandoff({tab, url, pid, send, article, expect, cards, learningPath, session});
   await tab.goto(url + path);

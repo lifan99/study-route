@@ -22,6 +22,9 @@ def test_shared_sample_can_follow_citation_and_note_without_a_provider(monkeypat
         )
         workspace = "/api/projects/" + get("/api/workspace-default")["project_id"]
         assert get(workspace + "/chats")["sessions"][0]["session_id"] == SESSION
+        params = {"session_id": SESSION}
+        assert http.delete(workspace + "/chats", params=params).status_code == 403
+        assert http.put(workspace + "/chat-archive?archived=true", params=params).status_code == 403
         message = get(workspace + "/chats/" + SESSION)["messages"][0]
         assert "预置示例，非实时生成" in message["text"]
         source = message["sources"][0]

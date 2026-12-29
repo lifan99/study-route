@@ -54,6 +54,8 @@ def respond(packet):
         return dict(text="可继续原题。", citations=[])
     if packet["passages"]:
         return from_passage(packet)
+    if prompt == "合成常识":
+        return dict(text=r"**离线固定回答**。设 $x=\frac{1}{2}$。", citations=[])
     return dict(text="离线固定回答。", citations=[])
 
 

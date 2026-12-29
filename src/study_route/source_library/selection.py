@@ -54,6 +54,7 @@ def set_defaults(db, pid, ids):
 
 def selection(db, pid, sid):
     store.get_project(db, pid)
+    check_not_deleted(db, pid, sid)
     row = db.execute(
         "SELECT mode,library_ids FROM session_libraries WHERE project_id=? AND session_id=?",
         (pid, sid),
@@ -96,8 +97,25 @@ def set_selection(db, pid, sid, mode, ids, *, confirm_close=False):
     )
 
 
+def check_not_deleted(db, pid, sid):
+    # A stale tab must not recreate a deleted session with broader default grants.
+    if (
+        sid
+        and db.execute(
+            "SELECT 1 FROM hidden_chats WHERE project_id=? AND session_id=? AND state='deleted'",
+            (pid, sid),
+        ).fetchone()
+    ):
+        raise KeyError("此对话已删除，请新建对话。")
+
+
 def touch_session(db, pid, sid):
     if sid:
+        check_not_deleted(db, pid, sid)
+        db.execute(
+            "DELETE FROM hidden_chats WHERE project_id=? AND session_id=? AND state='archived'",
+            (pid, sid),
+        )
         db.execute(
             """INSERT INTO session_libraries VALUES(?,?,'inherit','[]',?)
         ON CONFLICT(project_id,session_id) DO UPDATE SET position=excluded.position""",

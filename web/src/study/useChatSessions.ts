@@ -6,16 +6,19 @@ export type ChatSession = {
   session_id: string | null;
   legacy_id: string | null;
   title: string;
+  empty?: boolean;
 };
-export type SessionPage = {sessions: ChatSession[]; before: number | null};
+export type SessionPage = {sessions: ChatSession[]; before: number | null; has_hidden?: boolean};
 export type ChatSessions = {
   sessions: ChatSession[];
   before: number | null;
+  hasHidden: boolean;
   loading: boolean;
   error: string;
   more(): Promise<void>;
   create(tab?: string | null, options?: {replace?: boolean}): Promise<void>;
   refresh(): void;
+  removed(session: string): void;
 };
 
 function sessionKey(session: ChatSession) {
@@ -28,11 +31,14 @@ function mergeSessions(old: ChatSession[], next: ChatSession[]) {
 }
 
 /** One lazy paged list per project; the shell passes it to the rail and chat. */
-export function useChatSessions(project: string, readOnly: boolean): ChatSessions {
-  const endpoint = projectUrl(project) + '/chats';
+export function useChatSessions(
+  project: string, readOnly: boolean, view: 'recent' | 'archived' = 'recent',
+): ChatSessions {
+  const archived = view === 'archived';
+  const endpoint = projectUrl(project) + '/chats' + (archived ? '?archived=true' : '');
   const [generation, setGeneration] = useState(0);
-  const [state, setState] = useState<{sessions: ChatSession[]; before: number | null; loading: boolean; error: string}>({
-    sessions: [], before: null, loading: true, error: '',
+  const [state, setState] = useState<Pick<ChatSessions, 'sessions' | 'before' | 'hasHidden' | 'loading' | 'error'>>({
+    sessions: [], before: null, hasHidden: false, loading: true, error: '',
   });
   const scope = useRef<AbortController | null>(null);
   const alive = useRef(true);
@@ -55,6 +61,7 @@ export function useChatSessions(project: string, readOnly: boolean): ChatSession
       setState(old => ({
         sessions: Array.isArray(page?.sessions) ? page.sessions : old.sessions,
         before: page?.before ?? null,
+        hasHidden: !!page?.has_hidden,
         loading: false,
         error: '',
       }));
@@ -79,7 +86,7 @@ export function useChatSessions(project: string, readOnly: boolean): ChatSession
     const owner = project;
     moreBusy.current = true;
     try {
-      const page = await request<SessionPage>(endpoint + '?before=' + encodeURIComponent(String(cursor)), {signal});
+      const page = await request<SessionPage>(endpoint + (archived ? '&' : '?') + 'before=' + cursor, {signal});
       if (signal.aborted || !alive.current || currentProject.current !== owner ||
           window.location.hash !== address) return;
       setState(old => old.before !== cursor ? old : ({
@@ -94,10 +101,10 @@ export function useChatSessions(project: string, readOnly: boolean): ChatSession
     } finally {
       moreBusy.current = false;
     }
-  }, [endpoint, project, state.before]);
+  }, [archived, endpoint, project, state.before]);
 
   const create = useCallback(async (tab?: string | null, options?: {replace?: boolean}) => {
-    if (!alive.current || readOnly || creating.current) return;
+    if (!alive.current || readOnly || archived || creating.current) return;
     const controller = new AbortController();
     creating.current = controller;
     const {signal} = controller;
@@ -116,7 +123,7 @@ export function useChatSessions(project: string, readOnly: boolean): ChatSession
         error: '',
         sessions: old.sessions.some(session => session.session_id === result.session_id)
           ? old.sessions
-          : [{session_id: result.session_id, legacy_id: null, title: '新对话'}, ...old.sessions],
+          : [{session_id: result.session_id, legacy_id: null, title: '新对话', empty: true}, ...old.sessions],
       }));
       const href = chatLink(project, result.session_id, undefined, tab);
       if (options?.replace) window.location.replace(href);
@@ -129,9 +136,15 @@ export function useChatSessions(project: string, readOnly: boolean): ChatSession
     } finally {
       creating.current = null;
     }
-  }, [endpoint, project, readOnly]);
+  }, [archived, endpoint, project, readOnly]);
 
-  return {sessions: state.sessions, before: state.before, loading: state.loading, error: state.error, more, create, refresh};
+  function removed(session: string) {
+    setState(old => ({...old, loading:true, hasHidden:true,
+      sessions: old.sessions.filter(row => row.session_id !== session)}));
+    refresh();
+  }
+
+  return {...state, more, create, refresh, removed};
 }
 
 

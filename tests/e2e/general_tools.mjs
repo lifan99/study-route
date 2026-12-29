@@ -230,7 +230,12 @@ try {
   assert.notEqual(decision.wait_id, question.wait_id);
   assert.equal(decision.preview.operation, 'overwrite');
   await page.reload();
+  const diff = conflict.task.locator('pre').filter({hasText:'+甲版对比'});
+  await expect(diff).toBeVisible();
+  await button(conflict.task,'收起差异').click();
+  await expect(diff).toBeHidden();
   await button(conflict.task,'查看差异').click();
+  await expect(diff).toBeVisible();
   await expect(conflict.task).toContainText('+甲版对比');
   await expect(button(conflict.task,'确认覆盖这一版')).toBeVisible();
   await evidence('decision');
@@ -308,8 +313,12 @@ try {
   assert.equal(preview.target, '物理复习.md');
   assert.ok(preview.content.includes('速度与方向.pdf') && preview.content.includes('第 2 页'));
   await page.reload();
-  await physics.task.getByText('待保存内容', {exact:true}).click();
+  const togglePreview = physics.task.getByText('待保存内容', {exact:true});
   const shown = physics.task.locator('details pre');
+  await expect(shown).toBeVisible();
+  await togglePreview.click();
+  await expect(shown).toBeHidden();
+  await togglePreview.click();
   await expect(shown).toBeVisible();
   assert.equal(await shown.textContent(), preview.content);
   await evidence('lesson-preview');

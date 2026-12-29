@@ -90,10 +90,35 @@
 
 .workspace-rail .side-group {
   flex: none;
-  margin: 24px 11px 7px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 16px 5px 3px 11px;
   color: var(--muted);
   font-size: 12px;
   line-height: 1.4;
+}
+.workspace-rail .side-group button,
+.workspace-rail .side-recent-row button {
+  flex: none;
+  min-height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+.workspace-rail .side-group button:hover,
+.workspace-rail .side-recent-row button:hover { background: #ececea; color: var(--ink); }
+.workspace-rail .side-recent-row {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+.workspace-rail .side-recent-row .side-recent-item { flex: 1; }
+@media (hover: hover) and (pointer: fine) {
+  .workspace-rail .side-recent-row:not(:hover, :focus-within, :has([aria-current])) button { opacity: 0; }
 }
 .workspace-rail .side-recent {
   display: grid;
@@ -767,6 +792,7 @@ dialog.workspace-rail:not([open]) { display: none; }
     min-height: 44px;
   }
   .workspace-switch, .workspace-menu a, .workspace-rail .side-new,
+  .workspace-rail .side-group button, .workspace-rail .side-recent-row button,
   .workspace-rail .side-nav a, .workspace-rail .side-recent-item,
   .workspace-rail .side-recent-more, .workspace-rail .rail-settings { min-height: 44px; }
   .workspace-switch { max-width: 100%; }

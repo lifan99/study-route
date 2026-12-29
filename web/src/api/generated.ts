@@ -711,6 +711,24 @@ export interface paths {
         put?: never;
         /** New Session */
         post: operations["new_session_api_projects__project_id__chats_post"];
+        /** Delete Empty Chat */
+        delete: operations["delete_empty_chat_api_projects__project_id__chats_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/chat-archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Archive Chat */
+        put: operations["archive_chat_api_projects__project_id__chat_archive_put"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2258,6 +2276,15 @@ export interface components {
             /** Before */
             before: number | null;
         };
+        /** ChatPage */
+        ChatPage: {
+            /** Sessions */
+            sessions: components["schemas"]["ChatSession"][];
+            /** Before */
+            before: number | null;
+            /** Has Hidden */
+            has_hidden: boolean;
+        };
         /** ChatReceipt */
         ChatReceipt: {
             /** Run Id */
@@ -2282,6 +2309,19 @@ export interface components {
             effects?: {
                 [key: string]: unknown;
             }[] | null;
+        };
+        /** ChatSession */
+        ChatSession: {
+            /** Session Id */
+            session_id: string;
+            /** Legacy Id */
+            legacy_id?: string | null;
+            /** Title */
+            title: string;
+            /** Position */
+            position: number;
+            /** Empty */
+            empty: boolean;
         };
         /** ChatWebSettings */
         ChatWebSettings: {
@@ -5569,6 +5609,7 @@ export interface operations {
         parameters: {
             query?: {
                 before?: number | null;
+                archived?: boolean;
             };
             header?: never;
             path: {
@@ -5584,7 +5625,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ChatPage"];
                 };
             };
             /** @description Forbidden */
@@ -5626,6 +5667,87 @@ export interface operations {
                 content: {
                     "application/json": unknown;
                 };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    delete_empty_chat_api_projects__project_id__chats_delete: {
+        parameters: {
+            query: {
+                session_id: string;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    archive_chat_api_projects__project_id__chat_archive_put: {
+        parameters: {
+            query: {
+                archived: boolean;
+                session_id: string;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Forbidden */
             403: {

@@ -9,7 +9,8 @@ import { useLearningRoute, projectLink, projectRoute, settingsLink, chatLink, st
 import { Settings } from './settings/Settings';
 import { StudyHome } from './study/StudyHome';
 import { ChatHome } from './study/ChatHome';
-import { useChatSessions, useNewChat, type ChatSessions } from './study/useChatSessions';
+import { RecentSessions } from './study/RecentSessions';
+import { useChatSessions, useNewChat } from './study/useChatSessions';
 import { Workspace } from './study/Workspace';
 import { WorkspaceFileDraft, WorkspaceFiles } from './study/WorkspaceFiles';
 import { LibraryPage } from './materials/LibraryPage';
@@ -152,41 +153,6 @@ function WorkspaceSwitch({project, projects, title, readOnly}: {
   </div>;
 }
 
-function RecentSessions({project, route, sessions}: {
-  project: Project; route: AppRoute; sessions: ChatSessions;
-}) {
-  const activeSession = route.view === 'chat' ? route.session : null;
-  const activeRun = route.view === 'activities' ? route.params.get('run') : null;
-  const current = activeSession && !sessions.sessions.some(session => session.session_id === activeSession)
-    ? <a className="side-recent-item" href={chatLink(project.id, activeSession)} aria-current="page">当前会话</a>
-    : null;
-  return <>
-    <div className="side-group">最近对话</div>
-    <nav className="side-recent" aria-label="最近对话">
-      {current}
-      {sessions.sessions.map((session, index) => {
-        const href = session.session_id
-          ? chatLink(project.id, session.session_id)
-          : session.legacy_id
-            ? projectLink(project.id, 'activities') + '?' + new URLSearchParams({run: session.legacy_id})
-            : '';
-        if (!href) return null;
-        const active = session.session_id
-          ? session.session_id === activeSession
-          : !!session.legacy_id && session.legacy_id === activeRun;
-        return <a key={session.session_id || session.legacy_id || index} className="side-recent-item"
-          href={href} aria-current={active ? 'page' : undefined}>{session.title}</a>;
-      })}
-      {sessions.loading && !sessions.sessions.length && <p className="side-recent-empty">正在读取最近对话…</p>}
-      {sessions.error && !sessions.loading && !sessions.sessions.length && <p className="side-recent-empty">
-        最近对话读取失败 <button type="button" onClick={sessions.refresh}>重新读取最近对话</button>
-      </p>}
-      {sessions.before !== null && <button type="button" className="side-recent-more"
-        onClick={() => void sessions.more()}>更多会话</button>}
-    </nav>
-  </>;
-}
-
 function NavigationRail({project, projects, route, origin, status, statusFailed, settingsHref, readOnly, recent,
   onNewChat, newChatBusy, newChatError}: {
   project?: Project; projects: Project[]; route: AppRoute; origin?: ChatOrigin;
@@ -305,7 +271,7 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
     rail={<NavigationRail project={project} projects={projects} route={route} origin={here}
       status={status} statusFailed={false} settingsHref={settingsHref} readOnly={readOnly}
       onNewChat={() => void creator.newChat()} newChatBusy={creator.newChatBusy} newChatError={creator.newChatError}
-      recent={<RecentSessions project={project} route={route} sessions={sessions} />} />}
+      recent={<RecentSessions project={project.id} route={route} sessions={sessions} readOnly={readOnly} />} />}
     top={<TopBar project={project} projects={projects} route={route} origin={here} title={title} readOnly={readOnly}
       taskEntry={route.view === 'chat' && session && !readOnly
         ? <button type="button" className="topbar-task" aria-expanded={chatTab === 'jobs'}
@@ -346,7 +312,7 @@ function SettingsRail({project, projects, route, status, statusFailed, settingsH
   return <NavigationRail project={project} projects={projects} route={route}
     status={status} statusFailed={statusFailed} settingsHref={settingsHref} readOnly={readOnly}
     onNewChat={() => void creator.newChat()} newChatBusy={creator.newChatBusy} newChatError={creator.newChatError}
-    recent={<RecentSessions project={project} route={route} sessions={sessions} />} />;
+    recent={<RecentSessions project={project.id} route={route} sessions={sessions} readOnly={readOnly} />} />;
 }
 
 export function App() {
