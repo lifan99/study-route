@@ -432,10 +432,7 @@ def _binding(run, call, item, state, host, after_read, window, node):
         if not can_ask:
             return refused(exc.reason)
         item = item | {"rejected": exc.reason}
-    if (
-        bound.tool in run.plans
-        and interaction_tools.plan_content(bound.arguments) in run.plans[bound.tool]
-    ):
+    if bound.tool in run.plans and bound.arguments["steps"] in run.plans[bound.tool]:
         return refused("duplicate_plan", tool=bound.tool, replayable=True)
     if bound.tool == "write_file":
         draft_key = _draft_key(run, bound)
