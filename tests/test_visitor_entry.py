@@ -89,13 +89,18 @@ def serve(fn, path):
             p.join()
 
 
-def test_guest_entry_and_retirement(tmp_path):
+def test_guest_entry_and_retirement(tmp_path, monkeypatch):
+    # Simulate a long build directory even on machines with a short default TMPDIR.
+    build_tmp = tmp_path / ("资料" * 20)
+    build_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(build_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", str(build_tmp))
     origin = "https://showcase.example"
     web = tmp_path / "web"
     (web / "assets").mkdir(parents=True)
     (web / "index.html").write_text("<head></head>")
-    # UNIX socket addresses have a tight length limit; use a short private temporary root.
-    with tempfile.TemporaryDirectory(prefix="sr-proof-") as rt:
+    # Include the nested guests/sr-guest-*/app.sock in the Unix socket path budget.
+    with tempfile.TemporaryDirectory(prefix="sr-proof-", dir="/tmp") as rt:
         root = Path(rt)
         sample = root / "s.sock"
         provider = root / "p.sock"
