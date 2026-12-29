@@ -12,16 +12,24 @@
     "lint": "eslint .",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "test:browser": "playwright test",
-    "build": "npm run typecheck && vite build",
+    "build": "npm run typecheck && vite build && node scripts/build-notices.mjs",
     "check": "node scripts/check-api.mjs && npm run lint && npm test && npm run build"
   },
   "dependencies": {
+    "katex": "^0.19.4",
+    "micromark-util-character": "^2.1.1",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "react-markdown": "^10.1.0",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
+    "unist-util-visit": "^5.2.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.28.0",
     "@playwright/test": "^1.51.1",
+    "@types/mdast": "^4.0.4",
     "@types/node": "^22.15.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
@@ -29,9 +37,16 @@
     "eslint": "^9.28.0",
     "eslint-plugin-react-hooks": "^5.2.0",
     "globals": "^16.1.0",
+    "micromark-extension-math": "^3.1.0",
+    "micromark-util-types": "^2.0.3",
     "openapi-typescript": "^7.13.0",
+    "remark-parse": "^11.0.0",
     "typescript": "^5.8.0",
     "typescript-eslint": "^8.33.0",
+    "unified": "^11.0.5",
     "vite": "^6.3.5"
+  },
+  "overrides": {
+    "katex": "$katex"
   }
 }

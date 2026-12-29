@@ -126,7 +126,7 @@ try {
   await tab.getByRole('checkbox', {name: '规程.txt', exact: true}).check();
   await closeOptions();
   await send('零命中');
-  await expect(article('零命中').locator('p.verbatim')).toBeVisible({timeout:14000});
+  await expect(article('零命中').locator('.chat-answer')).toBeVisible({timeout:14000});
   await expect(await process('零命中')).toContainText('首查 · 没有找到资料',{timeout:14000});
 
   await openOptions();
@@ -142,7 +142,7 @@ try {
   await expect(await process(question)).toContainText('首查 · 找到资料',{timeout:14000});
   await task(question).getByRole('textbox', {name: '补充回答'}).fill('沿用原问题，只问纸轮。');
   await task(question).getByRole('button', {name: '提交回答'}).click();
-  await expect(article(question).locator('p.verbatim')).toBeVisible({timeout:14000});
+  await expect(article(question).locator('.chat-answer')).toBeVisible({timeout:14000});
   await expect(await process(question)).toContainText('补查 · 没有找到资料',{timeout:14000});
   await expect(article(question).getByText(note, {exact: true}).first()).toBeVisible();
   await expect(article(question)).not.toContainText('赤九');
@@ -165,7 +165,7 @@ try {
   await tab.getByRole('checkbox', {name: '规程.txt', exact: true}).check();
   await closeOptions();
   await send('沿用刚才核对过的出处');
-  await expect(article('沿用刚才核对过的出处').locator('p.verbatim')).toBeVisible({timeout:14000});
+  await expect(article('沿用刚才核对过的出处').locator('.chat-answer')).toBeVisible({timeout:14000});
   const reused = await process('沿用刚才核对过的出处');
   await expect(reused).toContainText('复用已有出处 · 未重新检索',{timeout:14000});
 
@@ -193,7 +193,7 @@ try {
   await button('会话资料库').click();
   await expect(selected).toHaveValue('selected');
   await send(prompt);
-  await expect(article(prompt).locator('aside[aria-label="核验提示"], p.verbatim')).toBeVisible({timeout:20000});
+  await expect(article(prompt).locator('aside[aria-label="核验提示"], .chat-answer')).toBeVisible({timeout:20000});
   const checkRead = async () => {
     await expect(article(prompt)).toContainText('回答未能通过核验');
     await expect(article(prompt)).not.toContainText('PRIVATE');

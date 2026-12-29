@@ -9,6 +9,8 @@
 !web/index.html
 !web/tsconfig.json
 !web/vite.config.ts
+!web/scripts/build-notices.mjs
+!web/scripts/remark-math.LICENSE
 !web/src/**/*.ts
 !web/src/**/*.tsx
 !web/src/**/*.css

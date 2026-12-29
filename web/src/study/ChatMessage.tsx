@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { SourceLink } from '../materials/SourceLink';
 import { editionUrl, message, post, projectUrl } from '../api/client';
 import type { Citation } from '../api/client';
+import { AnswerBody } from './AnswerBody';
 import { ChatRetrieval, type RetrievalTrace } from './ChatRetrieval';
 import { ChatFileSources, ChatWebSources, type ChatFileSource, type ChatWebSource } from './ChatWebSources';
 import { Sources } from './Feedback';
@@ -109,7 +110,7 @@ export function ChatMessage({project, item, refresh, learnHref, handoffHref, isO
     {item.notice && <p>{item.notice}</p>}
     {item.text && (item.reason === 'unverified_evidence'
       ? <aside aria-label="核验提示"><p>{item.text}</p></aside>
-      : <p className="verbatim">{item.text}</p>)}
+      : <AnswerBody text={item.text} />)}
     {noCitation && <small className="chat-material-check">
       <span>这条回答未附资料引文。</span>
       {materialCheck.prepare && !item.clarifications.length &&

@@ -3,6 +3,7 @@ WORKDIR /build
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund --ignore-scripts
 COPY web/index.html web/tsconfig.json web/vite.config.ts ./
+COPY web/scripts/build-notices.mjs web/scripts/remark-math.LICENSE ./scripts/
 COPY web/src ./src
 RUN npm run build
 

@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { progressPage } from './runPage';
 
 async function activityPage(page: Page, chatCompleted: () => boolean, unknown = false,
-  failedReview?: {retrieval: () => unknown; effects: object[]}) {
+  failedReview?: {retrieval: () => unknown; effects: object[]}, answer?: string) {
   const base = {
     material_ids: [], editions: {}, attachment_ids: [], objective_id: null,
     question_id: null, parent_run_id: null, source: null, tools: ['materials'],
@@ -17,6 +17,7 @@ async function activityPage(page: Page, chatCompleted: () => boolean, unknown = 
     workflow_state: done ? 'completed' : unknown ? 'interrupted' : 'running',
     ...(failedReview && {retrieval: failedReview.retrieval(), reason:'unverified_evidence'}),
     output: failedReview ? {kind:'insufficient_evidence', text:'回答未能通过核验，暂不展示结论。', sources:[]}
+      : answer && done ? {kind:'answer', text:answer, sources:[]}
       : done ? {kind: 'insufficient_evidence', text: '当前可核对的依据不足。', sources: []} : {},
   });
 
@@ -240,4 +241,11 @@ test('重开查证过程时较早的成功响应不能覆盖撤权结果', async
   await expect(trace).toContainText('原出处当前不可查看');
   await expect(trace).not.toContainText(/旧标题|旧摘要/);
   await expect(trace.locator('a')).toHaveCount(0);
+});
+
+test('从已保存活动打开同一聊天时也显示 Markdown 和数学公式', async ({page}) => {
+  await activityPage(page, () => true, false, undefined, '设 **速度** 为 $v$。');
+  const answer = page.locator('.chat-answer');
+  await expect(answer.locator('strong')).toHaveText('速度');
+  await expect(answer.locator('.katex math annotation')).toHaveText('v');
 });

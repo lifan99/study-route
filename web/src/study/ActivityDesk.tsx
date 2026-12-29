@@ -5,6 +5,7 @@ import type { components } from '../api/generated';
 import type { ActivityDraft, Citation, Material, Snapshot } from '../api/client';
 import { DeliveryMark, Sources } from './Feedback';
 import { Icon } from '../ui/Icon';
+import { AnswerBody } from './AnswerBody';
 import { ChatRetrieval, type RetrievalTrace } from './ChatRetrieval';
 import { ChatFileSources, ChatWebSources, type ChatFileSource, type ChatWebSource } from './ChatWebSources';
 import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningChoice } from './ChatReasoningChoice';
@@ -165,7 +166,8 @@ function JobOutput({
   const chatTurn = job.activity === 'chat' && o.sources?.some(source => source.citation_index !== undefined)
     ? job.id : undefined;
   const parts = o.steps || o.lines || o.nodes || o.chapters || o.sections || emptyParts;
-  const chatHelp = job.activity === 'chat' && o.kind === 'answer' && !!job.objective_id;
+  const chatAnswer = job.activity === 'chat' && o.kind === 'answer';
+  const chatHelp = chatAnswer && !!job.objective_id;
   const track = chatHelp || (!!job.objective_id && ['solve', 'audio', 'diagram', 'book'].includes(job.activity));
   const [opened, setOpened] = useState(false);
   const [opening, setOpening] = useState(!!openOnLoad && track);
@@ -252,7 +254,7 @@ function JobOutput({
       {job.activity === 'solve' && o.unresolved && <p>未解决的条件：{o.unresolved}</p>}
       {o.text && !chatHelp && (
         <>
-          <p>{o.text}</p>
+          {chatAnswer ? <AnswerBody text={o.text} /> : <p>{o.text}</p>}
           <Sources projectId={projectId} sources={o.sources || []} turnId={chatTurn} />
         </>
       )}
@@ -322,7 +324,7 @@ function JobOutput({
 
           {chatHelp && (
             <>
-              <p><DeliveryMark />{o.text}<DeliveryMark /></p>
+              <DeliveryMark />{o.text && <AnswerBody text={o.text} />}<DeliveryMark />
               <Sources projectId={projectId} sources={o.sources || []} turnId={chatTurn} />
             </>
           )}

@@ -18,7 +18,7 @@ export type ChatFileSource = {
   file_id: string; path: string; version: number; offset: number; quote: string; citation_index: number;
 };
 
-function publicLink(value: string): string | undefined {
+export function publicLink(value: string): string | undefined {
   try {
     const url = new URL(value);
     if (!url.username && !url.password && (url.protocol === 'https:' || url.protocol === 'http:')) return url.href;
