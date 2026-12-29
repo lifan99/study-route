@@ -1134,15 +1134,33 @@ def test_needs_input_correction_survives_wait(tmp_path):
     _correction_after_wait(tmp_path, "wait")
 
 
-def test_repeat_plan_with_a_new_id_cannot_spend_the_remaining_actions(tmp_path):
+def test_plan_tool_only_asks_for_the_displayed_steps_and_reason():
+    from study_route.tools.interaction_tools import definitions
+
+    plan = next(d.spec() for d in definitions() if d.name == "update_plan")
+    assert set(plan.parameters["properties"]) == {"steps", "reason"}
+    assert "details" not in plan.description
+    assert "StepDetail" not in plan.parameters.get("$defs", {})
+
+
+@pytest.mark.parametrize("legacy_details", [False, True])
+def test_repeat_plan_with_a_new_id_cannot_spend_the_remaining_actions(tmp_path, legacy_details):
     from test_workspace_files import seed
+
+    def plan(cid, expected):
+        details = [
+            dict(id="look", expected=expected),
+            dict(id="answer", parent="look", expected="回答"),
+        ]
+        args = dict(details=details) if legacy_details else {}
+        return call(cid, "update_plan", steps=["列出文件", "回答"], **args)
 
     pid, _, _ = setup(tmp_path, None)
     seed(tmp_path, pid)
     script = NativeScript(
         [
-            call("first", "update_plan", steps=["列出文件", "回答"]),
-            call("second", "update_plan", steps=["列出文件", "回答"]),
+            plan("first", "找到笔记"),
+            plan("second", "列出已有笔记"),
             call("list", "list_files"),
             answer("一份文件。"),
         ]

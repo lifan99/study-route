@@ -13,7 +13,6 @@ from study_route.tools import (
     BoundTool,
     ToolInputInvalid,
     ToolRejected,
-    interaction_tools,
     memory_tools,
 )
 from study_route.tools.catalog import ToolFact
@@ -677,9 +676,10 @@ class _Run:
             self.repairs.completed(self, bound.tool, fact)
         if fact.kind == "plan" and fact.complete:
             # One initial plan and one correction per interval of real progress.
-            # Changing titles or expected outcomes cannot start another interval.
-            plans = self.plans.setdefault(bound.tool, set())
-            plans.add(interaction_tools.plan_content(bound.arguments))
+            # Count every stored revision on recovery, even if two legacy
+            # plans differed only in their private annotations.
+            plans = self.plans.setdefault(bound.tool, [])
+            plans.append(bound.arguments["steps"])
             if len(plans) >= 2:
                 self.paused_plans.add(bound.tool)
                 self.problem = self.problem or "plan_needs_progress"

@@ -3,6 +3,7 @@
 from typing import Annotated
 
 from pydantic import Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from study_route.runtime.contracts import Questions, WaitQuestion, WireModel
 
@@ -78,7 +79,9 @@ class StepDetail(WireModel):
 
 
 class NativePlan(PlanUpdate):
-    details: list[StepDetail] | None = Field(None, min_length=1, max_length=12)
+    # Validate existing calls and their stored bindings without asking the
+    # model to generate metadata the progress view cannot consume.
+    details: SkipJsonSchema[list[StepDetail] | None] = Field(None, min_length=1, max_length=12)
 
     @model_validator(mode="after")
     def valid_details(self):
@@ -164,19 +167,6 @@ def _ask(bound, execution):
     )
 
 
-def plan_content(arguments):
-    """Step meaning survives new call IDs, local labels and changes of explanation."""
-    steps = arguments["steps"]
-    details = arguments.get("details") or []
-    if not details:
-        return tuple((step, None, step) for step in steps)
-    index = {d["id"]: i for i, d in enumerate(details)}
-    return tuple(
-        (step, index.get(d.get("parent")), d["expected"])
-        for step, d in zip(steps, details, strict=True)
-    )
-
-
 def _plan(bound, execution):
     receipt = execution.interaction(bound.slot, plan=bound.plan_arguments)
     return ToolResult("interaction", information=receipt)
@@ -228,7 +218,7 @@ def definitions():
         ),
         tool(
             "update_plan",
-            "仅调整显示步骤，不改变必要成果或授权。details 可指定每步 id、前置 parent 和预期成果 expected。",
+            "仅调整显示步骤，不改变必要成果或授权。",
             NativePlan,
             _plan,
             _plan_fact,
