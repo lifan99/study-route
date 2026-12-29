@@ -1502,7 +1502,8 @@ def _finish(
                 lookup_page = 0
                 text = excerpt
                 claims = [excerpt]
-    context = packet | {"claims": claims, "citations": citations}
+    # Scope checks can replace a claim after review. Keep the original premises.
+    context = packet | {"claims": claims.copy(), "citations": citations}
     if checked.external_sources:
         # Bind to verified citations in review order, not search or fetch order.
         context["citation_kinds"] = [levels[i] for i in range(len(citations))]
@@ -1869,6 +1870,7 @@ def _finish(
         supported,
         packet.get("delivery", {}),
         citations,
+        reviewed_claims=context["claims"],
         operation_claims={i for i, claim in enumerate(claims) if _FILE_REPORT.search(claim)},
     )
     supported = teaching.visible

@@ -224,18 +224,28 @@ def teaching_content(
     citations: list[dict],
     *,
     operation_claims: set[int],
+    reviewed_claims: list[str] | None = None,
 ) -> Teaching:
     """Apply dependencies *after* host checks. Only facts can supply references.
 
-    Earlier premises make this one forward pass. A missing, circular or removed
-    premise invalidates the dependent text, not independent parts of the answer.
+    Resolve at most 32 checks in premise order. Original claim numbers still
+    determine presentation, even when the student wants the example first.
     """
     visible = {}
     labels = {}
     examples = set()
-    for check in sorted(review.checks, key=lambda c: c.claim):
+    grounded_quantities = {}
+    pending = review.checks.copy()
+    while pending:
+        check = next((c for c in pending if set(c.premises) <= visible.keys()), None)
+        if check is None:
+            break  # The rest depend on missing, rejected or circular premises.
+        pending.remove(check)
         i, refs = check.claim, check.premises
-        if len(set(refs)) != len(refs) or not set(refs) <= visible.keys():
+        if len(set(refs)) != len(refs):
+            continue
+        # The reviewer assessed this inference against the original wording.
+        if reviewed_claims is not None and any(claims[n] != reviewed_claims[n] for n in refs):
             continue
         claim = claims[i]
         if check.role == "fact":
@@ -246,6 +256,7 @@ def teaching_content(
             ):
                 continue
             visible[i] = supported[i]
+            grounded_quantities[i] = _teaching_quantities(claim)
             continue
         if (
             not rules
@@ -270,12 +281,14 @@ def teaching_content(
         # example is not a premise for a new real-world assertion.
         if not example and examples.intersection(refs):
             continue
-        if _teaching_quantities(claim) - _teaching_quantities(
-            " ".join(claims[n] for n in refs)
-        ) and not (
+        values = _teaching_quantities(claim)
+        known = {value for n in refs for value in grounded_quantities[n]}
+        if values - known and not (
             example and re.search(r"假设|假如|如果|设想|\b(?:suppose|imagine|if)\b", claim, re.I)
         ):
             continue
+        # Later sentences may reuse sourced quantities, never hypothetical inputs.
+        grounded_quantities[i] = values & known
         if example:
             examples.add(i)
         visible[i] = []
