@@ -58,6 +58,8 @@ def require_basis(db, turn, frozen):
     if objective["goal"] != frozen["goal"] or card_row(db, turn) != frozen["card"]:
         raise runs.MaterialChanged
     selected = json.loads(turn["material_ids"])
+    if "context" in frozen and not TurnContext(**frozen["context"]).course_matches(db, turn):
+        raise runs.MaterialChanged
     for p in frozen.get("context", {}).get("passages", []):
         refs = [source_reference(p) | {"quote": p["text"]}]
         if not read_frozen_sources(db, turn["project_id"], selected, refs):
