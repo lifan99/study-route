@@ -580,9 +580,7 @@ def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
         digests = {
             digest
             for view in ("text", "image")
-            for digest in product_reader._read_digests(
-                "read_material_page", dict(target, view=view)
-            )
+            for digest in product_reader.read_digests("read_material_page", dict(target, view=view))
         }
         reads = {
             position(p)

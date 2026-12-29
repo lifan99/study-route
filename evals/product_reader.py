@@ -290,7 +290,7 @@ def issue(step, value):
     return None
 
 
-def _read_digests(name, args):
+def read_digests(name, args):
     """A read binding expands defaults. Compare all equivalent raw argument hashes."""
     schema = NATIVE_CATALOG.get(name).parameters
     try:
@@ -346,7 +346,7 @@ def _decisions(turn, step, value, decisions, editions):
             slot = item["slot"]
             if item["tool"] in ("read_file", "read_material_page"):
                 args = item["arguments"]
-                row["read_digests"] = _read_digests(item["tool"], args)
+                row["read_digests"] = read_digests(item["tool"], args)
                 if item["tool"] == "read_material_page" and row["read_digests"] and editions:
                     mid = args["material_id"]
                     if mid in editions:

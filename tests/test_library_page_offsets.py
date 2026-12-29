@@ -11,7 +11,7 @@ from test_activity_runs import observed, submit
 from test_agent_loop import call, output
 from test_chat_support import _capture_services, _take_over
 from test_chat_web_sources import spec
-from test_group_execution import charges, plan, reads
+from test_group_execution import batch, charges, plan, reads
 
 from study_route.app import create_app
 from study_route.db import connect
@@ -43,8 +43,10 @@ def notice(tmp_path):
     return f"/api/projects/{pid}", lid, doc
 
 
-@pytest.mark.parametrize("declare", [False, True])
-def test_continue_imported_page_and_replay_cited_answer(tmp_path, monkeypatch, notice, declare):
+@pytest.mark.parametrize("declare,overlap", [(False, 0), (True, 0), (True, 1)])
+def test_continue_imported_page_and_replay_cited_answer(
+    tmp_path, monkeypatch, notice, declare, overlap
+):
     url, _, doc = notice
 
     def respond(packet):
@@ -55,7 +57,7 @@ def test_continue_imported_page_and_replay_cited_answer(tmp_path, monkeypatch, n
         if len(results) == 1:
             return call("read", PAGE, material_id=mid, page=2)
         if cursor := results[-1]["data"].get("next_offset"):
-            return call("tail", PAGE, material_id=mid, page=2, offset=cursor)
+            return call("tail", PAGE, material_id=mid, page=2, offset=cursor - overlap)
         hit = packet["passages"][-1]
         if declare and len(results) == 3:
             item = dict(quote="返程车次", kind="material_page", check="passage:" + hit["id"])
@@ -89,11 +91,11 @@ def test_continue_imported_page_and_replay_cited_answer(tmp_path, monkeypatch, n
         assert not head["complete"] and tail["complete"]
         assert head["data"]["truncated"] and not tail["data"]["truncated"]
         assert head["data"]["offset"] == 0 and head["data"]["next_offset"] == 5
-        assert tail["data"]["offset"] == 5 and tail["data"]["next_offset"] is None
+        assert tail["data"]["offset"] == 5 - overlap and tail["data"]["next_offset"] is None
     assert "Neighbor" not in str(script.requests)
     args = dict(material_id=doc.material_id, page=2, view="text")
     assert plan(tmp_path, 1)["items"][0]["arguments"] == args
-    assert plan(tmp_path, 2)["items"][0]["arguments"] == args | {"offset": 5}
+    assert plan(tmp_path, 2)["items"][0]["arguments"] == args | {"offset": 5 - overlap}
     assert len(reads(tmp_path)) == 3
 
 
@@ -150,25 +152,64 @@ def test_continuation_rechecks_source_before_reading(tmp_path, notice, change):
 
 
 @pytest.mark.parametrize("rejected,corrected", [(0, 5), (5, 0), (5, 5)])
-def test_page_repair_matches_the_requested_offset(tmp_path, notice, rejected, corrected):
+@pytest.mark.parametrize("together", [False, True])
+def test_page_repair_matches_the_requested_offset(tmp_path, notice, rejected, corrected, together):
     url, _, doc = notice
+    args = dict(material_id=doc.material_id, page=2)
+    bad = call("bad", PAGE, **args, offset=rejected, view="bad")
+    fix = call("fix", PAGE, **args, offset=corrected)
 
     def respond(packet):
         if packet["passages"]:
             return from_passage(packet)
         if packet.get("blocked"):
-            return call("fix", PAGE, material_id=doc.material_id, page=2, offset=corrected)
-        return call("bad", PAGE, material_id=doc.material_id, page=2, offset=rejected, view="bad")
+            return fix
+        return batch(bad, fix) if together else bad
 
     script = NativeResponder(respond)
     with chat_client(tmp_path, url, script=script) as client:
         run = submit(client, url, spec("fix", "请按要求读指定页。"))
         status = observed(client, run, "completed")
         saved = output(client, run)
-    assert script.stages == ["decide"] * 3 + ["verify"]
-    assert [len(keys) for keys in charges(tmp_path)] == [1]
+    assert script.stages == ["decide"] * (2 if together else 3) + ["verify"]
+    expected = [] if together and rejected == corrected else [1]
+    assert [len(keys) for keys in charges(tmp_path)] == expected
     assert status.get("reason") == (None if rejected == corrected else "partial")
     assert ("未能读取" in saved["text"]) == (rejected != corrected)
+
+
+@pytest.mark.parametrize("corrected_page", [2, 3])
+def test_invalid_offset_requires_a_new_valid_read_on_the_requested_page(
+    tmp_path, notice, corrected_page
+):
+    url, _, doc = notice
+
+    def respond(packet):
+        args = dict(material_id=doc.material_id, page=2)
+        if not packet["tool_results"]:
+            return call("start", PAGE, **args)
+        if len(script.requests) == 2:
+            return call("bad", PAGE, **args, offset="5")
+        if len(script.requests) == 3:
+            assert packet["blocked"]
+            return call(
+                "fix",
+                PAGE,
+                material_id=doc.material_id,
+                page=corrected_page,
+                offset=5 if corrected_page == 2 else 0,
+            )
+        return from_passage(packet)
+
+    script = NativeResponder(respond)
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("repair", "请接着阅读第 2 页。"))
+        status = observed(client, run, "completed")
+        saved = output(client, run)
+    assert len(reads(tmp_path)) == 2
+    assert [len(group) for group in charges(tmp_path)] == [1]
+    assert status.get("reason") == (None if corrected_page == 2 else "partial")
+    assert ("未能读取" in saved["text"]) == (corrected_page != 2)
 
 
 def test_new_offset_does_not_renew_a_material_correction(tmp_path, notice):
@@ -290,6 +331,16 @@ def test_declared_reference_requires_the_complete_same_page():
     ):
         assert assess(goal, facts, done(prompt)).reason == "evidence_gap"
     assert assess(goal, (last, first), done(prompt)).state == "complete"
+    # A worker can resume a pre-pagination read before the answer has been issued.
+    legacy = ToolFact(
+        "material_page",
+        "text",
+        first.refs,
+        dict(page_ref=first.data["page_ref"], passage_count=1, truncated=True),
+        False,
+    )
+    assert assess(goal, (legacy, last), done(prompt)).state == "complete"
+    assert assess(goal, (legacy, window(2, None, "b")), done(prompt)).reason == "evidence_gap"
 
 
 def test_only_eligible_passages_fitting_the_receipt_advance_the_cursor(tmp_path, notice):

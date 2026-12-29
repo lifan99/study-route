@@ -730,20 +730,25 @@ def _page_observed(check, facts):
         if fact.kind != "material_page" or fact.status not in ("ok", "text"):
             continue
         data = fact.data
-        if "offset" not in data:
-            if fact.complete and check in fact.refs:
-                return True
+        # Pre-pagination text reads always started at zero. Keep their saved receipts intact.
+        start = data.get("offset", 0)
+        if start == 0 and fact.complete and check in fact.refs:
+            return True
+        if fact.status != "text" or not data.get("passage_count"):
             continue
         ref = data["page_ref"]
         key = (ref["material_id"], ref["version"], ref["page"])
-        pages.setdefault(key, {})[data["offset"]] = fact
+        pages.setdefault(key, []).append((start, fact))
     for windows in pages.values():
         cursor, matched = 0, False
-        while window := windows.pop(cursor, None):
+        # The cursor is the length of the covered prefix, independent of read order.
+        for start, window in sorted(windows, key=lambda item: item[0]):
+            if start > cursor:
+                break
+            cursor = max(cursor, start + window.data["passage_count"])
             matched |= check in window.refs
             if window.complete and matched:
                 return True
-            cursor = window.data["next_offset"]
     return False
 
 

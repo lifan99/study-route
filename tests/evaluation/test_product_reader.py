@@ -878,7 +878,7 @@ def test_group_material_receipts_match_their_own_request(root, case, monkeypatch
 
 def test_material_page_receipts_require_the_same_passage_window():
     from evals.capabilities import page_result_matches
-    from evals.product_reader import _read_digests
+    from evals.product_reader import read_digests
     from evals.profile import _digest
 
     args = dict(material_id="m", page=2)
@@ -897,7 +897,7 @@ def test_material_page_receipts_require_the_same_passage_window():
     assert not page_result_matches(args, head | {"next_offset": 5}, editions)
     assert not page_result_matches(more, tail | {"truncated": True}, editions)
     for request, offsets in ((args, ({}, {"offset": 0})), (more, ({"offset": 2},))):
-        assert set(_read_digests("read_material_page", request)) == {
+        assert set(read_digests("read_material_page", request)) == {
             _digest(args | offset | view) for offset in offsets for view in ({}, {"view": "text"})
         }
 

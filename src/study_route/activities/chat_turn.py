@@ -2408,12 +2408,22 @@ class NativeHost:
         return None
 
     @staticmethod
-    def page_target(mid, version, page, offset=0):
+    def _page_target(mid, version, page, offset):
         target = dict(material_id=mid, version=version, page=page)
         # Keep historical page targets unchanged for reads starting at the first passage.
-        if type(offset) is int and offset > 0:
+        if offset != 0:
             target["offset"] = offset
         return _digest(target)
+
+    def page_targets(self, data, *, correcting):
+        """Only after feedback can a verified read supply a missing page or offset."""
+        ref = data["page_ref"]
+        page, offset = ref["page"], data.get("offset", 0)
+        return {
+            self._page_target(ref["material_id"], ref["version"], p, start)
+            for p in ((page, None) if correcting else (page,))
+            for start in ((offset, None) if correcting else (offset,))
+        }
 
     def rejected_page(self, call, state):
         """A page can narrow what counts as a receipt, never enlarge the repair budget."""
@@ -2425,7 +2435,10 @@ class NativeHost:
         ):
             return None
         page = call.arguments.get("page")
-        offset = call.arguments.get("offset")
+        offset = call.arguments.get("offset", 0)
+        # An invalid offset is unknown. It must not alias a valid first read.
+        if type(offset) is not int or offset < 0:
+            offset = None
         version = state.editions[mid]
         ex = self.execution
         with closing(ex.open_db()) as db:
@@ -2440,9 +2453,9 @@ class NativeHost:
                 except FileNotFoundError:
                     raise Failure("scope_changed") from None
                 if page <= info["pages"]:
-                    return self.page_target(mid, version, page, offset)
+                    return self._page_target(mid, version, page, offset)
         # A missing or unverifiable number cannot identify a sibling's page.
-        return self.page_target(mid, version, None, offset)
+        return self._page_target(mid, version, None, offset)
 
     def tools(self, state, prior, results, required, prompt):
         web = bool(self.frozen.get("web")) and _web_authorized_now(self.execution)
