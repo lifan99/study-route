@@ -1,6 +1,9 @@
 PYTHON := .venv/bin/python
 NPM ?= npm
 
+# A developer shell may still have live tests enabled. Only acceptance opts back in.
+unexport STUDYROUTE_LIVE_MODEL_TEST
+
 .PHONY: check check-python check-web
 check: check-python check-web
 
