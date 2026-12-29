@@ -21,7 +21,7 @@ export const runReasons: Record<string, string> = {
   invalid_output: '生成内容未通过核对', source_gap: '报告有来源缺口', chapter_gap: '教材有未完成章节',
   unverified_evidence: '回答的引句或结论未通过原文核对',
   missing_evidence: '没有取得支撑报告正文的依据', scope_changed: '授权或材料范围已改变',
-  material_changed: '材料版本已改变', interrupted: '执行者租约已到期', failed: '执行未能完成',
+  material_changed: '请刷新后核对题目、课程和材料版本', interrupted: '执行者租约已到期', failed: '执行未能完成',
   clarification_required: '请补充说明后继续本次问答',
   conditions_unresolved: '题设条件未解决',
   external_result_unknown: '结果待核对', suggestion_invalid: '教学判读未通过核对',

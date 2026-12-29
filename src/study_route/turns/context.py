@@ -5,7 +5,6 @@ import json
 import sqlite3
 from dataclasses import dataclass
 
-from study_route.activities import paths
 from study_route.materials import formats, library
 from study_route.materials.quotes import source_reference
 
@@ -55,53 +54,6 @@ class TurnContext:
     passages: list[dict]
     question_in_scope: bool
     reading_issues: list[dict]
-    course_path_id: str | None = None  # Older queued runs have no preferred source.
-
-    def course_matches(self, conn: sqlite3.Connection, turn: sqlite3.Row) -> bool:
-        if self.course_path_id is None:
-            return True
-        current = _course_passage(conn, turn, json.loads(turn["material_ids"]))
-        return bool(self.passages) and current == (self.course_path_id, self.passages[0])
-
-
-def _course_passage(
-    conn: sqlite3.Connection, turn: sqlite3.Row, selected: list[str]
-) -> tuple[str, dict] | None:
-    """Resolve only the course linked to this attempt. An objective can occur on many paths."""
-    if not selected:
-        return None
-    oid = turn["objective_id"]
-    course = conn.execute(
-        """SELECT a.path_id, p.spec, r.value AS ref FROM attempt_paths a
-           JOIN study_turns t ON t.id=a.turn_id
-           JOIN learning_paths p ON p.id=a.path_id AND p.project_id=t.project_id
-           JOIN course_basis b ON b.path_id=p.id
-           JOIN json_each(b.refs) r ON r.key=t.objective_id AND r.type='object'
-           WHERE t.id=? AND t.project_id=? AND t.objective_id=? AND t.material_ids=?
-             AND json_extract(r.value,'$.material_id') IN (SELECT value FROM json_each(t.material_ids))""",
-        (turn["id"], turn["project_id"], oid, turn["material_ids"]),
-    ).fetchone()
-    if not course or not any(
-        g["objective_id"] == oid for g in paths.goals(json.loads(course["spec"]))
-    ):
-        return None
-    ref = json.loads(course["ref"])
-    if not all(isinstance(ref.get(k), str) for k in ("material_id", "passage_id", "version")):
-        return None
-    # Unlike reopening a historical lesson, answering requires the active parser and edition.
-    hit = {"id": ref["passage_id"], "version": ref["version"], "material_id": ref["material_id"]}
-    passages = library.read_passages(conn, turn["project_id"], selected, [hit])
-    if not passages:
-        return None
-    passage = passages[0]
-    if (
-        type(ref.get("unit")) is not int
-        or ref["unit"] != passage["page"]
-        or ref.get("parser") != passage["parser_version"]
-        or ref.get("quote") != passage["text"][:320]
-    ):
-        return None
-    return course["path_id"], passage
 
 
 def _model_context(conn, turn, editions, reader):
@@ -172,6 +124,8 @@ def prepare_context(
     goal: str,
     selected: list[str],
     provenance: dict,
+    *,
+    preferred: dict | None = None,
 ) -> TurnContext:
     """Read within the caller's snapshot. Keep known scope and sources even if a later read fails."""
     project_id = turn["project_id"]
@@ -181,14 +135,14 @@ def prepare_context(
     provenance["model_context"] = model_context
     history = _history(conn, turn, model_context["first_seq"]) if turn["question_id"] else []
     question_in_scope = bool(history and "prompt" in history[-1])
-    course_path_id = None
     if turn["stage"] == "initial" and question_in_scope:
-        passages = library.search(conn, project_id, selected, f"{turn['answer']}\n{goal}")
-        # Only shared study execution checks the model's material grant.
-        # A lexical miss in the legacy engine must remain local.
-        if turn["engine_version"] == 2 and (course := _course_passage(conn, turn, selected)):
-            course_path_id, first = course
-            passages = [first] + [p for p in passages if p["id"] != first["id"]][:4]
+        query = f"{turn['answer']}\n{goal}"
+        if preferred:
+            passages = [preferred] + library.search(
+                conn, project_id, selected, query, reserved_id=preferred["id"]
+            )
+        else:
+            passages = library.search(conn, project_id, selected, query)
     else:
         passages = issued_passages(conn, turn, goal, selected) if question_in_scope else []
         question_in_scope = bool(passages)
@@ -201,4 +155,4 @@ def prepare_context(
         pinned = {p["material_id"] for p in passages}
         materials = [m for m in materials if m["id"] in pinned]
     issues = reading_limits(conn, project_id, materials, passages)
-    return TurnContext(history, passages, question_in_scope, issues, course_path_id)
+    return TurnContext(history, passages, question_in_scope, issues)

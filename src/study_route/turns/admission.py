@@ -75,7 +75,13 @@ def admit(
     if card and card["purpose"] == "practice":
         frozen["practice"] = practice_basis(db, turn, card, selected)
     else:
-        ctx = prepare_context(db, turn, objective["goal"], selected, frozen["provenance"])
+        # Only V2 checks per-material model permission, including after a lexical miss.
+        preferred = service.course_passage(db, turn, selected)
+        ctx = prepare_context(
+            db, turn, objective["goal"], selected, frozen["provenance"], preferred=preferred
+        )
+        if preferred and preferred in ctx.passages:
+            frozen["course_passage_id"] = preferred["id"]
         frozen["context"] = asdict(ctx)
         if ctx.question_in_scope and ctx.passages:
             route = capability.route

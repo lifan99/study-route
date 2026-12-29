@@ -540,8 +540,9 @@ def search_candidates(
     limit: int = 5,
     *,
     editions: dict[str, str] | None = None,
+    reserved_id: str | None = None,
 ) -> list[dict]:
-    """Rank eligible passages in the project's active materials and requested editions."""
+    """Rank eligible passages, counting a previously selected passage against the limit."""
     if not material_ids or limit <= 0:
         return []
     terms = list(dict.fromkeys(tokens(query)))[:64]
@@ -572,12 +573,15 @@ def search_candidates(
     if scoped:
         rows = _rank_scoped_matches(rows, terms, 2 * limit)
     ranked = [_located_passage(row) for row in rows]
-    selected = ranked[:limit]
-    if len(ranked) > limit and limit > 1:
+    # Keep the original ranking pool and its anchor even if that anchor is already reserved.
+    room = limit - int(reserved_id is not None)
+    available = [hit for hit in ranked if hit["id"] != reserved_id]
+    selected = available[:room]
+    if len(available) > room and room > 1:
         # A definition and its example can occupy separate physical blocks. Reserve
         # one slot for a nearby lexical match while keeping their locators separate.
         neighbor = next((hit for hit in ranked[1:] if _nearby_text(ranked[0], hit)), None)
-        if neighbor is not None and neighbor not in selected:
+        if neighbor is not None and neighbor["id"] != reserved_id and neighbor not in selected:
             selected[-1] = neighbor
     return selected
 
@@ -626,8 +630,11 @@ def search(
     limit: int = 5,
     *,
     editions: dict[str, str] | None = None,
+    reserved_id: str | None = None,
 ) -> list[dict]:
-    hits = search_candidates(conn, project_id, material_ids, query, limit, editions=editions)
+    hits = search_candidates(
+        conn, project_id, material_ids, query, limit, editions=editions, reserved_id=reserved_id
+    )
     return read_passages(conn, project_id, material_ids, hits)
 
 

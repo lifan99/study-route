@@ -2,9 +2,11 @@
 
 import json
 from contextlib import closing
+from io import BytesIO
 
 import httpx
 import pytest
+from reportlab.pdfgen.canvas import Canvas
 from test_agent import envelope, model, output
 from test_app import pdf, project
 from test_materials import pdf_bytes
@@ -66,6 +68,30 @@ def test_course_answer_in_another_language_uses_its_original_passage(tmp_path):
         (first,) = queued_passages(tmp_path, client, url, body)
         ref = course["basis"][body["objective_id"]]
         assert first["id"] == ref["passage_id"] and first["text"] == TEXT
+
+
+def test_course_source_keeps_a_matching_example_and_its_neighboring_definition(tmp_path):
+    example = "Rotation alters the vector."
+    definition = "A vector has a magnitude and a direction."
+    stream = BytesIO()
+    pdf = Canvas(stream, invariant=True)
+    pdf.drawString(40, 750, example)
+    pdf.drawString(40, 722, definition)
+    pdf.save()
+    with closing(study_client(tmp_path, model(unexpected_send), study_v2=True)) as client:
+        url, course, body = course_submission(client)
+        lesson = upload(client, url, stream.getvalue(), "lesson.pdf")
+        index = "\n\n".join(f"vector appendix {s}" for s in "abcde")
+        extra = upload(client, url, index.encode(), "index.txt")
+        body["material_ids"].extend([lesson["id"], extra["id"]])
+        body["answer"] = example
+        hits = queued_passages(tmp_path, client, url, body)
+        assert hits[0]["id"] == course["basis"][body["objective_id"]]["passage_id"]
+        assert len({p["id"] for p in hits}) == len(hits) == 5
+        assert {p["text"] for p in hits if p["material_id"] == lesson["id"]} == {
+            example,
+            definition,
+        }
 
 
 @pytest.mark.parametrize("overlap", [False, True])
@@ -148,6 +174,7 @@ def test_course_still_belongs_to_goal_at_each_send_and_publication(tmp_path, rem
             assert page["reason"] == "material_changed"
             snapshot = client.get(url, params={"objective_id": body["objective_id"]}).json()
             (saved,) = snapshot["turns"]
+            assert saved["error_code"] == page["reason"] and saved["answer"] == body["answer"]
             assert not saved["text"] and saved["next_question_id"] is None
         else:
             assert (
@@ -226,7 +253,7 @@ def test_old_queued_run_keeps_its_original_search_results(tmp_path):
         with closing(connect(tmp_path)) as db, db:
             db.execute(
                 """UPDATE study_execution SET frozen=json_remove(frozen,
-                   '$.context.course_path_id','$.context.passages[0]','$.provenance.retrieved[0]')
+                   '$.course_passage_id','$.context.passages[0]','$.provenance.retrieved[0]')
                    WHERE turn_id=?""",
                 (run["run_id"],),
             )
