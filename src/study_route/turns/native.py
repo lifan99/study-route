@@ -113,6 +113,11 @@ class StudyCapability(NativeCapability[TeachingResult]):
             with closing(execution.open_db()) as db:
                 db.execute("BEGIN")
                 turn, pin, frozen = self.guard(db, execution, egress=False)
+                # An older worker may have already prepared or saved the suggestion.
+                resume_suggestion = (
+                    execution.generation > 1
+                    and ledger.call(db, execution.turn_id, "teaching_suggestion.1") is not None
+                )
             if "practice" in frozen:
                 result = grade_frozen(turn, frozen["card"], frozen["practice"])
             else:
@@ -127,7 +132,11 @@ class StudyCapability(NativeCapability[TeachingResult]):
                     if not isinstance(self.model, OpenAICompatibleModel):
                         raise ModelUnavailable("缺少可核对的教学模型", reason="model_configuration")
                     return OpenAICompatibleModel.reply(
-                        self.model, **kwargs, stage_transport=transport, teaching_policy=policy
+                        self.model,
+                        **kwargs,
+                        stage_transport=transport,
+                        teaching_policy=policy,
+                        resume_suggestion=resume_suggestion,
                     )
 
                 try:
