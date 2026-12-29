@@ -8,6 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
+from evaluation.browser_gate import BATCH_CASES
 from evaluation.fixed_model import fixed_batch, fixed_model
 from evaluation.reference_model import SCRIPTS, offline_reply, run_reference, simulate
 from evaluation.test_bank import published as published
@@ -322,7 +323,7 @@ def test_revised_f01_ui_and_batch(root, published):
         assert _f01_delivery(item, browser, record) == _f01_delivery(item, batch, {})
 
 
-@pytest.mark.parametrize("cid", ["F01", "A03", "D01", "H02", "B01"])
+@pytest.mark.parametrize("cid", BATCH_CASES)
 def test_ui_and_batch(root, published, cid):
     _require_browser()
     item = published[cid]

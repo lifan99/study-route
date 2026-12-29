@@ -69,7 +69,7 @@ make check-web
 | 命令 | 覆盖范围 |
 | --- | --- |
 | `make check` | 应用代码格式和静态检查、pytest、网页接口类型、lint、单元测试和构建 |
-| `make check-evals` | 构建页面、评测代码检查、评测测试、四组 Chromium 对照和离线报告 |
+| `make check-evals` | 构建页面、评测代码检查、评测测试、Chromium 对照和离线报告 |
 | `make e2e` | 先执行网页检查，再跑 Playwright、学习、资料库、网页检索和通用工具流程 |
 | `node tests/e2e/chat_process.mjs` | 单独检查聊天服务进程。未包含在 `make e2e` 中 |
 | `node tests/e2e/workflow_integration.mjs` | 单独检查专项流程集成。未包含在 `make e2e` 中 |
@@ -82,7 +82,8 @@ make check-web
 ```
 
 记录执行的命令、退出码和跳过原因。缺少页面产物时，普通 pytest 可能跳过浏览器对照。
-`make check-evals` 会先构建页面，并检查四组对照确实执行。
+`make check-evals` 会先构建页面，并逐项核对[浏览器对照清单](../tests/evaluation/browser_gate.py)。
+对照测试与报告检查共用题号清单。缺失、跳过或其他模块同名的结果都不能通过。
 
 **`make acceptance` 会启用真实模型测试，可能收费。**
 它设置 `STUDYROUTE_LIVE_MODEL_TEST=1` 并运行真实教学场景。只有获得相应授权、
