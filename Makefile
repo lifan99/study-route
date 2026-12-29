@@ -5,8 +5,8 @@ NPM ?= npm
 check: check-python check-web
 
 check-python:
-	$(PYTHON) -m ruff format --check src tests scripts
-	$(PYTHON) -m ruff check src tests scripts
+	$(PYTHON) -m ruff format --check src tests scripts packages/rag-tool/src
+	$(PYTHON) -m ruff check src tests scripts packages/rag-tool/src
 	$(PYTHON) -m pytest -q
 
 check-web:
