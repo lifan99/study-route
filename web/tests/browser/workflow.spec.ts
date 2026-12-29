@@ -124,7 +124,8 @@ test('后台问答完成后先隐藏帮助，登记打开成功后才显示', as
     acknowledgeOpen();
   }
   await expect(text).toBeVisible();
-  await text.scrollIntoViewIfNeeded();
+  // The last line can be visible while the end of the answer is still below the fold.
+  await page.getByRole('article').filter({ has: text }).scrollIntoViewIfNeeded();
   await expect.poll(() => deliveries).toEqual(['uncertain', 'delivered']);
 });
 
