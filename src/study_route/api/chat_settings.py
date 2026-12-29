@@ -65,10 +65,10 @@ def chat_settings_routes(open_db, *, configured: bool, available: bool, fetch: b
                 if request.web_search_enabled
                 else "off"
             )
+            if (mode == "summary" and not available) or (mode == "public" and not fetch):
+                raise Denied("当前工作区未开放此项联网权限")
             if current.mode == mode:
                 return view(current)
-            if mode == "summary" and not available or mode == "public" and not (available or fetch):
-                raise Denied("当前工作区未开放此项联网权限")
             db.execute(
                 "UPDATE chat_web_settings SET enabled=?, public=?, revision=revision+1 WHERE singleton=1",
                 (mode != "off", mode == "public"),

@@ -1,6 +1,7 @@
 """Serve one group. The operator owns the registry lock for the entire lifetime."""
 
 import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import partial
@@ -12,7 +13,7 @@ from starlette.routing import Mount
 
 from ..activities.chat_turn import ChatGateway
 from ..agent.chat_model import ChatModelGateway
-from ..private_spaces import create_private_app
+from ..private_spaces import SummarySearch, create_private_app
 from ..runtime.task_budget import Quote
 from . import offline
 from .auth import Sessions
@@ -55,7 +56,18 @@ def _model(mode, key, price):
     return gate, price
 
 
-def application(root: Path, trial: Trial, *, key="", price: Quote | None = None, duration=8 * 3600):
+def application(
+    root: Path,
+    trial: Trial,
+    *,
+    key="",
+    price: Quote | None = None,
+    duration=8 * 3600,
+    search_for: Callable[[str], SummarySearch | None] | None = None,
+):
+    """Optional search is bound per subject by the operator's separately metered proxy."""
+    if search_for is not None and trial.mode != "deepseek-flash":
+        raise ValueError("本机演练不能接入外部服务")
     gate, quote = _model(trial.mode, key, price)
     assigned = []
     members = {}
@@ -68,7 +80,15 @@ def application(root: Path, trial: Trial, *, key="", price: Quote | None = None,
         member = trial.member(name)
         if enabled:
             members[member.login] = name
-        assigned.append(replace(space, chat_gateway=gate, chat_quote=quote, pilot_mode=trial.mode))
+        assigned.append(
+            replace(
+                space,
+                chat_gateway=gate,
+                chat_quote=quote,
+                pilot_mode=trial.mode,
+                summary_search=search_for(name) if enabled and search_for is not None else None,
+            )
+        )
     # An earlier backup cannot certify permissions or costs after we reopen.
     if any(m.checkpoint for m in trial.students.values()):
         for m in trial.students.values():

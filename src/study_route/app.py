@@ -150,6 +150,8 @@ def create_app(
     chat_quote: "Quote | None" = None,
     chat_web_transport: "PublicTransport | None" = None,
     allow_chat_web: bool = True,
+    allow_chat_web_fetch: bool = True,
+    chat_external_microunits: int | None = None,
     chat_tool_definitions: tuple[ToolDefinition, ...] = (),
     local_trace: TraceConsole | None = None,
     trace_console: bool = False,
@@ -248,10 +250,13 @@ def create_app(
             web_provider,
             tuple(chat_tool_definitions),
             web_transport=chat_web_transport,
+            allow_fetch=allow_chat_web_fetch,
         )
         chat_gateway = replace(chat_gateway, tool_catalog=catalog)
     elif chat_tool_definitions:
         raise ValueError("工具目录已经装配，不能二次派生")
+    if not allow_chat_web_fetch and chat_gateway.tool_catalog.get("web_fetch"):
+        raise ValueError("当前实例不允许装配网页正文读取工具")
     if chat_accepting:
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -269,6 +274,7 @@ def create_app(
         workflow=workflow,
         guard=chat_gateway.guard,
         quote=chat_quote,
+        external_microunits=chat_external_microunits,
         publish_evidence=chat_gateway.publish_evidence,
     )
     capabilities["chat"] = chat

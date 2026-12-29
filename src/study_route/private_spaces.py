@@ -11,7 +11,7 @@ import os
 import sqlite3
 from collections.abc import Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager, closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from starlette.applications import Starlette
@@ -21,6 +21,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Mount
 
 from .activities.chat_turn import ChatGateway
+from .activities.research import DeepSeekSearch
 from .agent.runtime import OpenAICompatibleModel
 from .agent.vision import Vision
 from .app import create_app
@@ -44,12 +45,27 @@ def session_tag(identity: Identity) -> str:
 
 
 @dataclass(frozen=True)
+class SummarySearch:
+    """A host-supplied proxy and an explicit upper charge per external attempt."""
+
+    provider: DeepSeekSearch = field(repr=False)
+    microunits: int
+
+    def __post_init__(self):
+        if not isinstance(self.provider, DeepSeekSearch) or self.provider.transport is None:
+            raise ValueError("受邀搜索须单独绑定摘要代理")
+        if type(self.microunits) is not int or not 0 < self.microunits < 2**63:
+            raise ValueError("受邀搜索缺少单次费用上界")
+
+
+@dataclass(frozen=True)
 class Space:
     subject: str
     root: Path
     chat_gateway: ChatGateway | None = None
     chat_quote: Quote | None = None
     pilot_mode: str | None = None
+    summary_search: SummarySearch | None = None
 
 
 def _subject(subject: str):
@@ -112,16 +128,21 @@ def _disable(space):
 def _instance(space):
     chat = space.chat_gateway or ChatGateway(open_admission=True)
     chat = replace(chat, vision=Vision(space.root, False, None))
+    search = space.summary_search
+    if search is not None and space.pilot_mode != "deepseek-flash":
+        raise ValueError("只能为在线受邀空间绑定摘要代理")
     return create_app(
         space.root,
         model=OpenAICompatibleModel(base_url="", model=""),
         model_label="",
-        research_sources={},
+        research_sources={"web": search.provider} if search else {},
+        chat_external_microunits=search.microunits if search else None,
         enabled_activities={"chat"},
         runtime_v2=True,
         chat_gateway=chat,
         chat_quote=space.chat_quote,
-        allow_chat_web=space.pilot_mode is None,
+        allow_chat_web=space.pilot_mode is None or search is not None,
+        allow_chat_web_fetch=space.pilot_mode is None,
     )
 
 

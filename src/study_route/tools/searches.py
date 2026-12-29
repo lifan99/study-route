@@ -32,6 +32,7 @@ def chat_tool_catalog(
     extra: tuple[ToolDefinition, ...] = (),
     *,
     web_transport=None,
+    allow_fetch: bool = True,
 ) -> ToolCatalog:
     """Compose the fixed production definitions with trusted domain readers."""
 
@@ -107,7 +108,7 @@ def chat_tool_catalog(
         *file_tools.definitions(gateway),
         interaction_tools.learning_definition(learning_handoff.dispatch),
         *memory_tools.definitions(gateway),
-        *web_tools.definitions(transport=web_transport),
+        *(web_tools.definitions(transport=web_transport) if allow_fetch else ()),
         *extra,
     )
     return ToolCatalog(definitions)

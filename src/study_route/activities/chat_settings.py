@@ -42,7 +42,10 @@ def web_grant(db: sqlite3.Connection, *, route: str | None = None, fetch: bool =
         "SELECT enabled,revision,public FROM chat_web_settings WHERE singleton=1"
     ).fetchone()
     mode = "off" if not enabled else "public" if public else "summary"
-    return WebGrant(mode, revision, route if enabled else None, fetch and mode == "public")
+    # The public grant also permits mixed sources and follow-up queries. If a
+    # host now allows summaries only, require an explicit switch to that mode.
+    search = mode == "summary" or (mode == "public" and fetch)
+    return WebGrant(mode, revision, route if search else None, fetch and mode == "public")
 
 
 def consent(db: sqlite3.Connection) -> tuple[bool, int]:

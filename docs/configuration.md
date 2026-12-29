@@ -137,6 +137,13 @@ export STUDYROUTE_LOCAL_FOLDER_ROOTS="$HOME/StudyMaterials"
   聊天只发送获准的公开搜索词，最多展示 5 条搜索摘要。阅读原文由应用单独访问目标网站。
   不配置搜索服务也能授权阅读你提供的公开链接。
   查看来源时区分**仅摘要**与**已读正文**。避免在查询词或网址中包含个人资料。
+- **受邀空间**。默认关闭网页搜索，不读取个人版的搜索配置。离线演练不能接入搜索。
+  在线受邀服务的部署方可通过 `pilot.service.application(search_for=...)` 为每个账号单独绑定
+  `SummarySearch`，返回 `None` 表示该账号无搜索服务。绑定需要提供带专用代理传输层的
+  `DeepSeekSearch` 和每次外部请求的费用上界 `microunits`，单位与试用账本一致。
+  每次搜索按上界预留，收到确定结果后按该上界记入现有试用总额。结果未决时保留预留额。
+  代理由部署方提供，负责限制请求目的地、独立搜索次数和费用。仓库未内置线上代理或搜索额度。
+  账号本人还需在设置中启用「仅搜索摘要」。受邀服务不提供网页正文读取。
 - **图片**。主聊天模型支持图像时可用 `STUDYROUTE_CHAT_MODEL_VISION=1`。
   独立视觉服务使用 `STUDYROUTE_VISION_MODEL_BASE_URL`、`STUDYROUTE_VISION_MODEL`
   和按需提供的 `STUDYROUTE_VISION_MODEL_API_KEY`。在**设置 → 联网与看图**的**单页看图**中确认接收方。

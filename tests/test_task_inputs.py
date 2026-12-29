@@ -23,6 +23,7 @@ from study_route.materials.editions import put
 from study_route.runtime import effects
 from study_route.runtime.contracts import Conflict, Submission
 from study_route.runtime.gateway import Failure
+from study_route.tools import ToolCatalog, web_tools
 from study_route.workspace_files import store as file_store
 from study_route.workspace_files import writes
 
@@ -33,9 +34,22 @@ def admitted(root, *, files=False, preferences=False, web=False):
         seed(root, pid, file_id="a" * 32)
     service = worker(root, pid)
     ports = service.capabilities["chat"].ports
+    if web:
+        # This task mixes a selected library with a public snapshot. A
+        # summary-only host cannot admit that grant. Never use the network.
+        def offline(_):
+            pytest.fail("snapshot recovery must not contact the web")
+
+        ports = replace(
+            ports,
+            web_accepting=True,
+            web_provider=offline,
+            tool_catalog=ToolCatalog(web_tools.definitions(reader=offline)),
+        )
     service.projection.chat_gateway = ports
     service.capabilities["chat"] = replace(
         service.capabilities["chat"],
+        ports=ports,
         guard=lambda db, pid, tid: chat_context.checked_library_scope(db, pid, tid, "send"),
     )
     with service._write() as db:
@@ -43,7 +57,7 @@ def admitted(root, *, files=False, preferences=False, web=False):
         tool_scope.confirm(db, pid, ports, True, tool_scope.status(db, pid, ports)["revision"])
         if web:
             db.execute("UPDATE chat_web_settings SET enabled=1,public=1")
-            service.projection.web_route = "test"
+            service.projection.web_route = ports.web_route
         if preferences:
             memory.create(db, pid, organizer.Memory(text="先用表格", source="本人", enabled=True))
         docs = {k: put(db, root, lid, k + ".txt", (k + " original").encode()) for k in "ABC"}
@@ -283,6 +297,11 @@ def test_web_snapshot_replacement_does_not_rebind_an_id(tmp_path):
     hit = {"title": "Result", "text": "secret text", "url": "https://example.org/"}
     found = chat_web.lookup(lambda _: [hit], "q")
     with service._write() as db:
+        grant = db.execute(
+            "SELECT json_extract(context,'$.web.mode') FROM runtime_chat_context WHERE turn_id=?",
+            (tid,),
+        ).fetchone()[0]
+        assert grant == "public"
         db.execute(
             """INSERT INTO runtime_calls(turn_id,step,state,generation,checkpoint)
         VALUES(?,?,'completed',1,?)""",

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ApiError, request } from '../api/client';
 import type { paths } from '../api/generated';
 import { settingsLink } from '../learning/navigation';
+import { pilot } from '../browserSession';
 import { Icon } from '../ui/Icon';
 
 export const chatSettingsEndpoint = '/api/chat-settings';
@@ -38,10 +39,15 @@ export async function readSettings(signal: AbortSignal): Promise<'unsupported' |
   }
 }
 
+export function searchUnavailable(settings: ChatSettings) {
+  if (pilot) return '此受邀空间暂未开放网页搜索';
+  return settings.web_search_configured ? '服务器尚未为普通聊天开放网页搜索' : '服务器尚未配置网页搜索';
+}
+
 function availableMode(state: WebSettingsState) {
   if (typeof state === 'string') return 'off';
   if (state.mode === 'summary') return state.saved.web_search_available ? 'summary' : 'off';
-  return state.saved.web_search_available || state.saved.web_fetch_available ? state.mode : 'off';
+  return state.saved.web_fetch_available ? state.mode : 'off';
 }
 
 export function useWebAccess(active: boolean) {
@@ -112,8 +118,8 @@ export function WebAccess({ returnHref, state, materialsOnly }: {
     suffix = '摘要';
     detail = '当前仅搜索摘要';
   } else if (state.mode !== 'off' || (!state.saved.web_search_available && !state.saved.web_fetch_available)) {
-    suffix = state.saved.web_search_configured ? '未开放' : '未配置';
-    detail = state.saved.web_search_configured ? '服务器尚未为普通聊天开放网页搜索' : '服务器尚未配置网页搜索';
+    suffix = pilot || state.saved.web_search_configured ? '未开放' : '未配置';
+    detail = state.saved.web_search_available ? '请到设置改选仅搜索摘要' : searchUnavailable(state.saved);
   } else {
     suffix = '关闭';
     detail = '联网已关闭';

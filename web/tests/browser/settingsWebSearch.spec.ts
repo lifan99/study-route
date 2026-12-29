@@ -117,3 +117,24 @@ test('409 冲突重新读取已保存状态，不静默覆盖，也不保留旧�
     { web_search_enabled: true, revision: 4 },
   ]);
 });
+
+test('受邀空间按服务端能力说明搜索是否开放，不引导访客配置密钥', async ({ page }) => {
+  await page.route(url => url.pathname === '/', async route => {
+    const response = await route.fetch();
+    const meta = '<meta name="study-route-session" content="test">' +
+      '<meta name="study-route-pilot" content="deepseek-flash" data-account="演练">';
+    await route.fulfill({response,body:(await response.text()).replace('<head>', '<head>' + meta)});
+  });
+  await page.route('/_space/session', route => route.fulfill({status:204}));
+  const server = await preferences(page, {...available, web_search_available:false, web_search_configured:false});
+  await page.goto('/#/settings?tab=net');
+  await expect(page.getByText('此受邀空间暂未开放网页搜索。')).toBeVisible();
+  await expect(page.getByRole('checkbox',{name:/搜索/})).toHaveCount(0);
+  await page.route('/api/chat-settings', route => route.fulfill({
+    json:{...available,web_mode:'off',web_fetch_available:false},
+  }));
+  await page.reload();
+  await expect(page.getByRole('checkbox',{name:'仅搜索摘要'})).not.toBeChecked();
+  await expect(page.getByRole('checkbox',{name:'允许搜索并阅读公开网页'})).toHaveCount(0);
+  expect(server.writes).toEqual([]);
+});

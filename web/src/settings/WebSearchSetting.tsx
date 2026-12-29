@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ApiError, request, type ChatSettingsUpdate } from '../api/client';
-import { chatSettingsEndpoint as endpoint, readSettings, savedSettings, type ChatSettings, type WebSettingsState as State } from './WebAccess';
+import { chatSettingsEndpoint as endpoint, readSettings, savedSettings, searchUnavailable, type ChatSettings, type WebSettingsState as State } from './WebAccess';
 
 export function WebSearchSetting({writesAllowed = true}: {writesAllowed?: boolean}) {
   const [state, setState] = useState<State>('loading');
@@ -80,9 +80,7 @@ export function WebSearchSetting({writesAllowed = true}: {writesAllowed?: boolea
     </div>;
   }
 
-  const unavailable = state.saved.web_search_configured
-    ? '服务器尚未为普通聊天开放网页搜索。'
-    : '服务器尚未配置网页搜索。';
+  const unavailable = searchUnavailable(state.saved) + '。';
 
   return (
     <div className="settings-web-search">
@@ -91,7 +89,8 @@ export function WebSearchSetting({writesAllowed = true}: {writesAllowed?: boolea
         <div className="settings-value">{unavailable}</div>
       ) : (
         <form onSubmit={save}>
-          <p className="settings-value">当前{state.mode === 'public' ? '允许搜索并阅读公开网页'
+          <p className="settings-value">当前{state.mode === 'public'
+            ? state.saved.web_fetch_available ? '允许搜索并阅读公开网页' : '已暂停联网'
             : state.mode === 'summary' ? '仅搜索摘要' : '已关闭联网'}</p>
           {(state.saved.web_fetch_available || state.mode === 'public') && (
             <label className="settings-checkbox">
