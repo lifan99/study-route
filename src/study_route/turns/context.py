@@ -124,6 +124,8 @@ def prepare_context(
     goal: str,
     selected: list[str],
     provenance: dict,
+    *,
+    preferred: dict | None = None,
 ) -> TurnContext:
     """Read within the caller's snapshot. Keep known scope and sources even if a later read fails."""
     project_id = turn["project_id"]
@@ -134,7 +136,13 @@ def prepare_context(
     history = _history(conn, turn, model_context["first_seq"]) if turn["question_id"] else []
     question_in_scope = bool(history and "prompt" in history[-1])
     if turn["stage"] == "initial" and question_in_scope:
-        passages = library.search(conn, project_id, selected, f"{turn['answer']}\n{goal}")
+        query = f"{turn['answer']}\n{goal}"
+        if preferred:
+            passages = [preferred] + library.search(
+                conn, project_id, selected, query, reserved_id=preferred["id"]
+            )
+        else:
+            passages = library.search(conn, project_id, selected, query)
     else:
         passages = issued_passages(conn, turn, goal, selected) if question_in_scope else []
         question_in_scope = bool(passages)

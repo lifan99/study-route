@@ -157,14 +157,7 @@ def learning_routes(open_db, tutor) -> APIRouter:
                     [
                         (
                             f"概括《{p['name'][:70]}》位置 {p['page']} 的第 {number} 个要点，并用原文核对。",
-                            {
-                                "material_id": mid,
-                                "version": p["version"],
-                                "unit": p["page"],
-                                "passage_id": p["id"],
-                                "parser": p["parser_version"],
-                                "quote": p["text"][:320],
-                            },
+                            paths.course_reference(p),
                         )
                         for number, p in enumerate(hits, 1)
                     ],
@@ -193,13 +186,8 @@ def learning_routes(open_db, tutor) -> APIRouter:
                             entries.append(
                                 (
                                     f"解释《{note['title'][:70]}》第 {number} 条笔记，并核对原文。",
-                                    block["source"]
-                                    | {
-                                        "quote": hits[0]["text"][:320],
-                                        "note_id": body.note_id,
-                                        "note_revision": note["revision"],
-                                        "parser": hits[0]["parser_version"],
-                                    },
+                                    paths.course_reference(hits[0])
+                                    | {"note_id": body.note_id, "note_revision": note["revision"]},
                                 )
                             )
                 if not entries:

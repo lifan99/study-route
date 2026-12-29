@@ -389,6 +389,24 @@ def reserve(
     return turn["id"], owner if turn["owner"] == owner else None
 
 
+def course_passage(conn: sqlite3.Connection, turn: sqlite3.Row, selected: list[str]) -> dict | None:
+    """Resolve a linked original question against the current eligible edition and parser."""
+    if turn["stage"] != "initial" or not turn["question_id"] or not selected:
+        return None
+    ref = paths.attempt_reference(conn, turn)
+    if (
+        not ref
+        or type(ref.get("unit")) is not int
+        or not all(isinstance(ref.get(k), str) for k in ("material_id", "passage_id", "version"))
+    ):
+        return None
+    hit = dict(id=ref["passage_id"], material_id=ref["material_id"], version=ref["version"])
+    passages = library.read_passages(conn, turn["project_id"], selected, [hit])
+    if passages and all(ref.get(k) == v for k, v in paths.course_reference(passages[0]).items()):
+        return passages[0]
+    return None
+
+
 def retry(conn: sqlite3.Connection, project_id: str, run_id: str, after: int) -> str | None:
     # The caller holds the write lock through the cursor check and new claim.
     if runs.load(conn, project_id, run_id)["engine_version"] != 1:

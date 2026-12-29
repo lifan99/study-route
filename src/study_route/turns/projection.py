@@ -5,7 +5,7 @@ import sqlite3
 import time
 from contextlib import closing
 
-from . import questions, runs, store
+from . import questions, store
 
 
 def usage(db, tid):
@@ -24,7 +24,7 @@ def publish(db: sqlite3.Connection, row):
             "external_result_unknown": "结果待核对，已保留原答。",
             "canceled": "这次作答已停止。",
             "suggestion_invalid": "教学判读未通过核对，可重试原答。",
-            "material_changed": runs.MATERIAL_CHANGED["error"],
+            "material_changed": "题目、课程或所选材料有变化。已保留原答，请刷新后核对。",
         }.get(reason, "这次作答未能完成，已保留原答。")
         db.execute(
             "UPDATE study_turns SET state='failed',result=? WHERE id=? AND engine_version=2",

@@ -82,6 +82,36 @@ def goals(spec: dict) -> list[dict]:
     return [g for m in spec["modules"] for g in m["objectives"]]
 
 
+def course_reference(passage: dict) -> dict:
+    """The persisted locator for a course objective, including its original excerpt."""
+    return {
+        "material_id": passage["material_id"],
+        "version": passage["version"],
+        "unit": passage["page"],
+        "passage_id": passage["id"],
+        "parser": passage["parser_version"],
+        "quote": passage["text"][:320],
+    }
+
+
+def attempt_reference(conn: sqlite3.Connection, turn: sqlite3.Row) -> dict | None:
+    """An objective may occur on several paths. Only its linked course can supply a reference."""
+    oid = turn["objective_id"]
+    row = conn.execute(
+        """SELECT p.spec, r.value AS ref FROM attempt_paths a
+           JOIN learning_paths p ON p.id=a.path_id
+           JOIN course_basis b ON b.path_id=p.id
+           JOIN json_each(b.refs) r ON r.key=?
+           WHERE a.turn_id=? AND p.project_id=?
+             AND CASE r.type WHEN 'object' THEN json_extract(r.value,'$.material_id') END
+                 IN (SELECT value FROM json_each(?))""",
+        (oid, turn["id"], turn["project_id"], turn["material_ids"]),
+    ).fetchone()
+    if row and any(g["objective_id"] == oid for g in goals(json.loads(row["spec"]))):
+        return json.loads(row["ref"])
+    return None
+
+
 def save_path(
     conn: sqlite3.Connection, project_id: str, spec: PathSpec, path_id: str | None = None
 ) -> str:
