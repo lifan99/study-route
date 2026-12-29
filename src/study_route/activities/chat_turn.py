@@ -2408,8 +2408,12 @@ class NativeHost:
         return None
 
     @staticmethod
-    def page_target(mid, version, page):
-        return _digest(dict(material_id=mid, version=version, page=page))
+    def page_target(mid, version, page, offset=0):
+        target = dict(material_id=mid, version=version, page=page)
+        # Keep historical page targets unchanged for reads starting at the first passage.
+        if type(offset) is int and offset > 0:
+            target["offset"] = offset
+        return _digest(target)
 
     def rejected_page(self, call, state):
         """A page can narrow what counts as a receipt, never enlarge the repair budget."""
@@ -2421,6 +2425,7 @@ class NativeHost:
         ):
             return None
         page = call.arguments.get("page")
+        offset = call.arguments.get("offset")
         version = state.editions[mid]
         ex = self.execution
         with closing(ex.open_db()) as db:
@@ -2435,9 +2440,9 @@ class NativeHost:
                 except FileNotFoundError:
                     raise Failure("scope_changed") from None
                 if page <= info["pages"]:
-                    return self.page_target(mid, version, page)
+                    return self.page_target(mid, version, page, offset)
         # A missing or unverifiable number cannot identify a sibling's page.
-        return self.page_target(mid, version, None)
+        return self.page_target(mid, version, None, offset)
 
     def tools(self, state, prior, results, required, prompt):
         web = bool(self.frozen.get("web")) and _web_authorized_now(self.execution)

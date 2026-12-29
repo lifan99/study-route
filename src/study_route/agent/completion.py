@@ -723,12 +723,38 @@ def _file_complete(item, facts):
     return False
 
 
+def _page_observed(check, facts):
+    """Join only visible, validated windows of the same authorized text page."""
+    pages = {}
+    for fact in facts:
+        if fact.kind != "material_page" or fact.status not in ("ok", "text"):
+            continue
+        data = fact.data
+        if "offset" not in data:
+            if fact.complete and check in fact.refs:
+                return True
+            continue
+        ref = data["page_ref"]
+        key = (ref["material_id"], ref["version"], ref["page"])
+        pages.setdefault(key, {})[data["offset"]] = fact
+    for windows in pages.values():
+        cursor, matched = 0, False
+        while window := windows.pop(cursor, None):
+            matched |= check in window.refs
+            if window.complete and matched:
+                return True
+            cursor = window.data["next_offset"]
+    return False
+
+
 def _observed(item, facts):
     kind, check = item["kind"], item["check"]
     if kind == "directory":
         return directory_complete(facts, "" if check == "*" else check)
     if kind == "file_slice":
         return _file_complete(item, facts)
+    if kind == "material_page":
+        return _page_observed(check, facts)
     return any(
         f.kind == kind and f.status in ("found", "ok", "text") and f.complete and check in f.refs
         for f in facts

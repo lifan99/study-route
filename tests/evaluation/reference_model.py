@@ -307,6 +307,8 @@ def action(packet, reply, step):
             data = dict(name=args[0])
         case "read_material_page":
             data = dict(material_id=results[-1]["data"]["files"][0]["id"], page=args[0])
+            if len(args) > 1:
+                data.update(args[1])
         case "list_files":
             data = dict(cursor=results[-1]["data"]["next_cursor"]) if args else {}
         case "read_file":

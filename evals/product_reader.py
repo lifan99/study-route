@@ -294,7 +294,8 @@ def _read_digests(name, args):
     """A read binding expands defaults. Compare all equivalent raw argument hashes."""
     schema = NATIVE_CATALOG.get(name).parameters
     try:
-        normalized = schema.model_validate(args, strict=True).model_dump()
+        # Include validated defaults even when the saved binding omits a zero page offset.
+        normalized = dict(schema.model_validate(args, strict=True))
     except ValueError:
         return []
     variants = [normalized]
