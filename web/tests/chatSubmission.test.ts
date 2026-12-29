@@ -23,9 +23,9 @@ test('退回的查证消息保留原限定，新草稿的选择不会被覆盖',
   const saved = storage();
   const drafts = chatDrafts(saved, 'project', 'lesson');
   const strict = {...body, materials_only:true, memory:false, web_requested:false};
-  const sent = startChatSubmission(saved, 'project', strict);
+  const sent = startChatSubmission(saved, 'project', strict, 'thread');
   drafts.replace({prompt:'', materialsOnly:true});
-  const other = startChatSubmission(saved, 'project', {...body, prompt:'普通讲解'});
+  const other = startChatSubmission(saved, 'project', {...body, prompt:'普通讲解'}, 'thread');
   const state = drafts.restore(other);
   assert.equal(state.current.materialsOnly, true);
   assert.equal(state.saved[0].prompt, '普通讲解');
@@ -44,10 +44,10 @@ test('退回的查证消息保留原限定，新草稿的选择不会被覆盖',
 test('丢了回执也保留发送编号和原参数，直到关联到已保存活动', () => {
   const saved = storage();
   const input = {...body, tools: [...body.tools]};
-  const sent = startChatSubmission(saved, 'project', input);
+  const sent = startChatSubmission(saved, 'project', input, 'thread');
   input.tools.push('web');
   assert.deepEqual(listChatSubmissions(saved, 'project'), [{...sent, body}]);
-  const next = startChatSubmission(saved, 'project', {...body, prompt: '别的问题'});
+  const next = startChatSubmission(saved, 'project', {...body, prompt: '别的问题'}, 'thread');
   assert.notEqual(next.id, sent.id);
   assert.deepEqual(listChatSubmissions(saved, 'project')[0].body, body);
   const linked = acceptChatReceipt(saved, 'project', sent, 'server-run');
@@ -62,11 +62,11 @@ test('丢了回执也保留发送编号和原参数，直到关联到已保存�
 
 test('旧回执不能覆盖新的发送，且不同项目和会话的发送不串', () => {
   const saved = storage();
-  const old = startChatSubmission(saved, 'one', body);
-  const otherProject = startChatSubmission(saved, 'two', body);
-  const otherSession = startChatSubmission(saved, 'one', {...body, session_id: 'different'});
+  const old = startChatSubmission(saved, 'one', body, 'thread');
+  const otherProject = startChatSubmission(saved, 'two', body, 'thread');
+  const otherSession = startChatSubmission(saved, 'one', {...body, session_id: 'different'}, 'thread');
   clearChatSubmission(saved, 'one', old);
-  const fresh = startChatSubmission(saved, 'one', body);
+  const fresh = startChatSubmission(saved, 'one', body, 'thread');
   assert.notEqual(fresh.id, old.id);
   assert.equal(acceptChatReceipt(saved, 'one', old, 'late-run'), null);
   clearChatSubmission(saved, 'one', old);
@@ -76,10 +76,24 @@ test('旧回执不能覆盖新的发送，且不同项目和会话的发送不�
   assert.equal(listChatSubmissions(saved, 'one').length, 2);
 });
 
+test('相同正文只由各自的入口恢复，升级前的回执仍可找回', () => {
+  const saved = storage();
+  const old = {id:'old', sessionId:'lesson', body};
+  saved.setItem('studyroute.chat.submission:one:lesson', JSON.stringify(old));
+  const chat = startChatSubmission(saved, 'one', body, 'thread');
+  const activity = startChatSubmission(saved, 'one', body, 'activity');
+  const accepted = acceptChatReceipt(saved, 'one', activity, 'run');
+  assert.deepEqual(listChatSubmissions(saved, 'one', 'thread'), [old, chat]);
+  assert.deepEqual(listChatSubmissions(saved, 'one', 'activity'), [old, accepted]);
+  assert.deepEqual(listChatSubmissions(saved, 'one'), [old, chat, accepted]);
+  assert.deepEqual(chat.body, body);
+  assert.deepEqual(activity.body, body);
+});
+
 test('旧活动没有会话编号时，恢复仍保留它原来的请求格式', () => {
   const saved = storage();
   const request = {...body, session_id: null};
-  const sent = startChatSubmission(saved, 'project', request, 'tab-session');
+  const sent = startChatSubmission(saved, 'project', request, 'activity', 'tab-session');
   assert.equal(sent.sessionId, 'tab-session');
   assert.equal(sent.body.session_id, null);
   assert.deepEqual(listChatSubmissions(saved, 'project'), [sent]);

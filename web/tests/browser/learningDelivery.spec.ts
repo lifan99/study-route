@@ -112,6 +112,38 @@ test('断线补交沿用原编号及资料限定，隔离新草稿', async ({pag
   await expect(strict).not.toBeChecked();
 });
 
+test('活动追问断线后同一会话不接管回执，回到活动页才能按原编号补交', async ({page}) => {
+  const {sent,composer,send} = await chat(page, {loseReceipt:true,previous:true});
+  await page.goto('/#/projects/p/activities?run=prior');
+  await page.getByLabel('继续追问').fill('再解释一下实验条件');
+  await page.getByRole('button',{name:'提交追问'}).click();
+  const retry = page.getByRole('button',{name:'按原编号补交'});
+  await expect(retry).toBeEnabled();
+  expect(sent[0]).toMatchObject({session_id:'s',parent_run_id:'prior',materials_only:true});
+  await page.route('**/chats', route => route.fulfill({json:{
+    sessions:[{session_id:'s',title:'笔记',empty:false}],before:null,
+  }}));
+  await page.goto('/#/projects/p/chat?session=s');
+  await page.reload();
+  await expect(composer).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  await composer.fill('再解释一下实验条件');
+  await expect(send).toBeDisabled();
+  await expect(page.getByRole('status').getByRole('link',{name:'学习活动'})).toBeVisible();
+  await composer.fill('想了解其他条件');
+  await expect(send).toBeEnabled();
+  await page.getByRole('button',{name:'归档对话「笔记」'}).click();
+  const resume = page.getByRole('alert').getByRole('link',{name:'学习活动'});
+  await resume.click();
+  await expect(retry).toBeEnabled();
+  await expect(resume).toHaveCount(0);
+  expect(sent).toHaveLength(1);
+  await retry.click();
+  await expect.poll(() => sent.length).toBe(2);
+  expect(sent[1]).toEqual(sent[0]);
+  expect(sent[0]).not.toHaveProperty('origin');
+});
+
 test('窄屏上退回和刷新保留限定与已选资料，选库为空时引导选材', async ({page}, info) => {
   await page.setViewportSize({width:360, height:740});
   const {sent,library,strict,composer,send} = await chat(page, {library:false, failFirst:true});

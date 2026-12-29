@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { message, projectUrl, request } from '../api/client';
 import { browserStore } from '../browserSession';
 import { chatLink, projectLink, projectRoute, type useLearningRoute } from '../learning/navigation';
@@ -45,7 +45,7 @@ function SessionList({project, route, sessions, readOnly, busy, setBusy, onResto
   const label = archived ? '已归档' : '最近对话';
   const activeSession = route.view === 'chat' ? route.session : null;
   const activeRun = route.view === 'activities' ? route.params.get('run') : null;
-  const [error, setError] = useState('');
+  const [error, setError] = useState<ReactNode>('');
   const nav = useRef<HTMLElement>(null);
 
   async function change(row: ChatSession) {
@@ -55,8 +55,14 @@ function SessionList({project, route, sessions, readOnly, busy, setBusy, onResto
     const address = window.location.hash;
     setError('');
     try {
-      if (listChatSubmissions(browserStore.tab, project).some(sent => sent.sessionId === sid)) {
-        throw new Error('本页还有尚未确认的发送记录，请先在对话中处理。');
+      const pending = listChatSubmissions(browserStore.tab, project).find(sent => sent.sessionId === sid);
+      if (pending) {
+        const activity = pending.origin === 'activity';
+        setError(<>本页还有尚未确认的发送记录，请先到
+          <a href={activity ? projectLink(project, 'activities') : chatLink(project, sid)} onClick={() => setError('')}>
+            {activity ? '学习活动' : '原对话'}
+          </a>处理。</>);
+        return;
       }
       if (remove && !window.confirm('删除这条空对话？未发送的草稿和临时附件也会删除。')) return;
       setBusy(true);

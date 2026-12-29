@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import type { FormEvent, ReactNode } from 'react';
 import { ApiError, chatHistoryUrl, message, post, projectUrl, request } from '../api/client';
 import type { ActivityDraft, Material } from '../api/client';
-import { chatLink, settingsLink, studyLink, type ChatOrigin } from '../learning/navigation';
+import { chatLink, projectLink, settingsLink, studyLink, type ChatOrigin } from '../learning/navigation';
 import { ChatLibrarySelection, type ChatLibraryScope } from '../materials/ChatLibrarySelection';
 import { ChatMessage, type SavedChat } from './ChatMessage';
 import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningEffort } from './ChatReasoningChoice';
@@ -83,6 +83,8 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
   const draft = composer.current;
   const {prompt,limits,editions = {},materialsOnly = false} = draft;
   const selected = Object.keys(editions);
+  // All pending requests in this session guard against a second send, even
+  // when the activity view owns the original request and its recovery.
   const readPending = useCallback(() => listChatSubmissions(browserStore.tab, project)
     .filter(sent => sent.sessionId === session), [project, session]);
   const [pending, setPending] = useState(readPending);
@@ -206,7 +208,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
       setHistoryError('');
       if (!readOnly) {
         for (const sent of readPending()) {
-          if (sent.id === sending.current) continue;
+          if (sent.origin === 'activity' || sent.id === sending.current) continue;
           if (latest.messages.some(m => m.request_id === sent.id && (!sent.runId || m.id === sent.runId))) {
             clearChatSubmission(browserStore.tab,project,sent);
           } else {
@@ -412,7 +414,7 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
         ...(autoSummary && {auto_summary:true}),
         ...(effort === 'auto' ? {} : {reasoning_effort: effort})};
       try {
-        const sent = startChatSubmission(browserStore.tab, project, body);
+        const sent = startChatSubmission(browserStore.tab, project, body, 'thread');
         // Only clear the exact draft version that was submitted. New text typed
         // while the settings request awaited stays in the composer and storage.
         const unchanged = draftVersion.current === submittedVersion
@@ -574,7 +576,11 @@ export function ChatThread({project, session, anchor, onSent, onPosition, readOn
             {pathId: item.learning_handoff.path_id, handoff: true})}
           isOrigin={anchor === item.id} learnHref={studyLink(project, 'learn', {project, session, message: item.id})} />)}
         {archivedPage && <a href={chatLink(project, session)}>回到最新消息</a>}
-        {!readOnly && pending.map(sent => <div key={sent.id} role="status" className="task-pending">
+        {!readOnly && pending.some(sent => sent.origin === 'activity') &&
+          <div role="status" className="task-pending">
+            这段对话还有发送结果待确认，请回到<a href={projectLink(project, 'activities')}>学习活动</a>核对。
+          </div>}
+        {!readOnly && pending.filter(sent => sent.origin !== 'activity').map(sent => <div key={sent.id} role="status" className="task-pending">
           {sent.id === sending.current ? '正在确认接收…' : '发送结果待确认。'}
           {typeof sent.body.prompt === 'string' && <p>{sent.body.prompt}</p>}
           {sent.body.materials_only === true && <small>这条消息仅依据资料。</small>}

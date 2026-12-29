@@ -724,6 +724,63 @@ test('核对失联期间开始的草稿仍绑定最后显示的接收方修订',
   });
 });
 
+test('会话断线后活动页不接管回执，回到原会话补交遭拒保留两份草稿', async ({page}) => {
+  const api = await scenario(page, []);
+  api.recipient.cost_limit_available = true;
+  await page.route('**/activities', route => route.fulfill({json:[]}));
+  await page.route('**/chats', route => route.fulfill({json:{
+    sessions:[{session_id:'s',title:'本周进度',empty:false}],before:null,
+  }}));
+  await page.goto(chat);
+  await openComposerOptions(page);
+  await page.getByText(/本次接收方与额度/).click();
+  await page.getByLabel('费用（微单位）上限').fill('50');
+  await composer(page).fill('第一条消息');
+  await button(page,'发送').click();
+  const retry = button(page,'按原编号补交');
+  await expect(retry).toBeEnabled();
+  await composer(page).fill('新的草稿');
+  const original = api.recipient;
+  api.recipient = {...original,revision:'r2',recipient:'其他接收方',cost_limit_available:false};
+  const lookups:string[] = [];
+  await page.route('**/runs/activity/receipts/*', route => {
+    lookups.push(route.request().url());
+    return route.fallback();
+  });
+  await page.goto('/#/projects/p/activities');
+  await expect(page.getByLabel('本轮允许使用记忆')).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(retry).toHaveCount(0);
+  await button(page,'归档对话「本周进度」').click();
+  expect(lookups).toEqual([]);
+  await page.getByRole('alert').getByRole('link',{name:'原对话'}).click();
+  await expect(composer(page)).toHaveValue('新的草稿');
+  await expect.poll(() => lookups.length).toBeGreaterThan(0);
+  await openComposerOptions(page);
+  await expect(page.getByText(/本次接收方与额度.*其他接收方/)).toBeVisible();
+  await expect(button(page,'按原编号查询')).toBeEnabled();
+  await expect(retry).toBeDisabled();
+  api.recipient = original;
+  await wake(page);
+  await expect(retry).toBeEnabled();
+  expect(api.posts).toHaveLength(1);
+  await page.route('**/runs/activity', route => {
+    api.posts.push(route.request().postDataJSON());
+    return route.fulfill({status:403,json:{detail:'原授权已失效'}});
+  });
+  await retry.click();
+  await expect(page.locator('aside.task-pending')).toContainText('第一条消息');
+  await page.reload();
+  await expect(composer(page)).toHaveValue('新的草稿');
+  await expect(button(page,'按原编号查询')).toHaveCount(0);
+  await button(page,'编辑这条草稿').click();
+  await expect(composer(page)).toHaveValue('第一条消息');
+  await expect(page.locator('aside.task-pending')).toContainText('新的草稿');
+  expect(api.posts).toHaveLength(2);
+  expect(api.posts[1]).toEqual(api.posts[0]);
+  expect(api.posts[0]).not.toHaveProperty('origin');
+});
+
 test('原编号补交也必须先核对原接收方和费用，单独查询仍可用', async ({page}) => {
   const api = await scenario(page,[]);
   api.recipient.cost_limit_available = true;
