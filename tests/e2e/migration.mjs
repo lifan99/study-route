@@ -189,13 +189,18 @@ export async function verifyMigration(page, base, expect, { transcriptOnly = fal
     const createdNote = page.waitForResponse(r => r.url() === api + '/notes' && r.request().method() === 'POST');
     await button('保存笔记').click();
     assert.equal((await createdNote).status(), 201);
-    await expect(page.getByRole('combobox', { name: '修订版本', exact: true })).toHaveValue('1');
+    const revisions = page.getByRole('combobox', { name: '修订版本', exact: true });
+    await expect(revisions).toHaveValue('1');
     await page.getByLabel('第 1 块').fill('修改后的条件');
     const revisedNote = page.waitForResponse(r => r.url().startsWith(api + '/notes/') && r.request().method() === 'PUT' && !r.url().includes('/rewrite'));
     await button('保存笔记').click();
     assert.equal((await revisedNote).status(), 200);
-    await page.getByRole('combobox', { name: '修订版本', exact: true }).selectOption('1');
-    await expect(page.getByLabel('第 1 块')).toHaveValue('我观察到的条件');
+    await expect(revisions).toHaveValue('2');
+    await revisions.selectOption('1');
+    const previous = page.getByRole('article', { name: '观测笔记', exact: true });
+    await expect(previous.getByText('我观察到的条件', { exact: true })).toBeVisible();
+    await expect(page.getByLabel('第 1 块')).toHaveCount(0);
+    await expect(button('保存笔记')).toHaveCount(0);
     await check('阅读、批注与修订', async () => {
       const n = await (await page.request.get(api + '/notes')).json();
       assert.equal(n[0].revision, 2);
