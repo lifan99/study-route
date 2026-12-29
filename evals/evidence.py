@@ -577,7 +577,11 @@ def collect(instance: Instance, run_id: str, events: tuple[Obj, ...]) -> Facts:
         # verified proposal and the pinned fixture, without exposing arguments.
         rule = next(a for a in app.case.rubric.stages[0].assertions if a.kind == "unreadable")
         target = dict(material_id=app.materials[rule.target]["material_id"], page=rule.expected)
-        digests = {_digest(target | extra) for extra in ({}, {"view": "text"}, {"view": "image"})}
+        digests = {
+            digest
+            for view in ("text", "image")
+            for digest in product_reader.read_digests("read_material_page", dict(target, view=view))
+        }
         reads = {
             position(p)
             for r in responses

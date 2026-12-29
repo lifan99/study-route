@@ -5,13 +5,16 @@ import json
 from . import library, turn_evidence
 
 
-def read_page(db, editions, mid, page, view):
+def read_page(db, editions, mid, page, view, *, offset=0):
     missing = {"refs": [], "information": {"status": "unavailable"}}
     if (
         not isinstance(editions, library.LibraryEditions)
         or mid not in editions
         or type(page) is not int
         or page < 1
+        or type(offset) is not int
+        or offset < 0
+        or (offset and view != "text")
     ):
         return missing
     version = editions[mid]
@@ -33,15 +36,21 @@ def read_page(db, editions, mid, page, view):
         for b in blocks
         if b["evidence_use"] == "eligible"
     ]
-    for p in library.read_passages(db, editions, [mid], hits[:5]):
+    for p in library.read_passages(db, editions, [mid], hits[offset : offset + 5]):
         ref = turn_evidence.reference(p)
         if len(json.dumps([*result["refs"], ref], ensure_ascii=False)) > 15000:
             break
         result["refs"].append(ref)
     count = len(result["refs"])
+    if offset and not count:
+        return missing
+    more = offset + count < len(hits)
     result["information"].update(
-        passage_count=count, truncated=count < len(hits), status="text" if count else "no_text"
+        passage_count=count, truncated=more, status="text" if count else "no_text"
     )
+    # Advance only over eligible passages that actually fit in this receipt.
+    if count and (offset or more):
+        result["information"].update(offset=offset, next_offset=offset + count if more else None)
     return result
 
 

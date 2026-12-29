@@ -874,3 +874,61 @@ def test_group_material_receipts_match_their_own_request(root, case, monkeypatch
         assert receipt(original, "material_body", 2) is True
         assert receipt(swapped, "material_body", 2) is None
         assert receipt(altered, "material_body", 2) is None
+
+
+def test_material_page_receipts_require_the_same_passage_window():
+    from evals.capabilities import page_result_matches
+    from evals.product_reader import read_digests
+    from evals.profile import _digest
+
+    args = dict(material_id="m", page=2)
+    editions = {"m": "v"}
+    ref = args | dict(version="v", view="text")
+    old = dict(page_ref=ref, status="text", passage_count=2, truncated=True)
+    head = old | dict(offset=0, next_offset=2)
+    tail = old | dict(offset=2, next_offset=None, truncated=False)
+    more = args | {"offset": 2}
+    assert page_result_matches(args, old, editions)
+    assert page_result_matches(args, head, editions)
+    assert page_result_matches(more, tail, editions)
+    assert not page_result_matches(more, old, editions)
+    assert not page_result_matches(more, head, editions)
+    assert not page_result_matches(args, tail, editions)
+    assert not page_result_matches(args, head | {"next_offset": 5}, editions)
+    assert not page_result_matches(more, tail | {"truncated": True}, editions)
+    for request, offsets in ((args, ({}, {"offset": 0})), (more, ({"offset": 2},))):
+        assert set(read_digests("read_material_page", request)) == {
+            _digest(args | offset | view) for offset in offsets for view in ({}, {"view": "text"})
+        }
+
+
+def test_page_continuations_cannot_exchange_hits_on_the_same_page(root, case):
+    from evaluation.test_sandbox import recipe
+
+    from evals.capabilities import receipt
+
+    text = "\n\n".join(f"Paragraph {n}." for n in range(7))
+    item = card(case, tools=["read_material_page"], materials=[recipe("alpha", "alpha.pdf", text)])
+    journal, (key,), profile = fixed_batch(root, item)
+
+    def reply(packet):
+        results = packet["tool_results"]
+        offset = results[-1]["data"].get("next_offset") if results else 0
+        if offset is None:
+            return simple(packet)
+        return request_tool(
+            "read_material_page",
+            material_id=app.materials["alpha"]["material_id"],
+            page=2,
+            offset=offset,
+        )
+
+    with (
+        fixed_model(reply) as model,
+        instance(journal, key, item, profile, fixed_endpoint=model.endpoint) as app,
+    ):
+        facts = run_chat(app)
+    head, tail = facts.tools
+    assert receipt(facts, "material_body", 2) is True
+    head["hits"], tail["hits"] = tail["hits"], head["hits"]
+    assert receipt(facts, "material_body", 2) is None

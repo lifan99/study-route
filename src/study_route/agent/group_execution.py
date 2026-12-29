@@ -159,15 +159,14 @@ class ArgumentRepairs:
             exact = _key(run, tool, "file:" + fact.data["file_id"])
         elif fact.kind == "material_page" and "page_ref" in fact.data:
             exact = _key(run, tool, "material:" + fact.data["page_ref"]["material_id"])
-        # A terminal file slice ends at EOF but can omit the entire prefix.
+        # Page targets include their start. A file target alone cannot prove its prefix.
         complete = fact.complete and (fact.kind != "file_slice" or fact.data["offset"] == 0)
         if exact and (complete or exact in run.corrections):
             covered = self._group_reads.setdefault((tool, exact), set())
             if fact.kind == "material_page":
-                ref = fact.data["page_ref"]
-                covered.add(run.host.page_target(ref["material_id"], ref["version"], ref["page"]))
-                if exact in run.corrections:
-                    covered.add(run.host.page_target(ref["material_id"], ref["version"], None))
+                covered.update(
+                    run.host.page_targets(fact.data, correcting=exact in run.corrections)
+                )
         if exact in active and exact in run.corrections and exact not in self._page_gaps:
             self._resolve(tool, exact)
         elif self.anonymous.get(tool) in active & run.corrections and exact not in run.corrections:

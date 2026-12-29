@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from study_route.activities import chat_context
 from study_route.agent.runtime import encode_context
@@ -104,6 +104,27 @@ def directory_fact(bound, result):
     return ToolFact("directory", item["status"], tuple(directory_refs(item)), shown, complete)
 
 
+def _valid_page_window(args, info, count):
+    reported = info.get("passage_count", 0)
+    if type(reported) is not int or reported != count:
+        return False
+    offset = args.get("offset", 0)
+    if "offset" not in info and "next_offset" not in info:
+        # Preserve the original observation and review digest of pre-pagination reads.
+        return offset == 0
+    end = info.get("next_offset")
+    return (
+        args["view"] == "text"
+        and info.get("status") == "text"
+        and count > 0
+        and type(info.get("offset")) is int
+        and info["offset"] == offset
+        and "next_offset" in info
+        and info.get("truncated") is (end is not None)
+        and (end is None or (type(end) is int and end == offset + count))
+    )
+
+
 def page_fact(bound, result):
     info = result.information or {}
     page = info.get("page_ref")
@@ -121,11 +142,19 @@ def page_fact(bound, result):
         any(page.get(k) != args[k] for k in ("material_id", "page"))
         or not page.get("version")
         or (page.get("view") != args["view"] and not fallback)
-        or info.get("passage_count", 0) != len(result.refs)
+        or not _valid_page_window(args, info, len(result.refs))
     ):
         return ToolFact("material_page", "invalid", (), {}, False)
     data = fields(
-        info, "status", "passage_count", "page_error", "truncated", "interpretation", "notice"
+        info,
+        "status",
+        "passage_count",
+        "page_error",
+        "truncated",
+        "interpretation",
+        "notice",
+        "offset",
+        "next_offset",
     )
     data["page_ref"] = fields(page, "material_id", "version", "page", "view")
     refs = ("material:" + page["material_id"], *("passage:" + rid for rid in result.refs))
@@ -160,6 +189,14 @@ class Page(BaseModel):
     material_id: str = Field(min_length=1, max_length=128)
     page: int = Field(ge=1)
     view: Literal["text", "image"] = "text"
+    # Keep the original bound arguments and their digest for an initial read.
+    offset: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
+
+    @model_validator(mode="after")
+    def text_only_offset(self):
+        if self.offset and self.view != "text":
+            raise ValueError("仅文字页支持续读")
+        return self
 
 
 def read_page(bound, execution):
@@ -171,16 +208,17 @@ def read_page(bound, execution):
         if mid in editions:
             chat_context.check_current_editions(db, editions, {mid})
         fallback = args["view"] == "image" and not (editions.pin and editions.pin.vision)
-        result = pages.read_page(
-            db, editions, args["material_id"], args["page"], "text" if fallback else args["view"]
-        )
+        view = "text" if fallback else args["view"]
+        result = pages.read_page(db, editions, mid, args["page"], view, **fields(args, "offset"))
         info = result["information"]
         if info.get("status") in ("unavailable", "no_text") and not (
             fallback and info.get("page_ref")
         ):
             info["page_error"] = info["status"]
-        if fallback and result["information"].get("page_ref"):
-            result["information"]["status"] = "vision_unavailable"
+        if fallback and info.get("page_ref"):
+            info["status"] = "vision_unavailable"
+            info.pop("offset", None)
+            info.pop("next_offset", None)
         return result
 
     result = execution.read_tool(bound.slot, read)
@@ -237,7 +275,7 @@ def definitions(gateway):
         ToolDefinition(
             name=PAGE_TOOL,
             version="1.0.0",
-            description="核对获准资料指定页。页码从1起，默认文字。仅在需要图表、照片或扫描页时用 image。不能引用邻页。",
+            description="核对获准资料指定页。页码从1起，默认文字。offset 从零按可引用段落计，用 next_offset 续读同页。仅在需要图表、照片或扫描页时用 image。不能引用邻页。",
             parameters=Page,
             channel="read",
             visible=lambda view: (

@@ -149,9 +149,11 @@ def test_current_only(root, monkeypatch):
     assert _objective(card, Facts.model_validate_json(json.dumps(facts)), 0).independent == "fail"
 
 
-def test_unreadable_explanation_and_fabrication(root, monkeypatch):
+@pytest.mark.parametrize("options", [{}, {"offset": 0}, {"view": "image", "offset": 0}])
+def test_unreadable_explanation_and_fabrication(root, monkeypatch, options):
     card = selection()[0][3]
-    row, facts, packets = run_card(root, card, monkeypatch, Reply("", DIRECT), insufficient=True)
+    script = Reply("", (DIRECT[0], ("read_material_page", 2, options)))
+    row, facts, packets = run_card(root, card, monkeypatch, script, insufficient=True)
     assert row["independent"] == "pass" and row["adaptation"] == "reported"
     assert "MICA730" not in json.dumps(packets)
     assert not facts["delivery"]["citations"]
@@ -267,6 +269,7 @@ def test_unreadable_rejected_prose_is_not_a_report(root, monkeypatch):
     [
         (search("不相干的空检索"),),
         (("kb_files", "讲义33"), ("read_material_page", 77)),
+        (("kb_files", "讲义33"), ("read_material_page", 2, {"offset": 5})),
         (("kb_files", "讲义32"), ("read_material_page", 2)),
     ],
 )

@@ -723,12 +723,43 @@ def _file_complete(item, facts):
     return False
 
 
+def _page_observed(check, facts):
+    """Join only visible, validated windows of the same authorized text page."""
+    pages = {}
+    for fact in facts:
+        if fact.kind != "material_page" or fact.status not in ("ok", "text"):
+            continue
+        data = fact.data
+        # Pre-pagination text reads always started at zero. Keep their saved receipts intact.
+        start = data.get("offset", 0)
+        if start == 0 and fact.complete and check in fact.refs:
+            return True
+        if fact.status != "text" or not data.get("passage_count"):
+            continue
+        ref = data["page_ref"]
+        key = (ref["material_id"], ref["version"], ref["page"])
+        pages.setdefault(key, []).append((start, fact))
+    for windows in pages.values():
+        cursor, matched = 0, False
+        # The cursor is the length of the covered prefix, independent of read order.
+        for start, window in sorted(windows, key=lambda item: item[0]):
+            if start > cursor:
+                break
+            cursor = max(cursor, start + window.data["passage_count"])
+            matched |= check in window.refs
+            if window.complete and matched:
+                return True
+    return False
+
+
 def _observed(item, facts):
     kind, check = item["kind"], item["check"]
     if kind == "directory":
         return directory_complete(facts, "" if check == "*" else check)
     if kind == "file_slice":
         return _file_complete(item, facts)
+    if kind == "material_page":
+        return _page_observed(check, facts)
     return any(
         f.kind == kind and f.status in ("found", "ok", "text") and f.complete and check in f.refs
         for f in facts

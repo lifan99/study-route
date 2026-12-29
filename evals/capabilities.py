@@ -121,13 +121,29 @@ def page_result_matches(arguments, data, editions):
     ):
         return False
     view = arguments.get("view", "text")
+    offset = arguments.get("offset", 0)
+    count = data.get("passage_count")
+    if offset or data.keys() & {"offset", "next_offset"}:
+        end = data.get("next_offset")
+        if (
+            view != "text"
+            or type(offset) is not int
+            or offset < 0
+            or type(data.get("offset")) is not int
+            or data["offset"] != offset
+            or type(count) is not int
+            or count <= 0
+            or "next_offset" not in data
+            or data.get("truncated") is not (end is not None)
+            or (end is not None and (type(end) is not int or end != offset + count))
+        ):
+            return False
     if ref["view"] == "image":
         return (
             view == "image"
             and status in (None, "vision_unavailable")
             and "passage_count" not in data
         )
-    count = data.get("passage_count")
     if ref["view"] != "text" or type(count) is not int or count < 0:
         return False
     if view == "image":
@@ -169,6 +185,7 @@ def _read_matches(action, tool, proposed):
         and tool.get("status") == ("found" if hits else "empty")
         and all(
             isinstance(hit, dict)
+            and hit.get("step") == action["slot"]
             and page_target(hit.get("material_id"), hit.get("version"), hit.get("page")) == target
             for hit in hits
         )
