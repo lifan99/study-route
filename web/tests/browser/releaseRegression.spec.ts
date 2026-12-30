@@ -446,7 +446,13 @@ for (const move of ['留页', '笔记本', '笔记本往返']) {
       expect(await page.evaluate(() => sessionStorage.getItem('studyroute.activity.selected.a'))).toBeNull();
       if (move === '笔记本往返') await tab(page,'笔记本').click();
       await expect(notes).toHaveValue('笔记草稿');
+      const leave = page.waitForEvent('dialog').then(async dialog => {
+        const message = dialog.message();
+        await dialog.accept();
+        return message;
+      });
       await page.getByRole('link',{name:'学习活动与作品', exact:true}).click();
+      expect(await leave).toContain('未保存');
       await savedJob.selectOption('asked');
     }
     await expect(savedJob).toHaveValue('asked');
@@ -515,3 +521,84 @@ for (const move of ['留页', '离开', '往返后改选', '原页改选']) {
     }
   });
 }
+
+for (const task of ['选段问答', '选段练习']) {
+  test('取消离开时保留草稿并显示已创建的' + task, async ({page}) => {
+    await fixture(page);
+    const quiz = task === '选段练习';
+    let submitted = 0;
+    const source = {material_id:'m', version:'v1', unit:1, passage_id:'p'};
+    await page.route('**/a/materials', r => r.fulfill({json:[{id:'m', name:'课本.txt', version:'v1'}]}));
+    await page.route('**/a/reading', r => r.fulfill({json:source}));
+    await page.route('**/versions/v1/units/1?passage_id=p', r => r.fulfill({
+      json:{id:'u', blocks:[{id:'p', text:'正文', evidence_use:'eligible'}]},
+    }));
+    await page.route('**/a/reading/extensions', r => r.fulfill({json:[{id:'quiz', path:'reading/quizzes'}]}));
+    await page.route('**/a/reading/display', r => r.fulfill({json:{id:null}}));
+    await page.route(quiz ? '**/a/reading/quizzes' : '**/a/runs/activity', r => {
+      submitted++;
+      return r.fulfill({json:quiz ? {id:'paper'} : {run_id:'asked'}});
+    });
+    await page.goto('/#/projects/a/library?tab=notebook');
+    const notes = page.locator('.notebook-blocks textarea');
+    await notes.fill('还有一段没写完');
+    await tab(page,'阅读材料').click();
+    if (!quiz) await page.getByLabel('就此选段提问').fill('解释选中的段落');
+    const leave = page.waitForEvent('dialog').then(dialog => dialog.dismiss());
+    await page.getByRole('button', {name:quiz ? '按选段练习' : '创建选段问答'}).click();
+    await leave;
+    await expect(page.getByRole('status').filter({hasText:task})).toContainText('已创建');
+    await tab(page,'笔记本').click();
+    await expect(notes).toHaveValue('还有一段没写完');
+    expect(submitted).toBe(1);
+  });
+}
+
+test('手写草稿只在离开阅读工作区时询问，确认放弃不会自动保存', async ({page}) => {
+  const writes = await fixture(page);
+  await page.goto('/#/projects/a/library?tab=notebook');
+  const body = page.locator('.notebook-blocks textarea');
+  await body.fill('新写的段落');
+  const prompts:string[] = [];
+  let discard = false;
+  page.on('dialog', async dialog => {
+    prompts.push(dialog.message());
+    if (discard) await dialog.accept(); else await dialog.dismiss();
+  });
+  await tab(page, '阅读材料').click();
+  await tab(page, '笔记本').click();
+  await expect(body).toHaveValue('新写的段落');
+  expect(prompts).toEqual([]);
+  const settings = page.locator('.rail-settings');
+  await settings.click();
+  await expect.poll(() => prompts.length).toBe(1);
+  await expect(page).toHaveURL(/library\?tab=notebook/);
+  await expect(body).toHaveValue('新写的段落');
+  discard = true;
+  await settings.click();
+  await expect(page).toHaveURL(/#\/settings/);
+  await page.goBack();
+  await expect(body).toHaveValue('');
+  expect(prompts).toEqual([expect.stringContaining('未保存'), expect.stringContaining('未保存')]);
+  expect(writes).toEqual([]);
+});
+
+test('浏览器后退不会默默丢掉保存失败的修改', async ({page}) => {
+  await fixture(page);
+  await page.goto('/#/settings');
+  await page.goto('/#/projects/a/library?tab=notebook');
+  await page.getByRole('combobox',{name:/^笔记页/}).selectOption('n');
+  const body = page.locator('.notebook-blocks textarea');
+  await body.fill('旧版本上的修订');
+  await page.getByRole('button',{name:'保存笔记',exact:true}).click();
+  await expect(page.getByRole('alert')).toBeVisible();
+  const prompts:string[] = [];
+  page.on('dialog', async dialog => {
+    prompts.push(dialog.message());
+    await dialog.dismiss();
+  });
+  await page.evaluate(() => history.back());
+  await expect.poll(() => prompts.length).toBe(1);
+  await expect(page).toHaveURL(/library\?tab=notebook/);
+  await expect(body).toHaveValue('旧版本上的修订');
+});
