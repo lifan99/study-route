@@ -41,9 +41,5 @@ check-evals:
 	$(PYTHON) -m ruff check evals tests/evaluation
 	@set -e; results=$$(mktemp); trap 'rm -f "$$results"' EXIT; \
 		STUDYROUTE_REQUIRE_BROWSER=1 $(PYTHON) -m pytest -q tests/evaluation --junitxml="$$results"; \
-		$(PYTHON) -c 'import sys, xml.etree.ElementTree as ET; '\
-'tests = ET.parse(sys.argv[1]).iter("testcase"); '\
-'actual = {t.get("name") for t in tests if not len(t)}; '\
-'expected = {"test_ui_and_batch[" + c + "]" for c in ("F01","A03","D01","H02")}; '\
-'sys.exit("Missing Chromium parity: " + str(expected - actual)) if expected - actual else print("Chromium parity passed:", sorted(expected))' "$$results"
+		$(PYTHON) tests/evaluation/browser_gate.py "$$results"
 	PATH="$(CURDIR)/.venv/bin:$$PATH" node tests/e2e/evaluation_report.mjs
