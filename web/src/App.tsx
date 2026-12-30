@@ -264,8 +264,10 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
   useEffect(() => { clearNewChatError(); }, [route.view, route.session, clearNewChatError]);
   const chatTab = route.view === 'chat' ? route.tab : null;
   function changeChatTab(value: 'jobs' | 'workfiles' | null) {
-    if (route.view !== 'chat' || !session) return;
-    window.location.hash = chatLink(project.id, session, anchor || undefined, value);
+    if (route.view !== 'chat' || (!session && value === 'jobs')) return;
+    window.location.hash = session
+      ? chatLink(project.id, session, anchor || undefined, value)
+      : studyLink(project.id, 'chat', undefined, {tab:value});
   }
   return <WorkspaceFileDraft><WorkspaceShell
     rail={<NavigationRail project={project} projects={projects} route={route} origin={here}
@@ -281,7 +283,8 @@ function ProjectWorkspace({project, projects, route, status, readOnly, chatPosit
           </button>
         : undefined}
       fileEntry={route.view === 'chat' && !readOnly && chatTab !== 'workfiles'
-        ? <WorkspaceFiles project={project.id} onExpandedChange={value => changeChatTab(value ? 'workfiles' : null)} />
+        ? <WorkspaceFiles project={project.id} onExpandedChange={session || sessions.hasHidden || sessions.error
+          ? value => changeChatTab(value ? 'workfiles' : null) : undefined} />
         : undefined} />}>
     <main className="main">
       <ShowcaseNotice readOnly={status.shared_demo} />

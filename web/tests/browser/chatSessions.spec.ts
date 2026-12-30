@@ -42,6 +42,27 @@ async function workspace(page: Page, empty: boolean, options: {readOnly?: boolea
   return changes;
 }
 
+test('删除最后一个对话后可以展开工作区文件，刷新和返回都不补建会话', async ({page}) => {
+  const changes = await workspace(page, true);
+  await page.route('**/workspace-files', route => route.fulfill({json:{
+    enabled:true, available:true, revision:1, notice:'', next_cursor:null,
+    files:[{file_id:'one', version:2, path:'阅读笔记.md'}],
+  }}));
+  page.once('dialog', dialog => dialog.accept());
+  await page.getByRole('button', {name:/删除对话/}).click();
+  await expect(page.getByText('暂无最近对话')).toBeVisible();
+  await page.locator('.workspace-files > summary').click();
+  await page.getByRole('button', {name:'展开文件管理'}).click();
+  const files = page.locator('.workspace-files-page');
+  await expect(files).toContainText('阅读笔记.md');
+  await page.reload();
+  await expect(files).toContainText('阅读笔记.md');
+  await expect(page.locator('#chat-composer')).toHaveCount(0);
+  await page.getByRole('button', {name:'返回对话'}).click();
+  await expect(page.getByText('暂无最近对话')).toBeVisible();
+  expect(changes).toEqual(['DELETE s ']);
+});
+
 test('删除最后一个空对话须确认，刷新后不会自动补建', async ({page}) => {
   const changes = await workspace(page,true);
   const remove = page.getByRole('button',{name:'删除对话「新聊天」'});
@@ -91,5 +112,63 @@ test('只读样例不提供对话管理入口', async ({page}) => {
   const changes = await workspace(page,false,{readOnly:true});
   await expect(page.getByRole('link',{name:'余弦相似度'})).toBeVisible();
   await expect(page.getByRole('button',{name:/已归档|归档对话|删除对话/})).toHaveCount(0);
+  expect(changes).toEqual([]);
+});
+
+for (const result of ['已清空', '已有对话', '首次使用']) {
+  test('会话列表重试期间仍能查阅已有文件，重试结果为' + result, async ({page}) => {
+    const changes = await workspace(page, true);
+    await page.route('**/workspace-files', route => route.fulfill({json:{
+      enabled:false, available:true, revision:1, notice:'', next_cursor:null,
+      files:[{file_id:'one', version:2, path:'笔记.md'}],
+    }}));
+    await page.route('**/workspace-files/one/versions/2', route => route.fulfill({body:'我的复习记录'}));
+    let retry = false;
+    let resume!: () => void;
+    const wait = new Promise<void>(resolve => { resume = resolve; });
+    await page.route('**/projects/p/chats', async route => {
+      if (route.request().method() !== 'GET') return route.fallback();
+      if (!retry) return route.fulfill({status:503, json:{detail:'暂不可用'}});
+      await wait;
+      if (result === '已有对话') return route.fallback();
+      return route.fulfill({json:{sessions:[], before:null, has_hidden:result === '已清空'}});
+    });
+    await page.evaluate(() => history.replaceState(null, '', '#/projects/p/chat?tab=workfiles'));
+    await page.reload();
+    const files = page.locator('.workspace-files-page');
+    await expect(files).toContainText('已停用 Agent 文件访问');
+    await files.getByRole('button', {name:'打开', exact:true}).click();
+    const preview = files.locator('.file-preview');
+    await expect(preview).toContainText('我的复习记录');
+    const reload = page.getByRole('button', {name:'重新读取最近对话'});
+    await expect(reload).toBeVisible();
+    retry = true;
+    await reload.click();
+    try {
+      await expect(page.getByText('正在读取最近对话…')).toBeVisible();
+      await expect(preview).toBeVisible();
+    } finally {
+      resume();
+    }
+    await expect(page.getByText('正在读取最近对话…')).toHaveCount(0);
+    await expect(preview).toBeVisible();
+    await expect(page).toHaveURL(/chat\?tab=workfiles$/);
+    expect(changes).toEqual([]);
+    await files.getByRole('button', {name:'返回对话'}).click();
+    if (result === '已清空') await expect(page.getByText('暂无最近对话')).toBeVisible();
+    else await expect(page).toHaveURL(result === '已有对话' ? /chat\?session=s$/ : /chat\?session=next$/);
+    expect(changes).toEqual(result === '首次使用' ? ['create'] : []);
+  });
+}
+
+test('只读样例不会因文件管理直链打开工作区文件', async ({page}) => {
+  const changes = await workspace(page, true, {readOnly:true});
+  let fileRequests = 0;
+  await page.route('**/workspace-files', route => { fileRequests++; return route.abort(); });
+  await page.evaluate(() => history.replaceState(null, '', '#/projects/p/chat?tab=workfiles'));
+  await page.reload();
+  await expect(page).toHaveURL(/session=s/);
+  await expect(page.locator('.workspace-files-page')).toHaveCount(0);
+  expect(fileRequests).toBe(0);
   expect(changes).toEqual([]);
 });
