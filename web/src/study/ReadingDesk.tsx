@@ -5,7 +5,7 @@ import type { components } from '../api/generated';
 import type { StudySelection } from './LearningPaths';
 import { DeliveryMark } from './Feedback';
 import { useVisibleReceipt } from './useVisibleReceipt';
-import { projectLink, sectionLink } from '../learning/navigation';
+import { projectLink, projectRoute, sectionLink } from '../learning/navigation';
 import { SectionTabs } from '../shell/SectionTabs';
 import { NotebookPane, type Page, type Pointer } from './NotebookPane';
 import { chapterQuiz, repeatablePost, sessionFor, useActivityView } from './activitySession';
@@ -84,7 +84,9 @@ export function ReadingDesk({
     [page, setPage] = useState<Unit | null>(null),
     [shown, setShown] = useState<{ id: string | null; block: Unit['blocks'][number] } | null>(null);
   const [notes, setNotes] = useState<Page[]>([]),
-    [note, setNote] = useState<Page>(blank);
+    [selectedNote, setSelectedNote] = useState<Page>(blank),
+    [editedNote, setNote] = useState<Page>();
+  const note = editedNote ?? selectedNote;
   const [extensions,setExtensions]=useState<{id:string;path:string}[]>([]);
   const [relocation,setRelocation]=useState('');
   const [question, setQuestion] = useState('');
@@ -225,17 +227,44 @@ export function ReadingDesk({
   }, [endpoint, open, snapshot]);
   const latest = notes.find((n) => n.id === note.id);
   const canEditNote = !readOnly && !(note.id && latest && latest.revision !== note.revision);
-  function hasNoteDraft() {
-    return note.id ? JSON.stringify(note) !== JSON.stringify(latest)
-      : !!note.title || note.blocks.length > 1 || note.blocks.some(b => b.text || b.source);
+  // Compare against the version the student opened, even if a later list
+  // refresh makes this editor read-only.
+  const dirty = !!editedNote && JSON.stringify(editedNote) !== JSON.stringify(selectedNote);
+  function selectNote(page: Page) {
+    setSelectedNote(page);
+    setNote(undefined);
   }
   function canSwitchNote() {
-    return !canEditNote || !hasNoteDraft() || window.confirm('当前笔记有未保存的修改，确定放弃修改并切换吗？');
+    return !dirty || window.confirm('当前笔记有未保存的修改，确定放弃修改并切换吗？');
   }
+  useEffect(() => {
+    if (!dirty || readOnly) return;
+    let accepted = window.location.href;
+    function allow(url: string) {
+      if (url === accepted) return true;
+      const next = projectRoute(new URL(url).hash);
+      const stays = next?.id === projectId && next.view === 'library';
+      if (!stays && !window.confirm('笔记有未保存的修改，确定放弃修改并离开吗？')) return false;
+      accepted = url;
+      return true;
+    }
+    // Cancel the navigation itself when possible, keeping Back/Forward intact.
+    const navigation = 'navigation' in window && window.navigation instanceof EventTarget
+      ? window.navigation : null;
+    function navigate(event: Event) {
+      const {destination} = event as Event & {destination:{sameDocument:boolean; url:string}};
+      if (event.cancelable && destination.sameDocument && !allow(destination.url)) event.preventDefault();
+    }
+    navigation?.addEventListener('navigate', navigate);
+    return () => {
+      navigation?.removeEventListener('navigate', navigate);
+    };
+  }, [dirty, projectId, readOnly]);
+
   function savePage(saved: Page, excerpt = false) {
     noteWrites.current++;
-    if (excerpt && hasNoteDraft()) setRelocation('摘录已另存为新笔记。原稿仍保留在笔记本中。');
-    else setNote(saved);
+    if (excerpt && dirty) setRelocation('摘录已另存为新笔记。原稿仍保留在笔记本中。');
+    else selectNote(saved);
     setNotes((old) => [saved, ...old.filter((n) => n.id !== saved.id)]);
   }
   useEffect(() => {
@@ -260,6 +289,15 @@ export function ReadingDesk({
   }, [pendingSource, open, tab, view]);
   const here = window.location.hash;
   const actionView = useActivityView(here);
+  function submitPassageTask(receipt: string, submit: (signal: AbortSignal) => Promise<void>) {
+    return act(async () => {
+      const signal = actionView.current;
+      setRelocation('');
+      await submit(signal);
+      // A student can cancel leaving the draft after the server accepted the task.
+      if (!signal.aborted && window.location.hash === here) setRelocation(receipt);
+    });
+  }
   const notebook = tab === 'notebook';
   const readingHref = sectionLink(here, '');
   const notebookHref = sectionLink(here, 'notebook');
@@ -288,7 +326,7 @@ export function ReadingDesk({
         onChange={(e) => {
           const id = e.target.value;
           if (id === (note.id || '') || !canSwitchNote()) return;
-          setNote(notes.find(n => n.id === id) || blank());
+          selectNote(notes.find(n => n.id === id) || blank());
         }}>
         <option value="">{readOnly ? '选择笔记页' : '新建笔记页'}</option>
         {notes.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
@@ -300,7 +338,7 @@ export function ReadingDesk({
         <select value={note.revision} onChange={(e) => {
           const rev = e.target.value;
           if (rev === String(note.revision) || !canSwitchNote()) return;
-          void act(async () => setNote(await request<Page>(endpoint + '/notes/' + note.id + '?revision=' + rev)));
+          void act(async () => selectNote(await request<Page>(endpoint + '/notes/' + note.id + '?revision=' + rev)));
         }}>
           {Array.from({ length: latest.revision }, (_, i) => (
             <option key={i} value={i + 1}>{i + 1}</option>
@@ -318,7 +356,7 @@ export function ReadingDesk({
         )}
         <button onClick={() => setNote({...note, blocks:note.blocks.filter((_, j) => j !== i)})}>移除这块</button>
         {note.id && instruction.trim() && (
-          <button disabled={hasNoteDraft()}
+          <button disabled={dirty}
             onClick={() => void act(async () => savePage(await post<Page>(endpoint + '/notes/' + note.id + '/rewrite', {
               revision: note.revision, block: i, instruction,
             })))}>
@@ -426,9 +464,9 @@ export function ReadingDesk({
             {!readOnly && extensions.some(e=>e.id==='quiz') && shown?.block.evidence_use === 'eligible' && (
               <button
                 onClick={() =>
-                  void act(() =>
+                  void submitPassageTask('选段练习已创建，可在练习题库查看。', signal =>
                     chapterQuiz(
-                      actionView.current,
+                      signal,
                       projectId,
                       endpoint + '/reading/quizzes',
                       objective,
@@ -453,8 +491,7 @@ export function ReadingDesk({
                 </label>
                 <button className="primary"
                   disabled={!question.trim()}
-                  onClick={() => void act(async () => {
-                    const signal = actionView.current;
+                  onClick={() => void submitPassageTask('选段问答已创建，可在学习活动与作品查看。', async signal => {
                     const job = await repeatablePost<{ run_id: string }>(endpoint + '/runs/activity', {
                       activity: 'chat',
                       prompt: question,
