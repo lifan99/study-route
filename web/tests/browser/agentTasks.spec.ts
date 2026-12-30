@@ -2647,7 +2647,7 @@ test('完成的文件直接附在本轮回答下，查看详情才展开重复�
     {...saved('next'),task_id:'other',prompt:'为什么删除头节点要单独处理？',
       text:'头节点没有前驱。删除它时，要更新链表的入口，而不是修改前一个节点的 next。'}];
   await page.route('**/workspace-files/notes/versions/2', route => route.fulfill({
-    contentType:'text/plain; charset=utf-8',body:'链表复习清单：插入、删除、反转。'}));
+    contentType:'text/plain; charset=utf-8',body:'# 链表复习清单\n\n插入、删除、反转。'}));
   await page.goto(chat);
   const answer = page.locator('#chat-message-first');
   const open = answer.getByRole('link',{name:'打开',exact:true});
@@ -2662,7 +2662,8 @@ test('完成的文件直接附在本轮回答下，查看详情才展开重复�
   await open.click();
   const preview = page.getByRole('dialog',{name:'原文预览'});
   await expect(preview.getByRole('heading',{name:'复习清单.md'})).toBeVisible();
-  await expect(preview.frameLocator('iframe').locator('body')).toContainText('插入、删除、反转');
+  await expect(preview.getByRole('heading',{name:'链表复习清单'})).toBeVisible();
+  await expect(preview.getByRole('article')).toContainText('插入、删除、反转');
   await preview.getByRole('button',{name:'关闭原文预览'}).click();
   await expect(open).toBeFocused();
   await button(page,'查看完整任务').click();

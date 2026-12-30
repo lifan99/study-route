@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
 import { message, post, projectUrl } from '../api/client';
 import type { Citation, Material } from '../api/client';
-import { DeliveryMark, Sources } from './Feedback';
+import { Sources, TeachingBody } from './Feedback';
 import { useVisibleReceipt } from './useVisibleReceipt';
 
 export function QuestionHint({project, objective, question, session, path, materials}: {
@@ -29,7 +29,7 @@ export function QuestionHint({project, objective, question, session, path, mater
     finally { setBusy(false); }
   }
   return <aside aria-label="原题提示">
-    {hint ? <div ref={ref}><p><DeliveryMark />{hint.text}<DeliveryMark /></p>
+    {hint ? <div ref={ref}><TeachingBody text={hint.text} />
       <Sources projectId={project} sources={hint.sources} />
       {receipt.error && <button type="button" onClick={receipt.retry}>重试提示送达回执</button>}
     </div> : <button type="button" disabled={busy} onClick={() => void reveal()}>

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { Snapshot, Turn } from '../api/client';
 import { Icon } from '../ui/Icon';
+import { MarkdownBody } from '../ui/MarkdownBody';
 import { CoverageNote } from './CoverageNote';
 import { ReviewHistory } from './ReviewHistory';
 import { goalComplete, visibleRecord } from './visibleRecord';
@@ -47,7 +48,7 @@ export function EvidencePane({ snapshot }: { snapshot: Snapshot }) {
       return (
         from ? (
           <div className="past-hint" key={id}>
-            <p className="verbatim">{from.text}</p>
+            <MarkdownBody text={from.text} />
             <Sources projectId={snapshot.project.id} sources={from.citations || []} />
           </div>
         ) : <p key={id}>学习活动帮助 · 记录 {id}</p>
@@ -117,7 +118,7 @@ export function EvidencePane({ snapshot }: { snapshot: Snapshot }) {
                   </>
                 )}
                 <h3>作答后的回复</h3>
-                <p className="verbatim">{selected.text}</p>
+                <MarkdownBody text={selected.text} />
                 <Sources projectId={snapshot.project.id} sources={selected.citations || []} />
                 {selected.next_action && (
                   <p className="next-action">

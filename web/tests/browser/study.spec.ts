@@ -140,6 +140,42 @@ test('窄屏能创建项目并从工作台切换', async ({ page }) => {
   );
 });
 
+test('助教反馈与学习记录共用数学排版，学生原话和资料引文按原样保留', async ({page}) => {
+  const project = {id:'p', title:'向量', goal:'内积'};
+  const turn = {
+    id:'one', state:'completed', stage:'initial', prompt:'怎样判断正交？',
+    answer:'**我的猜测** $x$', text:'**条件** \\(x \\cdot y=0\\)', delivery:'uncertain',
+    citations:[{material_id:'m',version:'a',name:'几何',page:1,quote:'**引用** $y$'}],
+  };
+  let receipts = 0;
+  await page.route('/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    const json = (data:unknown) => route.fulfill({json:data});
+    if (path.endsWith('/status')) return json({model_configured:true});
+    if (path.endsWith('/projects')) return json([project]);
+    if (path.endsWith('/p')) return json({project, objective:{id:'g',goal:project.goal}, stage:'initial',
+      study_state:'awaiting_answer', in_reply_to:turn.id, prompt:turn.prompt, turns:[turn]});
+    if (path.endsWith('/receipt')) { receipts++; return route.fulfill({status:204}); }
+    if (path.endsWith('/learning-home')) return json({paths:[],next:null,last:{...turn,feedback:turn.text}});
+    return json([]);
+  });
+  await page.goto('/#/projects/p/study');
+  await expect(page.locator('.feedback strong')).toHaveText('条件');
+  await expect(page.locator('.feedback .katex')).toHaveCount(1);
+  await expect(page.locator('.feedback blockquote')).toHaveText(turn.citations[0].quote);
+  await expect.poll(() => receipts).toBe(1);
+  await page.getByRole('navigation',{name:'引导学习分区'}).getByRole('link',{name:'学习记录'}).click();
+  await page.getByRole('button',{name:/我的猜测/}).click();
+  await expect(page.locator('.record-detail .katex')).toHaveCount(1);
+  await expect(page.locator('.record-detail')).toContainText(turn.answer);
+  await page.goto('/#/projects/p/learn');
+  await page.getByText('回看上次作答').click();
+  const history = page.getByRole('region',{name:'原作答和反馈'});
+  await expect(history.locator('.katex')).toHaveCount(1);
+  await expect(history).toContainText(turn.answer);
+  expect(receipts).toBe(1);
+});
+
 test('最后一段关键引文进入视口之后才回执', async ({ page }) => {
   const p = { id: 'p', title: '速度', goal: '理解方向' };
   const turn = {

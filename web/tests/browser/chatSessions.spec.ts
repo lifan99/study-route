@@ -42,6 +42,38 @@ async function workspace(page: Page, empty: boolean, options: {readOnly?: boolea
   return changes;
 }
 
+test('工作区只将 Markdown 作为文章阅读，原件仍可下载，其他文本按原样显示', async ({page}) => {
+  await page.setViewportSize({width:375,height:780});
+  const changes = await workspace(page, false);
+  const files = ['课程/索引.MD', '索引.txt', '数据.csv', '对象.json'].map((path, i) =>
+    ({file_id:String(i), path, version:2}));
+  const text = ['# 有序检索', '', '- **代价** $x^2$', '', '```sql', 'SELECT 1; -- ' + 'x'.repeat(120),
+    '```', '', '![远程图片](https://example.invalid/private)', '<button>确认覆盖</button>'].join('\n');
+  await page.route('**/workspace-files', route => route.fulfill({json:{
+    enabled:true, available:true, revision:1, notice:'', next_cursor:null, files,
+  }}));
+  await page.route('**/workspace-files/*/versions/2', route => route.fulfill({body:text}));
+  await page.locator('.workspace-files > summary').click();
+  await page.getByRole('button', {name:'展开文件管理'}).click();
+  const rows = page.locator('.workspace-files-page .workspace-list > li');
+  await rows.first().getByRole('button', {name:'打开',exact:true}).click();
+  const preview = page.locator('.file-preview');
+  await expect(preview.getByRole('heading',{name:'有序检索'})).toBeVisible();
+  await expect(preview.locator('li strong')).toHaveText('代价');
+  await expect(preview.locator('.katex')).toHaveCount(1);
+  await expect(preview.locator('.hljs-keyword')).toHaveText('SELECT');
+  await expect(preview.locator('img,textarea')).toHaveCount(0);
+  await expect(preview.getByRole('button',{name:/源码|确认覆盖/})).toHaveCount(0);
+  await expect(rows.first().getByRole('link',{name:'下载'})).toHaveAttribute('href',/\/versions\/2\?download=true$/);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  for (let i = 1; i < files.length; i++) {
+    await rows.nth(i).getByRole('button', {name:'打开',exact:true}).click();
+    await expect(rows.nth(i).locator('.file-preview > pre')).toHaveText(text);
+    await expect(preview.getByRole('heading')).toHaveCount(0);
+  }
+  expect(changes).toEqual([]);
+});
+
 test('删除最后一个对话后可以展开工作区文件，刷新和返回都不补建会话', async ({page}) => {
   const changes = await workspace(page, true);
   await page.route('**/workspace-files', route => route.fulfill({json:{

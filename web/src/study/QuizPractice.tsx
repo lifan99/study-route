@@ -7,6 +7,7 @@ import type { components } from '../api/generated';
 import type { StudySelection } from './LearningPaths';
 import {currentStudy, StudyReceipt} from './StudyReceipt';
 import { Icon } from '../ui/Icon';
+import { MarkdownBody } from '../ui/MarkdownBody';
 import { QuestionHint } from './QuestionHint';
 import { sessionFor } from './activitySession';
 import { formatQuizAnswer } from './quizAnswer';
@@ -225,7 +226,7 @@ export function AnswerCard({
         path={selection.pathId} materials={confirmed} />}
       {turn ? (
         <>
-          <p role="status">{turn.text}</p>
+          <div role="status"><MarkdownBody text={turn.text} /></div>
           <p>我的作答 {turn.answer}</p>
           <button
             onClick={() => {

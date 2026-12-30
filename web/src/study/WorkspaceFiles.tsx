@@ -3,6 +3,8 @@ import { ApiError, checkedResponse, message, projectUrl, request, workspaceFileU
 import type { components } from '../api/generated';
 import { ChatRecipient } from '../settings/Settings';
 import { Icon } from '../ui/Icon';
+import { MarkdownBody } from '../ui/MarkdownBody';
+import { isMarkdownFile } from './MarkdownFile';
 import { useActivityView } from './activitySession';
 
 type Schemas = components['schemas'];
@@ -289,7 +291,9 @@ function FileManager({project, onExpand, expanded = false}: {project:string; onE
               </div>
             </div>
             {focused && ('text' in review ? <div className="file-preview">
-              <pre className="verbatim" tabIndex={0}>{review.text}</pre>
+              {isMarkdownFile(file.path)
+                ? <MarkdownBody className="file-article" text={review.text} />
+                : <pre className="verbatim" tabIndex={0}>{review.text}</pre>}
               <button type="button" className="quiet" onClick={() => setReview(undefined)}>关闭预览</button>
             </div> : <div className="remove-preview" role="group" aria-label="核对删除目标">
               <p>确认删除「{file.path}」版本 {file.version}？删除后，原文件链接将失效。</p>

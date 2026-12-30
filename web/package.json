@@ -16,7 +16,9 @@
     "check": "node scripts/check-api.mjs && npm run lint && npm test && npm run build"
   },
   "dependencies": {
+    "hast-util-to-jsx-runtime": "^2.3.7",
     "katex": "^0.19.4",
+    "lowlight": "^3.3.0",
     "micromark-util-character": "^2.1.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

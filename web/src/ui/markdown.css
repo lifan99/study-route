@@ -1,0 +1,93 @@
+.markdown-body {
+  font-size: 16px;
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.markdown-body :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 1.04em;
+  font-weight: 650;
+  line-height: 1.45;
+  letter-spacing: normal;
+  margin: 1.2em 0 .45em;
+}
+.markdown-body h1 { font-size: 1.32em; }
+.markdown-body h2 { font-size: 1.16em; }
+.markdown-body :is(p, ul, ol, blockquote, .code-block, .markdown-table) { margin: 0 0 .8em; }
+.markdown-body :is(p, li) { white-space: pre-line; }
+.markdown-body :is(ul, ol) { padding-left: 1.5em; }
+.markdown-body li + li { margin-top: .22em; }
+.markdown-body li > :is(ol, ul) { margin-block: .2em; }
+.markdown-body blockquote { border-left: 3px solid #ced4df; padding-left: 1em; color: #505a69; }
+.markdown-body hr { border: 0; border-top: 1px solid var(--line); margin: 1.2em 0; }
+.markdown-body code { background: var(--rail); font-size: .91em; border-radius: 4px; padding: .1em .3em; }
+.markdown-body pre, .markdown-body .markdown-table, .markdown-body .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-wrap: normal;
+}
+.markdown-body .code-block {
+  min-width: 0;
+  background: var(--rail);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  white-space: normal;
+}
+.code-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 6px 0 14px;
+  color: #545967;
+  border-bottom: 1px solid var(--line);
+  font-size: .8125rem;
+}
+.code-tools > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.code-tools .copy-code {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 5px;
+  min-height: 36px;
+  padding: 0 8px;
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  font-size: inherit;
+}
+.code-tools .copy-code:hover { background: #e9ebef; color: var(--ink); }
+.markdown-body pre {
+  margin: 0;
+  white-space: pre;
+  padding: .8em 1em;
+  font: .9rem/1.6 ui-monospace, Consolas, monospace;
+  tab-size: 4;
+}
+.markdown-body pre code { font: inherit; background: none; padding: 0; }
+.code-block :is(.hljs-keyword, .hljs-selector-tag, .hljs-tag) { color: #9b2949; }
+.code-block :is(.hljs-title, .hljs-built_in, .hljs-type, .hljs-name) { color: #6741a5; }
+.code-block :is(.hljs-number, .hljs-literal, .hljs-attr, .hljs-symbol) { color: #175bb4; }
+.code-block :is(.hljs-string, .hljs-regexp, .hljs-addition) { color: #08654e; }
+.code-block :is(.hljs-comment, .hljs-quote) { color: #59667a; }
+.code-block .hljs-deletion { color: #ae2424; }
+.markdown-body table { border-collapse: collapse; font-size: .94em; width: 100%; }
+.markdown-body :is(th, td) {
+  border-bottom: 1px solid var(--line);
+  padding: .5em .75em;
+  min-width: 5em;
+  vertical-align: top;
+}
+.markdown-body th { text-align: left; }
+.markdown-body .katex { font-size: 1.1em; white-space: normal; }
+.markdown-body :not(.katex-display) > .katex {
+  display: inline-block;
+  vertical-align: middle;
+  max-width: 100%;
+  overflow-x: auto;
+  padding-block: .12em;
+}
+.markdown-body .katex-display { padding-block: .25em; }
+.markdown-body .katex-display > .katex { min-width: max-content; }
+.markdown-body > :first-child, .markdown-body blockquote > :first-child { margin-top: 0; }
+.markdown-body > :last-child, .markdown-body blockquote > :last-child { margin-bottom: 0; }

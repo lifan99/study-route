@@ -1,4 +1,5 @@
 import {useEffect, useState} from 'react';
+import { MarkdownBody } from '../ui/MarkdownBody';
 import {message, post, request} from '../api/client';
 import type {components} from '../api/generated';
 import {RunStatus} from './RunStatus';
@@ -38,7 +39,7 @@ export function StudyReceipt({endpoint, id, onAgain, continueLabel = '再答一�
     {record && <><h3>{record.prompt}</h3>
       {Object.entries(record.options).map(([key, value]) => <p key={key}>{key} · {value}</p>)}
       <p>我的作答</p><p className="verbatim">{record.answer}</p>
-      {record.feedback && <p className="verbatim">{record.feedback}</p>}
+      {record.feedback && <MarkdownBody text={record.feedback} />}
       {record.feedback_protected && <p>这条回复可能含关键提示，请在答题页按需查看。</p>}</>}
     <RunStatus page={page} events={events} error={failure || error} />
     {page?.allowed_actions?.includes('cancel') && <button disabled={busy} onClick={() => void command('cancel')}>停止本轮</button>}

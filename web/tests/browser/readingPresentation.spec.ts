@@ -79,6 +79,41 @@ test('共享笔记以文章显示，可切换版本、跳回原文而不写回',
   expect(writes).toEqual([]);
 });
 
+test('可预览未保存的笔记块，保留原文、顺序和来源，切回编辑不写入', async ({page}) => {
+  const writes = await visit(page,'notebook',false);
+  await page.getByRole('combobox',{name:/^笔记页/}).selectOption(note.id);
+  const original = '**平方** $n^2$';
+  const body = page.getByRole('textbox',{name:/^第 1 块/});
+  await body.fill(original);
+  await page.getByRole('button',{name:'添加笔记块'}).click();
+  await page.getByRole('textbox',{name:/^第 2 块/}).fill('```js\nconst n = 2;\n```');
+  await page.getByRole('button',{name:'预览笔记'}).click();
+  const blocks = page.locator('.note-passage');
+  await expect(blocks.first().locator('strong')).toHaveText('平方');
+  await expect(blocks.first().locator('.katex')).toHaveCount(1);
+  await expect(blocks.first().getByRole('button',{name:/笔记来源/})).toBeVisible();
+  await expect(blocks.last().getByRole('button',{name:'复制代码'})).toBeVisible();
+  await expect(blocks.last().getByRole('button',{name:/笔记来源/})).toHaveCount(0);
+  await page.getByRole('button',{name:'继续编辑'}).click();
+  await expect(body).toHaveValue(original);
+  expect(writes).toEqual([]);
+});
+
+test('历史笔记的数学公式按原版内容显示，正文和来源不能编辑', async ({page}) => {
+  const writes = await visit(page,'notebook',false);
+  await page.route('**/notes/note1?revision=1', r => r.fulfill({json:{
+    ...note, revision:1, blocks:[{text:'## 旧版\n\n\\[x+y\\]', source:pointer}],
+  }}));
+  await page.getByRole('combobox',{name:/^笔记页/}).selectOption(note.id);
+  await page.getByLabel('修订版本').selectOption('1');
+  const reader = page.getByRole('article',{name:note.title});
+  await expect(reader.getByRole('heading',{name:'旧版'})).toBeVisible();
+  await expect(reader.locator('.katex-display')).toHaveCount(1);
+  await expect(reader.getByRole('button',{name:/笔记来源/})).toBeVisible();
+  await expect(page.getByRole('button',{name:/继续编辑|保存笔记/})).toHaveCount(0);
+  expect(writes).toEqual([]);
+});
+
 test('可编辑的当前版本仍能保存，历史版本只读', async ({page}) => {
   const writes=await visit(page,'notebook',false);
   await page.getByRole('combobox',{name:/^笔记页/}).selectOption(note.id);

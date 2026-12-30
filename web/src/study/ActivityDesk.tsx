@@ -3,9 +3,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, message, post, projectUrl, request } from '../api/client';
 import type { components } from '../api/generated';
 import type { ActivityDraft, Citation, Material, Snapshot } from '../api/client';
-import { DeliveryMark, Sources } from './Feedback';
+import { DeliveryMark, Sources, TeachingBody } from './Feedback';
 import { Icon } from '../ui/Icon';
-import { AnswerBody } from './AnswerBody';
+import { MarkdownBody } from '../ui/MarkdownBody';
 import { ChatRetrieval, type RetrievalTrace } from './ChatRetrieval';
 import { ChatFileSources, ChatWebSources, type ChatFileSource, type ChatWebSource } from './ChatWebSources';
 import { ChatReasoningChoice, reasoningKey, supportedReasoning, type ReasoningChoice } from './ChatReasoningChoice';
@@ -254,7 +254,7 @@ function JobOutput({
       {job.activity === 'solve' && o.unresolved && <p>未解决的条件：{o.unresolved}</p>}
       {o.text && !chatHelp && (
         <>
-          {chatAnswer ? <AnswerBody text={o.text} /> : <p>{o.text}</p>}
+          {chatAnswer ? <MarkdownBody className="chat-answer" text={o.text} /> : <p>{o.text}</p>}
           <Sources projectId={projectId} sources={o.sources || []} turnId={chatTurn} />
         </>
       )}
@@ -324,7 +324,7 @@ function JobOutput({
 
           {chatHelp && (
             <>
-              <DeliveryMark />{o.text && <AnswerBody text={o.text} />}<DeliveryMark />
+              <TeachingBody text={o.text ?? ''} />
               <Sources projectId={projectId} sources={o.sources || []} turnId={chatTurn} />
             </>
           )}

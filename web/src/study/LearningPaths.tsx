@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { editionUrl, message, post, request, unitViewUrl } from '../api/client';
 import type { Citation, Material } from '../api/client';
 import { rememberPaper, rememberSelection, useActivityView } from './activitySession';
-import { DeliveryMark, Sources } from './Feedback';
+import { Sources, TeachingBody } from './Feedback';
 import { useVisibleReceipt } from './useVisibleReceipt';
 
 export type StudySelection = {
@@ -127,11 +127,7 @@ function LessonView({
       <h3>目标讲解</h3>
       <button onClick={listen}>{speaking ? '停止朗读' : '本机朗读'}</button>
       {speechError && <p role="status">{speechError}</p>}
-      <p>
-        <DeliveryMark />
-        {lesson.text}
-        <DeliveryMark />
-      </p>
+      <TeachingBody text={lesson.text} />
       <p>材料覆盖{{ full: '完整', partial: '部分', missing: '不足' }[lesson.coverage]}</p>
       {lesson.gap && <p>尚待说明 {lesson.gap}</p>}
       <Sources projectId={projectId} sources={lesson.sources} />

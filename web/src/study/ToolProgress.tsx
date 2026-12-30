@@ -4,6 +4,7 @@ import { ApiError, message, request, workspaceFileUrl } from '../api/client';
 import type { components } from '../api/generated';
 import { SourceLink } from '../materials/SourceLink';
 import { Icon } from '../ui/Icon';
+import { isMarkdownFile, MarkdownFile } from './MarkdownFile';
 import { respondToTool, type ChatRuntimeStatus, type ToolResponse } from './runProgress';
 
 type Schemas = components['schemas'];
@@ -140,7 +141,8 @@ export function SavedFile({base, receipt}: {base:string; receipt:SavedFileReceip
       : (operation === 'create' ? '已保存' : '已' + operations[operation]) + ' · ' + title} · 版本 {version}
       {receipt.needs_revision && ' · 来源有变，需要修订'}</span>
     {url && <>
-      <SourceLink title={title} href={url}>打开</SourceLink>
+      <SourceLink title={title} href={url}
+        preview={isMarkdownFile(title) ? <MarkdownFile key={url} url={url} /> : undefined}>打开</SourceLink>
       <a href={url + '?download=true'} download><Icon name="download" size={14} /> 下载</a>
     </>}
   </div>;

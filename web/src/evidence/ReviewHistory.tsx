@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
 import { post, message, projectUrl } from '../api/client';
 import type { Turn, Snapshot } from '../api/client';
-import { DeliveryMark, Sources } from '../study/Feedback';
+import { Sources, TeachingBody } from '../study/Feedback';
 import { useVisibleReceipt } from '../study/useVisibleReceipt';
 import { Icon } from '../ui/Icon';
 import { CoverageNote } from './CoverageNote';
@@ -69,11 +69,7 @@ export function ReviewRow({
       )}
       {(phase === 'visible' || phase === 'delivered') && (
         <div className="past-hint" ref={container}>
-          <p className="verbatim">
-            <DeliveryMark />
-            {turn.text}
-            <DeliveryMark />
-          </p>
+          <TeachingBody text={turn.text} />
           <Sources projectId={projectId} sources={turn.citations} />
           {receipt.error && (
             <p role="status">

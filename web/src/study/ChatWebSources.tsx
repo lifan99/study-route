@@ -1,3 +1,4 @@
+import { publicLink } from '../ui/publicLink';
 import { SourceLink } from '../materials/SourceLink';
 import { workspaceFileUrl } from '../api/client';
 
@@ -17,15 +18,6 @@ export type ChatWebSource = {
 export type ChatFileSource = {
   file_id: string; path: string; version: number; offset: number; quote: string; citation_index: number;
 };
-
-export function publicLink(value: string): string | undefined {
-  try {
-    const url = new URL(value);
-    if (!url.username && !url.password && (url.protocol === 'https:' || url.protocol === 'http:')) return url.href;
-  } catch {
-    // Keep the saved quote readable when a historical URL is incomplete.
-  }
-}
 
 export function ChatWebSources({sources}: {sources?: ChatWebSource[]}) {
   if (!sources?.length) return null;

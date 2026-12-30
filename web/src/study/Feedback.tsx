@@ -5,9 +5,18 @@ import { editionUrl, pageToolUrl, pdfUrl, projectUrl, request, unitViewUrl } fro
 import type { Citation, Turn } from '../api/client';
 import { SourceLink } from '../materials/SourceLink';
 import { Icon } from '../ui/Icon';
+import { MarkdownBody } from '../ui/MarkdownBody';
 
 export function DeliveryMark() {
   return <span data-delivery-marker="" className="delivery-mark" aria-hidden="true" />;
+}
+
+export function TeachingBody({text}: {text:string}) {
+  return <div className="teaching-body">
+    <DeliveryMark />
+    <MarkdownBody text={text} />
+    <DeliveryMark />
+  </div>;
 }
 
 function QuotedSource({ citation }: { citation: Citation }) {
@@ -102,11 +111,7 @@ export function Feedback({
         </span>
         助教回复
       </h3>
-      <div className="verbatim">
-        <DeliveryMark />
-        {turn.text}
-        <DeliveryMark />
-      </div>
+      <TeachingBody text={turn.text} />
       <Sources projectId={projectId} sources={turn.citations || []} />
       {receipt.error && (
         <p className="muted small">

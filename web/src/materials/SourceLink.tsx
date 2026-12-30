@@ -8,12 +8,14 @@ export function SourceLink({
   children,
   className,
   returnLabel,
+  preview,
 }: {
   href: string;
   title: string;
   children: ReactNode;
   className?: string;
   returnLabel?: string;
+  preview?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
@@ -68,12 +70,12 @@ export function SourceLink({
               <Icon name="close" />
             </button>
           </header>
-          <iframe key={href} title={title} src={href} onLoad={event => {
+          {preview ?? <iframe key={href} title={title} src={href} onLoad={event => {
             // Standalone previews and historical version labels keep their full heading.
             const heading = event.currentTarget.contentDocument?.querySelector<HTMLElement>('h1[data-unit-name]');
             const name = heading?.textContent;
             if (heading && name && (title === name || title.startsWith(name + ' · '))) heading.hidden = true;
-          }} />
+          }} />}
           <footer>
             <div className="source-drawer-actions">
               {returnLabel && <button type="button" className="quiet chat-source-return" onClick={close}>{returnLabel}</button>}

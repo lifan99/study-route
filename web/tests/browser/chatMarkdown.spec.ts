@@ -105,3 +105,30 @@ test('多行 LaTeX 公式保留每行内容，不影响同一段落前后的格�
   ]);
   await expect(answer).toContainText('为向量和。');
 });
+
+test('代码块按声明的语言高亮，复制原文，不混入标签、按钮或另一块代码', async ({page, context}) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const source = 'def show(x):\n    # 保留缩进\n    return "<b>" + x + " $i$"';
+  const answer = await openAnswer(page, [
+    '行内 `print()`', '', '```python', source, '```', '', '```unlisted', 'x < y && y > z', '```',
+  ].join('\n'));
+  const copy = answer.getByRole('button', {name:'复制代码'});
+  await expect(copy).toHaveCount(2);
+  await expect(answer.locator('pre').first().locator('.hljs-keyword').first()).toHaveText('def');
+  await expect(answer.locator('pre').last().locator('span')).toHaveCount(0);
+  await expect(answer.locator('b, .katex')).toHaveCount(0);
+  await copy.first().click();
+  await expect(answer.getByText('已复制', {exact:true})).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(source);
+  await answer.getByRole('button').last().click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('x < y && y > z');
+});
+
+test('无剪贴板权限时保留代码供手动复制，未标注语言的代码也可用', async ({page}) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {value:undefined}));
+  const answer = await openAnswer(page, '```\n  a + b\n```');
+  await answer.getByRole('button',{name:'复制代码'}).click();
+  await expect(answer).toContainText('手动复制');
+  await expect(answer).not.toContainText('已复制');
+  expect(await page.evaluate(() => window.getSelection()?.toString())).toBe('  a + b');
+});

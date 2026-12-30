@@ -5,6 +5,7 @@ import type { Material, ModelStatus, Project, Snapshot } from '../api/client';
 import type { components } from '../api/generated';
 import { studyLink, type ChatOrigin } from '../learning/navigation';
 import { SectionTabs } from '../shell/SectionTabs';
+import { MarkdownBody } from '../ui/MarkdownBody';
 import { AnswerCard } from './QuizPractice';
 import { guidedDraftKey, questionDraft, loadDraft, saveDraft, emptyDraft } from './draft';
 import { SelectedWorkspace, type BoundQuestion } from './Workspace';
@@ -226,7 +227,7 @@ export function StudyHome({project, modelStatus, origin, path, handoff}: {projec
                 <p className="verbatim">{home.last.answer}</p>
                 {home.last.feedback && <>
                   <h3>作答后的回复</h3>
-                  <p className="verbatim">{home.last.feedback}</p>
+                  <MarkdownBody text={home.last.feedback} />
                 </>}
                 {home.last.feedback_protected && <p className="model-note">这条回复可能含关键提示，请在答题页按需查看。</p>}
               </section>
