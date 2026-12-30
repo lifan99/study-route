@@ -76,8 +76,14 @@ export function chatOrigin(project: string, params: URLSearchParams): ChatOrigin
 }
 
 function subscribe(notify: () => void) {
+  // A quick Back can commit before the previous hashchange is dispatched.
+  // Read the route at popstate too, so a confirmed departure unmounts the editor.
+  window.addEventListener('popstate', notify);
   window.addEventListener('hashchange', notify);
-  return () => window.removeEventListener('hashchange', notify);
+  return () => {
+    window.removeEventListener('popstate', notify);
+    window.removeEventListener('hashchange', notify);
+  };
 }
 
 export function projectRoute(hash: string) {
