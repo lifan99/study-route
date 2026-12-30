@@ -923,6 +923,28 @@ test('F01 过期选库保存不能放行未保存的选择或读取旧范围', a
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
+test('长问题保留末句，按实际发送的 Unicode 字符数限制提交', async ({page}) => {
+  const api = await scenario(page, []);
+  api.history = [];
+  await page.goto(chat);
+  const input = page.getByLabel('消息', {exact:true});
+  const send = button(page, '发送');
+  const question = '🌏'.repeat(1996) + '\n为什么';
+  await input.focus();
+  await page.keyboard.insertText('开头' + question);
+  await expect(input).toHaveValue('开头' + question);
+  await expect(input).toHaveAccessibleDescription(/超出 2 字/);
+  await expect(send).toBeDisabled();
+  await input.press('Enter');
+  await input.evaluate(el => (el as HTMLTextAreaElement).form!.requestSubmit());
+  await expect(input).toHaveValue('开头' + question);
+  await input.fill('  ' + question + '\n');
+  await expect(send).toBeEnabled();
+  await expect(input).not.toHaveAttribute('aria-invalid', 'true');
+  await send.click();
+  await expect.poll(() => api.posts.map(post => post.prompt)).toEqual([question]);
+});
+
 test('T03 中文输入法组词期间不误发送', async ({page}) => {
   const api = await scenario(page, []);
   api.history = [];
