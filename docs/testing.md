@@ -7,6 +7,8 @@
 
 在新的 Bash 终端启用项目环境。不要加载个人实例的模型配置或真实资料目录。
 如果终端启动脚本自动注入了凭据，先换用不加载这些变量的环境。
+`make check` 与 `make check-evals` 会清除终端继承的真实模型测试开关。
+直接运行 pytest 前，仍须手动清除该开关。
 
 ```bash
 source .venv/bin/activate
