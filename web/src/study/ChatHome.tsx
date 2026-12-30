@@ -3,6 +3,7 @@ import { projectUrl, request } from '../api/client';
 import { chatLink, projectLink, projectRoute, studyLink, type ChatOrigin } from '../learning/navigation';
 import { ChatThread } from './ChatThread';
 import { ResumeLearning } from './ResumeLearning';
+import { WorkspaceFiles } from './WorkspaceFiles';
 import type { ChatSessions } from './useChatSessions';
 
 /* Shared demos have no composer when the workspace has no saved conversations. */
@@ -54,16 +55,25 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
     if (position?.session === session) onPosition({...position, topic});
   }, [onPosition, position, session, topic]);
 
+  const [standaloneFiles, setStandaloneFiles] = useState(false);
+  const fileRoute = !session && !readOnly && tab === 'workfiles';
   const cleared = sessions.hasHidden && !list.length && before === null && !readOnly;
 
   // ChatHome, not the rail, owns the one automatic "new conversation" action.
   // The address is remembered so a failed or late response cannot create twice.
   useEffect(() => {
-    if (session) {
+    // Once files have opened without a chat, a list retry must not
+    // replace the active preview or start a conversation behind it.
+    if (!fileRoute && standaloneFiles) setStandaloneFiles(false);
+    if (session || (fileRoute && standaloneFiles)) {
       addressed.current = '';
       return;
     }
-    if (sessionsLoading || sessionsError || cleared) return;
+    if (sessionsLoading) return;
+    if (sessionsError || cleared) {
+      if (fileRoute) setStandaloneFiles(true);
+      return;
+    }
     const address = window.location.hash;
     if (addressed.current === address) return;
     // The address can change before hashchange unmounts this chat.
@@ -81,12 +91,13 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
       return;
     }
     if (before !== null || readOnly) {
+      if (fileRoute) setStandaloneFiles(true);
       addressed.current = address;
       return;
     }
     addressed.current = address;
     void create(tab, {replace:true}).catch(() => undefined);
-  }, [before, cleared, create, list, project.id, readOnly, session, sessionsError, sessionsLoading, tab]);
+  }, [before, cleared, create, fileRoute, list, project.id, readOnly, session, sessionsError, sessionsLoading, standaloneFiles, tab]);
 
   function retry() {
     addressed.current = '';
@@ -94,6 +105,15 @@ export function ChatHome({project, session, anchor, onPosition, readOnly, sessio
   }
 
   if (!session) {
+    if (fileRoute && standaloneFiles) {
+      return <section className="chat-home" aria-label={project.title}>
+        <div className="chat-files-scroll">
+          <div className="chat-files-inner">
+            <WorkspaceFiles project={project.id} expanded onExpandedChange={() => onTabChange?.(null)} />
+          </div>
+        </div>
+      </section>;
+    }
     return <section className="chat-home" aria-label={`${project.title} 对话`}>
       {sessionsError
         ? <div className="chat-home-state">

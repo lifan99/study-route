@@ -136,7 +136,7 @@ export function SavedFile({base, receipt}: {base:string; receipt:SavedFileReceip
   const hidden = receipt.visible === false || (receipt.can_open === false && receipt.visible !== true);
   const title = hidden ? areas.file : receipt.target || areas.file;
   return <div className="tool-receipt" data-saved={!!url && !receipt.needs_revision}>
-    <Icon name="file" /><span>{hidden ? '文件操作已生效，当前不可打开'
+    <Icon name="file" /><span>{!hidden && receipt.target && areas.file + ' · '}{hidden ? '文件操作已生效，当前不可打开'
       : (operation === 'create' ? '已保存' : '已' + operations[operation]) + ' · ' + title} · 版本 {version}
       {receipt.needs_revision && ' · 来源有变，需要修订'}</span>
     {url && <>
