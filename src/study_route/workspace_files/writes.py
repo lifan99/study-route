@@ -94,6 +94,42 @@ def _target(db, pid, path):
     ).fetchone()
 
 
+def _preview_diff(before: str, after: str) -> str:
+    if len(before) + len(after) <= 24000:
+        return "\n".join(
+            unified_diff(before.split("\n"), after.split("\n"), "原内容", "新内容", lineterm="")
+        )
+    # Keep the large-file preview bounded. Remove only common ends, so that
+    # even disjoint changes fall inside the indicated range.
+    if before == after:
+        return "两版内容相同。"
+    limit = min(len(before), len(after))
+    start = 0
+    while start < limit and before[start] == after[start]:
+        start += 1
+    suffix = 0
+    while suffix < limit - start and before[-1 - suffix] == after[-1 - suffix]:
+        suffix += 1
+
+    def excerpt(text: str) -> str:
+        left = max(0, start - 100)
+        right = min(len(text), len(text) - suffix + 100)
+        if right - left <= 4000:
+            return text[left:right]
+        skip = right - left - 4000
+        return (
+            text[left : left + 2000]
+            + f"\n…中间省略 {skip} 个字符，可能还有其他改动…\n"
+            + text[right - 2000 : right]
+        )
+
+    hint = "保存前请核对完整正文。" if after else ""
+    return (
+        f"首处变化在第 {start + 1} 个字符。以下为节选。{hint}\n"
+        f"原内容\n{excerpt(before)}\n新内容\n{excerpt(after)}"
+    )
+
+
 def _version(row):
     return f"{row['file_id']}:{row['version']}" if row else None
 
@@ -313,22 +349,13 @@ def draft(db, scope, arguments):
     except ValueError:
         raise Failure("model_output_invalid") from None
     collision = prior is not None and op in {"create", "overwrite"}
-    diff = None
-    if prior:
-        # The complete candidate is kept separately. Bound diff computation on large files.
-        if len(before) + len(body) > 24000:
-            diff = "原内容（节选）\n" + before[:4000] + "\n新内容（节选）\n" + body[:4000]
-        else:
-            diff = "\n".join(
-                unified_diff(before.split("\n"), body.split("\n"), "原内容", "新内容", lineterm="")
-            )
     return effects.Change(
         area="file",
         operation=op,
         target=path,
         content=body,
         expected_version=_version(prior),
-        diff=diff,
+        diff=_preview_diff(before, body) if prior else None,
         save_as=_alternative(db, scope, path) if collision else None,
         evidence=json.dumps([proposals, sources], ensure_ascii=False),
     )
