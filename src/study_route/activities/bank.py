@@ -61,6 +61,51 @@ def read_rows(name, raw):
         raise ValueError("表格文本格式无效") from exc
 
 
+def _answer_key(kind, answers):
+    # Only fill-in answers are case-insensitive in the stored grading key.
+    if kind == "fill_in_blank":
+        return [value.strip().casefold() for value in answers]
+    return answers
+
+
+def _check_grading(db, oid, cards):
+    """A repeated question can gain tags, but its original scoring must still apply."""
+    first = {}
+    for line, card in enumerate(cards, 2):
+        kind = card["question_type"]
+        if kind not in ("choice", "concept", "fill_in_blank"):
+            continue
+        key = kind, card["prompt"]
+        if key in first:
+            previous, earlier = first[key]
+            origin = f"第 {previous} 行"
+            options, answers = earlier["options"], earlier["answers"]
+        else:
+            first[key] = line, card
+            row = db.execute(
+                """SELECT q.public_fields, q.grading
+                   FROM imported_cards i JOIN study_questions q ON q.id=i.question_id
+                   WHERE i.objective_id=? AND i.kind=? AND i.prompt=?""",
+                (oid, *key),
+            ).fetchone()
+            if not row:
+                continue
+            origin = "题库记录"
+            choices = json.loads(row["public_fields"]).get("options", {})
+            options = [choices[k] for k in "ABCD"] if kind == "choice" else []
+            answers = json.loads(row["grading"])["answers"]
+
+        if card["options"] != options:
+            field = "选项内容或顺序"
+        elif _answer_key(kind, card["answers"]) != _answer_key(kind, answers):
+            field = "答案"
+        else:
+            continue
+        raise questions.SubmissionConflict(
+            f"第 {line} 行的{field}与{origin}不一致。整批未导入，请核对后重新上传。"
+        )
+
+
 def preview(db, pid, oid, name, raw):
     questions.objective_for(db, store.get_project(db, pid), oid)
     if len(raw) > 2 * 1024**2:
@@ -100,6 +145,7 @@ def preview(db, pid, oid, name, raw):
             cards.append(card.model_dump())
         except ValueError as exc:
             raise ValueError(f"第 {index} 行题面、题型或答案无效") from exc
+    _check_grading(db, oid, cards)
     return {"cards": cards, "token": previews.sign(db, ["import", pid, oid], 1, cards)}
 
 
@@ -111,6 +157,8 @@ def confirm(db, pid, oid, body):
         return json.loads(
             db.execute("SELECT result FROM bank_batches WHERE token=?", (body.token,)).fetchone()[0]
         )
+    # Another batch may have been confirmed after preview. Recheck under the write lock.
+    _check_grading(db, oid, cards)
     paper = db.execute(
         "SELECT quiz_id FROM imported_papers WHERE objective_id=?", (oid,)
     ).fetchone()
