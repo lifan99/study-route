@@ -254,6 +254,46 @@ test('接收方和资料库已变时先核对，选择和额度只给本任务',
     selection:{mode:'none', library_ids:[], memory:false, web_requested:false, digest:'d'.repeat(64)}});
 });
 
+for (const storage of ['sessionStorage','localStorage']) {
+  test(`个人版不能访问 ${storage} 时提示开启存储`, async ({page}) => {
+    const api = await scenario(page);
+    await page.addInitScript(name => Object.defineProperty(window, name, {
+      get() { throw new DOMException('Storage blocked', 'SecurityError'); },
+    }), storage);
+    await page.goto(chat);
+    await expect(page.getByText(/允许本站使用存储/)).toBeVisible();
+    expect(api.posts).toHaveLength(0);
+  });
+}
+
+test('个人版忽略改名前的记录，刷新只恢复当前草稿', async ({page}) => {
+  const api = await scenario(page);
+  const oldDraft = 'zhibu.chat.draft.["p","s"]';
+  const oldReceipt = 'zhibu.chat.submission:p:s';
+  const receipt = JSON.stringify({id:'sent',sessionId:'s',body:{activity:'chat',session_id:'s',prompt:'旧消息'}});
+  await page.addInitScript(({oldDraft,oldReceipt,receipt}) => {
+    if (sessionStorage.getItem('initialized')) return;
+    sessionStorage.setItem('initialized','1');
+    sessionStorage.setItem(oldDraft,'旧草稿');
+    sessionStorage.setItem(oldReceipt,receipt);
+    localStorage.setItem('zhibu.draft.p','旧练习');
+  },{oldDraft,oldReceipt,receipt});
+  await page.goto(chat);
+  const input = composer(page);
+  await expect(input).toBeEnabled();
+  await expect(input).toHaveValue('');
+  await expect(button(page,'按原编号补交')).toHaveCount(0);
+  await input.fill('当前草稿');
+  await page.reload();
+  await expect(input).toHaveValue('当前草稿');
+  await expect(button(page,'按原编号补交')).toHaveCount(0);
+  expect(api.posts).toHaveLength(0);
+  expect(await page.evaluate(({oldDraft,oldReceipt}) => [
+    sessionStorage.getItem(oldDraft), sessionStorage.getItem(oldReceipt),
+    localStorage.getItem('zhibu.draft.p'), localStorage.getItem('studyroute.draft.p'),
+  ],{oldDraft,oldReceipt})).toEqual(['旧草稿',receipt,'旧练习',null]);
+});
+
 test('同一会话两条发送丢回执，刷新后逐一对账，不自动补交', async ({page}) => {
   const api = await scenario(page);
   await page.goto(chat);
