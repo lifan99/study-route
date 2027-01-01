@@ -19,17 +19,10 @@ python -m pip install -c requirements-dev.lock -e '.[dev]'
 python -c 'import sqlite3, study_route'
 ```
 
-主应用的开发检查无需安装 `rag-tool`。部分离线验收脚本会读取 Git 提交号，请在有提交记录的 Git 工作树中运行。
+部分离线验收脚本会读取 Git 提交号，请在有提交记录的 Git 工作树中运行。
 验证聊天检索时，可以运行
 `python -m pytest -q tests/test_turn_evidence.py tests/test_library_retrieval.py tests/test_turn_gateway_http.py`，
 核对授权范围、引用回读和中断恢复。
-
-单独使用 `rag-tool` 命令行时，再安装它的依赖。以下命令只检查独立工具入口。
-
-```bash
-python -m pip install -c requirements-dev.lock -e ./packages/rag-tool
-rag-tool --help
-```
 
 浏览器用例需要 Chromium。首次安装时，在已有 `web/node_modules` 的环境执行
 `(cd web && npx playwright install chromium)`。这一步可能需要下载浏览器。
