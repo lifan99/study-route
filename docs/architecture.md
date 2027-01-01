@@ -76,9 +76,10 @@
 普通聊天用 Jieba 分词，由 SQLite FTS5 召回匹配的片段。按会话选库时，
 [资料查询](../src/study_route/materials/library.py)在获准且命中的片段中重算 BM25，
 避免其他资料库的词频分布影响排名。单次查询默认返回最多 5 条。
-[本地检索适配器](../packages/rag-tool/src/rag_tool/retriever.py)
-接收限定范围的查询函数。独立检索组件另有[混合检索](../packages/rag-tool/src/rag_tool/hybrid.py)实现，
-普通聊天没有启用这条向量检索路径。
+[回合证据](../src/study_route/materials/turn_evidence.py)按命中顺序回读原文，记录片段标识、版次、位置和全文校验值。
+恢复时按记录核对原文，无需再次搜索。
+独立工具 `rag-tool` 的[混合检索](../packages/rag-tool/src/rag_tool/hybrid.py)使用自己的索引，普通聊天不依赖该工具。
+
 搜索返回空结果时，先检查选库和可检索文字。
 只有确实核对了用户指定的全部范围，才能据此回答“这份讲义没有记载”。
 

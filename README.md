@@ -61,15 +61,16 @@ git clone https://github.com/lifan99/study-route.git
 cd study-route
 ```
 
-安装后端、本地检索组件和开发依赖，然后构建前端。
+安装后端并构建前端。普通聊天通过 SQLite 检索本地资料，无需安装独立的 `rag-tool`。
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install -c requirements-dev.lock -e '.[dev]' \
-  -e ./packages/rag-tool
+python -m pip install -c requirements-dev.lock -e .
 (cd web && npm ci && npm run build)
 ```
+
+开发时可在同一环境安装 `.[dev]`。开发检查和可选检索工具的安装方法见[开发与验证](docs/testing.md)。
 
 ## 快速开始
 

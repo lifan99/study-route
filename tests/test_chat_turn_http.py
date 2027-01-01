@@ -614,7 +614,7 @@ def test_independent_verifier_offline_frozen_cases_and_denied_scope(tmp_path):
         env.update(
             HOME=fake_home,
             PYTHONDONTWRITEBYTECODE="1",
-            PYTHONPATH=os.pathsep.join(map(str, [repo / "src", repo / "packages/rag-tool/src"])),
+            PYTHONPATH=str(repo / "src"),
         )
         cmd = [
             sys.executable,

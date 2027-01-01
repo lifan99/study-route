@@ -76,25 +76,13 @@ def search(
     check_scope(db, project_id, editions)
     if not editions:
         return []
-    from langchain_core.documents import Document
-    from rag_tool import EvidenceRetriever
 
     selected = list(editions)
-    if isinstance(editions, library.LibraryEditions):
-        project_id = editions
-
-    def lookup(terms: str) -> list[Document]:
-        hits = library.search_candidates(db, project_id, selected, terms, editions=editions)
-        refs = (reference(row) for row in _read_candidates(db, project_id, selected, hits))
-        return [
-            Document(id=ref["passage_id"], page_content=ref["summary"], metadata=ref)
-            for ref in refs
-        ]
-
-    # This explicitly registered local FTS retriever never opens an embedding or tracing service.
-    docs = EvidenceRetriever(lookup=lookup).search_local(query)
+    owner = editions if isinstance(editions, library.LibraryEditions) else project_id
+    hits = library.search_candidates(db, owner, selected, query, editions=editions)
+    refs = [reference(row) for row in _read_candidates(db, owner, selected, hits)]
     check_scope(db, project_id, editions)
-    return [doc.metadata for doc in docs]
+    return refs
 
 
 def read_evidence(

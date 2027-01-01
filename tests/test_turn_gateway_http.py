@@ -83,17 +83,17 @@ def count_retrievals(starts):
     if starts is None:
         yield
         return
-    from rag_tool import EvidenceRetriever
+    from study_route.materials import library
 
-    # Observe the real LangChain call independently of the application's persistent debit.
-    search = EvidenceRetriever.search_local
+    # Count real candidate searches independently of the debit and checkpoint reads.
+    search = library.search_candidates
 
-    def counted(retriever, query):
+    def counted(*args, **kwargs):
         with starts.get_lock():
             starts.value += 1
-        return search(retriever, query)
+        return search(*args, **kwargs)
 
-    with patch.object(EvidenceRetriever, "search_local", counted):
+    with patch.object(library, "search_candidates", counted):
         yield
 
 
@@ -486,7 +486,7 @@ def run_verifier(cases, report, *options):
     # In particular this subprocess never inherits an operator's provider credentials.
     env = {name: os.environ[name] for name in ("PATH", "SystemRoot") if name in os.environ}
     env.update(
-        PYTHONPATH=os.pathsep.join(map(str, [repo / "src", repo / "packages/rag-tool/src"])),
+        PYTHONPATH=str(repo / "src"),
         PYTHONDONTWRITEBYTECODE="1",
     )
     return subprocess.run(

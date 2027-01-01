@@ -23,7 +23,7 @@ async function open(revoked = false) {
   const server = spawn(process.env.STUDYROUTE_PYTHON || join(repo, '.venv/bin/python'),
     [join(repo, 'tests/e2e/chat_process_server.py'), data, ...(revoked ? ['--revoked'] : [])],
     {cwd: repo, env: {...process.env, STUDYROUTE_WEB_DIR: join(repo, 'web/dist'),
-      PYTHONPATH: [join(repo, 'src'), join(repo,'tests'), repo, join(repo, 'packages/rag-tool/src')].join(delimiter)},
+      PYTHONPATH: [join(repo, 'src'), join(repo, 'tests'), repo].join(delimiter)},
     stdio: ['pipe', 'pipe', 'inherit']});
   const closed = once(server, 'exit');
   active = async () => { if (server.exitCode === null) server.stdin.end('\n'); await closed; };
