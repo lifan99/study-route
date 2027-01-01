@@ -10,7 +10,6 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
-from study_route.backup import migrate_database
 from study_route.db import DATABASE
 from study_route.legacy_names import LEGACY_DATABASE
 
@@ -75,7 +74,10 @@ print(json.dumps(rows))"""
     shutil.copytree(sample, upgraded)
     renamed = (upgraded / LEGACY_DATABASE).is_file()
     if renamed:
-        migrate_database(upgraded)
+        # Only the disposable fixture changes name. Neither release opens the other's file.
+        if (upgraded / DATABASE).exists():
+            raise ValueError("Ambiguous study fixture")
+        (upgraded / LEGACY_DATABASE).rename(upgraded / DATABASE)
     compare = """from pathlib import Path
 import json, sys
 from test_app import api

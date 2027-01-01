@@ -5,10 +5,10 @@ StudyRoute 个人学习 Beta · Windows x64
 升级已有工作区
 
 先关闭服务，备份原数据目录（包括工作区文件）。原环境变量的前缀统一改为 STUDYROUTE_。
-在新便携包目录打开命令提示符，将下例中的路径换成原数据目录。仅当数据库仍使用旧文件名时执行第一条命令。
-Backup-StudyRoute.cmd migrate --data-dir "D:\Learning"
-Start-StudyRoute.cmd --data-dir "D:\Learning"
-以后继续使用同一目录。如提示存在 SQLite 日志，先用旧版打开再正常退出，不要删除日志。
+当前数据库名为 study-route.sqlite3。遇到旧数据库或新旧文件并存时，请保留原目录，另选空目录启动。
+本版不再提供原地改名命令。以下示例在新的空目录开始学习，不带入旧资料。
+Start-StudyRoute.cmd --data-dir "D:\NewLearning"
+以后继续使用同一目录，不要删除原目录中的 SQLite 日志文件。
 
 启用 AI 辅导
 
@@ -30,7 +30,9 @@ Start-StudyRoute.cmd --data-dir "D:\Learning"
 
 备份与恢复
 
-关闭 StudyRoute 后，在解压目录的命令提示符运行。替换下面的 D:\Backups、D:\RestoredStudy 为自己的目录；备份文件名应尚未使用。ZIP 包含学生原话和教材原件，请存放在自己的备份位置。
+关闭 StudyRoute 后，在解压目录的命令提示符运行。导出的 --data-dir 必须与启动时的数据目录一致。
+下例使用默认目录。如果按上例使用 D:\NewLearning，请把导出命令里的 %LOCALAPPDATA%\StudyRoute 换成 D:\NewLearning。
+将 D:\Backups 和 D:\RestoredStudy 换成自己的备份位置和空目录。请用新文件名，妥善保管包含学习记录和教材原件的 ZIP。
 
 runtime\python.exe -X utf8 -m study_route.backup export --data-dir "%LOCALAPPDATA%\StudyRoute" --output "D:\Backups\study.zip"
 runtime\python.exe -X utf8 -m study_route.backup restore --input "D:\Backups\study.zip" --data-dir "D:\RestoredStudy"

@@ -1,20 +1,19 @@
 """Upgrade checks run on disposable workspaces and frozen identifiers only."""
 
 import json
-import sqlite3
+import subprocess
 import sys
 import tomllib
-from contextlib import closing
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
-from test_app import api, pdf, project
+from test_app import api, project
 from test_backup import command
 
 from study_route.activities.chat_turn import tool_execution_route
 from study_route.app import create_app
-from study_route.backup import BackupError, migrate_database, restore_backup
+from study_route.backup import BackupError, restore_backup
 from study_route.db import DATABASE, default_data_dir
 from study_route.legacy_names import LEGACY_DATABASE, LEGACY_ENV_PREFIX, LEGACY_NAME
 from study_route.turns.questions import _id
@@ -76,48 +75,38 @@ def test_retired_demo_setting_cannot_open_writable_workspace(tmp_path, monkeypat
     assert not list(tmp_path.iterdir())
 
 
-def test_migration_reopens_the_same_objective_and_original(tmp_path):
+def test_retired_rename_command_leaves_old_database_untouched(tmp_path):
     with api(tmp_path) as client:
-        base = "/api/projects/" + project(client)
-        content = pdf()
-        data = (
-            client.post(base + "/materials", files={"file": ("a.pdf", content, "application/pdf")})
-            .raise_for_status()
-            .json()
-        )
-        url = base + "/materials/{id}/versions/{version}/pdf".format(**data)
-        before = client.get(base).raise_for_status().json()
+        project(client)
     current = tmp_path / DATABASE
-    old = tmp_path / LEGACY_DATABASE
-    current.rename(old)
-    original = old.read_bytes()
-    migrate_database(tmp_path)
-    assert current.read_bytes() == original and not old.exists()
-    with api(tmp_path) as client:
-        assert client.get(base).raise_for_status().json() == before
-        assert client.get(url).raise_for_status().content == content
+    old = current.rename(tmp_path / LEGACY_DATABASE)
+    before = old.read_bytes()
+
+    result = subprocess.run(
+        [sys.executable, "-m", "study_route.backup", "migrate", "--data-dir", str(tmp_path)],
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert old.read_bytes() == before and not current.exists()
+
+    with api(tmp_path / "fresh") as client:
+        assert project(client)
+    assert old.read_bytes() == before
 
 
-@pytest.mark.parametrize(
-    "blocker", [DATABASE, DATABASE + "-shm", LEGACY_DATABASE + "-wal", LEGACY_DATABASE + "-journal"]
-)
-def test_migration_refuses_ambiguous_or_busy_files(tmp_path, blocker):
-    old = tmp_path / LEGACY_DATABASE
-    old.write_bytes(b"old")
-    other = tmp_path / blocker
-    other.write_bytes(b"keep")
-    with pytest.raises(BackupError, match="拒绝覆盖|日志"):
-        migrate_database(tmp_path)
-    assert other.read_bytes() == b"keep" and old.read_bytes() == b"old"
-
-
-def test_migration_rejects_other_databases(tmp_path):
-    old = tmp_path / LEGACY_DATABASE
-    with closing(sqlite3.connect(old)) as db:
-        db.execute("CREATE TABLE unrelated(value)")
-    with pytest.raises(BackupError, match="无法识别"):
-        migrate_database(tmp_path)
-    assert old.exists() and not (tmp_path / DATABASE).exists()
+def test_mixed_directory_is_not_opened_or_merged(tmp_path):
+    root = tmp_path / "workspace"
+    with api(root) as client:
+        project(client)
+    (root / LEGACY_DATABASE).write_bytes((root / DATABASE).read_bytes())
+    before = {p.name: p.read_bytes() for p in root.iterdir() if p.is_file()}
+    with pytest.raises(ValueError, match="旧数据库"):
+        create_app(root)
+    archive = tmp_path / "mixed.zip"
+    result = command("export", root, archive)
+    assert result.returncode != 0 and "旧数据库" in result.stderr
+    assert not archive.exists()
+    assert {p.name: p.read_bytes() for p in root.iterdir() if p.is_file()} == before
 
 
 def test_restore_accepts_only_one_database_member(tmp_path):

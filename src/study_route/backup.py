@@ -13,7 +13,7 @@ from contextlib import closing
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from .db import DATABASE
+from .db import DATABASE, has_legacy_database
 from .legacy_names import LEGACY_DATABASE
 from .materials.formats import material_format
 
@@ -56,36 +56,10 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def migrate_database(data_dir: Path) -> None:
-    """Rename a stopped installation in place, without rewriting the database or originals."""
-    root = data_dir.resolve(strict=True)
-    old, new = root / LEGACY_DATABASE, root / DATABASE
-    if not old.is_file() or old.is_symlink() or old.stat().st_nlink != 1:
-        raise BackupError("请选择含单个旧数据库的原数据目录")
-    if os.path.lexists(new):
-        raise BackupError("目标数据库已存在，拒绝覆盖或合并")
-    # Never detach SQLite from a live writer or from uncheckpointed commits.
-    for db in (old, new):
-        if any(os.path.lexists(str(db) + suffix) for suffix in ("-wal", "-shm", "-journal")):
-            raise BackupError("发现 SQLite 日志文件，请用原版本正常关闭服务后再试，勿删除日志")
-    with closing(sqlite3.connect(old.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
-        conn.execute("PRAGMA trusted_schema=OFF")
-        tables = {
-            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        if not {"projects", "material_versions"} <= tables:
-            raise BackupError("无法识别原工作区数据库")
-        if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-            raise BackupError("数据库校验失败")
-    if os.name == "nt":
-        old.rename(new)  # Windows refuses to replace an existing file.
-    else:
-        os.link(old, new)
-        old.unlink()
-
-
 def export_backup(data_dir: Path, output: Path) -> None:
     root = data_dir.resolve(strict=True)
+    if has_legacy_database(root):
+        raise BackupError("检测到旧数据库。请确认备份目录中只有当前数据库。")
     if output.exists() or output.is_symlink() or output.resolve().is_relative_to(root):
         raise BackupError("请为备份指定数据目录外的新文件")
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
@@ -179,14 +153,9 @@ def main() -> int:
     restore = commands.add_parser("restore")
     restore.add_argument("--data-dir", type=Path, required=True)
     restore.add_argument("--input", type=Path, required=True)
-    migrate = commands.add_parser("migrate", help="停服并备份后，将原目录中的数据库改为新文件名")
-    migrate.add_argument("--data-dir", type=Path, required=True)
     args = parser.parse_args()
     try:
-        if args.operation == "migrate":
-            migrate_database(args.data_dir)
-            print("数据库已改名。请将 STUDYROUTE_DATA_DIR 指向此目录后启动。")
-        elif args.operation == "export":
+        if args.operation == "export":
             export_backup(args.data_dir, args.output)
         else:
             restore_backup(args.input, args.data_dir)

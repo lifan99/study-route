@@ -24,15 +24,17 @@ def default_data_dir() -> Path:
         base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
         current, previous = base / "study-route", base / LEGACY_NAME
     if not (current / DATABASE).exists() and has_database(previous):
-        raise ValueError(f"检测到原数据目录 {previous}，请先备份、迁移并设置 STUDYROUTE_DATA_DIR。")
+        raise ValueError(f"检测到原数据目录 {previous}。请将 STUDYROUTE_DATA_DIR 指向新的空目录。")
     return current
 
 
+def has_legacy_database(root: Path) -> bool:
+    return os.path.lexists(root / LEGACY_DATABASE)
+
+
 def connect(root: Path) -> sqlite3.Connection:
-    if os.path.lexists(root / LEGACY_DATABASE):
-        raise ValueError(
-            "检测到旧数据库。请先停服备份，按升级说明运行 python -m study_route.backup migrate。"
-        )
+    if has_legacy_database(root):
+        raise ValueError("检测到旧数据库。请将 STUDYROUTE_DATA_DIR 指向新的空目录。")
     db = sqlite3.connect(root / DATABASE, timeout=10)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
