@@ -1,3 +1,6 @@
+import json
+
+import httpx
 import pytest
 from chat_activity_client import chat_client
 from test_activity_runs import observed
@@ -60,6 +63,42 @@ def test_path_changes_reject_cycles_and_self_report_keeps_its_source(tmp_path):
             == response.json()["id"]
             != another["id"]
         )
+
+
+def test_lesson_sends_teaching_style_without_saved_memory(tmp_path):
+    from study_route.agent.runtime import OpenAICompatibleModel
+
+    requests = []
+
+    def receive(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        passage = json.loads(body["messages"][-1]["content"])["passages"][0]
+        lesson = {
+            "text": TEXT,
+            "coverage": "full",
+            "gap": "",
+            "sources": [{"passage_id": passage["id"], "quote": TEXT}],
+        }
+        choice = {"finish_reason": "stop", "message": {"content": json.dumps(lesson)}}
+        return httpx.Response(200, json={"choices": [choice]})
+
+    model = OpenAICompatibleModel(
+        base_url="http://127.0.0.1/v1", model="teacher", transport=httpx.MockTransport(receive)
+    )
+    with api(tmp_path, model) as c:
+        url, req = setup_quiz(c)
+        memory = {"text": "prefer diagrams", "source": "reading journal", "enabled": True}
+        c.post(url + "/organizer/memories", json=memory).raise_for_status()
+        settings = {"style": "questions", "week_start": 7}
+        c.put(url + "/organizer/settings", json=settings).raise_for_status()
+        lesson = {k: req[k] for k in ("objective_id", "material_ids")}
+        result = c.post(url + "/lessons", json=lesson).raise_for_status().json()
+
+    (sent,) = requests
+    assert json.loads(sent["messages"][-1]["content"])["preferences"] == {"style": "questions"}
+    assert memory["text"] not in str(sent) and memory["source"] not in str(sent)
+    assert result["sources"][0]["quote"] == TEXT
 
 
 def test_lesson_before_issuance_freezes_related_sources_and_late_receipts(tmp_path):

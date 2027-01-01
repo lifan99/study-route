@@ -108,7 +108,8 @@ export function OrganizerSources({tab, board, base, act, readOnly = false, busy 
   return <fieldset className="organizer-sources" disabled={!!readOnly || !!busy}>
     <legend>{tab === 'mem' ? '个人与工作区记忆' : tab === 'imports' ? '导入对话与续聊' : '参考文献'}</legend>
     {tab === 'mem' && <section className="memory-manager" aria-label="记忆管理">
-      <p>勾选后，聊天模型可按需使用这条记忆。个人记忆在此实例的所有工作区共享，本工作区的记忆仅在这里生效。</p>
+      <p>勾选后，获准的聊天模型可按需使用这条记忆。个人记忆在此实例的所有工作区共享，工作区记忆仅在本区生效。</p>
+      <p>学习路径生成讲解时会沿用教学风格，不会自动附带记忆正文和来源。</p>
       <ul className="workspace-list">
         {board.memories.map(record => <MemoryRow key={record.id + ':' + record.version}
           record={record} base={base} act={act} />)}

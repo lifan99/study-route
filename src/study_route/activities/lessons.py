@@ -53,7 +53,8 @@ def create_lesson(
     with closing(connect()) as conn:
         with conn:
             conn.execute("BEGIN")
-            preferences = organizer.context(conn, project_id)
+            preferences = {"style": organizer.settings(conn, project_id)["style"]}
+            # A withdrawal still invalidates an in-flight lesson, even without memory content.
             epoch = organizer.memory_epoch(conn, project_id)
             objective = questions.objective_for(
                 conn, store.get_project(conn, project_id), req.objective_id
