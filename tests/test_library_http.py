@@ -105,3 +105,48 @@ def test_stale_chat_selection_never_reopens_a_closed_library(tmp_path):
         c.put(access, json={**assign, "default_library_ids": [lid]}).raise_for_status()
         assert c.put(url, json=initial.json(), headers={"If-Match": tag}).status_code == 412
         assert c.get(url).json() == off
+
+
+def test_workspace_write_checks_allowed_and_default_libraries_together(tmp_path):
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as c:
+        pid = c.post("/api/projects", json={"title": "notes", "goal": "learn"}).json()["id"]
+        url = f"/api/projects/{pid}/library-access"
+        a, b = [
+            c.post("/api/source-libraries", json={"name": name}).json()["id"]
+            for name in ("lecture", "practice")
+        ]
+        empty = c.get(url).raise_for_status()
+        assert empty.headers["cache-control"] == "no-store"
+        assert c.get(url).headers["etag"] == empty.headers["etag"]
+
+        def save(previous, allowed, defaults):
+            return c.put(
+                url,
+                headers={"If-Match": previous.headers["etag"]},
+                json={"library_ids": allowed, "default_library_ids": defaults},
+            )
+
+        allowed = save(empty, [a, b], []).raise_for_status()
+        assert save(empty, [a], []).status_code == 412
+        assert save(allowed, [a, b], []).headers["etag"] == allowed.headers["etag"]
+        chosen = save(allowed, [a, b], [a]).raise_for_status()
+        assert save(allowed, [b], [b]).status_code == 412
+        assert chosen.headers["etag"] == c.get(url).headers["etag"]
+        assert chosen.json() == c.get(url).json()
+        # Assignment would revoke a before validation of the new defaults fails.
+        assert save(chosen, [b], [a]).status_code == 422
+        assert c.get(url).json() == chosen.json()
+        revoked = save(chosen, [], []).raise_for_status()
+        assert save(chosen, [a, b], [a]).status_code == 412
+        assert c.get(url).json() == revoked.json()
+        assert revoked.json()["library_ids"] == revoked.json()["default_library_ids"] == []
+
+        current = revoked.headers["etag"]
+        for conditions in ([""], ["*"], [current, '"other"']):
+            response = c.put(
+                url,
+                json={"library_ids": [b], "default_library_ids": [b]},
+                headers=[("If-Match", value) for value in conditions],
+            )
+            assert response.status_code == 412
+        assert c.get(url).json() == revoked.json()

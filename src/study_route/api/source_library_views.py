@@ -1,5 +1,7 @@
 """Personal management operations are deliberately separate from workspace reads."""
 
+import hashlib
+import json
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict
@@ -193,29 +195,50 @@ def source_library_routes(open_db, root: Path, max_bytes: int) -> APIRouter:
             management.rebuild_library(db, lid)
             return {"status": "rebuilt"}
 
+    def access_snapshot(db, project_id):
+        ids = catalog.allowed(db, project_id)
+        result = {
+            "home": project_id == catalog.home(db),
+            "library_ids": sorted(ids),
+            "libraries": [
+                dict(r)
+                for r in db.execute("SELECT id,name FROM source_libraries ORDER BY name,id")
+                if r["id"] in ids
+            ],
+            "default_library_ids": selection.defaults(db, project_id),
+        }
+        # Session revisions can stay unchanged when only non-default access changes.
+        digest = hashlib.sha256(json.dumps([project_id, result]).encode()).hexdigest()
+        return result, f'"{digest}"'
+
+    def access_response(db, project_id, response):
+        result, tag = access_snapshot(db, project_id)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["ETag"] = tag
+        return result
+
     @router.get(project + "/library-access")
-    def access(project_id: str):
-        with closing(open_db()) as db:
+    def access(project_id: str, response: Response):
+        with closing(open_db()) as db, db:
             db.execute("BEGIN")
-            ids = catalog.allowed(db, project_id)
-            return {
-                "home": project_id == catalog.home(db),
-                "library_ids": sorted(ids),
-                "libraries": [
-                    dict(r)
-                    for r in db.execute("SELECT id,name FROM source_libraries ORDER BY name,id")
-                    if r["id"] in ids
-                ],
-                "default_library_ids": selection.defaults(db, project_id),
-            }
+            return access_response(db, project_id, response)
 
     @router.put(project + "/library-access")
-    def assign(project_id: str, body: Access):
+    def assign(
+        project_id: str,
+        body: Access,
+        response: Response,
+        if_match: Annotated[list[str] | None, Header(alias="If-Match")] = None,
+    ):
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if if_match is not None:
+                _, current = access_snapshot(db, project_id)
+                if if_match != [current]:
+                    raise HTTPException(412, "工作区选库已变更，本次未保存。请重新核对。")
             catalog.assign(db, project_id, body.library_ids)
             selection.set_defaults(db, project_id, body.default_library_ids)
-        return access(project_id)
+            return access_response(db, project_id, response)
 
     def choice_response(db, project_id, sid, response):
         result = selection.selection(db, project_id, sid)

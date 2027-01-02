@@ -9381,7 +9381,9 @@ export interface operations {
     assign_api_projects__project_id__library_access_put: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                "If-Match"?: string[] | null;
+            };
             path: {
                 project_id: string;
             };

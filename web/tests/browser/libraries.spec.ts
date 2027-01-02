@@ -428,3 +428,55 @@ for (const existing of [false, true]) {
     await expect(page.getByRole('button', {name:'创建资料库'})).toBeEnabled();
   });
 }
+
+test('工作区旧选择冲突后先回读，缺版本或连接中断不能重交', async ({page}) => {
+  const books = [{id:'a',name:'讲义'}, {id:'b',name:'实验'}];
+  let version = '';
+  let visible = books;
+  const writes: {tag: string; ids: string[]}[] = [];
+  await page.route('/api/**', route => {
+    const req = route.request(), path = new URL(req.url()).pathname;
+    const json = (value: unknown) => route.fulfill({json:value});
+    if (path === '/api/status') return json({model_configured:false});
+    if (path === '/api/projects') return json([{id:'p',title:'课程',goal:'学习'}]);
+    if (path === '/api/source-libraries') return json(visible);
+    if (!path.endsWith('/library-access')) return route.fulfill({status:404});
+    if (req.method() === 'PUT') {
+      writes.push({tag:req.headers()['if-match'], ids:req.postDataJSON().library_ids});
+      if (writes.length === 1) return route.fulfill({status:412,json:{detail:'选择已改变'}});
+      return route.abort();
+    }
+    const old = writes.length === 0;
+    return route.fulfill({headers:version ? {etag:version} : {}, json:{
+      home:false, libraries:old ? [books[0]] : [],
+      library_ids:old ? ['a'] : [], default_library_ids:old ? ['a'] : [],
+    }});
+  });
+  await page.goto('/#/projects/p/libraries?tab=allow');
+  const save = page.getByRole('button',{name:'保存工作区选库'});
+  const reload = page.getByRole('alert').getByRole('button');
+  await expect(page.getByLabel('讲义 默认')).toBeChecked();
+  await expect(save).toBeDisabled();
+  version = '"first"';
+  visible = [books[1]];
+  await reload.click();
+  await expect(page.getByLabel('讲义 可用')).toHaveCount(0);
+  await expect(save).toBeDisabled();
+  visible = books;
+  await reload.click();
+  await page.getByLabel('实验 可用').check();
+  await save.click();
+  await expect(page.getByRole('alert')).toContainText('未保存');
+  expect(writes).toEqual([{tag:'"first"',ids:['a','b']}]);
+  version = '"next"';
+  await reload.click();
+  await expect(page.getByLabel('讲义 可用')).not.toBeChecked();
+  await expect(page.getByLabel('实验 可用')).not.toBeChecked();
+  await page.getByLabel('实验 可用').check();
+  await save.click();
+  await expect(reload).toBeVisible();
+  await reload.click();
+  await expect(save).toBeEnabled();
+  await expect(page.getByText('已保存工作区选库')).toHaveCount(0);
+  expect(writes).toEqual([{tag:'"first"',ids:['a','b']},{tag:'"next"',ids:['b']}]);
+});
