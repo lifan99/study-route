@@ -237,6 +237,51 @@ def _notice(root, last="请提前到场。", *, first="禁止携带酒精。"):
     return f"/api/projects/{pid}", lid, doc
 
 
+@pytest.mark.parametrize("order,answers", [((1, 2), True), ((2, 1), True), ((1, 2), False)])
+def test_partial_page_answer_still_needs_review(tmp_path, order, answers):
+    from native_chat import from_passage
+
+    quote = "集合地点在图书馆门口。"
+    url, _, doc = _notice(tmp_path, first=quote, last="")
+    question = "看通知前两页，能确认在哪里集合吗？" if answers else "只看通知第 2 页，在哪里集合？"
+
+    def respond(packet):
+        results = packet["tool_results"]
+        if not results:
+            return call("find", "kb_files", name="notice")
+        (book,) = results[0]["data"]["files"]
+        if len(results) <= len(order):
+            page = order[len(results) - 1]
+            return call(f"p{page}", "read_material_page", material_id=book["id"], page=page)
+        return from_passage(packet) | {"partial": True}
+
+    def verify(packet):
+        (hit,) = packet["passages"]
+        assert (hit["material_id"], hit["version"], hit["page"]) == (
+            doc.material_id,
+            doc.version,
+            1,
+        )
+        assert packet["current"] == question and packet["claims"] == [quote]
+        assert packet["citations"] == [dict(passage_id=hit["id"], quote=quote)]
+        # A true fact from page 1 need not answer a question restricted to page 2.
+        check = dict(claim=0, verdict="supported", sources=[0])
+        return dict(answers_question=answers, partial=True, checks=[check])
+
+    script = NativeResponder(respond, verify=verify)
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit_activity(client, url, spec("meeting", question))
+        result = observed(client, run, "completed")
+        reply = output(client, run)
+    assert script.stages.count("verify") == 1
+    if not answers:
+        assert not reply["sources"] and quote not in reply["text"]
+        return
+    assert result["reason"] == "partial" and quote in reply["text"]
+    (source,) = reply["sources"]
+    assert (source["page"], source["quote"]) == (1, quote)
+
+
 def _notice_script(
     reads, text, *, answers=True, source=0, quote=None, marked=False, on_verify=None
 ):

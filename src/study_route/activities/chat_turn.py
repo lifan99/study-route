@@ -1248,10 +1248,37 @@ def _saved_excerpt(ex, goal, sources, claims, scoped, review, reviewed):
     return f"文件引用的原文为「{quote}」"
 
 
+def _partial_from_read_pages(draft: dict, passages: list[dict], facts: tuple) -> bool:
+    """Only admit a draft to normal review. Search hits and earlier quotes are not page reads."""
+    if not draft.get("partial") or not draft["citations"]:
+        return False
+    last = facts[-1]
+    missing = last.data.get("page_ref")
+    if last.kind != "material_page" or not missing or missing["view"] != "text":
+        return False
+    # The fitted host facts retain passage IDs that are hidden in the public tool results.
+    read = {
+        ref
+        for fact in facts
+        if fact.kind == "material_page" and fact.status == "text"
+        for ref in fact.refs
+    }
+    eligible = {
+        p["id"]
+        for p in passages
+        if "passage:" + p["id"] in read
+        and p["material_id"] == missing["material_id"]
+        and p["version"] == missing["version"]
+        and p["page"] != missing["page"]
+    }
+    return all(c.get("passage_id") in eligible for c in draft["citations"])
+
+
 def _finish(
     execution: Execution,
     packet: dict,
     *,
+    facts: tuple,
     output_cap: int,
     reasoning_effort: ReasoningEffort | None,
     answer_policy: str,
@@ -1270,10 +1297,12 @@ def _finish(
     public_hits = list(chat_web.observations(packet))
     passages = _eligible_passages(execution.passages(), packet)
     observations = [o["data"] for o in packet.get("tool_results", [])]
-    if observations:
-        issue = observations[-1].get("page_error")
-        if issue:
-            return _gap(_PAGE_NO_TEXT if issue == "no_text" else _PAGE_MISSING)
+    page_error = observations[-1].get("page_error") if observations else None
+    if page_error:
+        if page_error != "no_text":
+            return _gap(_PAGE_MISSING)
+        if not _partial_from_read_pages(draft, passages, facts):
+            return _gap(_PAGE_NO_TEXT)
     text_only = [o for o in observations if o.get("status") == "vision_unavailable"]
     if text_only:
         if not passages or not any(o.get("passage_count") for o in text_only):
@@ -1425,6 +1454,7 @@ def _finish(
             if (
                 in_window
                 and material_required
+                and not page_error
                 and not (receipt or unread)
                 and standalone_question(goal, draft)
             ):
@@ -2015,6 +2045,7 @@ def _finish(
         text,
         used,
         absence_verified=field_answered
+        and not page_error
         and not removed
         and all_cited
         and used_kinds == {"material"},
@@ -3042,6 +3073,7 @@ class NativeHost:
             outcome = _finish(
                 self.execution,
                 window.packet,
+                facts=window.facts,
                 output_cap=self.frozen["stage_output_cap"],
                 reasoning_effort=self.frozen.get("reasoning_effort"),
                 answer_policy=self.frozen["answer_policy"],
