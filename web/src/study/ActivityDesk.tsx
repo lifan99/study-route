@@ -469,8 +469,9 @@ export function ActivityDesk({
   const ids = kind === 'chat' ? chatIds : activityIds;
   const setIds = kind === 'chat' ? setChatIds : setActivityIds;
   const doing = useRef(false);
-  const [pending, setPending] = useState(() => listChatSubmissions(browserStore.tab, projectId));
-  const syncPending = useCallback(() => setPending(listChatSubmissions(browserStore.tab, projectId)), [projectId]);
+  const readPending = useCallback(() => listChatSubmissions(browserStore.tab, projectId, 'activity'), [projectId]);
+  const [pending, setPending] = useState(readPending);
+  const syncPending = useCallback(() => setPending(readPending()), [readPending]);
   const {page:progress,events,error:progressError,reconnect}=useRunProgress(endpoint,'activity',job?.id??null);
   const reload = useCallback(async () => {
     const signal = view.current;
@@ -559,7 +560,7 @@ export function ActivityDesk({
     const list = reload().catch(error => { lookupError(error); return []; });
     async function recover(initial: boolean) {
       const ticket = navigation.current;
-      const found = (await Promise.all(listChatSubmissions(browserStore.tab, projectId)
+      const found = (await Promise.all(readPending()
         .map(sent => lookupChat(sent, signal).catch(error => { lookupError(error); return null; }))))
         .filter((sent): sent is ChatSubmission => sent !== null);
       if (!active || signal.aborted || navigation.current !== ticket || selectionRef.current) return;
@@ -574,7 +575,7 @@ export function ActivityDesk({
     window.addEventListener('online', online);
     void recover(true);
     return () => { active = false; window.removeEventListener('online', online); };
-  }, [reload, lookupChat, openChat, open, projectId, view]);
+  }, [reload, lookupChat, openChat, open, projectId, view, readPending]);
   useEffect(() => {
     const onHash = () => setHash(window.location.hash);
     window.addEventListener('hashchange', onHash);
@@ -690,7 +691,7 @@ export function ActivityDesk({
         ...(materialsOnly ? {materials_only:true, memory:false} : useMemory ? {} : {memory:false}),
         ...(materialsOnly && nextPrompt && questionForFollowup === original.id
           ? {include_parent_question:true} : {})};
-      const sent = startChatSubmission(browserStore.tab, projectId, input, session);
+      const sent = startChatSubmission(browserStore.tab, projectId, input, 'activity', session);
       syncPending();
       if (!original) { setExtra([]); setMemory(true); }
       else if (nextPrompt) { setFollowupWeb(false); setFollowupMemory(true); setQuestionForFollowup(null); }

@@ -1,11 +1,14 @@
 import { browserStore } from '../browserSession.ts';
 import type { TaskCommand } from '../api/client';
 
+type SubmissionOrigin = 'thread' | 'activity';
+
 /** A tab-local receipt survives reloads until the submitted chat is linked to its saved activity. */
 export type ChatSubmission = {
   id: string;
   sessionId: string;
   body: Record<string, unknown>;
+  origin?: SubmissionOrigin;
   runId?: string;
 };
 
@@ -24,6 +27,7 @@ function read(storage: Storage, key: string): ChatSubmission | null {
     if (typeof saved?.id !== 'string' || !saved.id || typeof saved.sessionId !== 'string'
       || !saved.sessionId || saved.body?.activity !== 'chat'
       || (saved.body.session_id != null && saved.body.session_id !== saved.sessionId)
+      || (saved.origin !== undefined && saved.origin !== 'thread' && saved.origin !== 'activity')
       || (saved.runId !== undefined && (typeof saved.runId !== 'string' || !saved.runId))) return null;
     return saved;
   } catch {
@@ -31,26 +35,28 @@ function read(storage: Storage, key: string): ChatSubmission | null {
   }
 }
 
-export function listChatSubmissions(storage: Storage, projectId: string): ChatSubmission[] {
+export function listChatSubmissions(storage: Storage, projectId: string, origin?: SubmissionOrigin): ChatSubmission[] {
   const pending: ChatSubmission[] = [];
   for (let i = 0; i < storage.length; i++) {
     const key = storage.key(i);
     if (!key?.startsWith(projectPrefix(projectId))) continue;
     const saved = read(storage, key);
+    // The originating view owns retries and reconciliation. Older receipts have no origin.
+    if (origin && saved?.origin && saved.origin !== origin) continue;
     if (saved && key === receiptKey(storage, projectId, saved)) pending.push(saved);
   }
   return pending;
 }
 
 export function startChatSubmission(
-  storage: Storage, projectId: string, body: Record<string, unknown>, tabSession?: string,
+  storage: Storage, projectId: string, body: Record<string, unknown>, origin: SubmissionOrigin, tabSession?: string,
 ): ChatSubmission {
   // Old activities may regenerate without a server-side session ID. Only the local key needs one.
   const sessionId = body.session_id ?? tabSession;
   if (body.activity !== 'chat' || typeof sessionId !== 'string' || !sessionId) {
     throw new Error('缺少聊天会话，未发送');
   }
-  const saved = {id: crypto.randomUUID(), sessionId, body};
+  const saved = {id: crypto.randomUUID(), sessionId, body, origin};
   const key = receiptKey(storage, projectId, saved);
   const encoded = JSON.stringify(saved);
   storage.setItem(key, encoded);
