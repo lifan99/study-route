@@ -351,6 +351,65 @@ def test_example_needs_visible_premise(tmp_path):
     assert "premises" in script.requests[-1]["messages"][0]["content"]
 
 
+def test_example_then_explanation_can_rest_on_a_later_fact(tmp_path):
+    view, script = explain_with(
+        tmp_path,
+        [EXAMPLE, EXPLAIN, CONCEPT],
+        [ILLUSTRATION | dict(premises=[1]), EXPLANATION | dict(premises=[2]), FACT],
+        prompt="先自拟一个例子，再解释蒸发，最后给出依据。事实只按课件回答。",
+    )
+    assert view["text"].splitlines() == [f"【自拟例子】{EXAMPLE}", f"【讲解】{EXPLAIN}", CONCEPT]
+    assert view.get("reason") != "partial" and [s["quote"] for s in view["sources"]] == [CONCEPT]
+    assert script.stages == ["decide", "decide", "verify"]
+    assert script.packets[-1]["delivery"]["basis"] == "materials_only"
+
+
+@pytest.mark.parametrize(
+    "premise,check",
+    [
+        ("例如，浅水洼里的水也会这样。", ILLUSTRATION | dict(premises=[0, 3])),
+        (EXPLAIN, EXPLANATION | dict(premises=[3, 3])),
+        (EXPLAIN, EXPLANATION | dict(premises=[3, 4])),
+        ("据官网，湿毛巾会放热。", FACT),
+        ("湿毛巾十分钟就会干。", EXPLANATION | dict(premises=[3])),
+        ("这代表实际实验结果。", FACT | dict(premises=[2])),
+    ],
+    ids=["cycle", "duplicate", "missing", "wrong-source", "new-quantity", "example-as-fact"],
+)
+def test_bad_later_premise_spares_an_independent_example(tmp_path, premise, check):
+    dependent = "假如把衣服挂在衣架上，也会这样。"
+    view, _ = explain_with(
+        tmp_path,
+        [dependent, premise, EXAMPLE, CONCEPT],
+        [ILLUSTRATION | dict(premises=[1]), check, ILLUSTRATION | dict(premises=[3]), FACT],
+    )
+    assert view["reason"] == "partial"
+    assert dependent not in view["text"] and premise not in view["text"]
+    assert view["text"].splitlines()[:2] == [f"【自拟例子】{EXAMPLE}", CONCEPT]
+
+
+@pytest.mark.parametrize(
+    "fact,conclusion,allowed",
+    [
+        (CONCEPT, "湿毛巾在十分钟内就能干透。", False),
+        (CONCEPT, "如果十分钟后水分减少，就能观察到这一现象。", True),
+        (CONCEPT, "湿毛巾会从周围吸热。", True),
+        ("蒸发实验持续十分钟。", "这次观察要持续十分钟。", True),
+    ],
+)
+def test_example_can_pass_on_only_fact_backed_quantities(tmp_path, fact, conclusion, allowed):
+    scenario = "假设在蒸发实验中观察湿毛巾十分钟。"
+    view, _ = explain_with(
+        tmp_path,
+        [conclusion, scenario, fact],
+        [ILLUSTRATION | dict(premises=[1]), ILLUSTRATION | dict(premises=[2]), FACT],
+        article=fact,
+    )
+    assert scenario in view["text"] and fact in view["text"]
+    assert (conclusion in view["text"]) is allowed
+    assert (view.get("reason") == "partial") is not allowed
+
+
 @pytest.mark.parametrize(
     "invention",
     [
@@ -454,6 +513,23 @@ def test_example_new_topic_and_paraphrase(tmp_path):
     )
     assert illustration in view["text"] and "自拟例子" in view["text"]
     assert view.get("reason") != "partial" and script.stages == ["decide", "decide", "verify"]
+
+
+def test_example_can_precede_its_definition(tmp_path):
+    meaning = "隐喻借一类事物来表现另一类事物。"
+    illustration = "例如，把清晨的阳光比作一封金色的来信。"
+    view, script = explain_with(
+        tmp_path,
+        [illustration, meaning],
+        [ILLUSTRATION | dict(premises=[1]), FACT],
+        article=meaning,
+        prompt="先举个生活中的例子，再根据资料讲清隐喻。",
+        query="隐喻",
+    )
+    assert view["text"].splitlines() == [f"【自拟例子】{illustration}", meaning]
+    assert view.get("reason") != "partial" and [s["quote"] for s in view["sources"]] == [meaning]
+    assert script.stages == ["decide", "decide", "verify"]
+    assert script.packets[-1]["delivery"]["examples"] == "requested"
 
 
 @pytest.mark.parametrize(

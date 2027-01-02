@@ -213,6 +213,34 @@ def test_identifier_omission_cannot_resolve_another_gap(
                 assert any(s["quote"] == tail and s["page"] == 2 for s in reply["sources"])
 
 
+@pytest.mark.parametrize("denial_index", [1, 0])
+def test_corrected_fact_cannot_support_the_old_explanation(tmp_path, denial_index):
+    location = "签到地点在北门。"
+    correction = "签到编号为 R608。"
+    denial = "通知未注明签到编号。"
+    explanation = "所以签到编号只能留空。"
+    claims = [explanation, location]
+    claims.insert(denial_index, denial)
+    url, _, doc = _notice(tmp_path, correction, first=location)
+    script = _notice_script([(doc, 1), (doc, 2)], "\n".join(claims))
+
+    def verify(packet):
+        assert packet["claims"] == claims
+        checks = [dict(claim=i, verdict="supported", sources=[0]) for i in range(3)]
+        checks[1 - denial_index].update(role="explanation", sources=[], premises=[denial_index])
+        return dict(answers_question=True, partial=False, answer_basis=[0, 1, 2], checks=checks)
+
+    script.verify = verify
+    with chat_client(tmp_path, url, script=script) as client:
+        run = submit(client, url, spec("identifier", "请说明签到编号和地点。"))
+        page = observed(client, run, "completed")
+        reply = output(client, run)
+    assert correction in reply["text"] and location in reply["text"]
+    assert denial not in reply["text"] and explanation not in reply["text"]
+    assert page["reason"] == "partial"
+    assert [(s["page"], s["quote"]) for s in reply["sources"]] == [(1, location), (2, correction)]
+
+
 def _review_partial_pair(tmp_path, text, tail, question, quote, verify):
     pid, doc, _ = setup(tmp_path, _HEAD + tail)
 

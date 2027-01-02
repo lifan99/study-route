@@ -146,7 +146,7 @@ def _instructions(packet: dict, names: set[str]) -> str:
     if delivery.get("verbatim"):
         parts.append("用户只要摘录，按原句逐字交付，不补充解读。")
     elif delivery.get("examples") == "requested":
-        parts.append("记得给出用户要求的例子。先讲清依据，再另起一句举例，假设写明，不冒充原文。")
+        parts.append("按用户要求的顺序写清依据和例子。自拟例子独立成句，写明假设，不冒充原文。")
     elif delivery.get("examples") == "excluded":
         parts.append("不要额外自拟例子。")
     if packet.get("completion") or packet.get("repair_answer"):
@@ -435,8 +435,9 @@ class ChatModelGateway(ModelGateway):
             instructions += (
                 "每句可加 role，默认 fact。区分有出处的事实、从事实推出的 explanation 和自拟 example。"
                 "后两种仅在教学上成立、没有伪称来源或新增事实且符合用户要求时判 supported，"
-                "sources 用 []，premises 列出支撑它的前文 claim 编号，不能用引文编号。"
-                "事实依赖先前结论时也填 premises。用例子代替事实、前提错误或依据不足均标 unknown。"
+                "sources 用 []，premises 列出直接支撑它的 claim 编号，可在前文或后文，不能用引文编号。"
+                "事实依赖其他事实时也填 premises。事实不能依赖讲解或例子，讲解不能依赖例子。"
+                "循环依赖、前提错误或依据不足均标 unknown。"
                 "delivery.examples=requested 时须核实实际给出了独立的例子，缺少则标 partial。"
             )
         if any("file_id" in citation for citation in packet.get("citations", ())):
