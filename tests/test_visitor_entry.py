@@ -89,6 +89,20 @@ def serve(fn, path):
             p.join()
 
 
+def check_guest_selection(client, pid):
+    url = f"/api/projects/{pid}/chat-library-selection/week%2Fnotes"
+    original = client.get(url).raise_for_status()
+    condition = {"If-Match": original.headers["etag"]}
+    off = {"mode": "none", "library_ids": []}
+    saved = client.put(url, json=off, headers=condition).raise_for_status()
+    assert saved.headers["etag"] != original.headers["etag"]
+    stale = client.put(url, json=original.json(), headers=condition)
+    assert stale.status_code == 412
+    current = client.get(url).raise_for_status()
+    assert current.headers["etag"] == saved.headers["etag"]
+    assert current.json() == off
+
+
 def test_guest_entry_and_retirement(tmp_path, monkeypatch):
     # Simulate a long build directory even on machines with a short default TMPDIR.
     build_tmp = tmp_path / ("资料" * 20)
@@ -136,6 +150,7 @@ def test_guest_entry_and_retirement(tmp_path, monkeypatch):
                 a = client.post("/api/projects", json={"title": "A 的资料", "goal": "A"}).json()[
                     "id"
                 ]
+                check_guest_selection(client, a)
                 _, turn = submit(client, a, prompt="为什么会有影子？")
                 response = observed(client, turn, "completed")
                 assert response["text"] == "这是供应商模拟答复。"

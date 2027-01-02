@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -178,6 +179,13 @@ def make_app(*, origin, sample, peer, web, temp):
         headers = {
             k: v for k, v in request.headers.items() if k in {"content-type", "accept", "range"}
         }
+        # A version is useful only if the following write keeps its precondition.
+        selection = method in {"GET", "PUT"} and re.fullmatch(
+            r"/api/projects/[^/]+/(?:library-access|chat-library-selection/.+)",
+            request.scope["path"],
+        )
+        if selection and method == "PUT" and "if-match" in request.headers:
+            headers["if-match"] = ", ".join(request.headers.getlist("if-match"))
         if write:
             headers["origin"] = "http://localhost"
         data = bytearray()
@@ -210,6 +218,8 @@ def make_app(*, origin, sample, peer, web, temp):
                     "content-security-policy",
                 }
             }
+            if selection and "etag" in resp.headers:
+                allowed["etag"] = resp.headers["etag"]
             return StreamingResponse(
                 resp.aiter_bytes(),
                 status_code=resp.status_code,
