@@ -5,6 +5,7 @@ from contextlib import closing
 
 import pytest
 from chat_activity_client import chat_client
+from library_fixture import put_selection
 from native_chat import NativeResponder, from_passage
 from test_activity_runs import observed as activity
 from test_activity_runs import submit as start
@@ -275,7 +276,9 @@ def test_old_material_and_reply_are_not_revived_by_grant_changes(tmp_path, chang
         else:
             endpoint = base(pid) + "/chat-library-selection/synthetic"
             for mode, ids in [("none", []), ("selected", [lid])]:
-                client.put(endpoint, json=dict(mode=mode, library_ids=ids)).raise_for_status()
+                put_selection(
+                    client, endpoint, json=dict(mode=mode, library_ids=ids)
+                ).raise_for_status()
         turn(client, pid, "after", "换个话题")
         current = facts(script.requests[-1])
         assert "REV-TEXT" not in str(current) and not current.get("previous_quotes")

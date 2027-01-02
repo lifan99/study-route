@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 
 import pytest
 from chat_activity_client import chat_client
+from library_fixture import put_selection
 from test_activity_runs import observed, submit
 from test_chat_read_tools import request_tool
 from test_chat_tool_planning import ModelScript
@@ -113,8 +114,10 @@ def test_mixed_order_and_distinct_refs(tmp_path, web_first):
         assert c.get(snap).json() == result
         tid = snap.split("/")[-1]
         assert c.get(base + "/activities/" + tid).json()["output"]["external_sources"] == [remote]
-        c.put(
-            base + "/chat-library-selection/private-chat", json={"mode": "none", "library_ids": []}
+        put_selection(
+            c,
+            base + "/chat-library-selection/private-chat",
+            json={"mode": "none", "library_ids": []},
         ).raise_for_status()
         hidden = c.get(snap).json()
         assert hidden["text"] is None and not hidden["sources"] and not hidden["external_sources"]

@@ -5,6 +5,7 @@ from contextlib import closing
 import pytest
 from chat_activity_client import chat_client
 from fastapi.testclient import TestClient
+from library_fixture import put_selection
 from native_chat import NativeScript
 from pydantic import ValidationError
 from test_activity_runs import observed, submit
@@ -88,7 +89,8 @@ def test_regrant_changes_access_but_keeps_learning_request(tmp_path):
         observed(client, run, "waiting")
         (task,) = listing(client, url)
         command(client, url, task, "pause").raise_for_status()
-        client.put(
+        put_selection(
+            client,
             url + "/chat-library-selection/private-chat",
             json={"mode": "none", "library_ids": []},
         ).raise_for_status()

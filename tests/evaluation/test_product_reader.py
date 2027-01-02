@@ -13,6 +13,7 @@ from evaluation.test_journal import root as root
 from evaluation.test_metrics import seal
 from evaluation.test_policy import case as case
 from evaluation.test_sandbox import card
+from library_fixture import put_selection
 
 from evals import evidence
 from evals.chat import Chat
@@ -146,7 +147,8 @@ def test_actual_search_and_answer_are_separate(root, case, reply, layer):
                 }
             )
             assert explain(item, (unknown,), verdict, {})["first_layer"] == "unknown"
-            app.client.put(
+            put_selection(
+                app.client,
                 f"/api/projects/{app.project_id}/chat-library-selection/{app.session_id}",
                 json={"mode": "none", "library_ids": []},
             ).raise_for_status()

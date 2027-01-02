@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import pytest
 from chat_activity_client import chat_client, continue_after_restart
+from library_fixture import put_selection
 from native_chat import NativeScript
 from test_activity_runs import observed, submit
 from test_agent_loop import answer, call, facts, output, review
@@ -1191,7 +1192,8 @@ def test_material_repair_requires_the_original_authority(tmp_path, change, after
                     with closing(connect(tmp_path)) as db, db:
                         put(db, tmp_path, lid, "private33.txt", b"Replacement")
                 else:
-                    client.put(
+                    put_selection(
+                        client,
                         base(pid) + "/chat-library-selection/private-chat",
                         json=dict(mode="none", library_ids=[]),
                     ).raise_for_status()

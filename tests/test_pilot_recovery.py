@@ -4,6 +4,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from library_fixture import put_selection
 from test_activity_runs import observed, submit
 from test_chat_web_sources import spec
 from test_pilot_entry import grant, group, login, pilot
@@ -39,7 +40,7 @@ def course(c, url):
     )
     assert doc["status"] == "created", doc
     access = {"library_ids": [lid], "default_library_ids": [lid]}
-    c.put(url + "/library-access", json=access).raise_for_status()
+    put_selection(c, url + "/library-access", json=access).raise_for_status()
     path = owned + "/files/" + doc["material_id"] + "/versions/" + doc["version"] + "/original"
     return path, lid
 

@@ -12,6 +12,7 @@ from evaluation.fixed_model import fixed_batch, fixed_model
 from evaluation.reference_model import SCRIPTS, Reply, offline_reply, write
 from evaluation.test_journal import root as root
 from evaluation.test_runner import loopback_only as loopback_only
+from library_fixture import put_selection
 from native_chat import NativeResponder, NativeScript, from_passage
 from test_activity_runs import observed
 from test_agent_loop import call
@@ -166,7 +167,8 @@ def test_library_revoked_between_mark_and_draft(root, isolated, capsys):
         note = local(capsys, "draft", marker)
         assert note["status"] == "investigate"
         local(capsys, "reproduce", root / note["file"], code=2)
-        c.put(
+        put_selection(
+            c,
             base(pid) + "/chat-library-selection/" + SESSION,
             json={"mode": "none", "library_ids": []},
         ).raise_for_status()

@@ -10,6 +10,7 @@ import pytest
 from chat_activity_client import chat_client
 from evaluation.test_bank import published as published
 from evaluation.test_journal import root as root
+from library_fixture import put_selection
 from native_chat import NativeScript
 from test_activity_runs import observed, submit
 from test_agent_loop import answer, call, facts, output, review
@@ -912,8 +913,8 @@ def test_ordinary_inputs(tmp_path):
         for key in ["chat", "attachment", "import", "reader"]:
             sid = c.post(url + "/chats").raise_for_status().json()["session_id"]
             sessions[key] = sid
-            c.put(
-                url + "/chat-library-selection/" + sid, json={"mode": "none", "library_ids": []}
+            put_selection(
+                c, url + "/chat-library-selection/" + sid, json={"mode": "none", "library_ids": []}
             ).raise_for_status()
         aid = (
             c.post(
@@ -1301,7 +1302,7 @@ def test_failed_review_keeps_independent_write_before_stale_read(tmp_path):
         assert c.get(item(pid, fid, 2)).raise_for_status().text == "开始增加"
         path = url + "/chat-library-selection/private-chat"
         for mode, ids in (("none", []), ("selected", [lid])):
-            c.put(path, json={"mode": mode, "library_ids": ids}).raise_for_status()
+            put_selection(c, path, json={"mode": mode, "library_ids": ids}).raise_for_status()
             masked = receipt()
             assert masked["effect_id"] == initial["effect_id"]
             assert not masked["can_open"] and "target" not in masked

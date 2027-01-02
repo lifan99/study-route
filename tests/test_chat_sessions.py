@@ -1,6 +1,7 @@
 """Conversation lifecycle through the public API with a disposable chat worker."""
 
 from chat_activity_client import chat_client
+from library_fixture import put_selection
 from native_chat import NativeScript
 from test_activity_runs import observed, submit
 from test_agent_loop import answer, append
@@ -25,6 +26,8 @@ def test_delete_empty_chat_only_in_owner_project_and_reject_stale_writers(tmp_pa
         assert not page(c, url)["has_hidden"]
         sid = c.post(url + "/chats").raise_for_status().json()["session_id"]
         key = {"session_id": sid}
+        choice = url + "/chat-library-selection/" + sid
+        before_delete = c.get(choice).raise_for_status()
         assert page(c, url)["sessions"][0]["empty"] is True
         assert archive(c, url, sid).status_code == 409
         assert c.delete(base(other) + "/chats", params=key).status_code == 404
@@ -33,8 +36,14 @@ def test_delete_empty_chat_only_in_owner_project_and_reject_stale_writers(tmp_pa
         assert page(c, url, archived=True)["sessions"] == []
         assert archive(c, url, sid, False).status_code == 404
         assert c.get(url + "/chat-history", params=key).status_code == 404
-        choice = url + "/chat-library-selection/" + sid
-        assert c.put(choice, json={"mode": "inherit", "library_ids": []}).status_code == 404
+        assert (
+            c.put(
+                choice,
+                json=before_delete.json(),
+                headers={"If-Match": before_delete.headers["etag"]},
+            ).status_code
+            == 404
+        )
         body = spec("stale", "来自旧页面的消息", **key)
         assert c.post(url + "/runs/activity", json=body).status_code == 404
         assert page(c, url)["sessions"] == []
@@ -48,7 +57,7 @@ def test_archive_restore_keeps_history_tasks_files_and_grants_across_restart(tmp
     key = {"session_id": sid}
     choice = url + "/chat-library-selection/" + sid
     with chat_client(tmp_path, url, script=NativeScript([answer("相似度")])) as c:
-        c.put(choice, json={"mode": "none", "library_ids": []}).raise_for_status()
+        put_selection(c, choice, json={"mode": "none", "library_ids": []}).raise_for_status()
         assert page(c, url)["sessions"][0]["empty"]
         run = submit(c, url, spec("q", "新聊天", **key))
         observed(c, run, "completed")

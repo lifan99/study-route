@@ -202,14 +202,19 @@ try {
     multipart: {files: {name: '规程.txt', mimeType: 'text/plain', buffer: Buffer.from(original)}, paths: '规程.txt'},
   })).json();
   assert.ok(book.material_id && book.version);
-  const access = await tab.request.put(url + api + '/library-access', {
-    data: {library_ids:[lid], default_library_ids:[]},
-  });
+  const putSelection = async (path, data) => {
+    const current = await tab.request.get(url + path);
+    assert.ok(current.ok());
+    const tag = current.headers().etag;
+    assert.ok(tag);
+    return tab.request.put(url + path, {data, headers: {'If-Match': tag}});
+  };
+  const access = await putSelection(api + '/library-access', {library_ids:[lid], default_library_ids:[]});
   assert.ok(access.ok());
   const {session_id:sid} = await (await tab.request.post(sessions)).json();
   assert.ok(sid);
   const select = api + '/chat-library-selection/' + sid;
-  const granted = await tab.request.put(url + select, {data:{mode:'selected', library_ids:[lid]}});
+  const granted = await putSelection(select, {mode:'selected', library_ids:[lid]});
   assert.ok(granted.ok());
   await tab.goto(url + hash(pid, sid));
   await button('会话资料库').click();
@@ -253,7 +258,7 @@ try {
     url + '/api/v2/projects/' + pid + '/turns/' + fallback.id + '/calls')).json();
   assert.deepEqual(calls.filter(c => c.step.startsWith('verify.')).map(c => [c.step, c.attempts]),
     [['verify.plan.2',1], ['verify.plan.2.repair',1]]);
-  const withdrawn = await tab.request.put(url + select, {data:{mode:'none', library_ids:[]}});
+  const withdrawn = await putSelection(select, {mode:'none', library_ids:[]});
   assert.ok(withdrawn.ok());
   console.log('Verified: exhausted verification hides the draft, preserves the exact original and reopens the same anchor after reload.');
 

@@ -4,6 +4,7 @@ from threading import Event
 
 import pytest
 from chat_activity_client import chat_client
+from library_fixture import put_selection
 from native_chat import NativeScript
 from test_activity_runs import observed, submit
 from test_agent_loop import answer, append, call, facts, review
@@ -315,7 +316,7 @@ def test_selection_is_local_to_one_task_and_cannot_bypass_a_revocation(tmp_path)
         (task,) = listing(c, url)
         command(c, url, task, "pause").raise_for_status()
         path = url + "/chat-library-selection/private-chat"
-        c.put(path, json={"mode": "none", "library_ids": []}).raise_for_status()
+        put_selection(c, path, json={"mode": "none", "library_ids": []}).raise_for_status()
         (current,) = listing(c, url)
         assert current["scope_diff"] == ["selection"]
         assert command(c, url, current, "resume").status_code == 409
@@ -328,7 +329,7 @@ def test_selection_is_local_to_one_task_and_cannot_bypass_a_revocation(tmp_path)
             selection=grant,
             recipient_revision=current["recipient_revision"],
         ).status_code in (403, 409)
-        c.put(path, json={"mode": "selected", "library_ids": [lid]}).raise_for_status()
+        put_selection(c, path, json={"mode": "selected", "library_ids": [lid]}).raise_for_status()
         (new,) = listing(c, url)
         assert (
             command(
@@ -432,8 +433,10 @@ def test_rebinding_drops_private_question_but_keeps_verified_effect(tmp_path):
         assert card["kind"] == "answer"
         (task,) = listing(c, url)
         command(c, url, task, "pause").raise_for_status()
-        c.put(
-            url + "/chat-library-selection/private-chat", json={"mode": "none", "library_ids": []}
+        put_selection(
+            c,
+            url + "/chat-library-selection/private-chat",
+            json={"mode": "none", "library_ids": []},
         ).raise_for_status()
         (paused,) = listing(c, url)
         grant = (
@@ -788,7 +791,7 @@ def test_slash_session_authorizes_only_its_own_library_selection(tmp_path):
         submit(c, url, spec("second", "第二项", session_id="team/tasks"))
         path = choice + "team%2Ftasks"
         assert c.get(url + path).raise_for_status().json() == inherit
-        assert c.put(url + path, json=none).raise_for_status().json() == none
+        assert put_selection(c, url + path, json=none).raise_for_status().json() == none
         assert c.get(url + path).raise_for_status().json() == none
         assert c.get(url + choice + "team").json() == inherit
         assert c.get(base(other) + path).json() == inherit
@@ -796,9 +799,12 @@ def test_slash_session_authorizes_only_its_own_library_selection(tmp_path):
         assert c.get(url + choice + "team%2Fmissing").json() == inherit
         assert c.get(url + "/chat-tasks", params={"session_id": "team/missing"}).status_code == 404
         invalid = {"mode": "selected", "library_ids": ["not-allowed"]}
-        assert c.put(url + path, json=invalid).status_code in (400, 422)
-        assert c.get(url + path).json() == none
-        assert c.put(url + choice, json=none).status_code in (404, 422)
+        assert put_selection(c, url + path, json=invalid).status_code in (400, 422)
+        current = c.get(url + path)
+        assert current.json() == none
+        assert c.put(
+            url + choice, json=none, headers={"If-Match": current.headers["etag"]}
+        ).status_code in (404, 422)
         assert listing(c, url, "team")[0]["scope_diff"] == []
         tasks = c.get(url + "/chat-tasks", params={"session_id": "team/tasks"}).json()["tasks"]
         assert tasks[0]["scope_diff"] == ["selection"]

@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 from chat_activity_client import chat_client
+from library_fixture import put_selection
 from test_chat_read_tools import request_tool
 from test_chat_tool_planning import ModelScript, answer_plan, setup
 from test_source_library_workflow import finish, submit
@@ -323,8 +324,10 @@ def test_closed_library_never_leaks_through_another_sessions_file(tmp_path):
         finish(c, base(pid), submit(c, base(pid), "valid", session_id="allowed"))
         assert fid in str(script.packets)
         script.packets.clear()
-        c.put(
-            base(pid) + "/chat-library-selection/closed", json={"mode": "none", "library_ids": []}
+        put_selection(
+            c,
+            base(pid) + "/chat-library-selection/closed",
+            json={"mode": "none", "library_ids": []},
         ).raise_for_status()
         finish(c, base(pid), submit(c, base(pid), "limited", session_id="closed"))
         assert all(
@@ -389,8 +392,10 @@ def test_private_entries_filtered_before_model_search_cursor(tmp_path):
         assert finish(c, base(pid), tid)["sources"]
         secret = seed(tmp_path, pid, name="00-hidden.txt", text="目标", origins=(tid,))
         allowed = [seed(tmp_path, pid, name=f"01-{n}.txt", text="目标") for n in range(9)]
-        c.put(
-            base(pid) + "/chat-library-selection/hidden", json={"mode": "none", "library_ids": []}
+        put_selection(
+            c,
+            base(pid) + "/chat-library-selection/hidden",
+            json={"mode": "none", "library_ids": []},
         ).raise_for_status()
 
         def page(packet, s):

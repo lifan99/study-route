@@ -17,6 +17,7 @@ from e2e.general_tools_fixture import (
     pages,
     seed,
 )
+from library_fixture import put_selection
 from test_activity_runs import observed, submit
 from test_agent_loop import call, output
 from test_chat_clarifications import clarify, request
@@ -40,7 +41,8 @@ from study_route.tools import ToolResult
 
 
 def select(c, url, lid):
-    c.put(
+    put_selection(
+        c,
         url + "/chat-library-selection/private-chat",
         json={"mode": "selected", "library_ids": [lid]},
     ).raise_for_status()
@@ -276,8 +278,10 @@ def test_probe_tool_does_not_special_case_chat(tmp_path, finish):
             c.post(run + "/cancel").raise_for_status()
         if finish == "revoke":
             selection = base(pid) + "/chat-library-selection/private-chat"
-            c.put(selection, json={"mode": "none", "library_ids": []}).raise_for_status()
-            c.put(selection, json={"mode": "selected", "library_ids": [lid]}).raise_for_status()
+            put_selection(c, selection, json={"mode": "none", "library_ids": []}).raise_for_status()
+            put_selection(
+                c, selection, json={"mode": "selected", "library_ids": [lid]}
+            ).raise_for_status()
         if finish == "resume":
             continue_after_restart(c, base(pid), run=run)
         res = c.post(run + "/tool-response", json=reply(card))

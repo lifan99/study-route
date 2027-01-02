@@ -3,6 +3,7 @@
 from contextlib import closing
 
 import pytest
+from library_fixture import put_selection
 from test_chat_tool_planning import ModelScript, counting_gateway, loopback
 from test_library_revocation import search, setup_library
 from test_materials import pdf_bytes
@@ -131,8 +132,10 @@ def test_open_and_observe_only_actual_evidence(tmp_path, case, monkeypatch):
         if case == "journal":
             path = f"/api/v2/projects/{pid}/turns/{tid}/calls"
             assert c.get(path).json()["evidence"]
-            c.put(
-                base + "/chat-library-selection/read-real", json={"mode": "none", "library_ids": []}
+            put_selection(
+                c,
+                base + "/chat-library-selection/read-real",
+                json={"mode": "none", "library_ids": []},
             ).raise_for_status()
             assert c.get(path).json()["evidence"] == []
     if case == "disabled":

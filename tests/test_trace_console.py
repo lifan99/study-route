@@ -8,6 +8,7 @@ import pytest
 import uvicorn
 from chat_activity_client import chat_client
 from fastapi.testclient import TestClient
+from library_fixture import put_selection
 from test_chat_tool_planning import ModelScript, answer_plan, counting_gateway, setup
 from test_library_revocation import search, setup_library
 from test_native_protocol import choice as native_choice
@@ -154,8 +155,8 @@ def test_terminal_filters_and_revocation(tmp_path):
         result = trace.handle(command)
         assert "REV-TEXT" in result
         assert not any(s in result for s in ("example", "private\\", "\x1b", "\u202e"))
-        c.put(
-            base(pid) + "/chat-library-selection/s", json={"mode": "none", "library_ids": []}
+        put_selection(
+            c, base(pid) + "/chat-library-selection/s", json={"mode": "none", "library_ids": []}
         ).raise_for_status()
         assert "REV-TEXT" not in trace.handle(command)
 
@@ -233,7 +234,8 @@ def test_revoke_while_rendering_drops_previously_authorized_body(tmp_path, monke
             content = sanitize(rows)
             if "REV-TEXT" in str(content):
                 revoked.append(
-                    c.put(
+                    put_selection(
+                        c,
                         base(pid) + "/chat-library-selection/s",
                         json={"mode": "none", "library_ids": []},
                     ).status_code

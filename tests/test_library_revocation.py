@@ -1,6 +1,7 @@
 import json
 from contextlib import closing
 
+from library_fixture import put_selection
 from test_chat_tool_planning import ModelScript, answer_plan, counting_gateway, loopback
 from test_source_library_workflow import finish, submit
 
@@ -36,7 +37,7 @@ def test_no_leak_at_each_boundary(tmp_path):
         assert view["sources"][0]["material_id"] == doc.material_id
         assert script.packets[1]["searches"] and script.packets[0]["tool_results"] == []
         path = base + "/chat-library-selection/s"
-        client.put(path, json={"mode": "none", "library_ids": []}).raise_for_status()
+        put_selection(client, path, json={"mode": "none", "library_ids": []}).raise_for_status()
         script.packets.clear()
         follow = submit(client, base, "next", session_id="s", prompt="hi")
         finish(client, base, follow)
@@ -45,7 +46,9 @@ def test_no_leak_at_each_boundary(tmp_path):
             m not in json.dumps(script.packets)
             for m in ["REV-TEXT", "private33.txt", doc.material_id, lid]
         )
-        client.put(path, json={"mode": "selected", "library_ids": [lid]}).raise_for_status()
+        put_selection(
+            client, path, json={"mode": "selected", "library_ids": [lid]}
+        ).raise_for_status()
         assert (
             client.get(
                 base

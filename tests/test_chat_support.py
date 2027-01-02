@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import pytest
 from chat_activity_client import chat_client, prepare_chat, search_index
+from library_fixture import put_selection
 from test_activity_runs import observed, submit
 from test_chat_tool_planning import ModelScript
 from test_chat_web_sources import spec
@@ -1027,8 +1028,10 @@ def test_direct_page_survives_review_budget_until_scope_changes(tmp_path, change
             )
         assert reopen()[0]["retrieval"] == saved["retrieval"]
         if change == "revoke":
-            client.put(
-                url + "/chat-library-selection/private-chat", json=dict(mode="none", library_ids=[])
+            put_selection(
+                client,
+                url + "/chat-library-selection/private-chat",
+                json=dict(mode="none", library_ids=[]),
             ).raise_for_status()
         else:
             with closing(connect(tmp_path)) as db, db:

@@ -13,6 +13,7 @@ from threading import Thread
 
 import httpx
 import pytest
+from library_fixture import put_selection
 from test_chat_tool_planning import _answer_body, _verify_body
 from test_materials import pdf_bytes
 
@@ -225,18 +226,19 @@ def test_v3_from_workspace_to_page_two(tmp_path, model):
         libs = "/api/source-libraries"
         first, second = [post(c, libs, {"name": n})["id"] for n in ["Science", "Lab"]]
         access = base + "/library-access"
-        c.put(
-            access, json={"library_ids": [first, second], "default_library_ids": [first]}
+        put_selection(
+            c, access, json={"library_ids": [first, second], "default_library_ids": [first]}
         ).raise_for_status()
         assert c.get(choose).json() == {"mode": "inherit", "library_ids": []}
         for mode, ids in [("selected", [first, second]), ("none", []), ("inherit", [])]:
             body = {"mode": mode, "library_ids": ids}
-            c.put(choose, json=body).raise_for_status()
+            put_selection(c, choose, json=body).raise_for_status()
             assert c.get(choose).json() == body
         assert any(s["session_id"] == sid for s in c.get(base + "/chats").json()["sessions"])
         assert c.get(fresh + "/library-access").json()["libraries"] == []
         assert (
-            c.put(
+            put_selection(
+                c,
                 fresh + "/chat-library-selection/other",
                 json={"mode": "selected", "library_ids": [first]},
             ).status_code
@@ -374,7 +376,7 @@ def test_v3_from_workspace_to_page_two(tmp_path, model):
         finish(c, base, waiting, "waiting_input")
         run = base + "/runs/activity/" + waiting
         card = c.get(run).json()["chat_runtime"]["pending"]
-        c.put(choose, json={"mode": "none", "library_ids": []}).raise_for_status()
+        put_selection(c, choose, json={"mode": "none", "library_ids": []}).raise_for_status()
         before = len(packets)
         url = f"/api/v2/projects/{pid}/turns/{waiting}"
         assert answer_wait(c, run, "The color", card=card).status_code == 409
@@ -382,7 +384,9 @@ def test_v3_from_workspace_to_page_two(tmp_path, model):
         c.post(run + "/cancel").raise_for_status()
         assert len(packets) == before
         assert any(d["id"] == mid for d in c.get(libs + f"/{first}/files").json())
-        c.put(choose, json={"mode": "selected", "library_ids": [first]}).raise_for_status()
+        put_selection(
+            c, choose, json={"mode": "selected", "library_ids": [first]}
+        ).raise_for_status()
         waiting = submit(
             c, base, "edition-pending", session_id=sid, prompt="Find quartzsignal and wait"
         )
@@ -404,7 +408,7 @@ def test_v3_from_workspace_to_page_two(tmp_path, model):
             c, base, submit(c, base, "new-edition", session_id=sid, prompt="Find quartzsignal")
         )
         assert after["sources"][0]["version"] == fresh["version"] and "copper" in after["text"]
-        c.put(choose, json={"mode": "none", "library_ids": []}).raise_for_status()
+        put_selection(c, choose, json={"mode": "none", "library_ids": []}).raise_for_status()
         revision = c.get("/api/chat-settings").json()["revision"]
         assert (
             c.post(

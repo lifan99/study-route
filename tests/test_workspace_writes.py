@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 
 import pytest
 from chat_activity_client import chat_client, continue_after_restart
+from library_fixture import put_selection
 from test_activity_runs import observed, submit
 from test_chat_read_tools import request_tool
 from test_chat_tool_planning import ModelScript, answer_plan, setup
@@ -340,7 +341,8 @@ def test_commit_rechecks_material_and_web_then_revalidates_offline(tmp_path, cas
         script.packets.clear()
         observed(c, submit(c, base(pid), spec("offline", "读取本区文件")), "completed")
         assert "PRIVATE-RESULT" in str(script.packets)
-        c.put(
+        put_selection(
+            c,
             base(pid) + "/chat-library-selection/private-chat",
             json={"mode": "none", "library_ids": []},
         ).raise_for_status()

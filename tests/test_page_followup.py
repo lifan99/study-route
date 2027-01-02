@@ -4,6 +4,7 @@ from contextlib import closing
 
 import pytest
 from chat_activity_client import chat_client
+from library_fixture import put_selection
 from native_chat import NativeResponder
 from test_activity_runs import observed, submit
 from test_agent_loop import call, output
@@ -270,8 +271,10 @@ def test_page_followup_cannot_restore_a_revoked_source(tmp_path):
         first = submit(client, url, spec("read", FIRST))
         observed(client, first, "completed")
         assert output(client, first)["sources"][0]["quote"] == QUOTE
-        client.put(
-            url + "/chat-library-selection/private-chat", json={"mode": "none", "library_ids": []}
+        put_selection(
+            client,
+            url + "/chat-library-selection/private-chat",
+            json={"mode": "none", "library_ids": []},
         ).raise_for_status()
         script.packets.clear()
         second = submit(client, url, spec("page", FOLLOWUP))

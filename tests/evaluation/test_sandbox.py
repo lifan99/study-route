@@ -10,6 +10,7 @@ import pytest
 from evaluation.fixed_model import fixed_batch, fixed_model
 from evaluation.test_journal import root as root
 from evaluation.test_policy import case as case
+from library_fixture import put_selection
 from test_activity_runs import observed, submit
 
 from evals import fixtures, web_snapshot
@@ -406,7 +407,8 @@ def test_hidden_memory_and_private_library_fail_closed_even_if_driver_misconfigu
         # A client forgetting the per-turn opt-out must never promote the seeded preference.
         observed(app.client, chat(app), "failed")
         assert model.packets == []
-        app.client.put(
+        put_selection(
+            app.client,
             project + "/chat-library-selection/" + app.session_id,
             json={"mode": "selected", "library_ids": [app.libraries["教材"]]},
         ).raise_for_status()

@@ -1,4 +1,6 @@
+import pytest
 from fastapi.testclient import TestClient
+from library_fixture import put_selection
 from test_materials import pdf_bytes
 
 from study_route.app import create_app
@@ -46,10 +48,12 @@ def test_real_upload_selection_and_exact_edition_view(tmp_path):
         assert missing.status_code == 404 and "原版本已不可用" in missing.text
         assert c.get(f"/api/projects/{home}/materials" + suffix).status_code == 200
         access = base + "/library-access"
-        c.put(access, json={"library_ids": [lid], "default_library_ids": [lid]}).raise_for_status()
+        put_selection(
+            c, access, json={"library_ids": [lid], "default_library_ids": [lid]}
+        ).raise_for_status()
         choice = base + "/chat-library-selection/s"
         off = {"mode": "none", "library_ids": []}
-        c.put(choice, json=off).raise_for_status()
+        put_selection(c, choice, json=off).raise_for_status()
         assert c.get(choice).json() == off
         old = c.get(owned + "/impact").json()
         assert upload(pdf_bytes("One", "NEW-PAGE-2"), "sub/book.pdf")[0]["status"] == "replaced"
@@ -73,7 +77,7 @@ def test_stale_chat_selection_never_reopens_a_closed_library(tmp_path):
         base = f"/api/projects/{pid}"
         access = base + "/library-access"
         assign = {"library_ids": [lid], "default_library_ids": []}
-        c.put(access, json=assign).raise_for_status()
+        put_selection(c, access, json=assign).raise_for_status()
         url = base + "/chat-library-selection/s"
         other = base + "/chat-library-selection/other"
         off = {"mode": "none", "library_ids": []}
@@ -96,13 +100,13 @@ def test_stale_chat_selection_never_reopens_a_closed_library(tmp_path):
         assert c.put(url, json=on, headers=old).status_code == 412
         current = {"If-Match": again.headers["etag"]}
         assert c.put(url, json=on, headers=current).raise_for_status().json() == on
-        c.put(url, json=off).raise_for_status()
+        put_selection(c, url, json=off).raise_for_status()
         assert c.put(url, json=on, headers=current).status_code == 412
         assert c.get(url).json() == off
 
         # Inheriting a different workspace default also needs a fresh decision.
         tag = c.get(url).headers["etag"]
-        c.put(access, json={**assign, "default_library_ids": [lid]}).raise_for_status()
+        put_selection(c, access, json={**assign, "default_library_ids": [lid]}).raise_for_status()
         assert c.put(url, json=initial.json(), headers={"If-Match": tag}).status_code == 412
         assert c.get(url).json() == off
 
@@ -150,3 +154,35 @@ def test_workspace_write_checks_allowed_and_default_libraries_together(tmp_path)
             )
             assert response.status_code == 412
         assert c.get(url).json() == revoked.json()
+
+
+@pytest.mark.parametrize("workspace", [True, False], ids=["workspace", "session"])
+def test_selection_requires_one_version_before_changing_state(tmp_path, workspace):
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as c:
+        pid = c.post("/api/projects", json={"title": "notes", "goal": "learn"}).json()["id"]
+        if workspace:
+            path = "/library-access"
+            lid = c.post("/api/source-libraries", json={"name": "notes"}).json()["id"]
+            update = {"library_ids": [lid], "default_library_ids": [lid]}
+        else:
+            path = "/chat-library-selection/notes"
+            update = {"mode": "none", "library_ids": []}
+        url = f"/api/projects/{pid}{path}"
+        initial = c.get(url).raise_for_status()
+        tag = initial.headers["etag"]
+        assert (
+            c.put(url, json=update, headers={"Origin": "https://other.invalid"}).status_code == 403
+        )
+        missing = c.put(url, json=update)
+        assert missing.status_code == 428
+        assert missing.headers["cache-control"] == "no-store"
+        for values in ([""], ["*"], [tag, tag], [tag, '"other"'], [f"{tag}, {tag}"]):
+            headers = [("If-Match", value) for value in values]
+            assert c.put(url, json=update, headers=headers).status_code == 412
+        current = c.get(url).raise_for_status()
+        assert current.json() == initial.json()
+        assert current.headers["etag"] == tag
+        saved = c.put(url, json=update, headers={"If-Match": tag}).raise_for_status()
+        assert saved.headers["etag"] != tag
+        assert c.put(url, json=initial.json()).status_code == 428
+        assert c.get(url).json() == saved.json()

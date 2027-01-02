@@ -12,6 +12,7 @@ from evaluation.fixed_model import tool as request_tool
 from evaluation.test_journal import root as root
 from evaluation.test_policy import case as case
 from evaluation.test_sandbox import card, page, recipe
+from library_fixture import put_selection
 from test_activity_runs import observed
 from test_mixed_evidence import supported
 from test_tool_waits import reply
@@ -327,7 +328,8 @@ def test_scope_and_step_provenance(root, case):
             w["matches"] for s in facts.sent for w in s["evidence"] if w["ref"] == "FastAPI"
         )
         # Revoke the actual product grant, then recollect from the same old transport receipts.
-        app.client.put(
+        put_selection(
+            app.client,
             f"/api/projects/{app.project_id}/chat-library-selection/{app.session_id}",
             json={"mode": "none", "library_ids": []},
         ).raise_for_status()

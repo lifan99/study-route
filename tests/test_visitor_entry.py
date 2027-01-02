@@ -96,6 +96,7 @@ def check_guest_selection(client, pid):
     off = {"mode": "none", "library_ids": []}
     saved = client.put(url, json=off, headers=condition).raise_for_status()
     assert saved.headers["etag"] != original.headers["etag"]
+    assert client.put(url, json=original.json()).status_code == 428
     stale = client.put(url, json=original.json(), headers=condition)
     assert stale.status_code == 412
     current = client.get(url).raise_for_status()

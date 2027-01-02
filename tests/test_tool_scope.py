@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
+from library_fixture import put_selection
 from test_chat_tool_planning import ModelScript, answer_plan, counting_gateway, loopback, setup
 from test_library_revocation import search, setup_library
 from test_runtime_kernel import BASE
@@ -413,8 +414,8 @@ def test_same_recipient_upgrade_preserves_legacy_citation_only_for_local_reads(t
         finish(api, base, follow)
         assert "LEGACY-MARKER" not in str(script.packets)
         path = base + "/chat-library-selection/s"
-        api.put(path, json={"mode": "none", "library_ids": []}).raise_for_status()
-        api.put(path, json={"mode": "selected", "library_ids": [lid]}).raise_for_status()
+        put_selection(api, path, json={"mode": "none", "library_ids": []}).raise_for_status()
+        put_selection(api, path, json={"mode": "selected", "library_ids": [lid]}).raise_for_status()
         assert not finish(api, base, tid).get("text")
         assert api.get(source, params={"turn_id": tid}).status_code == 404
         assert finish(api, base, sibling)["sources"]

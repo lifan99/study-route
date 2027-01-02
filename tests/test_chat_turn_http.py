@@ -15,6 +15,7 @@ import httpx
 import pytest
 from chat_activity_client import answer_wait, clarification, continue_after_restart
 from fastapi.testclient import TestClient
+from library_fixture import put_selection
 from test_chat_tool_planning import ModelScript, answer_plan, counting_gateway, loopback
 from test_runtime_kernel import BASE, observed, project, urls
 from test_turn_gateway_http import (
@@ -305,7 +306,9 @@ def test_revoke_after_failed_review(tmp_path, reviewed_page, change):
     else:
         selection = old + "/chat-library-selection/session"
         for mode, ids in (("none", []), ("selected", [lid])):
-            api.put(selection, json={"mode": mode, "library_ids": ids}).raise_for_status()
+            put_selection(
+                api, selection, json={"mode": mode, "library_ids": ids}
+            ).raise_for_status()
     (reopened,) = api.get(old + "/chats/session").raise_for_status().json()["messages"]
     detail = api.get(old + "/activities/" + tid).raise_for_status().json()
     assert all(x not in str(reopened) for x in ("PRIVATE", old_title, old_link))

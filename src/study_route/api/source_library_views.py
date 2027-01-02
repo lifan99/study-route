@@ -8,10 +8,22 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Response, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from study_route.api.schemas import ApiError
 from study_route.api.unit_view import render_unit
 from study_route.materials import editions, library, pages
 from study_route.runtime.contracts import Identifier
@@ -43,6 +55,20 @@ class Folder(BaseModel):
 class Confirm(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirmed: str
+
+
+IfMatch = Annotated[str, Header(alias="If-Match")]
+SELECTION_ERRORS = {412: {"model": ApiError}, 428: {"model": ApiError}}
+
+
+async def require_selection_version(request: Request):
+    # Check before FastAPI turns a missing required header into a generic 422
+    # or picks one value from several headers with the same name.
+    versions = request.headers.getlist("if-match")
+    if not versions:
+        raise HTTPException(428, "缺少选库版本，本次未保存。请重新读取并核对选库。")
+    if len(versions) != 1:
+        raise HTTPException(412, "只能提交一个选库版本，请重新读取并核对选库。")
 
 
 def source_library_routes(open_db, root: Path, max_bytes: int) -> APIRouter:
@@ -223,19 +249,17 @@ def source_library_routes(open_db, root: Path, max_bytes: int) -> APIRouter:
             db.execute("BEGIN")
             return access_response(db, project_id, response)
 
-    @router.put(project + "/library-access")
-    def assign(
-        project_id: str,
-        body: Access,
-        response: Response,
-        if_match: Annotated[list[str] | None, Header(alias="If-Match")] = None,
-    ):
+    @router.put(
+        project + "/library-access",
+        dependencies=[Depends(require_selection_version)],
+        responses=SELECTION_ERRORS,
+    )
+    def assign(project_id: str, body: Access, response: Response, if_match: IfMatch):
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            if if_match is not None:
-                _, current = access_snapshot(db, project_id)
-                if if_match != [current]:
-                    raise HTTPException(412, "工作区选库已变更，本次未保存。请重新核对。")
+            _, current = access_snapshot(db, project_id)
+            if if_match != current:
+                raise HTTPException(412, "工作区选库已变更，本次未保存。请重新核对。")
             catalog.assign(db, project_id, body.library_ids)
             selection.set_defaults(db, project_id, body.default_library_ids)
             return access_response(db, project_id, response)
@@ -252,20 +276,18 @@ def source_library_routes(open_db, root: Path, max_bytes: int) -> APIRouter:
             db.execute("BEGIN")
             return choice_response(db, project_id, sid, response)
 
-    @router.put(choice)
+    @router.put(
+        choice, dependencies=[Depends(require_selection_version)], responses=SELECTION_ERRORS
+    )
     def set_choice(
-        project_id: str,
-        sid: Identifier,
-        body: Choice,
-        response: Response,
-        if_match: Annotated[str | None, Header(alias="If-Match")] = None,
+        project_id: str, sid: Identifier, body: Choice, response: Response, if_match: IfMatch
     ):
         with closing(open_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            if if_match is not None and if_match != selection.choice_etag(db, project_id, sid):
+            if if_match != selection.choice_etag(db, project_id, sid):
                 raise HTTPException(412, "选库已变更，请核对最新选择。")
             selection.set_selection(
-                db, project_id, sid, body.mode, body.library_ids, confirm_close=if_match is not None
+                db, project_id, sid, body.mode, body.library_ids, confirm_close=True
             )
             return choice_response(db, project_id, sid, response)
 

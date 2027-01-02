@@ -7,6 +7,7 @@ from hashlib import sha256
 import pytest
 from chat_activity_client import continue_after_restart
 from fastapi.testclient import TestClient
+from library_fixture import put_selection
 from native_chat import from_passage
 from test_activity_runs import observed, submit
 from test_agent_loop import call, output
@@ -36,8 +37,10 @@ def library(c, pids, text):
     prefix = "/api/source-libraries"
     lid = c.post(prefix, json={"name": "课堂"}).raise_for_status().json()["id"]
     for pid in pids:
-        c.put(
-            base(pid) + "/library-access", json={"library_ids": [lid], "default_library_ids": [lid]}
+        put_selection(
+            c,
+            base(pid) + "/library-access",
+            json={"library_ids": [lid], "default_library_ids": [lid]},
         ).raise_for_status()
     name = "讲义.txt"
     row = (
@@ -213,8 +216,8 @@ def test_library_reuse_and_revocation_with_other_student(tmp_path):
             params = {"passage_id": ref["passage_id"], "turn_id": run.split("/")[-1]}
             assert REFRACTION in c.get(url, params=params).raise_for_status().text
             locations.append((url, params))
-        c.put(
-            base(p) + "/library-access", json={"library_ids": [], "default_library_ids": []}
+        put_selection(
+            c, base(p) + "/library-access", json={"library_ids": [], "default_library_ids": []}
         ).raise_for_status()
         url, params = locations[0]
         assert REFRACTION not in c.get(url, params=params).text
@@ -223,8 +226,10 @@ def test_library_reuse_and_revocation_with_other_student(tmp_path):
         sessions.login(c, "yi")
         r = project(c)
         lid = raw.split("/")[3]
-        assert c.put(
-            base(r) + "/library-access", json={"library_ids": [lid], "default_library_ids": [lid]}
+        assert put_selection(
+            c,
+            base(r) + "/library-access",
+            json={"library_ids": [lid], "default_library_ids": [lid]},
         ).status_code in (403, 404, 422)
         assert c.get(raw).status_code in (403, 404)
         assert c.get(url, params=params).status_code in (403, 404)
