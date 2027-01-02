@@ -3,6 +3,7 @@
 import hashlib
 import json
 from contextlib import closing
+from threading import Event
 
 import httpx
 import pytest
@@ -13,6 +14,7 @@ from test_study_runs import observed, submission
 from study_route.agent.routing import RoutedModel, validate
 from study_route.agent.runtime import OpenAICompatibleModel
 from study_route.db import connect
+from study_route.runtime.service import TurnService
 
 OFFICIAL = "https://api.deepseek.com/v1"
 GENERIC = "http://127.0.0.1:9999/v1"
@@ -65,6 +67,86 @@ def test_default_coverage_off_and_formal_budget_at_both_product_entries(tmp_path
         ("material_coverage", 90, DISABLED, None),
         ("teaching_suggestion", 8192, None, None),
     ]
+
+
+def partial_model(*, valid_suggestion=False):
+    requests = []
+
+    def respond(request):
+        name = json.loads(request.content)["response_format"]["json_schema"]["name"]
+        requests.append(name)
+        if name == "material_coverage":
+            return httpx.Response(
+                200, json=envelope({"status": "partial", "missing_basis": "速度变化"})
+            )
+        if valid_suggestion:
+            return httpx.Response(200, json=envelope(output(answer_excerpt_id="a2", support=[])))
+        return httpx.Response(503)
+
+    model = OpenAICompatibleModel(
+        base_url=GENERIC, model=MODEL, transport=httpx.MockTransport(respond)
+    )
+    return model, requests
+
+
+def test_partial_without_subgoals_preserves_answer_and_only_spends_coverage(tmp_path):
+    model, requests = partial_model()
+    with client(tmp_path, model, study_v2=True) as c:
+        url, body = submission(c)
+        run = c.post(url + "/runs/study", json=body).raise_for_status().json()
+        observed(c, url + "/runs/study/" + run["run_id"], "completed")
+        (turn,) = c.get(url).json()["turns"]
+        assert turn["answer"] == body["answer"] and not turn["evidence_quote"]
+        assert turn["status"] == "unconfirmed" and turn["help_kind"] == "clarification"
+        assert "「速度变化」" in turn["text"] and not turn["support"] and not turn["citations"]
+        assert turn["usage"] == {"prompt_tokens": 215, "completion_tokens": 72, "total_tokens": 287}
+    with client(tmp_path, model, study_v2=True) as c:
+        assert c.post(url + "/turns", json=body).raise_for_status().json() == turn
+    with closing(connect(tmp_path)) as db:
+        assert [
+            tuple(row)
+            for row in db.execute("SELECT step,state,attempts,max_tokens FROM runtime_calls")
+        ] == [("material_coverage.1", "completed", 1, 90)]
+    assert requests == ["material_coverage"]
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_restart_keeps_a_legacy_partial_suggestion_or_reconciles_its_send(
+    tmp_path, monkeypatch, saved
+):
+    model, requests = partial_model(valid_suggestion=saved)
+    finished = Event()
+    reply = OpenAICompatibleModel.reply
+
+    def legacy_reply(self, **kwargs):
+        # Reproduce the old unconditional second stage, with the real request digest.
+        kwargs["resume_suggestion"] = True
+        return reply(self, **kwargs)
+
+    with monkeypatch.context() as old:
+        old.setattr(OpenAICompatibleModel, "reply", legacy_reply)
+        old.setattr(TurnService, "finish", lambda *_: finished.set())
+        with client(tmp_path, model, study_v2=True) as c:
+            url, body = submission(c)
+            body["answer"] += "。再比较方向。"
+            run_id = c.post(url + "/runs/study", json=body).raise_for_status().json()["run_id"]
+            assert finished.wait(5)
+            assert requests == ["material_coverage", "teaching_suggestion"]
+    with closing(connect(tmp_path)) as db, db:
+        db.execute("UPDATE runtime_turns SET lease_until=0 WHERE id=?", (run_id,))
+    with client(tmp_path, model, study_v2=True) as c:
+        run = observed(c, url + "/runs/study/" + run_id, "completed" if saved else "interrupted")
+        (turn,) = c.get(url).json()["turns"]
+        assert turn["answer"] == body["answer"]
+        if saved:
+            assert turn["status"] == "unconfirmed" and turn["evidence_quote"] == "再比较方向。"
+            assert run["usage"]["total_tokens"] == 574
+        else:
+            assert run["reason"] == "external_result_unknown" and run["allowed_actions"] == [
+                "cancel"
+            ]
+            assert not turn["status"] and not turn["text"]
+    assert requests == ["material_coverage", "teaching_suggestion"]
 
 
 def test_openai_compatible_endpoint_does_not_receive_deepseek_keys(tmp_path):

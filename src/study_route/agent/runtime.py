@@ -447,6 +447,7 @@ class OpenAICompatibleModel:
         reading_issues: list[dict] | None = None,
         stage_transport=None,
         teaching_policy: TeachingPolicy | None = None,
+        resume_suggestion: bool = False,
     ) -> TutorReply:
         if not self.configured:
             raise ModelUnavailable(self.status)
@@ -529,6 +530,12 @@ class OpenAICompatibleModel:
                 return _material_gap(focus, usage, "")
             if missing and status == "full":
                 status = "partial"
+            partial_goals = ()
+            if status == "partial":
+                partial_goals = _partial_goals(goal, data["question"], missing)
+                # 无候选时任何提示都无法通过核对。保留原答，不代替模型选取判读引句。
+                if not partial_goals and not resume_suggestion:
+                    return _material_gap(focus, usage, "", status)
             data["material_coverage"] = {
                 "status": status,
                 "missing_basis": focus if status == "partial" else "",
@@ -543,9 +550,7 @@ class OpenAICompatibleModel:
                 instructions += "\n" + TABLE_INSTRUCTIONS
             if reading_issues:
                 instructions += "\n" + READING_INSTRUCTIONS
-            partial_goals = ()
             if status == "partial":
-                partial_goals = _partial_goals(goal, data["question"], missing)
                 instructions += "\n" + PARTIAL_INSTRUCTIONS
                 schema = _PartialSuggestion.model_json_schema()
                 schema["required"].append("supported_goal")
